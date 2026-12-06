@@ -14,7 +14,10 @@ mkdir -p "$out/ours" "$out/ref"
 failures=0
 
 fail() { echo "FAIL $*"; failures=$((failures + 1)); }
-render() { gs -q -dNOPAUSE -dBATCH -dSAFER -sDEVICE=ppmraw -r50 -sOutputFile="$2-%03d.ppm" "$1"; }
+# All pages as one PPM stream. Ghostscript writes to stdout so it never opens
+# an output file itself (Ubuntu's build refuses some output paths).
+render() { gs -q -dNOPAUSE -dBATCH -dSAFER -sstdout=%stderr -sDEVICE=ppmraw -r50 -sOutputFile=- "$1" > "$2"; }
+page_count() { pdftk "$1" dump_data 2> /dev/null | sed -n 's/^NumberOfPages: //p'; }
 
 # Run the same pdftk arguments through both tools (OUT is replaced by the
 # output path) and compare the rendered pages.
@@ -28,20 +31,23 @@ same_render() {
 	done
 	"$bin" "${args_ours[@]}"
 	pdftk "${args_ref[@]}"
-	render "$out/ours/$name.pdf" "$out/ours/$name"
-	render "$out/ref/$name.pdf" "$out/ref/$name"
-	local ours_pages=("$out/ours/$name"-*.ppm) ref_pages=("$out/ref/$name"-*.ppm)
-	local n_ours=${#ours_pages[@]} n_ref=${#ref_pages[@]}
+	local n_ours n_ref
+	n_ours=$(page_count "$out/ours/$name.pdf")
+	n_ref=$(page_count "$out/ref/$name.pdf")
 	if [ "$n_ours" != "$n_ref" ]; then
 		fail "$name: $n_ours pages, pdftk $n_ref"
 		return
 	fi
-	for p in "$out/ref/$name"-*.ppm; do
-		if ! cmp -s "$p" "$out/ours/$(basename "$p")"; then
-			fail "$name: $(basename "$p") differs"
-			return
-		fi
-	done
+	render "$out/ours/$name.pdf" "$out/ours/$name.ppm"
+	render "$out/ref/$name.pdf" "$out/ref/$name.ppm"
+	if [ ! -s "$out/ref/$name.ppm" ]; then
+		fail "$name: Ghostscript rendered nothing"
+		return
+	fi
+	if ! cmp -s "$out/ref/$name.ppm" "$out/ours/$name.ppm"; then
+		fail "$name: rendered pages differ"
+		return
+	fi
 	echo "ok   $name ($n_ref pages)"
 }
 
