@@ -16,7 +16,7 @@ const serve = @import("cli/serve.zig");
 const Ctx = common.Ctx;
 const Command = common.Command;
 
-pub const version = "0.1.0";
+pub const version = @import("build_options").version;
 
 pub const commands = [_]Command{
     .{ .name = "info", .summary = "Show document information, metadata and page sizes", .usage = basic.info_usage, .run = basic.runInfo },

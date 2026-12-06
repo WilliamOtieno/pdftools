@@ -1,8 +1,22 @@
 const std = @import("std");
 
+/// build.zig.zon holds the version; the binary and the packages read it from here.
+const manifest: struct {
+    name: @EnumLiteral(),
+    version: []const u8,
+    fingerprint: u64,
+    minimum_zig_version: []const u8,
+    dependencies: struct {},
+    paths: []const []const u8,
+} = @import("build.zig.zon");
+
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+
+    const options = b.addOptions();
+    options.addOption([]const u8, "version", manifest.version);
+    const options_mod = options.createModule();
 
     // The PDF library: object model, parser, writer, and all document operations.
     const pdf_mod = b.addModule("pdf", .{
@@ -19,6 +33,7 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "pdf", .module = pdf_mod },
+                .{ .name = "build_options", .module = options_mod },
             },
         }),
     });
@@ -55,7 +70,10 @@ pub fn build(b: *std.Build) void {
                 .target = rel_target,
                 .optimize = .ReleaseFast,
                 .strip = true,
-                .imports = &.{.{ .name = "pdf", .module = rel_pdf }},
+                .imports = &.{
+                    .{ .name = "pdf", .module = rel_pdf },
+                    .{ .name = "build_options", .module = options_mod },
+                },
             }),
         });
         const install = b.addInstallArtifact(rel_exe, .{
