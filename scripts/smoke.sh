@@ -23,7 +23,7 @@ expect() { # name expected actual
 }
 pages() { "$bin" info "$1" | tr -d '\r' | sed -n 's/^Pages: //p'; }
 
-"$bin" version | grep -q '^pdftools ' || fail version
+grep -q '^pdftools ' <<< "$("$bin" version)" || fail version
 echo "ok   version"
 
 # Native commands
@@ -52,7 +52,7 @@ expect fields 14 "$("$bin" fields "$form" | grep -c '^FieldName:')"
 
 printf '{"name": "Ada Lovelace", "agree": true}' > "$out/data.json"
 "$bin" fill "$form" "$out/data.json" -o "$out/filled.pdf" --flatten
-"$bin" text "$out/filled.pdf" | grep -q 'Ada Lovelace' || fail "fill: value not in flattened text"
+grep -q 'Ada Lovelace' <<< "$("$bin" text "$out/filled.pdf")" || fail "fill: value not in flattened text"
 expect "fill --flatten" 0 "$("$bin" fields "$out/filled.pdf" | grep -c '^FieldName:' || true)"
 
 # pdftk command lines
@@ -68,7 +68,7 @@ expect "pdftk stdin/stdout" 1 "$(pages "$out/stdio.pdf")"
 "$bin" "$form" generate_fdf output "$out/form.fdf"
 LC_ALL=C sed 's|/V ()|/V (Grace Hopper)|' "$out/form.fdf" > "$out/fill.fdf"
 "$bin" "$form" fill_form - output - flatten < "$out/fill.fdf" > "$out/fdf_filled.pdf"
-"$bin" text "$out/fdf_filled.pdf" | grep -q 'Grace Hopper' || fail "pdftk fill_form: value not in text"
+grep -q 'Grace Hopper' <<< "$("$bin" text "$out/fdf_filled.pdf")" || fail "pdftk fill_form: value not in text"
 echo "ok   pdftk fill_form"
 
 # convert command lines
@@ -98,7 +98,7 @@ for _ in $(seq 1 100); do
 	curl -sf "$url/api/version" > /dev/null && break
 	sleep 0.1
 done
-curl -sf "$url/api/version" | grep -q '"pdftools"' || fail "serve: /api/version"
+grep -q '"pdftools"' <<< "$(curl -sf "$url/api/version")" || fail "serve: /api/version"
 for path in / /docs; do
 	code=$(curl -s -o /dev/null -w '%{http_code}' "$url$path")
 	expect "serve GET $path" 200 "$code"

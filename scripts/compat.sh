@@ -30,9 +30,8 @@ same_render() {
 	pdftk "${args_ref[@]}"
 	render "$out/ours/$name.pdf" "$out/ours/$name"
 	render "$out/ref/$name.pdf" "$out/ref/$name"
-	local n_ours n_ref
-	n_ours=$(ls "$out/ours/$name"-*.ppm | wc -l | tr -d " ")
-	n_ref=$(ls "$out/ref/$name"-*.ppm | wc -l | tr -d " ")
+	local ours_pages=("$out/ours/$name"-*.ppm) ref_pages=("$out/ref/$name"-*.ppm)
+	local n_ours=${#ours_pages[@]} n_ref=${#ref_pages[@]}
 	if [ "$n_ours" != "$n_ref" ]; then
 		fail "$name: $n_ours pages, pdftk $n_ref"
 		return
