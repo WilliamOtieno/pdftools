@@ -79,6 +79,11 @@ pub const Matrix = struct {
         return out;
     }
 
+    pub fn itextRounded(m: Matrix) Matrix {
+        const r = obj.itextRound;
+        return .{ .a = r(m.a), .b = r(m.b), .c = r(m.c), .d = r(m.d), .e = r(m.e), .f = r(m.f) };
+    }
+
     pub fn write(m: Matrix, w: *std.Io.Writer) std.Io.Writer.Error!void {
         for ([_]f64{ m.a, m.b, m.c, m.d, m.e, m.f }) |v| {
             try obj.writeReal(w, v);
@@ -710,7 +715,8 @@ pub fn overlayPdf(doc: *Document, overlay: *Document, opts: OverlayOptions) Erro
         const page = try doc.pageDict(t);
         const crop = try doc.pageCropBox(page);
         const trot = try doc.pageRotation(page);
-        const mtx = fitMatrix(form.bbox, form.rotation - trot, crop, opts.fit);
+        // Rounded like pdftk writes it, so both place the overlay identically.
+        const mtx = fitMatrix(form.bbox, form.rotation - trot, crop, opts.fit).itextRounded();
         const name = try addXObject(doc, page, form.ref, "PdftoolsOv");
         const ops = try drawXObjectOps(doc.allocator(), mtx, name);
         switch (opts.mode) {

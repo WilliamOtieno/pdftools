@@ -326,6 +326,30 @@ pub fn writeReal(w: *Writer, f: f64) Writer.Error!void {
     try w.writeAll(out);
 }
 
+/// `v` rounded as iText's ByteBuffer.formatDouble prints it: 5 decimals
+/// below 1, 2 decimals up to 32767, integers above.
+pub fn itextRound(v: f64) f64 {
+    if (!std.math.isFinite(v)) return 0;
+    const d = @abs(v);
+    if (d < 0.000015) return 0;
+    const r = if (d < 1.0)
+        @min(@floor((d + 0.000005) * 100000) / 100000, 1.0)
+    else if (d <= 32767)
+        @floor((d + 0.005) * 100) / 100
+    else
+        @floor(d + 0.5);
+    return if (v < 0) -r else r;
+}
+
+test itextRound {
+    const t = std.testing;
+    try t.expectEqual(@as(f64, 0.97267), itextRound(0.9726732));
+    try t.expectEqual(@as(f64, 35.77), itextRound(35.766412));
+    try t.expectEqual(@as(f64, -0.5), itextRound(-0.499996));
+    try t.expectEqual(@as(f64, 0), itextRound(0.00001));
+    try t.expectEqual(@as(f64, 40000), itextRound(39999.6));
+}
+
 pub fn writeName(w: *Writer, n: []const u8) Writer.Error!void {
     try w.writeByte('/');
     for (n) |c| {
