@@ -142,6 +142,18 @@ export const icons = {
   stamp: svg(P('M9 3h6l-1 7h4v4H6v-4h4z') + P('M5 18h14v3H5z')),
   lock: svg('<rect x="5" y="11" width="14" height="10" rx="2"/>' + P('M8 11V7a4 4 0 0 1 8 0v4')),
   check: svg(P('m5 12 5 5 9-10')),
+  prepare: svg('<rect x="3" y="5" width="13" height="6" rx="1"/>' + P('M3 16h7') + P('m14 21 1-4 6-6 3 3-6 6z')),
+  fieldText: svg('<rect x="3" y="7" width="18" height="10" rx="1.5"/>' + P('M7 10v4')),
+  fieldMultiline: svg('<rect x="3" y="4" width="18" height="16" rx="1.5"/>' + P('M7 8h10M7 12h10M7 16h6')),
+  fieldCheckbox: svg('<rect x="4" y="4" width="16" height="16" rx="2"/>' + P('m8 12 3 3 5-6')),
+  fieldRadio: svg('<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.2" fill="currentColor"/>'),
+  fieldCombo: svg('<rect x="3" y="7" width="18" height="10" rx="1.5"/>' + P('m14 11 2 2 2-2')),
+  fieldList: svg('<rect x="3" y="4" width="18" height="16" rx="1.5"/>' + P('M7 8h10M7 12h10M7 16h10')),
+  fieldSignature: svg('<rect x="3" y="6" width="18" height="12" rx="1.5"/>' + P('M6 14c1.5 0 2-4 3.5-4s0 4 1.5 4 1.5-2 2.5-2 1 1 2 1') + P('M6 16h12')),
+  flatten: svg(P('M12 3 3 8l9 5 9-5z') + P('m3 13 9 5 9-5')),
+  sun: svg('<circle cx="12" cy="12" r="4"/>' + P('M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4')),
+  moon: svg(P('M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z')),
+  help: svg('<circle cx="12" cy="12" r="9"/>' + P('M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .9-1 1.7') + P('M12 17v.5')),
 };
 
 export function icon(name) {

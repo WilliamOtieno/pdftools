@@ -1,6 +1,8 @@
 //! JSON API of the web editor.
 //!
 //!   GET    /api/version
+//!   GET    /api/commands                      the CLI command table
+//!   GET    /api/ops                           the op reference (`op_docs`)
 //!   GET    /api/docs                          list open documents
 //!   POST   /api/docs?name=&password=          open a PDF (raw request body)
 //!   GET    /api/docs/:id                      document info (pages, metadata, outline,
@@ -9,7 +11,8 @@
 //!   GET    /api/docs/:id/pdf                  current PDF bytes (for PDF.js)
 //!   GET    /api/docs/:id/download?object_streams=1&name=
 //!   POST   /api/docs/:id/download             JSON {object_streams, name, encrypt:{...}}
-//!   POST   /api/docs/:id/ops                  JSON op, or {"ops":[...], "version":N}
+//!   POST   /api/docs/:id/ops                  JSON op, or {"ops":[...], "version":N}; the
+//!                                             reply adds `notes` and `select` {page, index}
 //!   POST   /api/docs/:id/undo | /redo
 //!   GET    /api/docs/:id/text?page=N          extracted text (all pages without `page`)
 //!   GET    /api/docs/:id/attachments/:i       embedded file bytes
@@ -67,7 +70,7 @@ pub fn handle(x: *Exchange) !void {
     defer store.release(sess);
 
     if (n == 2) return switch (x.method) {
-        .GET, .HEAD => sendInfo(x, sess, .ok, &.{}),
+        .GET, .HEAD => sendInfo(x, sess, .ok, .{}),
         .DELETE => {
             _ = store.remove(&sess.id);
             return x.sendJson(.ok, "{\"ok\":true}");
@@ -203,7 +206,7 @@ fn openDoc(x: *Exchange) !void {
     const store = &x.server.store;
     const s = store.acquire(&sess.id) orelse return x.sendError(.gone, "Gone", "document was closed");
     defer store.release(s);
-    return sendInfo(x, s, .created, &.{});
+    return sendInfo(x, s, .created, .{});
 }
 
 fn baseName(path: []const u8) []const u8 {
@@ -212,11 +215,18 @@ fn baseName(path: []const u8) []const u8 {
     return if (p.len == 0) "document.pdf" else p;
 }
 
-fn sendInfo(x: *Exchange, sess: *Session, status: Status, notes: []const []const u8) !void {
+/// Extra fields of an ops reply: notes for the status bar, and the
+/// annotation an op created or moved.
+const Outcome = struct {
+    notes: []const []const u8 = &.{},
+    select: ?annots.Location = null,
+};
+
+fn sendInfo(x: *Exchange, sess: *Session, status: Status, out: Outcome) !void {
     sess.mutex.lockUncancelable(x.io());
     defer sess.mutex.unlock(x.io());
     const o = try JsonOut.create(x.arena);
-    try writeInfo(x, &o.jw, sess, notes);
+    try writeInfo(x, &o.jw, sess, out);
     try x.sendJson(status, o.bytes());
 }
 
@@ -230,7 +240,7 @@ fn sectionError(jw: *Stringify, field: []const u8, err: anyerror) !void {
 }
 
 /// The full document description. Caller holds `sess.mutex`.
-fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, notes: []const []const u8) !void {
+fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, out: Outcome) !void {
     const arena = x.arena;
     try jw.beginObject();
     try jw.objectField("id");
@@ -249,9 +259,13 @@ fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, notes: []const []cons
     try jw.write(sess.undoLabel());
     try jw.objectField("redoLabel");
     try jw.write(sess.redoLabel());
-    if (notes.len > 0) {
+    if (out.notes.len > 0) {
         try jw.objectField("notes");
-        try jw.write(notes);
+        try jw.write(out.notes);
+    }
+    if (out.select) |sel| {
+        try jw.objectField("select");
+        try jw.write(sel);
     }
 
     const doc = sess.doc(x.gpa()) catch |err| {
@@ -506,7 +520,7 @@ fn download(x: *Exchange, sess: *Session, req_in: ?DownloadReq) !void {
             defer doc.deinit();
             const out = pdf.writer.saveToBytes(doc, x.gpa(), opts) catch |err| {
                 const status: Status = if (err == error.UnsupportedEncryption) .not_implemented else .internal_server_error;
-                const msg = if (err == error.UnsupportedEncryption) "encryption is not available yet (pdf.crypt)" else "cannot serialize the document";
+                const msg = if (err == error.UnsupportedEncryption) "unsupported encryption method" else "cannot serialize the document";
                 return x.sendError(status, @errorName(err), msg);
             };
             defer x.gpa().free(out);
@@ -528,7 +542,7 @@ fn undoRedo(x: *Exchange, sess: *Session, undo: bool) !void {
         break :blk if (undo) try sess.undoStep(x.gpa()) else try sess.redoStep(x.gpa());
     };
     if (!changed) return x.sendError(.conflict, if (undo) "NothingToUndo" else "NothingToRedo", if (undo) "nothing to undo" else "nothing to redo");
-    return sendInfo(x, sess, .ok, &.{});
+    return sendInfo(x, sess, .ok, .{});
 }
 
 // Text, attachments, blobs
@@ -568,7 +582,6 @@ fn extractText(x: *Exchange, sess: *Session) !void {
 }
 
 fn textError(x: *Exchange, err: anyerror) !void {
-    if (err == error.NotImplemented) return x.sendError(.not_implemented, "NotImplemented", "text extraction is not available yet (pdf.text.extractPage)");
     return x.sendError(.unprocessable_entity, @errorName(err), "text extraction failed");
 }
 
@@ -580,7 +593,6 @@ fn getAttachment(x: *Exchange, sess: *Session, index: usize) !void {
         defer sess.mutex.unlock(x.io());
         const doc = sess.doc(x.gpa()) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
         const atts = pdf.attach.list(doc, x.arena) catch |err| {
-            if (err == error.NotImplemented) return x.sendError(.not_implemented, "NotImplemented", "attachments are not available yet (pdf.attach.list)");
             return x.sendError(.unprocessable_entity, @errorName(err), "cannot list attachments");
         };
         if (index >= atts.len) return x.sendError(.not_found, "NoSuchAttachment", "attachment index out of range");
@@ -609,23 +621,7 @@ fn putBlob(x: *Exchange) !void {
 
 // Edit operations
 
-/// One edit operation. Fields used depend on `op`:
-///   rotate        pages?, angle (90, 180, 270, -90; default 90)
-///   delete        pages
-///   reorder       order (new order of zero-based indices; may omit/duplicate)
-///   move          pages, to (insert before original page index `to`; = count for the end)
-///   duplicate     pages (each copy goes right after its original)
-///   insert        blob | doc | data, source_pages?, at? (default: end)
-///   merge         blob | doc | data (append all pages)
-///   insert_blank  at?, size? [w, h]
-///   set_info      info: {Key: "value" | null}
-///   fill          values: {name: value} | [{name, value}], need_appearances?, flatten?
-///   flatten
-///   add_annot     annot: annots.Spec
-///   delete_annot  page, index
-///   image         blob | data, page, rect, under?, keep_aspect?
-///   stamp         blob | doc | data, mode ("stamp" | "background"), multi?, pages?
-///   attach        blob | data, name, description?, page?
+/// One edit operation; `op_docs` lists the fields each op uses.
 const OpReq = struct {
     op: []const u8,
     pages: ?[]const u32 = null,
@@ -652,6 +648,38 @@ const OpReq = struct {
     size: ?[2]f64 = null,
     need_appearances: bool = false,
     flatten: bool = false,
+    annotations: bool = false,
+    to_page: ?u32 = null,
+    field: ?FieldReq = null,
+    set: ?std.json.Value = null,
+};
+
+const FieldReq = struct {
+    type: []const u8 = "text",
+    page: ?u32 = null,
+    rect: ?[4]f64 = null,
+    group: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    tooltip: ?[]const u8 = null,
+    required: ?bool = null,
+    read_only: ?bool = null,
+    multiline: ?bool = null,
+    password: ?bool = null,
+    comb: ?bool = null,
+    max_len: ?u32 = null,
+    multi_select: ?bool = null,
+    editable: ?bool = null,
+    options: ?std.json.Value = null,
+    value: ?std.json.Value = null,
+    default_value: ?[]const u8 = null,
+    export_value: ?[]const u8 = null,
+    font_size: ?f64 = null,
+    alignment: ?[]const u8 = null,
+    color: ?[3]f64 = null,
+    /// [] = none.
+    border_color: ?[]const f64 = null,
+    background_color: ?[]const f64 = null,
+    border_width: ?f64 = null,
 };
 
 const OpError = error{ BadRequest, NotImplemented };
@@ -664,7 +692,8 @@ const ApplyCtx = struct {
     doc: *pdf.Document,
     sources: std.ArrayList(*pdf.Document) = .empty,
     notes: std.ArrayList([]const u8) = .empty,
-    /// Human-readable failure reason for BadRequest.
+    select: ?annots.Location = null,
+    /// Reason for BadRequest.
     message: []const u8 = "",
 
     fn fail(c: *ApplyCtx, comptime fmt: []const u8, args: anytype) error{BadRequest} {
@@ -675,6 +704,16 @@ const ApplyCtx = struct {
     fn note(c: *ApplyCtx, comptime fmt: []const u8, args: anytype) void {
         const s = std.fmt.allocPrint(c.x.arena, fmt, args) catch return;
         c.notes.append(c.x.arena, s) catch {};
+    }
+
+    fn now(c: *ApplyCtx) i64 {
+        return std.Io.Timestamp.now(c.x.io(), .real).toSeconds();
+    }
+
+    fn nonce(c: *ApplyCtx) u64 {
+        var n: u64 = undefined;
+        c.x.io().random(std.mem.asBytes(&n));
+        return n;
     }
 
     fn deinit(c: *ApplyCtx) void {
@@ -732,7 +771,7 @@ pub const op_docs = [_]OpDoc{
     .{ .name = "insert_blank", .label = "Insert blank page", .fields = "at?, size? [w, h] (default: the size of the neighbouring page)" },
     .{ .name = "set_info", .label = "Edit properties", .fields = "info: {Key: \"value\" | null}" },
     .{ .name = "fill", .label = "Fill form", .fields = "values: {name: value} | [{name, value}], need_appearances?, flatten?" },
-    .{ .name = "flatten", .label = "Flatten form", .fields = "annotations? (also bake annotations and stamps)" },
+    .{ .name = "flatten", .label = "Flatten form", .fields = "annotations? (also draw annotations, images and signatures into the page content)" },
     .{ .name = "add_field", .label = "Add form field", .fields = "field: {type (text, checkbox, radio, combo, list, signature), page, rect, name?, group? (radio group to join), " ++
         "tooltip?, required?, read_only?, multiline?, password?, comb?, max_len?, multi_select?, editable?, options? ([\"a\", ...] or [{value, label}]), " ++
         "value?, default_value?, export_value?, font_size? (0 = auto), alignment? (left, center, right), color?, border_color?, background_color? ([] = none), border_width?}" },
@@ -740,8 +779,8 @@ pub const op_docs = [_]OpDoc{
     .{ .name = "add_annot", .label = "Add annotation", .fields = "annot: {page, type (text, freetext, square, circle, line, highlight, underline, strikeout, squiggly, ink), " ++
         "rect?, color?, fill?, opacity?, width?, contents?, author?, font_size?, quads?, paths?, line?}" },
     .{ .name = "update_annot", .label = "Edit annotation", .fields = "page, index, rect?, to_page?, set?: {color, fill, width, opacity, contents, font_size}" },
-    .{ .name = "move_annot", .label = "Move", .fields = "page, index, rect, to_page? (annotations and form widgets)" },
-    .{ .name = "delete_annot", .label = "Delete", .fields = "page, index (a widget takes its field along when it is the field's last one)" },
+    .{ .name = "move_annot", .label = "Move or resize", .fields = "page, index, rect, to_page? (annotations and form widgets)" },
+    .{ .name = "delete_annot", .label = "Delete annotation", .fields = "page, index (a widget takes its field along when it is the field's last one)" },
     .{ .name = "flatten_annots", .label = "Flatten annotations", .fields = "pages? or page + index (one annotation); widgets are left alone" },
     .{ .name = "image", .label = "Place image", .fields = "blob | data, page, rect, keep_aspect? (default true), description?, flatten? (draw into the page content), under? (behind the content)" },
     .{ .name = "stamp", .label = "Stamp", .fields = "blob | doc | data, mode (stamp | background), multi?, pages?" },
@@ -783,7 +822,7 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
     if (ops.items.len == 0) return x.sendError(.bad_request, "NoOps", "no operations given");
     const expected: ?i64 = if (root.object.get("version")) |v| (if (v == .integer) v.integer else null) else null;
 
-    var notes: []const []const u8 = &.{};
+    var outcome: Outcome = .{};
     {
         sess.mutex.lockUncancelable(x.io());
         defer sess.mutex.unlock(x.io());
@@ -803,14 +842,22 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
                 const where = if (ops.items.len > 1) try std.fmt.allocPrint(arena, "ops[{d}] ({s}): ", .{ i, op.op }) else try std.fmt.allocPrint(arena, "{s}: ", .{op.op});
                 const status: Status, const msg: []const u8 = switch (err) {
                     error.BadRequest => .{ .unprocessable_entity, c.message },
-                    error.NotImplemented => .{ .not_implemented, "this operation is not available yet (library function not implemented)" },
-                    error.UnsupportedEncryption => .{ .not_implemented, "encryption is not available yet" },
+                    error.NotImplemented => .{ .not_implemented, "operation not supported" },
+                    error.UnsupportedEncryption => .{ .not_implemented, "unsupported encryption method" },
                     error.OutOfMemory => .{ .service_unavailable, "out of memory" },
                     error.PageOutOfRange => .{ .unprocessable_entity, "page index out of range" },
                     error.AnnotationNotFound => .{ .not_found, "annotation not found (the document may have changed)" },
-                    error.CannotDeleteFormField => .{ .unprocessable_entity, "form field widgets cannot be deleted as annotations" },
                     error.UnsupportedAnnotationType => .{ .unprocessable_entity, "unsupported annotation type" },
-                    error.InvalidAnnotation => .{ .unprocessable_entity, "invalid annotation geometry" },
+                    error.InvalidAnnotation => .{ .unprocessable_entity, "invalid annotation geometry, or nothing to flatten" },
+                    error.InvalidFieldName => .{ .unprocessable_entity, "field names must be non-empty and may not contain a period" },
+                    error.DuplicateFieldName => .{ .conflict, "a field with this name already exists" },
+                    error.FieldNotFound => .{ .not_found, "no such form field" },
+                    error.NotAWidget => .{ .unprocessable_entity, "not a form field widget of this field" },
+                    error.NotARadioGroup => .{ .unprocessable_entity, "buttons can only be added to a radio group with separate widgets" },
+                    error.InvalidRect => .{ .unprocessable_entity, "the rectangle is invalid or too small" },
+                    error.InvalidExportValue => .{ .unprocessable_entity, "export values must be non-empty, unique in the group and not \"Off\"" },
+                    error.UnsupportedImageFormat => .{ .unprocessable_entity, "only PNG and JPEG images can be placed" },
+                    error.InvalidImage, error.ImageTooLarge => .{ .unprocessable_entity, "the image cannot be decoded" },
                     else => .{ .unprocessable_entity, @errorName(err) },
                 };
                 const full = try std.mem.concat(arena, u8, &.{ where, msg });
@@ -830,9 +877,9 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
             gpa.free(out);
             return err;
         };
-        notes = c.notes.items;
+        outcome = .{ .notes = c.notes.items, .select = c.select };
     }
-    return sendInfo(x, sess, .ok, notes);
+    return sendInfo(x, sess, .ok, outcome);
 }
 
 fn allPages(a: Allocator, n: usize) ![]u32 {
@@ -937,23 +984,69 @@ fn applyOne(c: *ApplyCtx, op: OpReq) !void {
         c.note("filled {d} field(s)", .{report.filled});
         if (report.unknown.len > 0) c.note("unknown fields: {d}", .{report.unknown.len});
     } else if (eql(name, "flatten")) {
+        if (op.annotations) {
+            const n = try annots.flatten(doc, .{});
+            c.note("flattened {d} annotation(s)", .{n});
+        }
         try pdf.forms.flatten(doc, gpa);
+    } else if (eql(name, "flatten_annots")) {
+        if (op.page) |page| {
+            const index = op.index orelse return c.fail("missing 'index' (with 'page')", .{});
+            _ = try annots.flatten(doc, .{ .only = .{ .page = page, .index = index } });
+        } else {
+            if (op.pages) |p| try checkPages(c, p, count);
+            const n = try annots.flatten(doc, .{ .pages = op.pages });
+            c.note("flattened {d} annotation(s)", .{n});
+        }
     } else if (eql(name, "add_annot")) {
-        const spec = op.annot orelse return c.fail("missing 'annot'", .{});
-        var nonce: u64 = undefined;
-        c.x.io().random(std.mem.asBytes(&nonce));
-        const now = std.Io.Timestamp.now(c.x.io(), .real).toSeconds();
-        _ = try annots.add(doc, spec, now, nonce);
+        var spec = op.annot orelse return c.fail("missing 'annot'", .{});
+        const index = try annots.add(doc, spec, c.now(), c.nonce());
+        spec.page = @min(spec.page, @as(u32, @intCast(count - 1)));
+        c.select = .{ .page = spec.page, .index = index };
+    } else if (eql(name, "update_annot") or eql(name, "move_annot")) {
+        const page = op.page orelse return c.fail("missing 'page'", .{});
+        const index = op.index orelse return c.fail("missing 'index'", .{});
+        if (eql(name, "move_annot") and op.rect == null and op.to_page == null) return c.fail("missing 'rect'", .{});
+        var style: annots.Style = .{};
+        if (op.set) |v| style = std.json.parseFromValueLeaky(annots.Style, arena, v, .{ .ignore_unknown_fields = true }) catch
+            return c.fail("'set' must be {{color, fill, width, opacity, contents, font_size}}", .{});
+        c.select = try annots.update(doc, page, index, .{ .rect = op.rect, .to_page = if (op.to_page) |tp| tp else null, .style = style }, c.now());
     } else if (eql(name, "delete_annot")) {
         const page = op.page orelse return c.fail("missing 'page'", .{});
         const index = op.index orelse return c.fail("missing 'index'", .{});
         try annots.delete(doc, page, index);
+    } else if (eql(name, "add_field")) {
+        const f = op.field orelse return c.fail("missing 'field'", .{});
+        const ftype = std.meta.stringToEnum(pdf.formedit.FieldType, f.type) orelse
+            (if (eql(f.type, "multiline")) pdf.formedit.FieldType.text else return c.fail("unknown field type '{s}'", .{f.type}));
+        const page = f.page orelse return c.fail("missing 'field.page'", .{});
+        const rect = f.rect orelse return c.fail("missing 'field.rect'", .{});
+        var props = try fieldProps(c, f);
+        if (eql(f.type, "multiline")) props.multiline = true;
+        const nm = try std.fmt.allocPrint(doc.allocator(), "pdftools-{x}", .{c.nonce()});
+        const placed = try pdf.formedit.addField(doc, .{ .type = ftype, .page = page, .rect = rect, .group = f.group, .nm = nm, .props = props });
+        c.select = .{ .page = placed.page, .index = placed.index };
+        c.note("added field {s}", .{placed.name});
+    } else if (eql(name, "update_field")) {
+        const fname = op.name orelse return c.fail("missing 'name'", .{});
+        const set = op.set orelse return c.fail("missing 'set'", .{});
+        const f = std.json.parseFromValueLeaky(FieldReq, arena, set, .{ .ignore_unknown_fields = true }) catch |err|
+            return c.fail("invalid 'set' ({s})", .{@errorName(err)});
+        const at: ?annots.Location = if (op.page != null and op.index != null) .{ .page = op.page.?, .index = op.index.? } else null;
+        const full = try pdf.formedit.updateField(doc, fname, try fieldProps(c, f), at);
+        if (!eql(full, fname)) c.note("renamed {s} to {s}", .{ fname, full });
+        if (at) |l| c.select = l;
     } else if (eql(name, "image")) {
         const bytes = try c.input(op, "image");
         const page = op.page orelse return c.fail("missing 'page'", .{});
         if (page >= count) return c.fail("page index {d} out of range", .{page});
         const rect = op.rect orelse return c.fail("missing 'rect'", .{});
-        try pdf.ops.placeImage(doc, bytes, .{ .page = page, .rect = rect, .under = op.under, .keep_aspect = op.keep_aspect });
+        if (op.flatten or op.under) {
+            try pdf.ops.placeImage(doc, bytes, .{ .page = page, .rect = rect, .under = op.under, .keep_aspect = op.keep_aspect });
+        } else {
+            const index = try annots.addImage(doc, page, rect, bytes, .{ .keep_aspect = op.keep_aspect, .contents = op.description }, c.now(), c.nonce());
+            c.select = .{ .page = page, .index = index };
+        }
     } else if (eql(name, "stamp") or eql(name, "background")) {
         const overlay = try c.sourceDoc(op);
         const mode_name = op.mode orelse name;
@@ -972,6 +1065,58 @@ fn applyOne(c: *ApplyCtx, op: OpReq) !void {
     } else {
         return c.fail("unknown operation '{s}'", .{name});
     }
+}
+
+fn fieldProps(c: *ApplyCtx, f: FieldReq) !pdf.formedit.Properties {
+    const arena = c.x.arena;
+    var p: pdf.formedit.Properties = .{
+        .name = f.name,
+        .tooltip = f.tooltip,
+        .required = f.required,
+        .read_only = f.read_only,
+        .multiline = f.multiline,
+        .password = f.password,
+        .comb = f.comb,
+        .max_len = f.max_len,
+        .multi_select = f.multi_select,
+        .editable = f.editable,
+        .default_value = f.default_value,
+        .export_value = f.export_value,
+        .font_size = f.font_size,
+        .text_color = f.color,
+        .border_width = f.border_width,
+    };
+    if (f.value) |v| p.value = try scalarString(c, v);
+    if (f.alignment) |al| p.alignment = std.meta.stringToEnum(pdf.formedit.Alignment, al) orelse
+        return c.fail("alignment must be left, center or right", .{});
+    if (f.border_color) |bc| p.border_color = try colorReq(c, bc);
+    if (f.background_color) |bg| p.background_color = try colorReq(c, bg);
+    if (f.options) |ov| {
+        if (ov != .array) return c.fail("'options' must be an array", .{});
+        var out: std.ArrayList(pdf.formedit.Option) = .empty;
+        for (ov.array.items) |item| switch (item) {
+            .string => |str| try out.append(arena, .{ .export_value = str, .display = str }),
+            .object => |o| {
+                const val = o.get("value") orelse return c.fail("option objects need a 'value'", .{});
+                if (val != .string) return c.fail("option values must be strings", .{});
+                const label = if (o.get("label")) |l| (if (l == .string) l.string else val.string) else val.string;
+                try out.append(arena, .{ .export_value = val.string, .display = label });
+            },
+            .array => |pair| {
+                if (pair.items.len != 2 or pair.items[0] != .string or pair.items[1] != .string) return c.fail("option pairs must be [value, label]", .{});
+                try out.append(arena, .{ .export_value = pair.items[0].string, .display = pair.items[1].string });
+            },
+            else => return c.fail("options must be strings, [value, label] pairs or {{value, label}}", .{}),
+        };
+        p.options = out.items;
+    }
+    return p;
+}
+
+fn colorReq(c: *ApplyCtx, v: []const f64) !pdf.formedit.Color {
+    if (v.len == 0) return .none;
+    if (v.len != 3) return c.fail("colours are [r, g, b] with components 0..1, or [] for none", .{});
+    return .{ .rgb = .{ v[0], v[1], v[2] } };
 }
 
 fn fieldValues(c: *ApplyCtx, v: std.json.Value) ![]pdf.forms.FieldValue {

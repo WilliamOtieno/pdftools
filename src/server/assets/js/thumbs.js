@@ -147,7 +147,7 @@ export class Thumbs {
     }
   }
 
-  // -- rendering ------------------------------------------------------------
+  // Rendering
 
   onIntersect(entries) {
     for (const e of entries) {
@@ -208,7 +208,7 @@ export class Thumbs {
     it.key = gen;
   }
 
-  // -- drag & drop ----------------------------------------------------------
+  // Drag and drop
 
   bindDnd() {
     const c = this.container;

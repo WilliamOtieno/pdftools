@@ -4,6 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>pdftools</title>
+  <script>
+    // Theme before first paint; js/theme.js switches it later.
+    try { var theme = localStorage.getItem('pdftools.theme'); } catch (e) {}
+    document.documentElement.dataset.theme = theme === 'dark' || theme === 'light' ? theme : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  </script>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/app.css">
   <link rel="modulepreload" href="/pdfjs/pdf.min.mjs">
@@ -36,6 +41,7 @@
       <button class="icon-btn tool" data-tool="ink" data-icon="ink" aria-label="Draw"></button>
       <button class="icon-btn tool" data-tool="signature" data-icon="signature" aria-label="Sign"></button>
       <button class="icon-btn tool" data-tool="form" data-icon="form" aria-label="Fill form"></button>
+      <button class="icon-btn tool" data-tool="prepare" data-icon="prepare" aria-label="Prepare form"></button>
     </div>
     <div class="group tool-style" id="tool-style" hidden>
       <input type="color" id="tool-color" title="Colour" aria-label="Colour">
@@ -86,6 +92,8 @@
         <div id="more-menu" class="menu" role="menu" hidden></div>
       </div>
       <button id="btn-panel" class="icon-btn" data-icon="panel" title="Toggle side panel" aria-label="Toggle side panel"></button>
+      <button id="btn-theme" class="icon-btn" title="Switch theme" aria-label="Switch theme"></button>
+      <a id="btn-docs" class="icon-btn" href="/docs" target="_blank" rel="noopener" data-icon="help" title="Documentation" aria-label="Documentation"></a>
     </div>
     <div class="spinner" aria-hidden="true"></div>
   </header>
@@ -116,17 +124,26 @@
 
     <section id="viewer-wrap">
       <div id="viewer" tabindex="-1"></div>
+      <div id="field-types" class="palette" role="toolbar" aria-label="Field type" hidden>
+        <button data-field="text" data-icon="fieldText" title="Text field (1)">Text</button>
+        <button data-field="multiline" data-icon="fieldMultiline" title="Multi-line text (2)">Multi-line</button>
+        <button data-field="checkbox" data-icon="fieldCheckbox" title="Check box (3)">Check box</button>
+        <button data-field="radio" data-icon="fieldRadio" title="Radio button (4)">Radio</button>
+        <button data-field="combo" data-icon="fieldCombo" title="Dropdown (5)">Dropdown</button>
+        <button data-field="list" data-icon="fieldList" title="List box (6)">List box</button>
+        <button data-field="signature" data-icon="fieldSignature" title="Signature field (7)">Signature</button>
+      </div>
       <div id="welcome">
         <div class="welcome-card">
           <div class="welcome-icon" data-icon="open"></div>
           <h1>Open a PDF to start editing</h1>
           <p>Drop a file anywhere in this window, or</p>
           <button id="welcome-open" class="btn primary">Choose a PDF…</button>
-          <p class="hint">Annotate, fill and sign forms, rearrange pages, merge, stamp and protect —
-            all processed locally by pdftools.</p>
+          <p class="hint">Annotate, fill, create and sign forms, rearrange pages, merge, stamp and protect.
+            Everything is processed locally by pdftools. <a href="/docs" target="_blank" rel="noopener">Documentation</a></p>
         </div>
       </div>
-      <div id="dropzone" hidden><div>Drop PDF files to open them<br><small>drop onto the page list to insert, or an image onto a page to place it</small></div></div>
+      <div id="dropzone" hidden><div>Drop PDF files to open them<br><small>Drop onto the page list to insert, or an image onto a page to place it</small></div></div>
     </section>
 
     <aside id="panel" aria-label="Document panel"></aside>

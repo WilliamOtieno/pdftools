@@ -9,9 +9,9 @@ const eql = common.eql;
 pub const usage =
     \\usage: pdftools serve [--host 127.0.0.1] [--port 8080] [--open] [file.pdf...]
     \\
-    \\Start the web editor (an Acrobat-like PDF editor in the browser) and
-    \\preload the given files. Binds to localhost by default; every edit is
-    \\done by pdftools itself, the browser only renders pages (PDF.js).
+    \\Start the web editor and preload the given files. It binds to
+    \\localhost by default; every edit is done by pdftools itself, the
+    \\browser only renders pages (PDF.js). The documentation is at /docs.
     \\
     \\  --host ADDR       address to bind (default 127.0.0.1; 0.0.0.0 for all)
     \\  --port N, -p N    port (default 8080; 0 picks a free port)
@@ -87,7 +87,9 @@ fn openBrowser(ctx: *Ctx, url: []const u8) void {
     const builtin = @import("builtin");
     const argv: []const []const u8 = switch (builtin.os.tag) {
         .macos => &.{ "open", url },
-        .windows => &.{ "rundll32", "url.dll,FileProtocolHandler", url },
+        // `start` is a cmd built-in whose first quoted argument is the window
+        // title; the empty argument is passed on as "".
+        .windows => &.{ "cmd", "/c", "start", "", url },
         else => &.{ "xdg-open", url },
     };
     var child = std.process.spawn(ctx.io, .{

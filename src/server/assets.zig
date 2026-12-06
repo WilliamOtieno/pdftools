@@ -27,6 +27,7 @@ const ui_files = [_]struct { []const u8, []const u8 }{
     .{ "js/panels.js", js },
     .{ "js/dialogs.js", js },
     .{ "js/docs.js", js },
+    .{ "js/theme.js", js },
 };
 
 const pdfjs_files = [_]struct { []const u8, []const u8 }{

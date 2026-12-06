@@ -148,7 +148,7 @@ export class Viewer {
     this.info = null;
   }
 
-  // -- geometry -------------------------------------------------------------
+  // Geometry
 
   pageSize(i) {
     // Unscaled displayed size in points (rotation applied).
@@ -295,7 +295,7 @@ export class Viewer {
     return this.views[Number(d.dataset.page)] || null;
   }
 
-  // -- rendering ------------------------------------------------------------
+  // Rendering
 
   onIntersect(entries) {
     for (const e of entries) {

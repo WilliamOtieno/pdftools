@@ -1,8 +1,9 @@
-// Right-hand panel: document properties, form fields, bookmarks,
-// attachments and comments (annotations).
+// Right-hand panel: document properties, form fields with the field
+// editor, bookmarks, attachments, and comments with the annotation editor.
 
-import { el, formatBytes, icon, rgbToHex } from './util.js';
+import { el, formatBytes, hexToRgb, icon, rgbToHex } from './util.js';
 import { api } from './api.js';
+import { KIND_LABELS } from './tools.js';
 
 const TABS = [
   ['properties', 'Properties', 'info'],
@@ -22,8 +23,73 @@ function pdfDate(s) {
 }
 
 function errorNote(what, code) {
-  const msg = code === 'NotImplemented' ? `${what} is not available yet (server library function not implemented).` : `${what} could not be read (${code}).`;
-  return el('div', { class: 'empty warn' }, msg);
+  return el('div', { class: 'empty warn' }, `${what} could not be read (${code}).`);
+}
+
+// Field flag bits (ISO 32000-1, 12.7.3.1 and 12.7.4).
+const FF = { required: 1 << 1, multiline: 1 << 12, password: 1 << 13, editable: 1 << 18, multi_select: 1 << 21, comb: 1 << 24 };
+const ALIGN = ['left', 'center', 'right'];
+const FONT_SIZES = [0, 6, 7, 8, 9, 10, 11, 12, 14, 16, 18, 20, 24];
+const SUBTYPE_LABELS = {
+  Text: 'Sticky note',
+  FreeText: 'Text box',
+  Square: 'Rectangle',
+  Circle: 'Ellipse',
+  Line: 'Line',
+  Ink: 'Drawing',
+  Highlight: 'Highlight',
+  Underline: 'Underline',
+  StrikeOut: 'Strikethrough',
+  Squiggly: 'Squiggly underline',
+  Stamp: 'Image',
+};
+
+const r2 = (n) => Math.round(n * 100) / 100;
+const sameColor = (a, b) => (a ? rgbToHex(a) : '') === (b ? rgbToHex(b) : '');
+
+function labeled(label, input, cls = '') {
+  return el('label', { class: `field ${cls}` }, el('span', {}, label), input);
+}
+
+function checkbox(label, on) {
+  const input = el('input', { type: 'checkbox' });
+  input.checked = !!on;
+  return [el('label', { class: 'check' }, input, label), input];
+}
+
+function select(options, value) {
+  const s = el('select', {}, ...options.map(([v, l]) => el('option', { value: String(v) }, l)));
+  s.value = String(value);
+  return s;
+}
+
+/** Colour input with a "None" switch; read() gives [] for none, else [r, g, b]. */
+function colorPicker(label, rgb, allowNone) {
+  const input = el('input', { type: 'color', value: rgbToHex(rgb || [1, 1, 1]) });
+  const [noneLabel, none] = checkbox('None', !rgb);
+  if (allowNone) none.addEventListener('change', () => (input.disabled = none.checked));
+  input.disabled = allowNone && !rgb;
+  const row = el('div', { class: 'field color-row' }, el('span', {}, label), el('div', { class: 'inline' }, input, allowNone ? noneLabel : null));
+  return { row, read: () => (allowNone && none.checked ? null : hexToRgb(input.value)) };
+}
+
+/** X, Y, width and height inputs in points for a PDF rectangle. */
+function positionInputs(rect) {
+  const vals = [rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]].map(r2);
+  const inputs = vals.map((v) => el('input', { type: 'number', step: '0.5', value: String(v) }));
+  const row = el(
+    'div',
+    { class: 'field' },
+    el('span', {}, 'Position and size (pt)'),
+    el('div', { class: 'xywh' }, ...['X', 'Y', 'W', 'H'].map((l, i) => el('label', {}, el('span', { class: 'muted' }, l), inputs[i]))),
+  );
+  const read = () => {
+    const [x, y, w, h] = inputs.map((i) => Number(i.value));
+    if (![x, y, w, h].every(Number.isFinite) || w < 1 || h < 1) return null;
+    if ([x, y, w, h].every((n, i) => Math.abs(n - vals[i]) < 0.005)) return null;
+    return [x, y, x + w, y + h];
+  };
+  return { row, read };
 }
 
 export class Panels {
@@ -82,7 +148,7 @@ export class Panels {
     return (info.annotations || []).filter((a) => !a.widget && !['Popup', 'Link', 'Widget'].includes(a.subtype));
   }
 
-  // -- properties -------------------------------------------------------------
+  // Document properties
 
   renderProperties(info) {
     const facts = el(
@@ -154,7 +220,7 @@ export class Panels {
     this.body.append(form);
   }
 
-  // -- form fields ------------------------------------------------------------
+  // Form fields
 
   renderFields(info) {
     const widgets = this.widgets(info);
@@ -163,21 +229,25 @@ export class Panels {
       if (!byName.has(a.widget.name)) byName.set(a.widget.name, []);
       byName.get(a.widget.name).push(a);
     }
+    const tools = this.app.tools;
+    const addFields = el('button', { class: `btn${byName.size ? '' : ' primary'}`, onclick: () => tools.setTool('prepare') }, icon('prepare'), 'Add fields');
     if (!byName.size) {
-      this.body.append(el('div', { class: 'empty' }, 'This document has no form fields.'));
-      if (info.fieldsError && info.fieldsError !== 'NotImplemented') this.body.append(errorNote('The field list', info.fieldsError));
+      this.body.append(el('div', { class: 'empty' }, 'This document has no form fields.'), el('div', { class: 'row-actions center' }, addFields));
+      if (info.fieldsError) this.body.append(errorNote('The field list', info.fieldsError));
       return;
     }
-    const toolbar = el(
-      'div',
-      { class: 'row-actions' },
-      el('button', { class: 'btn primary', onclick: () => this.app.tools.setTool('form') }, 'Fill on page'),
-      el('button', { class: 'btn', onclick: () => this.app.flatten() }, 'Flatten form'),
+    const sel = tools.selectedAnnot();
+    if (sel?.widget) this.renderFieldEditor(sel, byName.get(sel.widget.name) || [sel]);
+    this.body.append(
+      el(
+        'div',
+        { class: 'row-actions' },
+        el('button', { class: `btn${tools.tool === 'form' ? ' primary' : ''}`, onclick: () => tools.setTool('form') }, 'Fill on page'),
+        addFields,
+        el('button', { class: 'btn', onclick: () => this.app.flatten() }, 'Flatten'),
+      ),
+      el('h3', {}, `Fields (${byName.size})`),
     );
-    this.body.append(toolbar);
-    if (info.fieldsError === 'NotImplemented') {
-      this.body.append(el('div', { class: 'hint' }, 'Field data comes from the widget annotations (pdf.forms.listFields is not available yet).'));
-    }
     const list = el('div', { class: 'field-list' });
     for (const [name, ws] of byName) {
       const w = ws[0].widget;
@@ -206,16 +276,153 @@ export class Panels {
       const head = el(
         'div',
         { class: 'field-head' },
-        el('span', { class: 'field-name', title: name }, name),
-        el('span', { class: 'tag' }, w.kind),
+        el('button', { class: 'link field-name', title: `Select ${name}`, onclick: () => this.selectWidget(ws[0]) }, name),
+        el('span', { class: 'tag' }, KIND_LABELS[w.kind] || w.kind),
         el('button', { class: 'link', title: 'Show on page', onclick: () => this.app.viewer.scrollToPage(ws[0].page, { pdfPoint: [ws[0].rect[0], ws[0].rect[3]] }) }, `p. ${ws[0].page + 1}`),
       );
-      list.append(el('div', { class: 'field-item' }, head, control));
+      const current = sel?.widget?.name === name;
+      list.append(el('div', { class: `field-item${current ? ' selected' : ''}` }, head, control));
     }
     this.body.append(list);
   }
 
-  // -- bookmarks --------------------------------------------------------------
+  async selectWidget(a) {
+    const tools = this.app.tools;
+    if (!tools.editing) await tools.setTool('select');
+    this.app.viewer.scrollToPage(a.page, { pdfPoint: [a.rect[0], a.rect[3]] });
+    tools.select({ page: a.page, index: a.index });
+  }
+
+  focusEditor() {
+    const first = this.body.querySelector('.editor input:not([type="checkbox"]), .editor textarea');
+    first?.focus();
+    first?.select?.();
+  }
+
+  /** Properties of the field that widget `a` belongs to; `group` lists all its widgets. */
+  renderFieldEditor(a, group) {
+    const w = a.widget;
+    const kind = w.kind;
+    const text = kind === 'text';
+    const choice = kind === 'combo' || kind === 'list';
+    const button = kind === 'checkbox' || kind === 'radio';
+    const flags = w.flags || 0;
+    const parts = w.name.split('.');
+    const partial = parts.pop();
+    const form = el('form', { class: 'editor' });
+    const name = el('input', { type: 'text', value: partial, required: true, pattern: '[^.]+', title: 'Field name (no periods)' });
+    const tooltip = el('input', { type: 'text', value: w.tooltip || '', placeholder: 'Shown on hover' });
+    form.append(
+      el('div', { class: 'editor-head' }, el('strong', {}, 'Field properties'), el('span', { class: 'tag' }, KIND_LABELS[kind] || kind), el('span', { class: 'muted' }, `p. ${a.page + 1}`)),
+      labeled(parts.length ? `Name (in ${parts.join('.')})` : 'Name', name),
+      labeled('Tooltip', tooltip),
+    );
+    const checks = {};
+    const addCheck = (key, label, on) => {
+      const [lab, input] = checkbox(label, on);
+      checks[key] = { input, on: !!on };
+      return lab;
+    };
+    const flagRow = el('div', { class: 'checks' }, addCheck('required', 'Required', flags & FF.required), addCheck('read_only', 'Read-only', w.read_only));
+    if (text) flagRow.append(addCheck('multiline', 'Multi-line', w.multiline), addCheck('password', 'Password', w.password), addCheck('comb', 'Comb', flags & FF.comb));
+    if (kind === 'combo') flagRow.append(addCheck('editable', 'Allow typing', flags & FF.editable));
+    if (kind === 'list') flagRow.append(addCheck('multi_select', 'Multiple selection', flags & FF.multi_select));
+    form.append(flagRow);
+
+    let maxLen;
+    if (text) {
+      maxLen = el('input', { type: 'number', min: '0', step: '1', value: w.max_len ? String(w.max_len) : '', placeholder: 'No limit' });
+      form.append(labeled('Maximum length (required for comb fields)', maxLen));
+    }
+    const optText = (w.options || []).map((o) => (o.value === o.label ? o.label : `${o.label} | ${o.value}`)).join('\n');
+    let options;
+    if (choice) {
+      options = el('textarea', { rows: 4, placeholder: 'One option per line' });
+      options.value = optText;
+      form.append(labeled('Options', options), el('div', { class: 'hint' }, 'One per line. "Label | value" exports a different value.'));
+    }
+    let defVal;
+    if (text || choice) {
+      defVal = el('input', { type: 'text', value: w.default_value || '', placeholder: 'Value after a form reset' });
+      form.append(labeled('Default value', defVal));
+    }
+    let exportVal;
+    if (button) {
+      exportVal = el('input', { type: 'text', value: w.on_state || '', required: true });
+      form.append(labeled(kind === 'radio' ? 'Export value of this button' : 'Export value', exportVal));
+    }
+    let fontSize;
+    let align;
+    if (text || choice) {
+      const cur = w.font_size || 0;
+      const sizes = FONT_SIZES.includes(cur) ? FONT_SIZES : [...FONT_SIZES, cur].sort((x, y) => x - y);
+      fontSize = select(sizes.map((n) => [n, n ? `${n} pt` : 'Auto']), cur);
+      align = select([['left', 'Left'], ['center', 'Center'], ['right', 'Right']], ALIGN[w.alignment] || 'left');
+      form.append(el('div', { class: 'pair' }, labeled('Font size', fontSize), labeled('Alignment', align)));
+    }
+    const textColor = kind === 'signature' ? null : colorPicker(button ? 'Mark colour' : 'Text colour', w.text_color || [0, 0, 0], false);
+    const border = colorPicker('Border', w.border_color, true);
+    const background = colorPicker('Background', w.background_color, true);
+    const bw = w.border_width ?? 1;
+    const borderWidth = select([0, 0.5, 1, 2, 3].map((n) => [n, n ? `${n} pt` : 'None']), [0, 0.5, 1, 2, 3].includes(bw) ? bw : 1);
+    form.append(el('div', { class: 'colors' }, textColor?.row, border.row, background.row, labeled('Border width', borderWidth)));
+    const pos = positionInputs(a.rect);
+    form.append(pos.row);
+
+    const many = group.length > 1;
+    const actions = el('div', { class: 'row-actions' });
+    if (kind === 'radio') {
+      actions.append(
+        el('button', { type: 'button', class: 'btn', title: 'Add another button to this group, to the right of this one', onclick: () => {
+          const wd = a.rect[2] - a.rect[0];
+          const rect = [a.rect[0] + wd + 8, a.rect[1], a.rect[2] + wd + 8, a.rect[3]];
+          this.app.runOps([{ op: 'add_field', field: { type: 'radio', page: a.page, rect, group: w.name } }]);
+        } }, 'Add button'),
+      );
+    }
+    actions.append(
+      el('button', { type: 'button', class: 'btn', onclick: () => this.app.deleteAnnot(a.page, a.index) }, many ? 'Delete button' : 'Delete field'),
+      el('button', { type: 'submit', class: 'btn primary' }, 'Apply'),
+    );
+    form.append(actions);
+
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const set = {};
+      if (name.value.trim() && name.value.trim() !== partial) set.name = name.value.trim();
+      if (tooltip.value !== (w.tooltip || '')) set.tooltip = tooltip.value;
+      for (const [k, c] of Object.entries(checks)) if (c.input.checked !== c.on) set[k] = c.input.checked;
+      if (maxLen && Number(maxLen.value || 0) !== (w.max_len || 0)) set.max_len = Number(maxLen.value || 0);
+      if (options && options.value.trim() !== optText.trim()) {
+        set.options = options.value
+          .split('\n')
+          .map((l) => l.trim())
+          .filter(Boolean)
+          .map((l) => {
+            const bar = l.lastIndexOf('|');
+            if (bar < 0) return l;
+            return { label: l.slice(0, bar).trim(), value: l.slice(bar + 1).trim() };
+          });
+      }
+      if (defVal && defVal.value !== (w.default_value || '')) set.default_value = defVal.value;
+      if (exportVal && exportVal.value.trim() && exportVal.value.trim() !== w.on_state) set.export_value = exportVal.value.trim();
+      if (fontSize && Number(fontSize.value) !== (w.font_size || 0)) set.font_size = Number(fontSize.value);
+      if (align && align.value !== (ALIGN[w.alignment] || 'left')) set.alignment = align.value;
+      if (textColor && !sameColor(textColor.read(), w.text_color || [0, 0, 0])) set.color = textColor.read();
+      if (!sameColor(border.read(), w.border_color)) set.border_color = border.read() || [];
+      if (!sameColor(background.read(), w.background_color)) set.background_color = background.read() || [];
+      if (Number(borderWidth.value) !== bw) set.border_width = Number(borderWidth.value);
+      const ops = [];
+      if (Object.keys(set).length) ops.push({ op: 'update_field', name: w.name, page: a.page, index: a.index, set });
+      const rect = pos.read();
+      if (rect) ops.push({ op: 'move_annot', page: a.page, index: a.index, rect });
+      if (!ops.length) return this.app.status('No changes to apply');
+      this.app.runOps(ops, 'Field updated');
+    });
+    this.body.append(form);
+  }
+
+  // Bookmarks
 
   renderBookmarks(info) {
     if (!info.outline) return this.body.append(errorNote('The outline', info.outlineError || 'unknown'));
@@ -233,7 +440,7 @@ export class Panels {
     this.body.append(list);
   }
 
-  // -- attachments ------------------------------------------------------------
+  // Attachments
 
   renderAttachments(info) {
     const add = el('div', { class: 'row-actions' }, el('button', { class: 'btn', onclick: () => this.app.attachFile() }, icon('paperclip'), ' Attach file…'));
@@ -256,10 +463,12 @@ export class Panels {
     this.body.append(list, add);
   }
 
-  // -- comments ---------------------------------------------------------------
+  // Comments and other annotations
 
   renderComments(info) {
     const items = this.comments(info);
+    const sel = this.app.tools.selectedAnnot();
+    if (sel && !sel.widget) this.renderAnnotEditor(sel);
     if (!items.length) {
       this.body.append(el('div', { class: 'empty' }, 'No comments or markup yet. Use the tools in the toolbar to add some.'));
       return;
@@ -271,7 +480,6 @@ export class Panels {
         list.append(el('li', { class: 'group' }, `Page ${a.page + 1}`));
         lastPage = a.page;
       }
-      const sel = this.app.tools.selected;
       const li = el(
         'li',
         { class: `comment${sel && sel.page === a.page && sel.index === a.index ? ' selected' : ''}`, dataset: { page: String(a.page), index: String(a.index) } },
@@ -279,7 +487,7 @@ export class Panels {
         el(
           'div',
           { class: 'comment-body' },
-          el('div', { class: 'comment-head' }, el('strong', {}, a.subtype), a.author ? el('span', { class: 'muted' }, ` · ${a.author}`) : null, a.modified ? el('span', { class: 'muted' }, ` · ${pdfDate(a.modified)}`) : null),
+          el('div', { class: 'comment-head' }, el('strong', {}, SUBTYPE_LABELS[a.subtype] || a.subtype), a.author ? el('span', { class: 'muted' }, ` · ${a.author}`) : null, a.modified ? el('span', { class: 'muted' }, ` · ${pdfDate(a.modified)}`) : null),
           a.contents ? el('div', { class: 'comment-text' }, a.contents) : null,
         ),
         el('button', { class: 'icon-btn', title: 'Delete', onclick: (ev) => {
@@ -287,20 +495,79 @@ export class Panels {
           this.app.deleteAnnot(a.page, a.index);
         } }, icon('trash')),
       );
-      li.addEventListener('click', () => {
+      li.addEventListener('click', async () => {
+        const tools = this.app.tools;
+        if (tools.tool !== 'select') await tools.setTool('select');
         this.app.viewer.scrollToPage(a.page, { pdfPoint: [a.rect[0], a.rect[3]] });
-        setTimeout(() => this.app.tools.select({ page: a.page, index: a.index }), 150);
+        setTimeout(() => tools.select({ page: a.page, index: a.index }), 150);
       });
       list.append(li);
     }
     this.body.append(list);
   }
 
-  showAnnotation(a) {
-    this.app.togglePanel(true);
-    this.show('comments');
-    const li = this.body.querySelector(`li.comment[data-page="${a.page}"][data-index="${a.index}"]`);
-    li?.scrollIntoView({ block: 'nearest' });
-    li?.classList.add('selected');
+  /** Style, text and position of a selected annotation. Only annotations
+   *  pdftools created get new appearances, so others offer text and position. */
+  renderAnnotEditor(a) {
+    const st = a.subtype;
+    const ours = a.ours;
+    const form = el('form', { class: 'editor' });
+    form.append(el('div', { class: 'editor-head' }, el('strong', {}, SUBTYPE_LABELS[st] || st), el('span', { class: 'muted' }, `p. ${a.page + 1}`)));
+    const set = {};
+    const reads = [];
+    const shapes = st === 'Square' || st === 'Circle';
+    if (ours && st !== 'Stamp') {
+      const color = colorPicker(st === 'FreeText' ? 'Text colour' : 'Colour', a.color || [0, 0, 0], false);
+      form.append(color.row);
+      reads.push(() => !sameColor(color.read(), a.color) && (set.color = color.read()));
+      if (shapes || st === 'FreeText') {
+        const fill = colorPicker(st === 'FreeText' ? 'Background' : 'Fill', a.fill, true);
+        form.append(fill.row);
+        reads.push(() => !sameColor(fill.read(), a.fill) && (set.fill = fill.read() || []));
+      }
+      if (shapes || st === 'Line' || st === 'Ink') {
+        const cur = a.width ?? 2;
+        const width = select([...new Set([0.5, 1, 2, 3, 5, 8, cur])].sort((x, y) => x - y).map((n) => [n, `${n} pt`]), cur);
+        form.append(labeled('Line width', width));
+        reads.push(() => Number(width.value) !== cur && (set.width = Number(width.value)));
+      }
+      if (st === 'FreeText') {
+        const cur = a.font_size || 14;
+        const size = select([...new Set([8, 10, 12, 14, 18, 24, 32, 48, cur])].sort((x, y) => x - y).map((n) => [n, `${n} pt`]), cur);
+        form.append(labeled('Font size', size));
+        reads.push(() => Number(size.value) !== cur && (set.font_size = Number(size.value)));
+      }
+      const op = Math.round((a.opacity ?? 1) * 100);
+      const opacity = el('input', { type: 'range', min: '10', max: '100', step: '5', value: String(op) });
+      form.append(labeled('Opacity', opacity));
+      reads.push(() => Number(opacity.value) !== op && (set.opacity = Number(opacity.value) / 100));
+    }
+    const contents = el('textarea', { rows: st === 'FreeText' ? 3 : 2, placeholder: st === 'FreeText' ? '' : 'Comment' });
+    contents.value = a.contents || '';
+    form.append(labeled(st === 'FreeText' ? 'Text' : 'Comment', contents));
+    reads.push(() => contents.value !== (a.contents || '') && (set.contents = contents.value));
+    const pos = positionInputs(a.rect);
+    form.append(pos.row);
+    form.append(
+      el(
+        'div',
+        { class: 'row-actions' },
+        el('button', { type: 'button', class: 'btn', title: 'Draw into the page content', onclick: () => this.app.flattenAnnot(a.page, a.index) }, 'Flatten'),
+        el('button', { type: 'button', class: 'btn', onclick: () => this.app.deleteAnnot(a.page, a.index) }, 'Delete'),
+        el('button', { type: 'submit', class: 'btn primary' }, 'Apply'),
+      ),
+    );
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      for (const k of Object.keys(set)) delete set[k];
+      for (const r of reads) r();
+      const rect = pos.read();
+      if (!rect && !Object.keys(set).length) return this.app.status('No changes to apply');
+      const op = { op: 'update_annot', page: a.page, index: a.index, set };
+      if (rect) op.rect = rect;
+      this.app.runOps([op], 'Annotation updated');
+    });
+    this.body.append(form);
   }
+
 }

@@ -4,6 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>pdftools documentation</title>
+  <script>
+    // Theme before first paint; js/theme.js switches it later.
+    try { var theme = localStorage.getItem('pdftools.theme'); } catch (e) {}
+    document.documentElement.dataset.theme = theme === 'dark' || theme === 'light' ? theme : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  </script>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/docs.css">
@@ -15,6 +20,7 @@
     <span class="docs-title">Documentation</span>
     <span class="docs-spacer"></span>
     <span id="docs-version" class="muted"></span>
+    <button id="theme-toggle" class="icon-btn" title="Switch theme" aria-label="Switch theme"></button>
     <a class="btn small" href="/">Open the editor</a>
   </header>
 
@@ -63,7 +69,8 @@
         <p>Building needs Zig 0.17.1.</p>
 <pre>zig build                          # binary: zig-out/bin/pdftools
 zig build test                     # unit tests
-zig build -Doptimize=ReleaseSmall  # smaller release binary</pre>
+zig build -Doptimize=ReleaseFast   # optimized build
+zig build release                  # Linux, macOS and Windows binaries in zig-out/release/</pre>
         <p>Start the editor, optionally preloading files, and open
           <a href="http://localhost:8080/">http://localhost:8080/</a>:</p>
 <pre>zig-out/bin/pdftools serve contract.pdf form.pdf

@@ -203,7 +203,8 @@ pub const Server = struct {
     }
 };
 
-/// One request/response exchange.
+/// One request: the parsed head, an arena that lives until the reply is sent,
+/// and the reply helpers.
 pub const Exchange = struct {
     server: *Server,
     req: *http.Server.Request,

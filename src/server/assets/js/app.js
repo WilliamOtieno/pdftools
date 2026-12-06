@@ -1,14 +1,15 @@
-// pdftools web editor — application shell: document lifecycle, toolbar,
-// keyboard shortcuts, drag & drop, find, and the op pipeline (every edit is a
-// server op; afterwards the new PDF is reloaded into PDF.js in place).
+// Editor shell: document lifecycle, toolbar, keyboard shortcuts, drag and
+// drop, find, and the op pipeline. Every edit is a server op; the new PDF
+// is then reloaded into PDF.js in place.
 
 import { api } from './api.js';
 import { Viewer, loadPdf, destroyPdf } from './viewer.js';
 import { Thumbs } from './thumbs.js';
-import { Tools, TOOL_INFO } from './tools.js';
+import { Tools, TOOL_INFO, FIELD_TYPES } from './tools.js';
 import { Panels } from './panels.js';
 import * as dialogs from './dialogs.js';
 import { $, $$, el, formatBytes, hydrateIcons, icon, isTyping, pickFile, readFile, readDataUrl, saveBlob, toast } from './util.js';
+import { themeButton } from './theme.js';
 
 const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5, 6, 8];
 
@@ -39,6 +40,7 @@ class App {
   }
 
   async init() {
+    this.viewerPad = parseFloat(getComputedStyle($('#viewer .viewer-inner')).paddingTop);
     try {
       const { docs } = await api.listDocs();
       this.renderDocList(docs);
@@ -162,6 +164,8 @@ class App {
       this.busy(true);
       try {
         const info = await api.ops(this.docId, ops, this.info.version);
+        // Annotation indices shift after edits; the server names the one to keep selected.
+        this.tools.selected = info.select || null;
         await this.load(this.docId, { keepScroll: true, info });
         this.status(info.notes?.length ? info.notes.join('; ') : `${info.undoLabel || 'Edit'} (rev ${info.version})`);
         if (okMessage) toast(okMessage, 'ok', 2000);
@@ -185,6 +189,7 @@ class App {
     this.opChain = this.opChain.then(async () => {
       try {
         const info = await api.undo(this.docId);
+        this.tools.selected = null;
         await this.load(this.docId, { keepScroll: true, info });
         this.status(`Undid: ${info.redoLabel || 'edit'}`);
       } catch (err) {
@@ -199,6 +204,7 @@ class App {
     this.opChain = this.opChain.then(async () => {
       try {
         const info = await api.redo(this.docId);
+        this.tools.selected = null;
         await this.load(this.docId, { keepScroll: true, info });
         this.status(`Redid: ${info.undoLabel || 'edit'}`);
       } catch (err) {
@@ -314,6 +320,32 @@ class App {
     await this.runOps([{ op: 'flatten' }], 'Form flattened');
   }
 
+  async flattenAnnotations() {
+    const msg = 'Draw all comments, markup, shapes, images and signatures into the page content? They can no longer be moved or edited. Form fields stay.';
+    if (!(await dialogs.confirmDialog('Flatten annotations', msg, 'Flatten'))) return;
+    await this.runOps([{ op: 'flatten_annots' }]);
+  }
+
+  flattenAnnot(page, index) {
+    return this.runOps([{ op: 'flatten_annots', page, index }], 'Drawn into the page');
+  }
+
+  /** Open the side panel on the properties of annotation or widget `a`. */
+  showProperties(a, focus = true) {
+    if (!a) return;
+    this.togglePanel(true);
+    this.panels.show(a.widget ? 'fields' : 'comments');
+    if (focus) this.panels.focusEditor();
+  }
+
+  onSelectionChange() {
+    const a = this.tools.selectedAnnot();
+    const active = this.panels.active;
+    if (a?.widget && (active === 'comments' || (this.tools.tool === 'prepare' && active !== 'fields'))) this.panels.show('fields');
+    else if (a && !a.widget && active === 'fields') this.panels.show('comments');
+    else if (active === 'fields' || active === 'comments') this.panels.render();
+  }
+
   fillFields(values) {
     return this.runOps([{ op: 'fill', values }]);
   }
@@ -327,8 +359,9 @@ class App {
     if (ok) this.tools.select(null);
   }
 
-  placeImage(page, rect, dataUrl) {
-    return this.runOps([{ op: 'image', page, rect, data: dataUrl, keep_aspect: true }], 'Image placed');
+  /** Place an image as a movable stamp annotation. */
+  placeImage(page, rect, dataUrl, description = 'Image') {
+    return this.runOps([{ op: 'image', page, rect, data: dataUrl, keep_aspect: true, description }], `${description} placed`);
   }
 
   async download() {
@@ -388,13 +421,23 @@ class App {
   onToolChange(t) {
     for (const b of $$('[data-tool]')) b.classList.toggle('active', b.dataset.tool === t);
     const style = $('#tool-style');
-    const showColor = !['select', 'form', 'signature'].includes(t);
+    const showColor = !['select', 'form', 'signature', 'prepare'].includes(t);
     style.hidden = !showColor;
     $('#tool-color').value = this.tools.color;
     $('#tool-width-wrap').hidden = !['rect', 'ellipse', 'ink'].includes(t);
     $('#tool-font-wrap').hidden = t !== 'text';
     $('#tool-fill-wrap').hidden = !['rect', 'ellipse'].includes(t);
     $('#btn-new-sig').hidden = t !== 'signature';
+    $('#field-types').hidden = t !== 'prepare';
+    // The prepare tool pads the viewer top for its palette; scroll by the
+    // same amount so the pages stay where they were.
+    const pad = parseFloat(getComputedStyle($('#viewer .viewer-inner')).paddingTop);
+    if (pad !== this.viewerPad) $('#viewer').scrollTop += pad - this.viewerPad;
+    this.viewerPad = pad;
+    if (t === 'prepare') {
+      this.onFieldTypeChange(this.tools.fieldType);
+      return;
+    }
     const hint = {
       note: 'Click on a page to add a sticky note',
       text: 'Click or drag to add a text box; Ctrl+Enter to finish',
@@ -406,9 +449,14 @@ class App {
       ink: 'Draw freehand; strokes are saved after a short pause',
       signature: 'Click or drag on a page to place your signature',
       form: 'Fill the fields on the page; changes are saved as you go',
-      select: '',
+      select: 'Click to select; drag to move, handles resize; arrow keys nudge (Shift: 10 pt)',
     }[t];
     this.status(hint || '');
+  }
+
+  onFieldTypeChange(type) {
+    for (const b of $$('[data-field]')) b.classList.toggle('active', b.dataset.field === type);
+    this.status(`${FIELD_TYPES[type].label}: drag a box on the page, or click for the default size. Fields can be moved and resized`);
   }
 
   updateZoomUi() {
@@ -451,7 +499,7 @@ class App {
     document.body.classList.toggle('has-doc', has);
     $('#welcome').hidden = has;
     for (const id of ['#btn-download', '#btn-find', '#btn-more', '#btn-prev', '#btn-next', '#page-input', '#zoom-select', '#btn-zoom-in', '#btn-zoom-out']) $(id).disabled = !has;
-    for (const b of $$('[data-tool]')) b.disabled = !has;
+    for (const b of $$('[data-tool], [data-field]')) b.disabled = !has;
     $('#btn-undo').disabled = !info?.canUndo;
     $('#btn-redo').disabled = !info?.canRedo;
     $('#btn-undo').title = info?.canUndo ? `Undo ${info.undoLabel} (Ctrl+Z)` : 'Undo (Ctrl+Z)';
@@ -479,6 +527,7 @@ class App {
       b.title = `${TOOL_INFO[t].label} (${TOOL_INFO[t].key.toUpperCase()})`;
       b.addEventListener('click', () => this.tools.setTool(t));
     }
+    for (const b of $$('[data-field]')) b.addEventListener('click', () => this.tools.setFieldType(b.dataset.field));
     $('#tool-color').addEventListener('input', (ev) => (this.tools.color = ev.target.value));
     $('#tool-width').addEventListener('change', (ev) => (this.tools.width = Number(ev.target.value)));
     $('#tool-font').addEventListener('change', (ev) => (this.tools.fontSize = Number(ev.target.value)));
@@ -499,6 +548,7 @@ class App {
     $('#btn-find').addEventListener('click', () => this.find.open());
     $('#btn-sidebar').addEventListener('click', () => document.body.classList.toggle('no-sidebar'));
     $('#btn-panel').addEventListener('click', () => this.togglePanel());
+    themeButton($('#btn-theme'), icon);
 
     // Sidebar page actions.
     $('#pg-rotl').addEventListener('click', () => this.rotatePages(this.thumbs.selection(), -90));
@@ -516,6 +566,8 @@ class App {
       ['Insert blank page', 'blank', () => this.insertBlank()],
       ['Stamp / background PDF…', 'stamp', () => this.overlayFile()],
       ['Attach file…', 'paperclip', () => this.attachFile()],
+      ['Prepare form (add fields)', 'prepare', () => this.tools.setTool('prepare')],
+      ['Flatten annotations', 'flatten', () => this.flattenAnnotations()],
       ['Flatten form fields', 'form', () => this.flatten()],
       ['Extract text of this page', 'text', () => this.showText()],
       ['New signature…', 'signature', () => this.tools.newSignature()],
@@ -527,6 +579,7 @@ class App {
           if (v != null) localStorage.setItem('pdftools.author', v.trim());
         },
       ],
+      ['Documentation', 'help', () => window.open('/docs', '_blank', 'noopener')],
       ['Close document', 'close', () => this.closeDoc()],
     ];
     for (const [label, ic, fn] of items) {
@@ -585,13 +638,26 @@ class App {
         ev.preventDefault();
         this.thumbs.selectAll();
       } else if (!mod && !ev.altKey) {
-        if (k === 'escape') {
-          if (this.find.active) this.find.close();
-          else if (this.tools.tool !== 'select') this.tools.setTool('select');
-          else {
-            this.tools.select(null);
-            this.thumbs.clearSelection();
+        const arrow = { arrowleft: [-1, 0], arrowright: [1, 0], arrowup: [0, -1], arrowdown: [0, 1] }[k];
+        const field = this.tools.tool === 'prepare' && Object.entries(FIELD_TYPES).find(([, v]) => v.key === k);
+        if (arrow && this.tools.selected) {
+          const step = ev.shiftKey ? 10 : 1;
+          if (this.tools.nudge(arrow[0] * step, arrow[1] * step)) {
+            ev.preventDefault();
+            return;
           }
+        }
+        if (field) {
+          ev.preventDefault();
+          this.tools.setFieldType(field[0]);
+        } else if (k === 'enter' && this.tools.selected) {
+          ev.preventDefault();
+          this.showProperties(this.tools.selectedAnnot());
+        } else if (k === 'escape') {
+          if (this.find.active) this.find.close();
+          else if (this.tools.selected) this.tools.select(null);
+          else if (this.tools.tool !== 'select') this.tools.setTool('select');
+          else this.thumbs.clearSelection();
         } else if (k === 'delete' || k === 'backspace') {
           if (this.tools.selected) {
             ev.preventDefault();
@@ -660,7 +726,7 @@ class App {
         const [px, py] = this.viewer.toPdfPoint(v, x, y);
         const url = await readDataUrl(images[0]);
         const w = 200;
-        await this.placeImage(v.index, [px - w / 2, py - w / 2, px + w / 2, py + w / 2], url);
+        await this.placeImage(v.index, [px - w / 2, py - w / 2, px + w / 2, py + w / 2], url, 'Image');
         return;
       }
       const pdfs = files.filter((f) => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');

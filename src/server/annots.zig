@@ -1,11 +1,12 @@
-//! Annotations for the web editor: create Text (sticky note), FreeText,
-//! Square/Circle, Line, Highlight/Underline/StrikeOut/Squiggly and Ink
-//! annotations — each with a normal appearance stream (/AP /N) so they render
-//! the same in every viewer — plus listing (including form-field widgets with
-//! their field data) and deletion.
+//! Annotations for the web editor: Text (sticky note), FreeText, Square,
+//! Circle, Line, text markup, Ink and image Stamp annotations with their
+//! own normal appearance (/AP /N), so they render alike in every viewer;
+//! listing (widgets include their field data), moving, restyling, deleting
+//! and flattening into the page content.
 //!
-//! All coordinates are in the page's default user space (points, origin at the
-//! bottom-left of the unrotated MediaBox).
+//! Coordinates are in the page's default user space: points, origin at the
+//! bottom-left of the unrotated MediaBox. Annotations created here have an
+//! /NM starting with "pdftools-" and get regenerated appearances when edited.
 
 const std = @import("std");
 const pdf = @import("pdf");
@@ -19,29 +20,28 @@ const Ref = pdf.Ref;
 
 pub const Kind = enum { text, freetext, square, circle, line, highlight, underline, strikeout, squiggly, ink };
 
-/// A new annotation, as received from the client (JSON).
+/// A new annotation as the client sends it.
 pub const Spec = struct {
-    /// Zero-based page index.
     page: u32,
-    /// One of `Kind` (lower case).
+    /// One of `Kind`.
     type: []const u8,
-    /// [x0 y0 x1 y1]. Text: top-left corner is the anchor; FreeText/Square/
-    /// Circle: the box; markup: used when `quads` is absent.
+    /// Text: the top-left corner anchors the icon. Markup: used when
+    /// `quads` is absent.
     rect: ?[4]f64 = null,
-    /// Stroke / text / markup colour, components 0..1.
+    /// RGB, components 0..1: stroke, text or markup colour.
     color: ?[3]f64 = null,
-    /// Interior colour (Square/Circle) or background (FreeText).
+    /// Interior (Square, Circle) or background (FreeText).
     fill: ?[3]f64 = null,
     opacity: ?f64 = null,
-    /// Border / line width in points.
+    /// Border or line width in points.
     width: ?f64 = null,
-    /// Comment text (UTF-8); the text itself for FreeText.
+    /// UTF-8; the visible text of a FreeText.
     contents: ?[]const u8 = null,
     author: ?[]const u8 = null,
     font_size: ?f64 = null,
-    /// Markup: one [x0 y0 x1 y1] box per text line.
+    /// Markup: one box per text line.
     quads: ?[]const [4]f64 = null,
-    /// Ink: strokes, each a list of [x, y] points.
+    /// Ink strokes.
     paths: ?[]const []const [2]f64 = null,
     /// Line: [x1 y1 x2 y2].
     line: ?[4]f64 = null,
@@ -51,7 +51,6 @@ pub const Error = error{
     UnsupportedAnnotationType,
     InvalidAnnotation,
     AnnotationNotFound,
-    CannotDeleteFormField,
 };
 
 // Creation
@@ -78,9 +77,17 @@ pub fn add(doc: *Document, spec: Spec, now: i64, nonce: u64) !usize {
     try d.put(a, "F", Object.int(4)); // Print
     if (spec.author) |t| if (t.len > 0) try d.put(a, "T", Object.str(try pdf.textstr.fromUtf8(a, t)));
     if (spec.contents) |c| try d.put(a, "Contents", Object.str(try pdf.textstr.fromUtf8(a, c)));
-    const opacity: ?f64 = if (spec.opacity) |o| std.math.clamp(o, 0.05, 1.0) else null;
-    if (opacity) |o| if (o < 1) try d.put(a, "CA", Object.num(o));
+    try build(doc, d, spec, kind, rotation);
 
+    const ref = try doc.add(.{ .dict = d });
+    return appendToPage(doc, page, ref);
+}
+
+/// (Re)generate geometry, style entries and the appearance of `d`.
+fn build(doc: *Document, d: *Dict, spec: Spec, kind: Kind, rotation: i64) !void {
+    const a = doc.allocator();
+    const opacity: ?f64 = if (spec.opacity) |o| std.math.clamp(o, 0.05, 1.0) else null;
+    if (opacity != null and opacity.? < 1) try d.put(a, "CA", Object.num(opacity.?)) else _ = d.remove("CA");
     switch (kind) {
         .text => try buildText(doc, d, spec),
         .freetext => try buildFreeText(doc, d, spec, rotation),
@@ -89,9 +96,13 @@ pub fn add(doc: *Document, spec: Spec, now: i64, nonce: u64) !usize {
         .highlight, .underline, .strikeout, .squiggly => try buildMarkup(doc, d, spec, kind, opacity),
         .ink => try buildInk(doc, d, spec, opacity),
     }
+}
 
-    const ref = try doc.add(.{ .dict = d });
-    return appendToPage(doc, page, ref);
+fn kindOf(subtype: []const u8) ?Kind {
+    for (std.enums.values(Kind)) |k| {
+        if (std.mem.eql(u8, subtypeName(k), subtype)) return k;
+    }
+    return null;
 }
 
 fn subtypeName(k: Kind) []const u8 {
@@ -144,7 +155,6 @@ fn borderStyle(a: Allocator, w: f64) !Object {
     return .{ .dict = bs };
 }
 
-/// Content stream builder.
 const Content = struct {
     aw: Writer.Allocating,
 
@@ -180,7 +190,7 @@ const Content = struct {
 
 const Resources = struct {
     font: bool = false,
-    /// ExtGState /GS0 with these settings.
+    /// For ExtGState /GS0.
     opacity: ?f64 = null,
     multiply: bool = false,
 };
@@ -212,8 +222,11 @@ fn resourcesDict(a: Allocator, res: Resources) !*Dict {
     return rd;
 }
 
-/// Attach a normal appearance (form XObject) to annotation `d`.
 fn setAppearance(doc: *Document, d: *Dict, bbox: [4]f64, matrix: ?[6]f64, res: Resources, content: []const u8) !void {
+    return setAppearanceRes(doc, d, bbox, matrix, try resourcesDict(doc.allocator(), res), content);
+}
+
+fn setAppearanceRes(doc: *Document, d: *Dict, bbox: [4]f64, matrix: ?[6]f64, res: *Dict, content: []const u8) !void {
     const a = doc.allocator();
     const sd = try Dict.create(a);
     try sd.put(a, "Type", .{ .name = "XObject" });
@@ -223,7 +236,7 @@ fn setAppearance(doc: *Document, d: *Dict, bbox: [4]f64, matrix: ?[6]f64, res: R
     if (matrix) |m| try sd.put(a, "Matrix", try Object.newArray(a, &.{
         Object.num(m[0]), Object.num(m[1]), Object.num(m[2]), Object.num(m[3]), Object.num(m[4]), Object.num(m[5]),
     }));
-    try sd.put(a, "Resources", .{ .dict = try resourcesDict(a, res) });
+    try sd.put(a, "Resources", .{ .dict = res });
     const ref = try doc.addStream(sd, try a.dupe(u8, content));
     const ap = try Dict.create(a);
     try ap.put(a, "N", .{ .ref = ref });
@@ -237,7 +250,7 @@ fn gsPrefix(c: *Content, opacity: ?f64, multiply: bool) !Resources {
     return .{ .opacity = if (use_alpha) opacity else null, .multiply = multiply };
 }
 
-// -- Text (sticky note) ------------------------------------------------------
+// Text (sticky note)
 
 const note_size = 24.0;
 
@@ -266,7 +279,7 @@ fn buildText(doc: *Document, d: *Dict, spec: Spec) !void {
     try setAppearance(doc, d, .{ 0, 0, note_size, note_size }, null, .{}, c.bytes());
 }
 
-// -- FreeText ------------------------------------------------------------------
+// FreeText
 
 fn buildFreeText(doc: *Document, d: *Dict, spec: Spec, rotation: i64) !void {
     const a = doc.allocator();
@@ -360,7 +373,7 @@ fn buildFreeText(doc: *Document, d: *Dict, spec: Spec, rotation: i64) !void {
     try setAppearance(doc, d, .{ 0, 0, vw, vh }, matrix, res, c.bytes());
 }
 
-// -- Square / Circle -----------------------------------------------------------
+// Square and Circle
 
 fn buildShape(doc: *Document, d: *Dict, spec: Spec, circle: bool, opacity: ?f64) !void {
     const a = doc.allocator();
@@ -409,7 +422,7 @@ fn buildShape(doc: *Document, d: *Dict, spec: Spec, circle: bool, opacity: ?f64)
     try setAppearance(doc, d, r, null, res, c.bytes());
 }
 
-// -- Line ----------------------------------------------------------------------
+// Line
 
 fn buildLine(doc: *Document, d: *Dict, spec: Spec, opacity: ?f64) !void {
     const a = doc.allocator();
@@ -436,7 +449,7 @@ fn buildLine(doc: *Document, d: *Dict, spec: Spec, opacity: ?f64) !void {
     try setAppearance(doc, d, r, null, res, c.bytes());
 }
 
-// -- Text markup -----------------------------------------------------------------
+// Text markup
 
 fn buildMarkup(doc: *Document, d: *Dict, spec: Spec, kind: Kind, opacity: ?f64) !void {
     const a = doc.allocator();
@@ -521,7 +534,7 @@ fn buildMarkup(doc: *Document, d: *Dict, spec: Spec, kind: Kind, opacity: ?f64) 
     try setAppearance(doc, d, rect, null, res, c.bytes());
 }
 
-// -- Ink -----------------------------------------------------------------------
+// Ink
 
 fn buildInk(doc: *Document, d: *Dict, spec: Spec, opacity: ?f64) !void {
     const a = doc.allocator();
@@ -702,21 +715,472 @@ fn pdfDate(a: Allocator, unix: i64) ![]u8 {
     });
 }
 
+// Image stamps
+
+pub const ImageOptions = struct {
+    /// Fit the image into the rectangle keeping its proportions (centered).
+    keep_aspect: bool = true,
+    contents: ?[]const u8 = null,
+    author: ?[]const u8 = null,
+};
+
+/// Place a PNG or JPEG as a Stamp annotation, upright on rotated pages.
+/// Returns its index in the page's /Annots.
+pub fn addImage(doc: *Document, page_index: usize, rect_in: [4]f64, bytes: []const u8, opts: ImageOptions, now: i64, nonce: u64) !usize {
+    const a = doc.allocator();
+    if (page_index >= try doc.pageCount()) return error.PageOutOfRange;
+    var r = normRect(rect_in);
+    if (!validRect(r) or r[2] - r[0] < 1 or r[3] - r[1] < 1) return error.InvalidAnnotation;
+    const page = try doc.pageDict(page_index);
+    const rotation = @mod(try doc.pageRotation(page), 360);
+    const sideways = rotation == 90 or rotation == 270;
+    const img = try pdf.image.embedImage(doc, bytes, .{});
+
+    // Displayed (upright) width and height.
+    var dw = if (sideways) r[3] - r[1] else r[2] - r[0];
+    var dh = if (sideways) r[2] - r[0] else r[3] - r[1];
+    if (opts.keep_aspect) {
+        const ar = @as(f64, @floatFromInt(@max(img.width, 1))) / @as(f64, @floatFromInt(@max(img.height, 1)));
+        if (dw / dh > ar) dw = dh * ar else dh = dw / ar;
+        const cx = (r[0] + r[2]) / 2;
+        const cy = (r[1] + r[3]) / 2;
+        const hw = (if (sideways) dh else dw) / 2;
+        const hh = (if (sideways) dw else dh) / 2;
+        r = .{ cx - hw, cy - hh, cx + hw, cy + hh };
+    }
+
+    const d = try Dict.create(a);
+    try d.put(a, "Type", .{ .name = "Annot" });
+    try d.put(a, "Subtype", .{ .name = "Stamp" });
+    try d.put(a, "P", .{ .ref = try doc.pageRef(page_index) });
+    const date = try pdfDate(a, now);
+    try d.put(a, "NM", Object.str(try std.fmt.allocPrint(a, "pdftools-{x}", .{nonce})));
+    try d.put(a, "M", Object.str(date));
+    try d.put(a, "CreationDate", Object.str(date));
+    try d.put(a, "F", Object.int(4)); // Print
+    try d.put(a, "Rect", try Object.rect(a, r));
+    if (opts.author) |t| if (t.len > 0) try d.put(a, "T", Object.str(try pdf.textstr.fromUtf8(a, t)));
+    if (opts.contents) |c| try d.put(a, "Contents", Object.str(try pdf.textstr.fromUtf8(a, c)));
+
+    var c: Content = .init(a);
+    try c.op("q");
+    try c.nums(&.{ dw, 0, 0, dh, 0, 0 });
+    try c.op("cm /Im0 Do Q");
+    const xo = try Dict.create(a);
+    try xo.put(a, "Im0", .{ .ref = img.ref });
+    const res = try Dict.create(a);
+    try res.put(a, "XObject", .{ .dict = xo });
+    try setAppearanceRes(doc, d, .{ 0, 0, dw, dh }, uprightMatrix(rotation), res, c.bytes());
+    return appendToPage(doc, page, try doc.add(.{ .dict = d }));
+}
+
+/// Counter-rotates an appearance so it reads upright on a page displayed
+/// with /Rotate `rotation`; the BBox-to-Rect fit (12.5.5) places it.
+fn uprightMatrix(rotation: i64) ?[6]f64 {
+    return switch (rotation) {
+        90 => .{ 0, 1, -1, 0, 0, 0 },
+        180 => .{ -1, 0, 0, -1, 0, 0 },
+        270 => .{ 0, -1, 1, 0, 0, 0 },
+        else => null,
+    };
+}
+
+// Editing
+
+/// Style changes; null leaves a property as it is.
+pub const Style = struct {
+    color: ?[3]f64 = null,
+    /// [] removes the fill.
+    fill: ?[]const f64 = null,
+    width: ?f64 = null,
+    opacity: ?f64 = null,
+    contents: ?[]const u8 = null,
+    font_size: ?f64 = null,
+};
+
+pub const Change = struct {
+    rect: ?[4]f64 = null,
+    to_page: ?usize = null,
+    style: Style = .{},
+};
+
+pub const Location = pdf.formedit.Location;
+
+/// Move, resize or restyle annotation `index` of page `page_index`. Ours
+/// are rebuilt; others get /Rect and their geometry (/L, /QuadPoints,
+/// /InkList, /Vertices, /CL) mapped, their appearance fitted by viewers.
+/// Widgets go through pdf.formedit. Returns where the annotation is now.
+pub fn update(doc: *Document, page_index: usize, index: usize, change: Change, now: i64) !Location {
+    const a = doc.allocator();
+    const count = try doc.pageCount();
+    if (page_index >= count) return error.PageOutOfRange;
+    if (change.to_page) |tp| if (tp >= count) return error.PageOutOfRange;
+    const page = try doc.pageDict(page_index);
+    const arr = (try doc.getArray(page, "Annots")) orelse return error.AnnotationNotFound;
+    if (index >= arr.items.len) return error.AnnotationNotFound;
+    const d = (try doc.resolveDict(arr.items[index])) orelse return error.AnnotationNotFound;
+    const subtype = (try doc.getName(d, "Subtype")) orelse return error.UnsupportedAnnotationType;
+    const at: Location = .{ .page = page_index, .index = index };
+    if (std.mem.eql(u8, subtype, "Widget")) {
+        const rect = change.rect orelse ((try doc.getRect(d, "Rect")) orelse return error.InvalidAnnotation);
+        return pdf.formedit.moveWidget(doc, at, rect, change.to_page);
+    }
+    if (std.mem.eql(u8, subtype, "Popup")) return error.UnsupportedAnnotationType;
+
+    const old = (try doc.getRect(d, "Rect")) orelse return error.InvalidAnnotation;
+    const rect = if (change.rect) |r| normRect(r) else old;
+    if (!validRect(rect) or rect[2] - rect[0] < 1 or rect[3] - rect[1] < 1) return error.InvalidAnnotation;
+
+    const loc = if (change.to_page) |tp| (if (tp != page_index) try movePage(doc, at, tp) else at) else at;
+    const dest = try doc.pageDict(loc.page);
+    const rotation = try doc.pageRotation(dest);
+    try d.put(a, "M", Object.str(try pdfDate(a, now)));
+    if (change.style.contents) |c| try d.put(a, "Contents", Object.str(try pdf.textstr.fromUtf8(a, c)));
+
+    const kind = kindOf(subtype);
+    if (kind != null and try isOurs(doc, d)) {
+        var spec = try specOf(doc, a, d, kind.?, loc.page);
+        const m = geometryMargin(kind.?, spec);
+        const map: Map = .init(inset(old, m), inset(rect, m));
+        spec.rect = rect;
+        if (spec.quads) |qs| {
+            const out = try a.alloc([4]f64, qs.len);
+            for (qs, out) |q, *o| o.* = map.box(q);
+            spec.quads = out;
+        }
+        if (spec.paths) |ps| {
+            const out = try a.alloc([]const [2]f64, ps.len);
+            for (ps, out) |path, *o| {
+                const pts = try a.alloc([2]f64, path.len);
+                for (path, pts) |pt, *q| q.* = map.point(pt);
+                o.* = pts;
+            }
+            spec.paths = out;
+        }
+        if (spec.line) |l| {
+            const p0 = map.point(.{ l[0], l[1] });
+            const p1 = map.point(.{ l[2], l[3] });
+            spec.line = .{ p0[0], p0[1], p1[0], p1[1] };
+        }
+        const st = change.style;
+        if (st.color) |c| spec.color = c;
+        if (st.fill) |f| spec.fill = if (f.len >= 3) .{ f[0], f[1], f[2] } else null;
+        if (st.width) |w| spec.width = w;
+        if (st.opacity) |o| spec.opacity = o;
+        if (st.contents) |c| spec.contents = c;
+        if (st.font_size) |f| spec.font_size = f;
+        for ([_][]const u8{ "IC", "C", "QuadPoints", "InkList", "L" }) |k| _ = d.remove(k);
+        try build(doc, d, spec, kind.?, rotation);
+    } else {
+        const map: Map = .init(old, rect);
+        try d.put(a, "Rect", try Object.rect(a, rect));
+        for ([_][]const u8{ "L", "QuadPoints", "Vertices", "CL" }) |key| {
+            if (try doc.getArray(d, key)) |nums| try mapPairs(doc, nums, map);
+        }
+        if (try doc.getArray(d, "InkList")) |ink| for (ink.items) |item| {
+            if (try doc.resolveArray(item)) |nums| try mapPairs(doc, nums, map);
+        };
+        if (change.style.color) |c| try d.put(a, "C", try colorObj(a, c));
+    }
+    if (try doc.getDict(d, "Popup")) |popup| if (try doc.getRect(popup, "Rect")) |pr| {
+        const dx = rect[0] - old[0];
+        const dy = rect[3] - old[3];
+        try popup.put(a, "Rect", try Object.rect(a, .{ pr[0] + dx, pr[1] + dy, pr[2] + dx, pr[3] + dy }));
+    };
+    return loc;
+}
+
+/// Move an annotation (and its pop-up) to the end of another page's /Annots.
+fn movePage(doc: *Document, at: Location, to: usize) !Location {
+    const a = doc.allocator();
+    const page = try doc.pageDict(at.page);
+    const arr = (try doc.getArray(page, "Annots")).?;
+    const entry = arr.orderedRemove(at.index);
+    const d = (try doc.resolveDict(entry)).?;
+    var moved: std.ArrayList(Object) = .empty;
+    try moved.append(a, entry);
+    if (d.get("Popup")) |pv| if (pv.asRef()) |pr| {
+        var i: usize = 0;
+        while (i < arr.items.len) {
+            if (arr.items[i].asRef()) |r| if (r.eql(pr)) {
+                try moved.append(a, arr.orderedRemove(i));
+                continue;
+            };
+            i += 1;
+        }
+    };
+    if (arr.items.len == 0) _ = page.remove("Annots");
+    const dest_ref = try doc.pageRef(to);
+    const dest = try doc.pageDict(to);
+    const out = (try doc.getArray(dest, "Annots")) orelse blk: {
+        try dest.put(a, "Annots", try Object.newArray(a, &.{}));
+        break :blk (try doc.getArray(dest, "Annots")).?;
+    };
+    const index = out.items.len;
+    for (moved.items) |e| {
+        try out.append(a, e);
+        if (try doc.resolveDict(e)) |md| try md.put(a, "P", .{ .ref = dest_ref });
+    }
+    return .{ .page = to, .index = index };
+}
+
+fn isOurs(doc: *Document, d: *const Dict) !bool {
+    const nm = (try doc.getString(d, "NM")) orelse return false;
+    return std.mem.startsWith(u8, nm, "pdftools-");
+}
+
+/// Maps one box onto another; a zero-width or zero-height source axis
+/// (a straight line) is moved by its center instead of scaled.
+const Map = struct {
+    from: [4]f64,
+    to: [4]f64,
+
+    fn init(from: [4]f64, to: [4]f64) Map {
+        return .{ .from = from, .to = to };
+    }
+    fn axis(m: Map, v: f64, comptime i: usize) f64 {
+        const fs = m.from[i + 2] - m.from[i];
+        const ts = m.to[i + 2] - m.to[i];
+        if (fs < 0.01) return v - (m.from[i] + m.from[i + 2]) / 2 + (m.to[i] + m.to[i + 2]) / 2;
+        return m.to[i] + (v - m.from[i]) * ts / fs;
+    }
+    fn point(m: Map, p: [2]f64) [2]f64 {
+        return .{ m.axis(p[0], 0), m.axis(p[1], 1) };
+    }
+    fn box(m: Map, b: [4]f64) [4]f64 {
+        const p0 = m.point(.{ b[0], b[1] });
+        const p1 = m.point(.{ b[2], b[3] });
+        return normRect(.{ p0[0], p0[1], p1[0], p1[1] });
+    }
+};
+
+fn inset(r: [4]f64, m: f64) [4]f64 {
+    const mx = @min(m, (r[2] - r[0]) / 2);
+    const my = @min(m, (r[3] - r[1]) / 2);
+    return .{ r[0] + mx, r[1] + my, r[2] - mx, r[3] - my };
+}
+
+/// Room the builders leave around the geometry inside /Rect.
+fn geometryMargin(kind: Kind, spec: Spec) f64 {
+    return switch (kind) {
+        .line => std.math.clamp(spec.width orelse 2, 0.25, 50) + 2,
+        .ink => std.math.clamp(spec.width orelse 2, 0.25, 50) + 1,
+        .highlight, .underline, .strikeout, .squiggly => 1,
+        else => 0,
+    };
+}
+
+fn mapPairs(doc: *Document, nums: *Array, map: Map) !void {
+    var i: usize = 0;
+    while (i + 1 < nums.items.len) : (i += 2) {
+        const x = (try doc.resolve(nums.items[i])).asNumber() orelse continue;
+        const y = (try doc.resolve(nums.items[i + 1])).asNumber() orelse continue;
+        const p = map.point(.{ x, y });
+        nums.items[i] = Object.num(p[0]);
+        nums.items[i + 1] = Object.num(p[1]);
+    }
+}
+
+fn numbers(doc: *Document, a: Allocator, arr: *const Array) ![]f64 {
+    const out = try a.alloc(f64, arr.items.len);
+    for (arr.items, out) |it, *o| o.* = (try doc.resolve(it)).asNumber() orelse 0;
+    return out;
+}
+
+/// Rebuild a Spec from an annotation this module created.
+fn specOf(doc: *Document, a: Allocator, d: *Dict, kind: Kind, page: usize) !Spec {
+    var spec: Spec = .{ .page = @intCast(page), .type = @tagName(kind) };
+    spec.rect = try doc.getRect(d, "Rect");
+    spec.contents = try textOf(doc, a, d, "Contents");
+    spec.author = try textOf(doc, a, d, "T");
+    if (try doc.getNumber(d, "CA")) |o| spec.opacity = o;
+    if (try doc.getDict(d, "BS")) |bs| spec.width = try doc.getNumber(bs, "W");
+    const c = try colorOf(doc, d, "C");
+    switch (kind) {
+        .freetext => {
+            spec.fill = c;
+            if (try doc.getString(d, "DA")) |da| {
+                const info = pdf.forms.parseDa(a, da);
+                spec.color = info.rgb;
+                if (info.size > 0) spec.font_size = info.size;
+            }
+        },
+        else => {
+            spec.color = c;
+            spec.fill = try colorOf(doc, d, "IC");
+        },
+    }
+    if (try doc.getArray(d, "QuadPoints")) |qa| {
+        const v = try numbers(doc, a, qa);
+        const qs = try a.alloc([4]f64, v.len / 8);
+        for (qs, 0..) |*q, i| {
+            const p = v[i * 8 ..][0..8];
+            q.* = .{
+                @min(@min(p[0], p[2]), @min(p[4], p[6])), @min(@min(p[1], p[3]), @min(p[5], p[7])),
+                @max(@max(p[0], p[2]), @max(p[4], p[6])), @max(@max(p[1], p[3]), @max(p[5], p[7])),
+            };
+        }
+        spec.quads = qs;
+    }
+    if (try doc.getArray(d, "InkList")) |ink| {
+        var paths: std.ArrayList([]const [2]f64) = .empty;
+        for (ink.items) |item| {
+            const pa = (try doc.resolveArray(item)) orelse continue;
+            const v = try numbers(doc, a, pa);
+            const pts = try a.alloc([2]f64, v.len / 2);
+            for (pts, 0..) |*pt, i| pt.* = .{ v[2 * i], v[2 * i + 1] };
+            try paths.append(a, pts);
+        }
+        spec.paths = paths.items;
+    }
+    if (try doc.getArray(d, "L")) |la| {
+        const v = try numbers(doc, a, la);
+        if (v.len >= 4) spec.line = .{ v[0], v[1], v[2], v[3] };
+    }
+    return spec;
+}
+
+fn colorOf(doc: *Document, d: *const Dict, key: []const u8) !?[3]f64 {
+    const arr = (try doc.getArray(d, key)) orelse return null;
+    if (arr.items.len != 3) return null;
+    var col: [3]f64 = undefined;
+    for (0..3) |i| col[i] = (try doc.resolve(arr.items[i])).asNumber() orelse 0;
+    return col;
+}
+
+// Flattening
+
+pub const FlattenScope = struct {
+    /// All pages when null.
+    pages: ?[]const u32 = null,
+    /// Only this annotation.
+    only: ?Location = null,
+};
+
+/// Draw visible annotations (not widgets, links or pop-ups) into the page
+/// content and remove them, with their pop-ups. Annotations without a
+/// normal appearance stay. Returns how many were flattened.
+pub fn flatten(doc: *Document, scope: FlattenScope) !usize {
+    const a = doc.allocator();
+    const count = try doc.pageCount();
+    var total: usize = 0;
+    for (0..count) |pi| {
+        if (scope.only) |o| if (o.page != pi) continue;
+        if (scope.pages) |ps| if (std.mem.indexOfScalar(u32, ps, @intCast(pi)) == null) continue;
+        const page = try doc.pageDict(pi);
+        const arr = (try doc.getArray(page, "Annots")) orelse continue;
+        var ops: Writer.Allocating = .init(a);
+        var drop: std.ArrayList(*Dict) = .empty;
+        for (arr.items, 0..) |entry, ai| {
+            if (scope.only) |o| if (o.index != ai) continue;
+            const d = (try doc.resolveDict(entry)) orelse continue;
+            if (!try flattenOne(doc, page, d, &ops.writer)) continue;
+            try drop.append(a, d);
+            if (try doc.getDict(d, "Popup")) |p| try drop.append(a, p);
+            total += 1;
+        }
+        if (scope.only) |o| if (drop.items.len == 0 and o.index < arr.items.len) return error.InvalidAnnotation;
+        if (drop.items.len == 0) continue;
+        var i: usize = 0;
+        while (i < arr.items.len) {
+            const d = try doc.resolveDict(arr.items[i]);
+            if (d != null and std.mem.indexOfScalar(*Dict, drop.items, d.?) != null) {
+                _ = arr.orderedRemove(i);
+                continue;
+            }
+            i += 1;
+        }
+        if (arr.items.len == 0) _ = page.remove("Annots");
+        if (ops.written().len > 0) {
+            try pdf.ops.isolateContent(doc, page);
+            try pdf.ops.addContent(doc, page, ops.written(), .after);
+        }
+    }
+    return total;
+}
+
+fn flattenOne(doc: *Document, page: *Dict, d: *Dict, w: *Writer) !bool {
+    const a = doc.allocator();
+    const subtype = (try doc.getName(d, "Subtype")) orelse return false;
+    for ([_][]const u8{ "Widget", "Link", "Popup" }) |skip| if (std.mem.eql(u8, subtype, skip)) return false;
+    const flags = (try doc.getInt(d, "F")) orelse 0;
+    if (flags & (2 | 32) != 0) return false; // Hidden, NoView
+    const rect = (try doc.getRect(d, "Rect")) orelse return false;
+    const ap = (try doc.getDict(d, "AP")) orelse return false;
+    var n_obj = ap.get("N") orelse return false;
+    var n_res = try doc.resolve(n_obj);
+    if (n_res == .dict) {
+        const as = (try doc.getName(d, "AS")) orelse return false;
+        n_obj = n_res.dict.get(as) orelse return false;
+        n_res = try doc.resolve(n_obj);
+    }
+    const st = n_res.asStream() orelse return false;
+    const ref = n_obj.asRef() orelse try doc.add(n_res);
+    try st.dict.put(a, "Type", .{ .name = "XObject" });
+    try st.dict.put(a, "Subtype", .{ .name = "Form" });
+    const bbox = (try doc.getRect(st.dict, "BBox")) orelse return false;
+    var matrix: [6]f64 = .{ 1, 0, 0, 1, 0, 0 };
+    if (try doc.getArray(st.dict, "Matrix")) |marr| if (marr.items.len >= 6) {
+        for (0..6) |i| matrix[i] = (try doc.resolve(marr.items[i])).asNumber() orelse matrix[i];
+    };
+    const m = pdf.forms.appearanceMatrix(bbox, matrix, rect) orelse return false;
+    const name = try pdf.ops.addXObject(doc, page, ref, "PdftoolsAnnot");
+
+    try w.writeAll("q\n");
+    // /CA applies to the whole appearance unless the stream sets its own
+    // transparency, as the appearances built here do.
+    const ca = (try doc.getNumber(d, "CA")) orelse 1;
+    const own_gs = if (try doc.getDict(st.dict, "Resources")) |res| res.contains("ExtGState") else false;
+    if (ca < 1 and !own_gs) {
+        const gs = try Dict.create(a);
+        try gs.put(a, "Type", .{ .name = "ExtGState" });
+        try gs.put(a, "CA", Object.num(ca));
+        try gs.put(a, "ca", Object.num(ca));
+        try pdf.object.writeName(w, try addExtGState(doc, page, gs));
+        try w.writeAll(" gs\n");
+    }
+    for (m) |v| {
+        try pdf.object.writeReal(w, v);
+        try w.writeByte(' ');
+    }
+    try w.writeAll("cm\n");
+    try pdf.object.writeName(w, name);
+    try w.writeAll(" Do\nQ\n");
+    return true;
+}
+
+fn addExtGState(doc: *Document, page: *Dict, gs: *Dict) ![]const u8 {
+    const a = doc.allocator();
+    const res = (try doc.getDict(page, "Resources")).?;
+    const gss = (try doc.getDict(res, "ExtGState")) orelse blk: {
+        const g = try Dict.create(a);
+        try res.put(a, "ExtGState", .{ .dict = g });
+        break :blk g;
+    };
+    var n: usize = 1;
+    while (true) : (n += 1) {
+        const name = try std.fmt.allocPrint(a, "PdftoolsGS{d}", .{n});
+        if (!gss.contains(name)) {
+            try gss.put(a, name, .{ .dict = gs });
+            return name;
+        }
+    }
+}
+
 // Listing and deletion
 
 pub const Option = struct { value: []const u8, label: []const u8 };
 
-/// Form-field data of a Widget annotation.
 pub const WidgetInfo = struct {
-    /// Fully qualified field name.
+    /// Fully qualified.
     name: []const u8,
-    /// text, checkbox, radio, button, combo, list, signature, unknown.
+    /// text, checkbox, radio, button, combo, list, signature or unknown.
     kind: []const u8,
     flags: i64 = 0,
     value: ?[]const u8 = null,
-    /// Appearance state of this widget (/AS) for buttons.
+    /// /AS of a button widget.
     state: ?[]const u8 = null,
-    /// The "on" appearance state name for checkboxes / radio buttons.
+    /// The appearance state that means "checked".
     on_state: ?[]const u8 = null,
     options: []const Option = &.{},
     max_len: ?i64 = null,
@@ -724,21 +1188,36 @@ pub const WidgetInfo = struct {
     multiline: bool = false,
     password: bool = false,
     font_size: ?f64 = null,
+    text_color: ?[3]f64 = null,
+    /// /Q: 0 left, 1 centered, 2 right.
+    alignment: i64 = 0,
+    tooltip: ?[]const u8 = null,
+    default_value: ?[]const u8 = null,
+    border_color: ?[3]f64 = null,
+    background_color: ?[3]f64 = null,
+    border_width: ?f64 = null,
 };
 
 pub const AnnotInfo = struct {
     page: u32,
-    /// Index in the page's /Annots array (identifies the annotation for delete).
+    /// Position in the page's /Annots; identifies the annotation in ops.
     index: u32,
     subtype: []const u8,
     rect: [4]f64,
     contents: ?[]const u8 = null,
     author: ?[]const u8 = null,
+    /// /C; the text colour for FreeText.
     color: ?[3]f64 = null,
+    /// /IC; the background (/C) for FreeText.
+    fill: ?[3]f64 = null,
+    width: ?f64 = null,
+    opacity: ?f64 = null,
+    font_size: ?f64 = null,
     modified: ?[]const u8 = null,
     name: ?[]const u8 = null,
     hidden: bool = false,
-    /// Link annotations: target URI or destination page (when resolvable).
+    /// Created by pdftools (its appearance is regenerated on edits).
+    ours: bool = false,
     uri: ?[]const u8 = null,
     widget: ?WidgetInfo = null,
 };
@@ -777,12 +1256,20 @@ fn describe(doc: *Document, alloc: Allocator, d: *Dict, page: u32, index: u32) !
         .modified = try textOf(doc, alloc, d, "M"),
         .name = try textOf(doc, alloc, d, "NM"),
         .hidden = ((try doc.getInt(d, "F")) orelse 0) & 2 != 0,
+        .ours = try isOurs(doc, d),
     };
-    if (try doc.getArray(d, "C")) |c| if (c.items.len == 3) {
-        var col: [3]f64 = undefined;
-        for (0..3) |i| col[i] = (try doc.resolve(c.items[i])).asNumber() orelse 0;
-        info.color = col;
-    };
+    info.color = try colorOf(doc, d, "C");
+    info.fill = try colorOf(doc, d, "IC");
+    info.opacity = try doc.getNumber(d, "CA");
+    if (try doc.getDict(d, "BS")) |bs| info.width = try doc.getNumber(bs, "W");
+    if (std.mem.eql(u8, subtype, "FreeText")) {
+        info.fill = info.color;
+        if (try doc.getString(d, "DA")) |da| {
+            const di = pdf.forms.parseDa(alloc, da);
+            info.color = di.rgb;
+            if (di.size > 0) info.font_size = di.size;
+        }
+    }
     if (std.mem.eql(u8, subtype, "Widget")) {
         info.author = null;
         info.widget = try widgetInfo(doc, alloc, d);
@@ -851,16 +1338,16 @@ fn widgetInfo(doc: *Document, alloc: Allocator, d: *Dict) !WidgetInfo {
     }
     if (try inherited(doc, d, "V")) |v| w.value = try valueString(doc, alloc, v);
     if (try doc.getName(d, "AS")) |as| w.state = try alloc.dupe(u8, as);
-    if (try doc.getDict(d, "AP")) |ap| {
-        if (try doc.getDict(ap, "N")) |nd| {
-            for (nd.entries.items) |e| {
-                if (!std.mem.eql(u8, e.key, "Off")) {
-                    w.on_state = try alloc.dupe(u8, e.key);
-                    break;
-                }
+    // A state dictionary, not a single appearance stream: its keys are the states.
+    if (try doc.getDict(d, "AP")) |ap| if (ap.get("N")) |n| switch (try doc.resolve(n)) {
+        .dict => |nd| for (nd.entries.items) |e| {
+            if (!std.mem.eql(u8, e.key, "Off")) {
+                w.on_state = try alloc.dupe(u8, e.key);
+                break;
             }
-        }
-    }
+        },
+        else => {},
+    };
     if (try inherited(doc, d, "Opt")) |ov| if (ov.asArray()) |opts| {
         var list_opts: std.ArrayList(Option) = .empty;
         for (opts.items) |o| {
@@ -877,21 +1364,24 @@ fn widgetInfo(doc: *Document, alloc: Allocator, d: *Dict) !WidgetInfo {
         w.options = try list_opts.toOwnedSlice(alloc);
     };
     if (try inherited(doc, d, "DA")) |da| if (da.asString()) |s| {
-        // "... /Helv 12 Tf ..." -> 12
-        var it = std.mem.tokenizeAny(u8, s, " \t\r\n");
-        var prev: ?[]const u8 = null;
-        while (it.next()) |tok| {
-            if (std.mem.eql(u8, tok, "Tf")) {
-                if (prev) |p| w.font_size = std.fmt.parseFloat(f64, p) catch null;
-            }
-            prev = tok;
-        }
+        const info = pdf.forms.parseDa(alloc, s);
+        w.font_size = info.size;
+        w.text_color = info.rgb;
     };
+    if (try inherited(doc, d, "Q")) |q| w.alignment = q.asInt() orelse 0;
+    if (try inherited(doc, d, "TU")) |tu| w.tooltip = try valueString(doc, alloc, tu);
+    if (try inherited(doc, d, "DV")) |dv| w.default_value = try valueString(doc, alloc, dv);
+    if (try doc.getDict(d, "MK")) |mk| {
+        w.border_color = try colorOf(doc, mk, "BC");
+        w.background_color = try colorOf(doc, mk, "BG");
+    }
+    if (try doc.getDict(d, "BS")) |bs| w.border_width = try doc.getNumber(bs, "W");
     return w;
 }
 
-/// Delete annotation `index` of page `page_index` (and its pop-up). Form
-/// widgets are refused (they belong to the AcroForm field tree).
+/// Delete annotation `index` of page `page_index` with its pop-up. A
+/// widget is removed from its field, and the field from the form when it
+/// has no widgets left.
 pub fn delete(doc: *Document, page_index: usize, index: usize) !void {
     if (page_index >= try doc.pageCount()) return error.PageOutOfRange;
     const page = try doc.pageDict(page_index);
@@ -900,7 +1390,7 @@ pub fn delete(doc: *Document, page_index: usize, index: usize) !void {
     const item = arr.items[index];
     var popup: ?Ref = null;
     if (try doc.resolveDict(item)) |d| {
-        if (d.getName("Subtype")) |st| if (std.mem.eql(u8, st, "Widget")) return error.CannotDeleteFormField;
+        if (d.getName("Subtype")) |st| if (std.mem.eql(u8, st, "Widget")) return pdf.formedit.deleteWidget(doc, .{ .page = page_index, .index = index });
         if (d.get("Popup")) |p| popup = p.asRef();
     }
     _ = arr.orderedRemove(index);
@@ -956,4 +1446,99 @@ test "wrapText" {
     const lines = try wrapText(arena.allocator(), "the quick brown fox\njumps", 10, 60);
     try std.testing.expect(lines.len >= 3);
     try std.testing.expectEqualStrings("jumps", lines[lines.len - 1]);
+}
+
+fn testPng(a: Allocator) ![]u8 {
+    // 2x1 RGB: red, blue.
+    const rows = [_]u8{ 0, 255, 0, 0, 0, 0, 255 };
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "\x89PNG\r\n\x1a\n");
+    const z = try pdf.filters.flateEncode(a, &rows, .default);
+    const ihdr = [_]u8{ 0, 0, 0, 2, 0, 0, 0, 1, 8, 2, 0, 0, 0 };
+    for ([_]struct { []const u8, []const u8 }{ .{ "IHDR", &ihdr }, .{ "IDAT", z }, .{ "IEND", "" } }) |ch| {
+        var len: [4]u8 = undefined;
+        std.mem.writeInt(u32, &len, @intCast(ch[1].len), .big);
+        try out.appendSlice(a, &len);
+        try out.appendSlice(a, ch[0]);
+        try out.appendSlice(a, ch[1]);
+        var crc = std.hash.Crc32.init();
+        crc.update(ch[0]);
+        crc.update(ch[1]);
+        var cb: [4]u8 = undefined;
+        std.mem.writeInt(u32, &cb, crc.final(), .big);
+        try out.appendSlice(a, &cb);
+    }
+    return out.items;
+}
+
+test "image stamps, moving, restyling and flattening" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const bytes = try pdf.document.buildTestPdf(gpa, 2);
+    defer gpa.free(bytes);
+    const doc = try Document.open(gpa, bytes, .{ .borrow = true });
+    defer doc.deinit();
+
+    // A 2:1 image in a square keeps its proportions.
+    const si = try addImage(doc, 0, .{ 100, 100, 200, 200 }, try testPng(arena.allocator()), .{ .contents = "Signature" }, 0, 1);
+    var items = try list(doc, arena.allocator());
+    try std.testing.expectEqualStrings("Stamp", items[0].subtype);
+    try std.testing.expect(items[0].ours);
+    try std.testing.expectEqualSlices(f64, &.{ 100, 125, 200, 175 }, &items[0].rect);
+
+    const sq = try add(doc, .{ .page = 0, .type = "square", .rect = .{ 300, 300, 400, 350 }, .width = 4 }, 0, 2);
+    const ink_paths = [_][]const [2]f64{&.{ .{ 10, 10 }, .{ 50, 30 } }};
+    const ink = try add(doc, .{ .page = 0, .type = "ink", .paths = &ink_paths, .width = 2 }, 0, 3);
+
+    // Resize ours: the shape is rebuilt for the new box with the old border.
+    _ = try update(doc, 0, sq, .{ .rect = .{ 300, 300, 500, 400 }, .style = .{ .color = .{ 0, 0, 1 } } }, 0);
+    const sd = (try doc.resolveDict((try doc.getArray(try doc.pageDict(0), "Annots")).?.items[sq])).?;
+    try std.testing.expectEqualSlices(f64, &.{ 300, 300, 500, 400 }, &(try doc.getRect(sd, "Rect")).?);
+    try std.testing.expectEqual(@as(?f64, 4), try doc.getNumber((try doc.getDict(sd, "BS")).?, "W"));
+
+    // Moving ink maps its points; to another page it lands at the end.
+    const loc = try update(doc, 0, ink, .{ .rect = .{ 107, 207, 151, 233 }, .to_page = 1 }, 0);
+    try std.testing.expectEqual(Location{ .page = 1, .index = 0 }, loc);
+    items = try list(doc, arena.allocator());
+    const moved = items[items.len - 1];
+    try std.testing.expectEqual(@as(u32, 1), moved.page);
+    try std.testing.expectApproxEqAbs(@as(f64, 107), moved.rect[0], 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 233), moved.rect[3], 1e-6);
+
+    // Flatten the stamp only: it leaves /Annots and draws in the content.
+    try std.testing.expectEqual(@as(usize, 1), try flatten(doc, .{ .only = .{ .page = 0, .index = si } }));
+    const content = try doc.pageContents(try doc.pageDict(0));
+    try std.testing.expect(std.mem.indexOf(u8, content, "/PdftoolsAnnot1 Do") != null);
+    items = try list(doc, arena.allocator());
+    try std.testing.expectEqualStrings("Square", items[0].subtype);
+    try std.testing.expectEqual(@as(usize, 2), try flatten(doc, .{}));
+    try std.testing.expectEqual(@as(usize, 0), (try list(doc, arena.allocator())).len);
+
+    const out = try pdf.writer.saveToBytes(doc, gpa, .{});
+    defer gpa.free(out);
+    const re = try Document.open(gpa, out, .{ .borrow = true });
+    defer re.deinit();
+    try std.testing.expectEqual(@as(usize, 2), try re.pageCount());
+}
+
+test "foreign annotations keep their appearance and move their geometry" {
+    const gpa = std.testing.allocator;
+    const bytes = try pdf.document.buildTestPdf(gpa, 1);
+    defer gpa.free(bytes);
+    const doc = try Document.open(gpa, bytes, .{ .borrow = true });
+    defer doc.deinit();
+    const index = try add(doc, .{ .page = 0, .type = "line", .line = .{ 10, 10, 110, 10 } }, 0, 1);
+    const d = (try doc.resolveDict((try doc.getArray(try doc.pageDict(0), "Annots")).?.items[index])).?;
+    try d.put(doc.allocator(), "NM", Object.str("foreign"));
+    const ap_before = d.get("AP").?.dict.get("N").?.ref;
+    _ = try update(doc, 0, index, .{ .rect = .{ 6, 106, 114, 114 } }, 0);
+    try std.testing.expect(d.get("AP").?.dict.get("N").?.ref.eql(ap_before));
+    const l = (try doc.getArray(d, "L")).?;
+    try std.testing.expectApproxEqAbs(@as(f64, 110), l.items[1].asNumber().?, 1e-6);
+
+    // Widgets are deleted together with their field.
+    _ = try pdf.formedit.addField(doc, .{ .type = .text, .page = 0, .rect = .{ 72, 600, 300, 620 } });
+    try delete(doc, 0, 1);
+    try std.testing.expectEqual(@as(usize, 0), (try pdf.forms.listFields(doc, gpa)).len);
 }

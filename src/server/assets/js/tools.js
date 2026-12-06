@@ -1,5 +1,6 @@
-// Annotation / editing tools and per-page decorations (annotation hit boxes,
-// form-field inputs, drawing overlays). Every edit becomes a server op.
+// Annotation and form tools, and the per-page layers they use: selection
+// boxes with resize handles, form inputs and drawing overlays. Every edit
+// becomes one server op; a drag is sent once, on pointer up.
 
 import { el, hexToRgb, toast } from './util.js';
 import { promptText, signatureDialog } from './dialogs.js';
@@ -16,7 +17,34 @@ export const TOOL_INFO = {
   ink: { label: 'Draw', key: 'd' },
   signature: { label: 'Sign', key: 'g' },
   form: { label: 'Fill form', key: 'f' },
+  prepare: { label: 'Prepare form', key: 'p' },
 };
+
+/** Field types of the Prepare form tool; `size` (points) is used for a plain click. */
+export const FIELD_TYPES = {
+  text: { label: 'Text field', key: '1', size: [160, 22] },
+  multiline: { label: 'Multi-line text', key: '2', size: [220, 66] },
+  checkbox: { label: 'Check box', key: '3', size: [14, 14] },
+  radio: { label: 'Radio button', key: '4', size: [14, 14] },
+  combo: { label: 'Dropdown', key: '5', size: [160, 22] },
+  list: { label: 'List box', key: '6', size: [160, 66] },
+  signature: { label: 'Signature field', key: '7', size: [180, 48] },
+};
+
+export const KIND_LABELS = {
+  text: 'Text',
+  checkbox: 'Check box',
+  radio: 'Radio button',
+  combo: 'Dropdown',
+  list: 'List box',
+  signature: 'Signature',
+  button: 'Push button',
+  unknown: 'Field',
+};
+
+const HANDLES = ['nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w'];
+// Sticky-note icons keep their size in most viewers, so they only move.
+const MOVE_ONLY = new Set(['Text', 'Popup']);
 
 const MARKUP = new Set(['highlight', 'underline', 'strikeout']);
 const DEFAULT_COLORS = {
@@ -30,7 +58,7 @@ const DEFAULT_COLORS = {
   ink: '#1d4ed8',
   signature: '#1a237e',
 };
-const SKIP_SUBTYPES = new Set(['Widget', 'Popup', 'Link']);
+const SKIP_SUBTYPES = new Set(['Popup', 'Link']);
 
 export class Tools {
   constructor(app) {
@@ -40,9 +68,14 @@ export class Tools {
     this.width = 2;
     this.fontSize = 14;
     this.fillShapes = false;
-    this.selected = null; // {page, index}
-    this.pendingInk = new Map(); // page -> {strokes:[[x,y]...], timer}
-    this.editor = null; // active free-text editor
+    this.fieldType = 'text';
+    /** {page, index} of the selected annotation or widget. */
+    this.selected = null;
+    /** Arrow-key moves not yet sent: {v, a, box, dx, dy, timer}, offsets in CSS px. */
+    this.nudging = null;
+    /** page -> {strokes, timer, svg}: strokes are sent together after a pause. */
+    this.pendingInk = new Map();
+    this.editor = null;
     try {
       this.signature = JSON.parse(localStorage.getItem('pdftools.signature') || 'null');
     } catch {
@@ -59,12 +92,17 @@ export class Tools {
     if (this.tool in this.colors) this.colors[this.tool] = v;
   }
 
+  get editing() {
+    return this.tool === 'select' || this.tool === 'prepare';
+  }
+
   async setTool(t) {
     if (!TOOL_INFO[t]) return;
     await this.commitPending();
+    const keep = this.selected && (t === 'select' || (t === 'prepare' && this.selectedAnnot()?.widget));
     this.tool = t;
     document.body.dataset.tool = t;
-    this.select(null);
+    if (!keep) this.select(null);
     window.getSelection()?.removeAllRanges();
     this.app.onToolChange?.(t);
     this.redecorateAll();
@@ -85,7 +123,14 @@ export class Tools {
     return sig;
   }
 
+  setFieldType(type) {
+    if (!FIELD_TYPES[type]) return;
+    this.fieldType = type;
+    this.app.onFieldTypeChange?.(type);
+  }
+
   async commitPending() {
+    await this.commitNudge();
     if (this.editor) await this.editor.commit();
     for (const page of [...this.pendingInk.keys()]) await this.flushInk(page);
   }
@@ -111,41 +156,209 @@ export class Tools {
     if (!info?.annotations) return;
     const anns = info.annotations.filter((a) => a.page === v.index);
     for (const a of anns) {
-      if (a.widget) continue;
-      if (SKIP_SUBTYPES.has(a.subtype) || a.hidden) continue;
-      const [x, y, w, h] = this.app.viewer.toViewRect(v, a.rect);
-      const box = el('div', {
-        class: 'annot-box',
-        title: `${a.subtype}${a.contents ? ': ' + a.contents : ''}`,
-        style: { left: `${x}px`, top: `${y}px`, width: `${Math.max(w, 6)}px`, height: `${Math.max(h, 6)}px` },
-        dataset: { page: String(a.page), index: String(a.index) },
-      });
-      if (this.selected && this.selected.page === a.page && this.selected.index === a.index) box.classList.add('selected');
-      box.addEventListener('pointerdown', (ev) => {
-        if (this.tool !== 'select') return;
-        ev.stopPropagation();
-        this.select({ page: a.page, index: a.index });
-      });
-      box.addEventListener('dblclick', () => this.app.panels.showAnnotation(a));
-      v.annotLayer.append(box);
+      if (a.hidden || SKIP_SUBTYPES.has(a.subtype)) continue;
+      // Prepare form edits fields only; the other tools leave fields alone.
+      if (a.widget ? !this.editing : this.tool === 'prepare') continue;
+      v.annotLayer.append(this.annotBox(v, a));
     }
     if (this.tool === 'form') this.decorateForm(v, anns.filter((a) => a.widget));
+    if (this.selected?.page === v.index) this.showSelection();
+  }
+
+  annotBox(v, a) {
+    const [x, y, w, h] = this.app.viewer.toViewRect(v, a.rect);
+    const title = a.widget ? `${a.widget.name} · ${KIND_LABELS[a.widget.kind] || a.widget.kind}` : `${a.subtype}${a.contents ? ': ' + a.contents : ''}`;
+    const box = el('div', {
+      class: `annot-box${a.widget ? ' widget' : ''}`,
+      title,
+      style: { left: `${x}px`, top: `${y}px`, width: `${Math.max(w, 6)}px`, height: `${Math.max(h, 6)}px` },
+      dataset: { page: String(a.page), index: String(a.index) },
+    });
+    if (a.widget) {
+      box.append(el('span', { class: 'field-tag' }, a.widget.name));
+      // Names fit inside text-sized boxes; small ones show theirs above on hover.
+      if (w < 48 || h < 12) box.classList.add('compact');
+    }
+    box.addEventListener('pointerdown', (ev) => this.onBoxPointerDown(v, a, box, ev));
+    box.addEventListener('dblclick', (ev) => {
+      ev.stopPropagation();
+      this.app.showProperties(a);
+    });
+    return box;
+  }
+
+  selectedAnnot() {
+    const s = this.selected;
+    if (!s) return null;
+    return this.app.info?.annotations?.find((a) => a.page === s.page && a.index === s.index) || null;
+  }
+
+  boxFor(sel) {
+    return sel ? document.querySelector(`.annot-box[data-page="${sel.page}"][data-index="${sel.index}"]`) : null;
   }
 
   select(sel) {
+    const same = sel && this.selected && sel.page === this.selected.page && sel.index === this.selected.index;
+    if (!same) this.commitNudge();
     this.selected = sel;
-    for (const b of document.querySelectorAll('.annot-box.selected')) b.classList.remove('selected');
+    this.showSelection();
+    if (!same) this.app.onSelectionChange?.(sel);
+  }
+
+  showSelection() {
+    for (const b of document.querySelectorAll('.annot-box.selected')) {
+      b.classList.remove('selected');
+      for (const h of b.querySelectorAll('.handle')) h.remove();
+    }
     document.querySelector('.annot-toolbar')?.remove();
-    if (!sel) return;
-    const box = document.querySelector(`.annot-box[data-page="${sel.page}"][data-index="${sel.index}"]`);
-    if (!box) return;
+    const box = this.boxFor(this.selected);
+    const a = this.selectedAnnot();
+    if (!box || !a) return;
     box.classList.add('selected');
+    if (!MOVE_ONLY.has(a.subtype)) for (const h of HANDLES) box.append(el('span', { class: `handle ${h}`, dataset: { handle: h } }));
+    this.showBar(box, a);
+  }
+
+  /** Floating actions above (or below, near the top edge) the selection. */
+  showBar(box, a) {
+    const { page, index } = a;
+    const stop = (ev) => ev.stopPropagation();
     const bar = el(
       'div',
-      { class: 'annot-toolbar', style: { left: box.style.left, top: `calc(${box.style.top} - 34px)` } },
-      el('button', { class: 'btn small danger', onpointerdown: (ev) => ev.stopPropagation(), onclick: () => this.app.deleteAnnot(sel.page, sel.index) }, 'Delete'),
+      { class: 'annot-toolbar', onpointerdown: stop, ondblclick: stop },
+      el('button', { class: 'btn small', onclick: () => this.app.showProperties(a) }, 'Properties'),
+      a.widget ? null : el('button', { class: 'btn small', title: 'Draw into the page content', onclick: () => this.app.flattenAnnot(page, index) }, 'Flatten'),
+      el('button', { class: 'btn small danger', onclick: () => this.app.deleteAnnot(page, index) }, 'Delete'),
     );
+    const top = parseFloat(box.style.top);
+    const below = top < 40;
+    Object.assign(bar.style, {
+      left: box.style.left,
+      top: below ? `${top + parseFloat(box.style.height) + 8}px` : `${top - 36}px`,
+    });
     box.parentElement.append(bar);
+  }
+
+  // Moving and resizing
+
+  onBoxPointerDown(v, a, box, ev) {
+    if (ev.button !== 0 || !this.editing) return;
+    ev.stopPropagation();
+    ev.preventDefault();
+    this.select({ page: a.page, index: a.index });
+    this.dragEdit(v, a, box, ev, ev.target.dataset?.handle || null);
+  }
+
+  dragEdit(v, a, box, ev, handle) {
+    const real = this.app.viewer.toViewRect(v, a.rect);
+    const r0 = { x: parseFloat(box.style.left), y: parseFloat(box.style.top), w: parseFloat(box.style.width), h: parseFloat(box.style.height) };
+    const keepAspect = a.subtype === 'Stamp';
+    const sx = ev.clientX;
+    const sy = ev.clientY;
+    let cur = null;
+    let cancelled = false;
+    box.setPointerCapture(ev.pointerId);
+    const key = (e) => {
+      if (e.key !== 'Escape' || !cur) return;
+      e.stopPropagation();
+      cancelled = true;
+      this.redecorateAll();
+    };
+    document.addEventListener('keydown', key, true);
+    const move = (e) => {
+      if (cancelled) return;
+      const dx = e.clientX - sx;
+      const dy = e.clientY - sy;
+      if (!cur && Math.hypot(dx, dy) < 3) return;
+      if (!cur) this.startDrag(v, box);
+      cur = handle ? resizeBox(r0, handle, dx, dy, keepAspect !== e.shiftKey) : { x: r0.x + dx, y: r0.y + dy, w: r0.w, h: r0.h };
+      Object.assign(box.style, { left: `${cur.x}px`, top: `${cur.y}px`, width: `${cur.w}px`, height: `${cur.h}px` });
+    };
+    const up = () => {
+      box.removeEventListener('pointermove', move);
+      box.removeEventListener('pointerup', up);
+      box.removeEventListener('pointercancel', up);
+      document.removeEventListener('keydown', key, true);
+      if (!cur || cancelled) return;
+      if (cur.x === r0.x && cur.y === r0.y && cur.w === r0.w && cur.h === r0.h) {
+        this.redecorateAll();
+        return;
+      }
+      const pr = v.div.getBoundingClientRect();
+      // A move keeps the exact size, even of boxes enlarged for hit-testing.
+      const r = handle ? [cur.x, cur.y, cur.w, cur.h] : [real[0] + cur.x - r0.x, real[1] + cur.y - r0.y, real[2], real[3]];
+      this.commitMove(v, a, [pr.left + r[0], pr.top + r[1], pr.left + r[0] + r[2], pr.top + r[1] + r[3]], !handle);
+    };
+    box.addEventListener('pointermove', move);
+    box.addEventListener('pointerup', up);
+    box.addEventListener('pointercancel', up);
+  }
+
+  /** Show what is being dragged: a copy of the rendered pixels, and the place it leaves. */
+  startDrag(v, box) {
+    document.querySelector('.annot-toolbar')?.remove();
+    box.classList.add('dragging');
+    const x = parseFloat(box.style.left);
+    const y = parseFloat(box.style.top);
+    const w = parseFloat(box.style.width);
+    const h = parseFloat(box.style.height);
+    v.annotLayer.append(el('div', { class: 'drag-origin', style: { left: `${x}px`, top: `${y}px`, width: `${w}px`, height: `${h}px` } }));
+    const src = v.canvas;
+    if (!src) return;
+    const k = src.width / parseFloat(src.style.width);
+    const ghost = el('canvas', { class: 'ghost' });
+    ghost.width = Math.max(1, Math.round(w * k));
+    ghost.height = Math.max(1, Math.round(h * k));
+    ghost.getContext('2d').drawImage(src, x * k, y * k, w * k, h * k, 0, 0, ghost.width, ghost.height);
+    box.prepend(ghost);
+  }
+
+  /** Send the new place; `client` is [left, top, right, bottom] in client px. */
+  async commitMove(v, a, client, allowOtherPage) {
+    let target = v;
+    if (allowOtherPage) target = this.pageAtPoint((client[0] + client[2]) / 2, (client[1] + client[3]) / 2) || v;
+    const pr = target.div.getBoundingClientRect();
+    const rect = this.pdfRect(target, client[0] - pr.left, client[1] - pr.top, client[2] - pr.left, client[3] - pr.top);
+    const op = { op: 'move_annot', page: a.page, index: a.index, rect };
+    if (target !== v) op.to_page = target.index;
+    const ok = await this.app.runOps([op]);
+    if (!ok) this.redecorateAll();
+    return ok;
+  }
+
+  /** Move the selection by (dx, dy) points on screen; sent after a short pause. */
+  nudge(dx, dy) {
+    const sel = this.selected;
+    const box = this.boxFor(sel);
+    const a = this.selectedAnnot();
+    if (!box || !a) return false;
+    let n = this.nudging;
+    if (!n || n.box !== box) {
+      this.commitNudge();
+      n = this.nudging = { v: this.app.viewer.views[sel.page], a, box, dx: 0, dy: 0, timer: 0 };
+      document.querySelector('.annot-toolbar')?.remove();
+    }
+    const s = this.app.viewer.scale;
+    n.dx += dx * s;
+    n.dy += dy * s;
+    box.style.left = `${parseFloat(box.style.left) + dx * s}px`;
+    box.style.top = `${parseFloat(box.style.top) + dy * s}px`;
+    clearTimeout(n.timer);
+    n.timer = setTimeout(() => this.commitNudge(), 450);
+    return true;
+  }
+
+  commitNudge() {
+    const n = this.nudging;
+    if (!n) return Promise.resolve(false);
+    this.nudging = null;
+    clearTimeout(n.timer);
+    if (!n.dx && !n.dy) return Promise.resolve(false);
+    const real = this.app.viewer.toViewRect(n.v, n.a.rect);
+    const pr = n.v.div.getBoundingClientRect();
+    const l = pr.left + real[0] + n.dx;
+    const t = pr.top + real[1] + n.dy;
+    return this.commitMove(n.v, n.a, [l, t, l + real[2], t + real[3]], false);
   }
 
   decorateForm(v, widgets) {
@@ -186,7 +399,7 @@ export class Tools {
         input = el('button', { class: 'sig-field', title }, 'Click to sign');
         input.addEventListener('click', async () => {
           const sig = this.signature || (await this.newSignature());
-          if (sig) this.app.placeImage(a.page, a.rect, sig.dataUrl);
+          if (sig) this.app.placeImage(a.page, a.rect, sig.dataUrl, 'Signature');
         });
       } else continue;
       input.classList.add('form-input');
@@ -204,7 +417,7 @@ export class Tools {
     v.overlay.addEventListener('pointerdown', (ev) => this.onPointerDown(v, ev));
     v.div.addEventListener('pointerdown', (ev) => {
       if (MARKUP.has(this.tool)) this.markupStart = { v, x: ev.clientX, y: ev.clientY };
-      if (this.tool === 'select' && !ev.target.closest('.annot-box, .annot-toolbar')) this.select(null);
+      if (this.editing && !ev.target.closest('.annot-box, .annot-toolbar')) this.select(null);
     });
   }
 
@@ -225,7 +438,7 @@ export class Tools {
     const t = this.tool;
     if (t === 'note') return this.placeNote(v, ev);
     if (t === 'ink') return this.drawInk(v, ev);
-    if (t === 'text' || t === 'rect' || t === 'ellipse' || t === 'signature') return this.dragBox(v, ev);
+    if (t === 'text' || t === 'rect' || t === 'ellipse' || t === 'signature' || t === 'prepare') return this.dragBox(v, ev);
   }
 
   /** Rubber-band a box; resolves on pointer up. */
@@ -265,6 +478,7 @@ export class Tools {
       const box = [Math.min(sx, ex), Math.min(sy, ey), w, h];
       if (t === 'text') this.startTextEditor(v, box, w < 8 && h < 8);
       else if (t === 'signature') this.placeSignature(v, box, w < 8 && h < 8);
+      else if (t === 'prepare') this.createField(v, box, w < 8 && h < 8);
       else if (w >= 4 && h >= 4) {
         const rect = this.pdfRect(v, box[0], box[1], box[0] + w, box[1] + h);
         const annot = { page: v.index, type: t === 'rect' ? 'square' : 'circle', rect, color: hexToRgb(this.color), width: this.width };
@@ -374,7 +588,18 @@ export class Tools {
       y -= h / 2;
     }
     const rect = this.pdfRect(v, x, y, x + w, y + h);
-    this.app.placeImage(v.index, rect, sig.dataUrl);
+    this.app.placeImage(v.index, rect, sig.dataUrl, 'Signature');
+  }
+
+  async createField(v, box, clicked) {
+    const type = this.fieldType;
+    const s = this.app.viewer.scale;
+    let [x, y, w, h] = box;
+    if (clicked) [w, h] = FIELD_TYPES[type].size.map((n) => n * s);
+    else if (w < 4 || h < 4) return;
+    const rect = this.pdfRect(v, x, y, x + w, y + h);
+    const ok = await this.app.runOps([{ op: 'add_field', field: { type, page: v.index, rect } }]);
+    if (ok) this.app.showProperties(this.selectedAnnot(), false);
   }
 
   drawInk(v, ev) {
@@ -479,12 +704,40 @@ export class Tools {
 
   pageAtPoint(x, y) {
     for (const v of this.app.viewer.views) {
-      if (!v.visible) continue;
+      if (!v.visible || !v.viewport) continue;
       const r = v.div.getBoundingClientRect();
       if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return v;
     }
     return null;
   }
+}
+
+/** Resize box `r` (CSS px) by dragging handle `h` by (dx, dy). */
+function resizeBox(r, h, dx, dy, keepAspect) {
+  let x0 = r.x;
+  let y0 = r.y;
+  let x1 = r.x + r.w;
+  let y1 = r.y + r.h;
+  if (h.includes('w')) x0 = Math.min(x0 + dx, x1 - 4);
+  if (h.includes('e')) x1 = Math.max(x1 + dx, x0 + 4);
+  if (h.includes('n')) y0 = Math.min(y0 + dy, y1 - 4);
+  if (h.includes('s')) y1 = Math.max(y1 + dy, y0 + 4);
+  if (keepAspect && r.w > 0 && r.h > 0) {
+    const ar = r.w / r.h;
+    let w = x1 - x0;
+    let hh = y1 - y0;
+    if (h === 'n' || h === 's') w = hh * ar;
+    else if (h === 'e' || h === 'w') hh = w / ar;
+    else if (w / hh > ar) hh = w / ar;
+    else w = hh * ar;
+    if (h.includes('w')) x0 = x1 - w;
+    else if (h === 'n' || h === 's') x0 = r.x + (r.w - w) / 2;
+    x1 = x0 + w;
+    if (h.includes('n')) y0 = y1 - hh;
+    else if (h === 'e' || h === 'w') y0 = r.y + (r.h - hh) / 2;
+    y1 = y0 + hh;
+  }
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
 
 /** Merge selection rectangles into one rectangle per text line. */

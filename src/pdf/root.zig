@@ -16,6 +16,7 @@ pub const importer = @import("importer.zig");
 pub const pagespec = @import("pagespec.zig");
 pub const ops = @import("ops.zig");
 pub const forms = @import("forms.zig");
+pub const formedit = @import("formedit.zig");
 pub const text = @import("text.zig");
 pub const image = @import("image.zig");
 pub const meta = @import("meta.zig");
