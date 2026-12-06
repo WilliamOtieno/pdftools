@@ -1712,13 +1712,42 @@ fn frame(w: *Writer, b: Box, top: bool) !void {
     try w.writeAll("l f\n");
 }
 
+/// CR, LF and CRLF each end a line, as in iText; all become LF.
+fn normalizeBreaks(a: Allocator, text: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, text, '\r') == null) return text;
+    var out = try a.alloc(u8, text.len);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < text.len) : (i += 1) {
+        if (text[i] == '\r') {
+            out[n] = '\n';
+            if (i + 1 < text.len and text[i + 1] == '\n') i += 1;
+        } else out[n] = text[i];
+        n += 1;
+    }
+    return out[0..n];
+}
+
+test normalizeBreaks {
+    const a = std.testing.allocator;
+    const cases = [_][2][]const u8{
+        .{ "A\rB", "A\nB" },     .{ "A\r\nB", "A\nB" }, .{ "A\n\rB", "A\n\nB" },
+        .{ "A\r\rB", "A\n\nB" }, .{ "A\nB", "A\nB" },
+    };
+    for (cases) |c| {
+        const got = try normalizeBreaks(a, c[0]);
+        defer if (got.ptr != c[0].ptr) a.free(got.ptr[0..c[0].len]);
+        try std.testing.expectEqualStrings(c[1], got);
+    }
+}
+
 /// Split text into lines that fit `width` (greedy, at spaces; long words
 /// are broken by character). Returns encoded byte lines.
 fn wrapLines(a: Allocator, font: *const FontInfo, text: []const u8, size: f64, width: f64) ![]const []const u8 {
     var lines: std.ArrayList([]const u8) = .empty;
-    var paras = std.mem.splitScalar(u8, text, '\n');
+    var paras = std.mem.splitScalar(u8, try normalizeBreaks(a, text), '\n');
     while (paras.next()) |para_raw| {
-        const para = try font.encode(a, std.mem.trimEnd(u8, para_raw, "\r"));
+        const para = try font.encode(a, para_raw);
         if (para.len == 0) {
             try lines.append(a, "");
             continue;

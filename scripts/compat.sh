@@ -73,7 +73,7 @@ same_render stamp "$book" stamp "$out/scaled.pdf" output OUT
 same_render multistamp "$book" multistamp "$letter" output OUT
 
 "$bin" "$form" generate_fdf output "$out/form.fdf"
-LC_ALL=C sed 's|/V ()|/V (Grace Hopper)|' "$out/form.fdf" > "$out/fill.fdf"
+LC_ALL=C sed 's|/V ()|/V (Grace\\rHopper)|' "$out/form.fdf" > "$out/fill.fdf"
 same_render fill "$form" fill_form "$out/fill.fdf" output OUT
 same_render fill_flatten "$form" fill_form "$out/fill.fdf" output OUT flatten
 
