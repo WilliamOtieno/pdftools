@@ -1,0 +1,193 @@
+name: Verify release
+
+# Installs the latest release the way the README says, from the published
+# repositories and archives. Package managers whose publishing is not set
+# up yet are skipped with a notice.
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+
+env:
+  SITE_URL: https://williamotieno.github.io/pdftools
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  latest:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+    steps:
+      - id: tag
+        run: |
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+
+  apt:
+    needs: latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install from the apt repository
+        run: |
+          curl -fsSL "$SITE_URL/pdftools.gpg" | sudo tee /usr/share/keyrings/pdftools.gpg > /dev/null
+          echo "deb [signed-by=/usr/share/keyrings/pdftools.gpg] $SITE_URL/deb stable main" | sudo tee /etc/apt/sources.list.d/pdftools.list
+          sudo apt-get update
+          sudo apt-get install -y pdftools
+          test "$(pdftools version)" = "pdftools ${{ needs.latest.outputs.version }}"
+      - run: bash scripts/smoke.sh /usr/bin/pdftools
+
+  dnf:
+    needs: latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    container: fedora:latest
+    steps:
+      - run: dnf install -y -q git-core
+      - uses: actions/checkout@v7
+      - name: Install from the dnf repository
+        run: |
+          curl -fsSL -o /etc/yum.repos.d/pdftools.repo "$SITE_URL/pdftools.repo"
+          dnf install -y pdftools
+          test "$(pdftools version)" = "pdftools ${{ needs.latest.outputs.version }}"
+      - run: bash scripts/smoke.sh /usr/bin/pdftools
+
+  archives:
+    needs: latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, platform: linux-x86_64, ext: tar.gz }
+          - { os: ubuntu-24.04-arm, platform: linux-aarch64, ext: tar.gz }
+          - { os: macos-latest, platform: macos-aarch64, ext: tar.gz }
+          - { os: macos-15-intel, platform: macos-x86_64, ext: tar.gz }
+          - { os: windows-latest, platform: windows-x86_64, ext: zip }
+          - { os: windows-11-arm, platform: windows-aarch64, ext: zip }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download and check the archive
+        run: |
+          name=pdftools-${{ needs.latest.outputs.version }}-${{ matrix.platform }}
+          gh release download "${{ needs.latest.outputs.tag }}" --repo "$GITHUB_REPOSITORY" --pattern "$name.${{ matrix.ext }}" --pattern SHA256SUMS
+          grep " $name.${{ matrix.ext }}\$" SHA256SUMS | sha256sum -c -
+          if [ "${{ matrix.ext }}" = zip ]; then unzip -q "$name.zip"; else tar -xzf "$name.tar.gz"; fi
+          echo "BIN=$PWD/$name/pdftools" >> "$GITHUB_ENV"
+      - run: bash scripts/smoke.sh "$BIN"
+
+  brew:
+    needs: latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+    steps:
+      - uses: actions/checkout@v7
+      - id: check
+        run: |
+          if gh api repos/WilliamOtieno/homebrew-tap/contents/Formula/pdftools.rb --silent 2> /dev/null; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::the Homebrew tap has no pdftools formula yet"
+          fi
+      - if: steps.check.outputs.published
+        run: |
+          brew install williamotieno/tap/pdftools
+          test "$(brew list --versions pdftools)" = "pdftools ${{ needs.latest.outputs.version }}"
+          bash scripts/smoke.sh "$(brew --prefix)/bin/pdftools"
+
+  scoop:
+    needs: latest
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: check
+        shell: bash
+        run: |
+          if gh api repos/WilliamOtieno/scoop-bucket/contents/bucket/pdftools.json --silent 2> /dev/null; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::the Scoop bucket has no pdftools manifest yet"
+          fi
+      - if: steps.check.outputs.published
+        shell: pwsh
+        run: |
+          Invoke-Expression "& {$(Invoke-RestMethod get.scoop.sh)} -RunAsAdmin"
+          $env:PATH = "$env:USERPROFILE\scoop\shims;$env:PATH"
+          scoop bucket add williamotieno https://github.com/WilliamOtieno/scoop-bucket
+          scoop install pdftools
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pdftools version
+      - if: steps.check.outputs.published
+        shell: bash
+        run: bash scripts/smoke.sh "$(cygpath -u "$USERPROFILE")/scoop/apps/pdftools/current/pdftools"
+
+  aur:
+    needs: latest
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed base-devel git > /dev/null
+      - uses: actions/checkout@v7
+      - id: check
+        run: |
+          if grep -q '"resultcount":1' <<< "$(curl -fsS 'https://aur.archlinux.org/rpc/v5/info?arg[]=pdftools-bin')"; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::pdftools-bin is not on the AUR yet"
+          fi
+      - if: steps.check.outputs.published
+        run: |
+          useradd -m builder
+          sudo -u builder git clone -q https://aur.archlinux.org/pdftools-bin.git /home/builder/pdftools-bin
+          cd /home/builder/pdftools-bin
+          sudo -u builder makepkg --noconfirm
+          pacman -U --noconfirm pdftools-bin-*.pkg.tar.zst
+          test "$(pdftools version)" = "pdftools ${{ needs.latest.outputs.version }}"
+      - if: steps.check.outputs.published
+        run: bash scripts/smoke.sh /usr/bin/pdftools
+
+  winget:
+    needs: latest
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: check
+        shell: pwsh
+        run: |
+          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+            Install-PackageProvider -Name NuGet -Force | Out-Null
+            Install-Module Microsoft.WinGet.Client -Force -Repository PSGallery | Out-Null
+            Repair-WinGetPackageManager -AllUsers -Latest
+          }
+          winget show --id WilliamOtieno.pdftools --exact --source winget --accept-source-agreements --disable-interactivity | Out-Null
+          if ($LASTEXITCODE -eq 0) { "published=true" >> $env:GITHUB_OUTPUT } else { "::notice::WilliamOtieno.pdftools is not in winget yet" }
+          exit 0
+      - if: steps.check.outputs.published
+        shell: pwsh
+        run: |
+          winget install --id WilliamOtieno.pdftools --exact --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - if: steps.check.outputs.published
+        shell: bash
+        run: bash scripts/smoke.sh "$(cygpath -u "$LOCALAPPDATA")/Microsoft/WinGet/Links/pdftools"
