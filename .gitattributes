@@ -1,0 +1,10 @@
+* text=auto eol=lf
+
+*.pdf binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.rgba binary
+*.pfb binary
+*.ttf binary
+*.bcmap binary

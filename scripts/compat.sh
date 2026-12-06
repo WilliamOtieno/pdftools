@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# Compares pdftools with pdftk-java: report output must be identical, and
+# documents produced by both must render to identical pixels (Ghostscript).
+# Needs pdftk and gs on PATH.
+#
+#   scripts/compat.sh [path/to/pdftools]
+set -euo pipefail
+
+bin=${1:-zig-out/bin/pdftools}
+fx=tests/fixtures
+out=zig-out/compat
+rm -rf "$out"
+mkdir -p "$out/ours" "$out/ref"
+failures=0
+
+fail() { echo "FAIL $*"; failures=$((failures + 1)); }
+render() { gs -q -dNOPAUSE -dBATCH -dSAFER -sDEVICE=ppmraw -r50 -sOutputFile="$2-%03d.ppm" "$1"; }
+
+# Run the same pdftk arguments through both tools (OUT is replaced by the
+# output path) and compare the rendered pages.
+same_render() {
+	local name=$1
+	shift
+	local args_ours=() args_ref=()
+	for a in "$@"; do
+		args_ours+=("${a//OUT/$out/ours/$name.pdf}")
+		args_ref+=("${a//OUT/$out/ref/$name.pdf}")
+	done
+	"$bin" "${args_ours[@]}"
+	pdftk "${args_ref[@]}"
+	render "$out/ours/$name.pdf" "$out/ours/$name"
+	render "$out/ref/$name.pdf" "$out/ref/$name"
+	local n_ours n_ref
+	n_ours=$(ls "$out/ours/$name"-*.ppm | wc -l | tr -d " ")
+	n_ref=$(ls "$out/ref/$name"-*.ppm | wc -l | tr -d " ")
+	if [ "$n_ours" != "$n_ref" ]; then
+		fail "$name: $n_ours pages, pdftk $n_ref"
+		return
+	fi
+	for p in "$out/ref/$name"-*.ppm; do
+		if ! cmp -s "$p" "$out/ours/$(basename "$p")"; then
+			fail "$name: $(basename "$p") differs"
+			return
+		fi
+	done
+	echo "ok   $name ($n_ref pages)"
+}
+
+pdfs=("$fx/forms/form.pdf" "$fx/server/book10.pdf" "$fx/server/letter.pdf" "$fx/crypt/plain.pdf")
+
+for f in "${pdfs[@]}"; do
+	for op in dump_data dump_data_utf8 dump_data_fields dump_data_fields_utf8 dump_data_annots; do
+		if diff <("$bin" "$f" "$op") <(pdftk "$f" "$op") > /dev/null; then
+			echo "ok   $op $(basename "$f")"
+		else
+			fail "$op $(basename "$f")"
+		fi
+	done
+done
+
+book=$fx/server/book10.pdf
+letter=$fx/server/letter.pdf
+form=$fx/forms/form.pdf
+
+"$bin" - -alpha off pdf:- < "$fx/images/go/go_rgba.png" > "$out/sig.pdf"
+"$bin" --paper letterpaper --scale 0.3 --offset '1cm -8cm' "$out/sig.pdf" --outfile "$out/scaled.pdf" 2> /dev/null
+
+same_render cat "$book" cat 3-1 8-end output OUT
+same_render rotate "$book" cat 1east 2south 3-4left output OUT
+same_render handles A="$book" B="$letter" cat B1 A2 B1west output OUT
+same_render shuffle A="$book" shuffle A1-3 A8-10 output OUT
+same_render background "$letter" background "$out/scaled.pdf" output OUT
+same_render stamp "$book" stamp "$out/scaled.pdf" output OUT
+same_render multistamp "$book" multistamp "$letter" output OUT
+
+"$bin" "$form" generate_fdf output "$out/form.fdf"
+LC_ALL=C sed 's|/V ()|/V (Grace Hopper)|' "$out/form.fdf" > "$out/fill.fdf"
+same_render fill "$form" fill_form "$out/fill.fdf" output OUT
+same_render fill_flatten "$form" fill_form "$out/fill.fdf" output OUT flatten
+
+# pdftk must open what we encrypt.
+for method in encrypt_40bit encrypt_128bit encrypt_aes128 encrypt_aes256; do
+	"$bin" "$book" output "$out/$method.pdf" "$method" owner_pw own user_pw usr
+	if [ "$method" = encrypt_aes256 ]; then
+		# pdftk-java cannot open AES-256 files; check with Ghostscript instead.
+		n=$(gs -q -dNODISPLAY -dNOSAFER -sPDFPassword=usr -c "($out/$method.pdf) (r) file runpdfbegin pdfpagecount = quit" 2> /dev/null || true)
+	else
+		n=$(pdftk "$out/$method.pdf" input_pw usr dump_data | sed -n 's/^NumberOfPages: //p')
+	fi
+	if [ "$n" = 10 ]; then echo "ok   $method"; else fail "$method: page count '$n'"; fi
+done
+
+if [ "$failures" -gt 0 ]; then
+	echo "$failures compatibility failures"
+	exit 1
+fi
+echo "all compatibility checks passed"
