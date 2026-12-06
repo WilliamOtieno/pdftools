@@ -360,7 +360,7 @@ fn execute(ctx: *Ctx, cmd: *Command) !void {
     if (common.eql(op, "dump_data_annots")) {
         var aw: std.Io.Writer.Allocating = .init(gpa);
         defer aw.deinit();
-        try dumpAnnots(first, &aw.writer);
+        try dumpAnnots(first, ctx.arena, &aw.writer);
         return ctx.writeOutput(cmd.output orelse "-", aw.written());
     }
     if (common.eql(op, "update_info") or common.eql(op, "update_info_utf8")) {
@@ -478,35 +478,82 @@ pub fn formatPattern(alloc: std.mem.Allocator, pattern: []const u8, n: usize) ![
     return out.toOwnedSlice(alloc);
 }
 
-/// pdftk dump_data_annots (link annotations and URIs).
-fn dumpAnnots(doc: *Document, w: *std.Io.Writer) !void {
-    var pi = try pdf.meta.PageIndex.init(doc, doc.gpa);
-    defer pi.deinit(doc.gpa);
-    for (try doc.pages(), 0..) |_, i| {
+/// pdftk dump_data_annots: every /Type /Annot annotation with its raw /Rect,
+/// plus the URI of URI link actions. Strings are XML-escaped.
+fn dumpAnnots(doc: *Document, a: std.mem.Allocator, w: *std.Io.Writer) !void {
+    const pages = try doc.pages();
+    try w.print("NumberOfPages: {d}\n", .{pages.len});
+    const root = try doc.catalog();
+    if (try doc.getDict(root, "URI")) |uri| if (try doc.getString(uri, "Base")) |base| {
+        try w.writeAll("PdfUriBase: ");
+        try pdf.meta.writeDumpValue(w, try pdf.textstr.toUtf8(a, base), false);
+        try w.writeByte('\n');
+    };
+    for (pages, 0..) |_, i| {
         const pd = try doc.pageDict(i);
         const annots = (try doc.getArray(pd, "Annots")) orelse continue;
         for (annots.items) |item| {
             const ad = (try doc.resolveDict(item)) orelse continue;
-            const st = ad.getName("Subtype") orelse continue;
-            try w.print("---\nAnnotSubtype: {s}\n", .{st});
-            if (try doc.getRect(ad, "Rect")) |r| {
-                try w.writeAll("AnnotRect:");
-                for (r) |v| {
-                    try w.writeByte(' ');
-                    try pdf.object.writeReal(w, v);
-                }
+            const t = (try doc.getName(ad, "Type")) orelse continue;
+            if (!std.mem.eql(u8, t, "Annot")) continue;
+            try w.writeAll("---\n");
+            const subtype = try doc.getName(ad, "Subtype");
+            if (subtype) |st| try w.print("AnnotSubtype: {s}\n", .{st});
+            // A missing or malformed /Rect prints as zeros, as in pdftk.
+            var rect: [4]f64 = .{ 0, 0, 0, 0 };
+            if (try doc.getArray(ad, "Rect")) |r| if (r.items.len == 4) {
+                for (r.items, 0..) |v, k| rect[k] = (try doc.resolve(v)).asNumber() orelse 0;
+            };
+            try w.writeAll("AnnotRect:");
+            for (rect) |v| {
+                try w.writeByte(' ');
+                try writeJavaFloat(w, @floatCast(v));
+            }
+            try w.print("\nAnnotPageNumber: {d}\n", .{i + 1});
+            if (subtype == null or !std.mem.eql(u8, subtype.?, "Link")) continue;
+            const action = (try doc.getDict(ad, "A")) orelse continue;
+            const s = (try doc.getName(action, "S")) orelse continue;
+            if (!std.mem.eql(u8, s, "URI")) continue;
+            try w.writeAll("AnnotActionSubtype: URI\n");
+            if (try doc.getString(action, "URI")) |uri| {
+                try w.writeAll("AnnotActionURI: ");
+                try pdf.meta.writeDumpValue(w, try pdf.textstr.toUtf8(a, uri), false);
                 try w.writeByte('\n');
             }
-            try w.print("AnnotPageNumber: {d}\n", .{i + 1});
-            if (try doc.getDict(ad, "A")) |action| {
-                const s = (try doc.getName(action, "S")) orelse "";
-                try w.print("AnnotActionSubtype: {s}\n", .{s});
-                if (try doc.getString(action, "URI")) |uri| try w.print("AnnotActionURI: {s}\n", .{uri});
-                if (action.get("D")) |d| if (try pdf.meta.destPage(doc, d, &pi)) |p| try w.print("AnnotActionDestPage: {d}\n", .{p + 1});
-            } else if (ad.get("Dest")) |d| {
-                if (try pdf.meta.destPage(doc, d, &pi)) |p| try w.print("AnnotDestPage: {d}\n", .{p + 1});
-            }
         }
+    }
+}
+
+/// Java's Float.toString: shortest round-trip digits, at least one decimal,
+/// scientific notation ("1.0E7", "1.0E-4") outside [1e-3, 1e7).
+fn writeJavaFloat(w: *std.Io.Writer, v: f32) !void {
+    var buf: [64]u8 = undefined;
+    const mag = @abs(v);
+    if (mag != 0 and (mag < 1e-3 or mag >= 1e7)) {
+        const e = try std.fmt.bufPrint(&buf, "{e}", .{v});
+        const x = std.mem.indexOfScalar(u8, e, 'e').?;
+        try w.writeAll(e[0..x]);
+        if (std.mem.indexOfScalar(u8, e[0..x], '.') == null) try w.writeAll(".0");
+        try w.print("E{s}", .{e[x + 1 ..]});
+        return;
+    }
+    const d = try std.fmt.bufPrint(&buf, "{d}", .{v});
+    try w.writeAll(d);
+    if (std.mem.indexOfScalar(u8, d, '.') == null) try w.writeAll(".0");
+}
+
+test writeJavaFloat {
+    const cases = [_]struct { f32, []const u8 }{
+        .{ 150, "150.0" },            .{ 100.5, "100.5" },   .{ 50.123456, "50.123455" },
+        .{ 1e7, "1.0E7" },            .{ 0.0001, "1.0E-4" }, .{ 0.001, "0.001" },
+        .{ 123456.789, "123456.79" }, .{ -5, "-5.0" },       .{ 0, "0.0" },
+        .{ 1.5e-5, "1.5E-5" },
+    };
+    for (cases) |c| {
+        var buf: [64]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        try writeJavaFloat(&w, c[0]);
+        try std.testing.expectEqualStrings(c[1], w.buffered());
     }
 }
 
