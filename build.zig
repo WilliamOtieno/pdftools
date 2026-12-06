@@ -1,0 +1,75 @@
+const std = @import("std");
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    // The PDF library: object model, parser, writer, and all document operations.
+    const pdf_mod = b.addModule("pdf", .{
+        .root_source_file = b.path("src/pdf/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
+    const exe = b.addExecutable(.{
+        .name = "pdftools",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{
+                .{ .name = "pdf", .module = pdf_mod },
+            },
+        }),
+    });
+    b.installArtifact(exe);
+
+    const run_step = b.step("run", "Run pdftools");
+    const run_cmd = b.addRunArtifact(exe);
+    run_step.dependOn(&run_cmd.step);
+    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.addPassthruArgs();
+
+    // `zig build release`: optimized binaries for every supported platform
+    // in zig-out/release/.
+    const release_step = b.step("release", "Build release binaries for all platforms");
+    const release_targets = [_]struct { name: []const u8, query: std.Target.Query }{
+        .{ .name = "linux-x86_64", .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl } },
+        .{ .name = "linux-aarch64", .query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl } },
+        .{ .name = "macos-x86_64", .query = .{ .cpu_arch = .x86_64, .os_tag = .macos } },
+        .{ .name = "macos-aarch64", .query = .{ .cpu_arch = .aarch64, .os_tag = .macos } },
+        .{ .name = "windows-x86_64", .query = .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu } },
+        .{ .name = "windows-aarch64", .query = .{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .gnu } },
+    };
+    for (release_targets) |rt| {
+        const rel_target = b.resolveTargetQuery(rt.query);
+        const rel_pdf = b.createModule(.{
+            .root_source_file = b.path("src/pdf/root.zig"),
+            .target = rel_target,
+            .optimize = .ReleaseFast,
+        });
+        const rel_exe = b.addExecutable(.{
+            .name = "pdftools",
+            .root_module = b.createModule(.{
+                .root_source_file = b.path("src/main.zig"),
+                .target = rel_target,
+                .optimize = .ReleaseFast,
+                .strip = true,
+                .imports = &.{.{ .name = "pdf", .module = rel_pdf }},
+            }),
+        });
+        const install = b.addInstallArtifact(rel_exe, .{
+            .dest_dir = .{ .override = .{ .custom = b.fmt("release/{s}", .{rt.name}) } },
+        });
+        release_step.dependOn(&install.step);
+    }
+
+    const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name contains this");
+    const filters: []const []const u8 = if (test_filter) |f| &.{f} else &.{};
+
+    const lib_tests = b.addTest(.{ .root_module = pdf_mod, .filters = filters });
+    const exe_tests = b.addTest(.{ .root_module = exe.root_module, .filters = filters });
+    const test_step = b.step("test", "Run unit tests");
+    test_step.dependOn(&b.addRunArtifact(lib_tests).step);
+    test_step.dependOn(&b.addRunArtifact(exe_tests).step);
+}

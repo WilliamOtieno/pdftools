@@ -1,0 +1,354 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pdftools documentation</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <link rel="stylesheet" href="/docs.css">
+  <script type="module" src="/js/docs.js"></script>
+</head>
+<body class="docs">
+  <header class="docs-bar">
+    <a class="logo" href="/">pdftools</a>
+    <span class="docs-title">Documentation</span>
+    <span class="docs-spacer"></span>
+    <span id="docs-version" class="muted"></span>
+    <a class="btn small" href="/">Open the editor</a>
+  </header>
+
+  <div class="docs-layout">
+    <nav class="docs-toc" aria-label="Contents">
+      <ul>
+        <li><a href="#start">Getting started</a></li>
+        <li><a href="#cli">CLI reference</a><ul id="toc-commands"></ul></li>
+        <li><a href="#compat">Replacing pdftk, pdfjam and convert</a>
+          <ul>
+            <li><a href="#compat-pdftk">pdftk syntax</a></li>
+            <li><a href="#compat-pdfjam">pdfjam syntax</a></li>
+            <li><a href="#compat-convert">convert syntax</a></li>
+            <li><a href="#ranges">Page ranges</a></li>
+          </ul>
+        </li>
+        <li><a href="#formdata">Form data</a></li>
+        <li><a href="#editor">Editor</a>
+          <ul>
+            <li><a href="#editor-tools">Tools</a></li>
+            <li><a href="#editor-select">Selecting and moving</a></li>
+            <li><a href="#editor-images">Images, signatures, menus</a></li>
+            <li><a href="#editor-pages">Page thumbnails</a></li>
+            <li><a href="#editor-keys">Keyboard</a></li>
+          </ul>
+        </li>
+        <li><a href="#api">HTTP API</a>
+          <ul>
+            <li><a href="#api-endpoints">Endpoints</a></li>
+            <li><a href="#api-ops">Edit operations</a></li>
+            <li><a href="#api-opref">Op reference</a></li>
+            <li><a href="#api-example">Example</a></li>
+          </ul>
+        </li>
+      </ul>
+    </nav>
+
+    <main class="docs-main">
+      <section id="start">
+        <h1>pdftools</h1>
+        <p>A single binary with a PDF library, a command line tool that replaces pdftk, pdfjam and
+          ImageMagick's <code>convert</code> for PDF work, and a browser-based editor. It is written in
+          Zig and has no C dependencies.</p>
+
+        <h2>Getting started</h2>
+        <p>Building needs Zig 0.17.1.</p>
+<pre>zig build                          # binary: zig-out/bin/pdftools
+zig build test                     # unit tests
+zig build -Doptimize=ReleaseSmall  # smaller release binary</pre>
+        <p>Start the editor, optionally preloading files, and open
+          <a href="http://localhost:8080/">http://localhost:8080/</a>:</p>
+<pre>zig-out/bin/pdftools serve contract.pdf form.pdf
+zig-out/bin/pdftools serve --port 0 --open      # pick a free port, open a browser</pre>
+        <p>The server binds to 127.0.0.1 unless <code>--host</code> says otherwise, and on a loopback
+          address it rejects requests whose <code>Host</code> header is not a local name. Every edit is
+          performed by pdftools; the browser only renders pages with the bundled PDF.js, so the page works
+          offline. Documents are kept in the server's memory: download a document to keep your changes, a
+          restart forgets them.</p>
+        <h3><code>serve</code> options</h3>
+        <pre id="serve-usage" class="loading">Loading…</pre>
+      </section>
+
+      <section id="cli">
+        <h2>CLI reference</h2>
+        <p><code>pdftools help &lt;command&gt;</code> or <code>pdftools &lt;command&gt; --help</code> prints
+          the same text. Aliases are accepted wherever the command name is.</p>
+        <div class="cli-filter">
+          <input id="cmd-filter" type="search" placeholder="Filter commands" aria-label="Filter commands">
+          <span id="cmd-count" class="muted"></span>
+        </div>
+        <div id="cmd-list" class="cmd-list"><p class="muted">Loading the command table…</p></div>
+      </section>
+
+      <section id="compat">
+        <h2>Replacing pdftk, pdfjam and convert</h2>
+        <p>pdftools is one binary that also understands the command lines of pdftk, pdfjam and ImageMagick's
+          <code>convert</code>. When the first argument is not a pdftools command, the syntax is recognised
+          from the arguments:</p>
+        <table class="ref">
+          <thead><tr><th>Syntax</th><th>Recognised by</th><th>Example</th></tr></thead>
+          <tbody>
+            <tr><td>pdftk</td><td>an input PDF (<code>*.pdf</code>), <code>-</code> or a handle assignment
+              (<code>A=file.pdf</code>) first</td><td><code>pdftools in.pdf cat 1-3 output out.pdf</code></td></tr>
+            <tr><td>pdfjam</td><td>any pdfjam <code>--option</code> (<code>--paper</code>, <code>--scale</code>,
+              <code>--offset</code>, <code>--nup</code>, <code>--outfile</code>, <code>--a4paper</code>, …)</td>
+              <td><code>pdftools --paper letterpaper --scale 0.3 --offset '1cm 2cm' sig.pdf --outfile out.pdf</code></td></tr>
+            <tr><td>convert</td><td>single-dash options such as <code>-alpha</code> or <code>-density</code>,
+              a <code>pdf:</code> output, or an image as the first argument</td>
+              <td><code>pdftools - -alpha off pdf:-</code><br><code>pdftools in.png out.pdf</code></td></tr>
+          </tbody>
+        </table>
+        <p>The explicit subcommands <code>pdftools pdftk …</code>, <code>pdftools jam …</code> and
+          <code>pdftools convert …</code> take the same arguments. To replace the three tools in an application
+          that runs them through configurable paths (pdfgin, for example), point all three variables at the
+          same binary:</p>
+<pre>PDFTK_BIN=/usr/local/bin/pdftools
+PDFJAM_BIN=/usr/local/bin/pdftools
+CONVERT_BIN=/usr/local/bin/pdftools</pre>
+
+        <h3 id="compat-pdftk">pdftk syntax</h3>
+<pre>pdftools &lt;inputs&gt; [input_pw &lt;pw…&gt;] [&lt;operation&gt; &lt;args…&gt;] [output &lt;file|-&gt;] [options…]</pre>
+        <p>Inputs are files, <code>-</code> for standard input (once), or <code>H=file.pdf</code> where the
+          handle <code>H</code> is one or more upper-case letters. Without an operation and with one input,
+          only the output options are applied (for example to encrypt or compress a file).</p>
+        <table class="ref">
+          <thead><tr><th>Operation</th><th>Arguments and behaviour</th></tr></thead>
+          <tbody>
+            <tr><td><code>cat</code></td><td>page ranges (default: every page of every input), joined in order</td></tr>
+            <tr><td><code>shuffle</code></td><td>page ranges; takes one page from each range in turn (collate)</td></tr>
+            <tr><td><code>burst</code></td><td>one file per page; <code>output</code> is a printf pattern
+              (default <code>pg_%04d.pdf</code>); also writes <code>doc_data.txt</code></td></tr>
+            <tr><td><code>rotate</code></td><td>page ranges with a rotation; the other pages are kept as they are</td></tr>
+            <tr><td><code>fill_form</code></td><td>an FDF, XFDF or JSON file, or <code>-</code>; combine with
+              <code>flatten</code> or <code>need_appearances</code></td></tr>
+            <tr><td><code>generate_fdf</code></td><td>the current field values as FDF (default output: stdout)</td></tr>
+            <tr><td><code>background</code>, <code>multibackground</code></td><td>a PDF drawn behind the pages
+              (first page on every page, or page by page)</td></tr>
+            <tr><td><code>stamp</code>, <code>multistamp</code></td><td>a PDF drawn over the pages</td></tr>
+            <tr><td><code>dump_data</code>, <code>dump_data_utf8</code></td><td>metadata, bookmarks and page information</td></tr>
+            <tr><td><code>dump_data_fields</code>, <code>dump_data_fields_utf8</code></td><td>form fields</td></tr>
+            <tr><td><code>dump_data_annots</code></td><td>annotations</td></tr>
+            <tr><td><code>update_info</code>, <code>update_info_utf8</code></td><td>a file in dump_data format (or <code>-</code>) with new metadata</td></tr>
+            <tr><td><code>attach_files</code></td><td>files to embed, optionally followed by <code>to_page N</code></td></tr>
+            <tr><td><code>unpack_files</code></td><td>writes the attachments into the <code>output</code> directory (default <code>.</code>)</td></tr>
+          </tbody>
+        </table>
+        <p>Options: <code>output</code>, <code>input_pw</code> (in input order, or <code>H=pw</code>),
+          <code>encrypt_40bit</code>, <code>encrypt_128bit</code>, <code>encrypt_aes128</code>,
+          <code>encrypt_aes256</code>, <code>owner_pw</code>, <code>user_pw</code>, <code>allow</code>
+          (<code>Printing</code>, <code>DegradedPrinting</code>, <code>ModifyContents</code>, <code>Assembly</code>,
+          <code>CopyContents</code>, <code>ScreenReaders</code>, <code>ModifyAnnotations</code>, <code>FillIn</code>,
+          <code>AllFeatures</code>), <code>flatten</code>, <code>need_appearances</code>, <code>compress</code>,
+          <code>uncompress</code>, <code>keep_first_id</code>, <code>keep_final_id</code>, <code>drop_xfa</code>,
+          <code>drop_xmp</code>, <code>verbose</code>. <code>replacement_font</code>, <code>dont_ask</code> and
+          <code>do_ask</code> are accepted and ignored. As in pdftk, a password without an <code>encrypt_*</code>
+          keyword uses 128-bit RC4, and <code>allow</code> defaults to no permissions.</p>
+<pre>pdftools A=in.pdf B=cover.pdf cat B1 A2-end output out.pdf
+pdftools in.pdf fill_form data.fdf output filled.pdf flatten
+pdftools in.pdf output secret.pdf encrypt_aes256 user_pw s3cret allow Printing</pre>
+
+        <h3 id="compat-pdfjam">pdfjam syntax</h3>
+<pre>pdftools [options] [--] &lt;in.pdf&gt; [pages] [&lt;in2.pdf&gt; [pages]…] [--outfile out.pdf]</pre>
+        <p>Placement follows pdfpages, including its TeX fixed-point arithmetic, so output matches pdfjam.
+          The paper defaults to A4. Options take their value as the next argument or after <code>=</code>;
+          boolean options (<code>--landscape</code>, <code>--fitpaper</code>, <code>--frame</code>, …) take an
+          optional <code>true</code>/<code>false</code>. Lengths accept <code>pt</code>, <code>bp</code>,
+          <code>in</code>, <code>cm</code>, <code>mm</code>, <code>pc</code>, <code>dd</code>, <code>cc</code> and
+          <code>sp</code>. Without <code>--outfile</code> the result is written to
+          <code>&lt;input&gt;-pdfjam.pdf</code>; other pdfjam options are ignored with a warning. See
+          <a href="#cmd-jam"><code>jam</code></a> for the full list.</p>
+<pre>pdftools --paper letterpaper --scale 0.3 --offset '1cm 2cm' sig.pdf --outfile out.pdf
+pdftools --nup 2x1 --landscape slides.pdf 1-8 --outfile handout.pdf</pre>
+
+        <h3 id="compat-convert">convert syntax</h3>
+<pre>pdftools [ImageMagick options] &lt;image…|-&gt; &lt;out.pdf|pdf:file|pdf:-&gt;</pre>
+        <p>Inputs are PNG (all colour types) and JPEG files, <code>-</code> or <code>png:-</code> for standard
+          input, <code>jpg:file</code>, and <code>file[0]</code>. Understood options: <code>-alpha</code>
+          (<code>off</code>, <code>remove</code>, <code>on</code>, …), <code>-background COLOR</code>,
+          <code>-flatten</code>, <code>-density N[xM]</code>, <code>-units</code> and
+          <code>-page Letter|A4|WxH[+X+Y]</code>; other options are ignored with a warning. Each page has the
+          size of its image at the image resolution (72 dpi when the file has none). The friendlier form is
+          <a href="#cmd-convert"><code>pdftools convert a.png b.jpg -o out.pdf --page a4</code></a>.</p>
+<pre>pdftools - -alpha off pdf:- &lt; scan.png &gt; scan.pdf
+pdftools in.png out.pdf</pre>
+
+        <h3 id="ranges">Page ranges</h3>
+<pre>[handle][begin[-end[qualifier]]][rotation][~exclusion…]</pre>
+        <table class="ref">
+          <thead><tr><th>Part</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr><td>handle</td><td>upper-case letters naming an input (<code>A</code>, <code>B</code>, <code>AB</code>); alone it means every page of that input</td></tr>
+            <tr><td>begin, end</td><td>1-based page numbers, <code>end</code> for the last page, <code>rN</code> for the N-th page from the end (<code>r1</code> is the last page); a range may run backwards (<code>5-1</code>)</td></tr>
+            <tr><td>qualifier</td><td><code>even</code> or <code>odd</code>; alone it applies to the whole document</td></tr>
+            <tr><td>rotation</td><td><code>north</code>, <code>east</code>, <code>south</code>, <code>west</code> set the page rotation; <code>left</code>, <code>right</code>, <code>down</code> turn it relative to the current one</td></tr>
+            <tr><td>exclusion</td><td><code>~range</code> removes pages from the range, repeatable</td></tr>
+          </tbody>
+        </table>
+        <p>Examples: <code>1-5</code>, <code>A</code>, <code>B3-end</code>, <code>1-endodd</code>,
+          <code>r1</code>, <code>5-1</code>, <code>A2east</code>, <code>1-end~3-5</code>, <code>even</code>.
+          The pdftools subcommands that take a list also accept comma- or space-separated ranges such as
+          <code>1-3,7,9-end</code>.</p>
+      </section>
+
+      <section id="formdata">
+        <h2>Form data</h2>
+        <p><code>pdftools fill</code>, pdftk's <code>fill_form</code> and the editor's <code>fill</code> op read
+          FDF, XFDF and JSON; the format is detected from the content.</p>
+<pre>pdftools fill in.pdf data.json -o out.pdf [--flatten] [--need-appearances] [--keep-xfa] [--password PW]</pre>
+        <p>Without <code>-o</code> the PDF goes to standard output. Names that match no field are reported on
+          standard error. An XFA form is removed after filling unless <code>--keep-xfa</code> is given, so
+          viewers do not show stale XFA data. <code>pdftools fdf in.pdf [--xfdf]</code> exports the current
+          values.</p>
+        <p>Field names are fully qualified (<code>person.name.first</code>). For check boxes and radio buttons
+          the value is the on-state name (often <code>Yes</code>), or <code>Off</code>. Unlike pdftk, a check box
+          also accepts <code>Yes</code>, <code>On</code>, <code>true</code> and <code>1</code> whatever its
+          on-state is called, choice fields accept the display text of an option, and raw UTF-8 in FDF strings
+          is read as UTF-8.</p>
+        <h3>FDF</h3>
+<pre>%FDF-1.2
+1 0 obj
+&lt;&lt; /FDF &lt;&lt; /Fields [
+  &lt;&lt; /T (name) /V (Ann Example) &gt;&gt;
+  &lt;&lt; /T (agree) /V /Yes &gt;&gt;
+  &lt;&lt; /T (person) /Kids [ &lt;&lt; /T (first) /V (Ann) &gt;&gt; ] &gt;&gt;
+] &gt;&gt; &gt;&gt;
+endobj
+trailer &lt;&lt; /Root 1 0 R &gt;&gt;
+%%EOF</pre>
+        <p>Nested <code>/Kids</code> join names with a dot; <code>/V</code> is inherited from ancestors.</p>
+        <h3>XFDF</h3>
+<pre>&lt;?xml version="1.0" encoding="UTF-8"?&gt;
+&lt;xfdf xmlns="http://ns.adobe.com/xfdf/"&gt;
+  &lt;fields&gt;
+    &lt;field name="name"&gt;&lt;value&gt;Ann Example&lt;/value&gt;&lt;/field&gt;
+    &lt;field name="langs"&gt;&lt;value&gt;English&lt;/value&gt;&lt;value&gt;fr&lt;/value&gt;&lt;/field&gt;
+    &lt;field name="person"&gt;&lt;field name="first"&gt;&lt;value&gt;Ann&lt;/value&gt;&lt;/field&gt;&lt;/field&gt;
+  &lt;/fields&gt;
+&lt;/xfdf&gt;</pre>
+        <p>Nested <code>&lt;field&gt;</code> elements join names with a dot; several <code>&lt;value&gt;</code>
+          elements select several options of a multi-select list box.</p>
+        <h3>JSON</h3>
+<pre>{
+  "name": "Ann Example",
+  "agree": true,
+  "color": "Blue",
+  "langs": ["English", "French"],
+  "age": 42,
+  "person": { "first": "Ann" }
+}</pre>
+        <table class="ref">
+          <thead><tr><th>Value</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr><td>string</td><td>text, or the state / export value of a button or choice field</td></tr>
+            <tr><td>number</td><td>written as text (<code>42</code>)</td></tr>
+            <tr><td><code>true</code> / <code>false</code></td><td>check or clear a check box or radio button, whatever its on-state is called</td></tr>
+            <tr><td>array</td><td>several selections of a multi-select list box (strings or numbers)</td></tr>
+            <tr><td><code>null</code></td><td>empty value</td></tr>
+            <tr><td>object</td><td>a level of the field hierarchy: <code>{"person": {"first": "Ann"}}</code> sets <code>person.first</code></td></tr>
+          </tbody>
+        </table>
+        <p>A list of entries is accepted too: <code>[{"name": "person.first", "value": "Ann"},
+          {"name": "langs", "values": ["English", "fr"]}]</code>.</p>
+      </section>
+
+      <section id="editor">
+        <h2>Editor</h2>
+        <p>Open PDFs with the toolbar, <kbd>Ctrl</kbd>+<kbd>O</kbd> or by dropping them on the window. Every
+          change is one server-side edit that can be undone (up to 20 steps per document). The download dialog
+          can compress the file (object streams) and protect it with a password (AES-256, AES-128 or RC4-128)
+          and permissions. On macOS use <kbd>Cmd</kbd> wherever <kbd>Ctrl</kbd> is shown.</p>
+        <h3 id="editor-tools">Tools</h3>
+        <div id="editor-tools-table"></div>
+        <h3 id="editor-select">Selecting and moving</h3>
+        <p>Applies to the Select and Prepare form tools.</p>
+        <div id="editor-select-table"></div>
+        <h3 id="editor-images">Images, signatures, menus</h3>
+        <div id="editor-images-table"></div>
+        <h3 id="editor-pages">Page thumbnails</h3>
+        <div id="editor-pages-table"></div>
+        <h3 id="editor-keys">Keyboard</h3>
+        <div id="editor-keys-table"></div>
+      </section>
+
+      <section id="api">
+        <h2>HTTP API</h2>
+        <p>The editor talks to the server through a JSON API, which other programs can use as well.
+          Coordinates are PDF points in the page's default user space: the origin is the bottom-left corner of
+          the unrotated MediaBox, <code>rect</code> is <code>[x0, y0, x1, y1]</code>. Page and annotation indices
+          are zero-based; an annotation is addressed by its page and its position in that page's
+          <code>/Annots</code> array.</p>
+        <h3 id="api-endpoints">Endpoints</h3>
+        <table class="ref">
+          <thead><tr><th>Request</th><th>Purpose</th></tr></thead>
+          <tbody>
+            <tr><td><code>GET /api/version</code></td><td><code>{name, api}</code></td></tr>
+            <tr><td><code>GET /api/commands</code></td><td>the CLI command table shown on this page</td></tr>
+            <tr><td><code>GET /api/ops</code></td><td>the edit operation reference shown on this page</td></tr>
+            <tr><td><code>GET /api/docs</code></td><td>open documents: <code>{docs: [{id, name, version, size, pageCount}]}</code></td></tr>
+            <tr><td><code>POST /api/docs?name=&amp;password=</code></td><td>open a PDF sent as the raw request body; replies 201 with the document info (401 for a wrong password; encrypted files are stored decrypted)</td></tr>
+            <tr><td><code>GET /api/docs/:id</code></td><td>document info: pages, metadata, outline, attachments, form fields, annotations</td></tr>
+            <tr><td><code>DELETE /api/docs/:id</code></td><td>close the document</td></tr>
+            <tr><td><code>GET /api/docs/:id/pdf</code></td><td>the current PDF bytes, inline (header <code>x-pdf-version</code>)</td></tr>
+            <tr><td><code>GET /api/docs/:id/download?object_streams=1&amp;uncompress=1&amp;name=</code></td><td>the PDF as an attachment</td></tr>
+            <tr><td><code>POST /api/docs/:id/download</code></td><td>JSON <code>{object_streams, uncompress, name, encrypt: {user_password, owner_password, method (rc4_40, rc4_128, aes_128, aes_256), print, print_high, copy, modify, annotate, fill_forms, assemble, accessibility}}</code></td></tr>
+            <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below</td></tr>
+            <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code></td></tr>
+            <tr><td><code>GET /api/docs/:id/text?page=N</code></td><td><code>{page, text}</code>, or <code>{pages: [...]}</code> without <code>page</code></td></tr>
+            <tr><td><code>GET /api/docs/:id/attachments/:i</code></td><td>the bytes of an embedded file</td></tr>
+            <tr><td><code>POST /api/blobs?name=</code></td><td>upload an image or PDF for later ops; replies <code>{id, size, name}</code> (the 32 most recent uploads are kept)</td></tr>
+            <tr><td><code>GET /docs</code></td><td>this page</td></tr>
+          </tbody>
+        </table>
+        <p>Request bodies are limited by <code>serve --max-upload</code> (200 MB by default; larger bodies get
+          413). Errors are JSON: <code>{"error": "message", "code": "ErrorName", "status": 422}</code>.</p>
+
+        <h3 id="api-ops">Edit operations</h3>
+        <p><code>POST /api/docs/:id/ops</code> takes one op object or a batch:</p>
+<pre>{"version": 3, "ops": [{"op": "rotate", "pages": [0, 2], "angle": 90}, {"op": "delete", "pages": [5]}]}</pre>
+        <p>A batch is applied atomically and becomes one undo step: if any op fails, nothing changes. With
+          <code>version</code>, the request fails with 409 <code>VersionConflict</code> when the document has
+          changed since that version. Ops that take a file read it from <code>blob</code> (an id from
+          <code>/api/blobs</code>), <code>data</code> (base64 or a <code>data:</code> URL) or <code>doc</code>
+          (the id of another open document).</p>
+        <p>The reply is the new document info: <code>id</code>, <code>name</code>, <code>version</code>,
+          <code>size</code>, <code>canUndo</code>, <code>canRedo</code>, <code>undoLabel</code>,
+          <code>redoLabel</code>, <code>pdfVersion</code>, <code>pageCount</code>, <code>pages</code>
+          (<code>w</code>, <code>h</code>, <code>rotate</code>, <code>mediaBox</code>, <code>cropBox</code>),
+          <code>info</code>, <code>outline</code>, <code>attachments</code>, <code>fields</code> and
+          <code>annotations</code>. It also carries <code>notes</code> (messages such as the number of filled
+          fields) and, for ops that create or move an annotation or field, <code>select: {page, index}</code>
+          with its new address. A section that cannot be read is <code>null</code>, with the reason in
+          <code>&lt;section&gt;Error</code>.</p>
+
+        <h3 id="api-opref">Op reference</h3>
+        <p>Fields marked <code>?</code> are optional; <code>pages</code> are zero-based page indices.</p>
+        <div id="op-table"><p class="muted">Loading the op reference…</p></div>
+
+        <h3 id="api-example">Example</h3>
+<pre># open a document
+curl -s --data-binary @form.pdf 'http://localhost:8080/api/docs?name=form.pdf'
+#   {"id":"3f9c0a1b2d4e","name":"form.pdf","version":1,...}
+
+# add a text field on the first page
+curl -s -H 'content-type: application/json' \
+  -d '{"version":1,"ops":[{"op":"add_field","field":{"type":"text","page":0,"rect":[72,640,300,662],"name":"FullName","required":true}}]}' \
+  http://localhost:8080/api/docs/3f9c0a1b2d4e/ops
+
+# fill it and download the result
+curl -s -H 'content-type: application/json' \
+  -d '{"op":"fill","values":{"FullName":"Ann Example"}}' \
+  http://localhost:8080/api/docs/3f9c0a1b2d4e/ops &gt; /dev/null
+curl -s -o filled.pdf http://localhost:8080/api/docs/3f9c0a1b2d4e/download</pre>
+      </section>
+    </main>
+  </div>
+</body>
+</html>

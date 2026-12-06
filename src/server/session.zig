@@ -1,0 +1,313 @@
+//! In-memory document sessions for the web editor.
+//!
+//! A session holds the current serialized PDF plus undo/redo snapshots. Every
+//! edit opens a fresh `pdf.Document` over the current bytes, applies the
+//! operation(s), re-serializes with `pdf.writer.saveToBytes` and commits the
+//! result as a new version; a failed edit leaves the session untouched.
+//!
+//! Locking: the store mutex protects the session/blob maps and reference
+//! counts; each session has its own mutex for its state (edits are serialized
+//! per document, different documents proceed in parallel).
+
+const std = @import("std");
+const pdf = @import("pdf");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+/// Undo depth per session.
+pub const max_undo = 20;
+/// Upper bound for the bytes kept in undo + redo snapshots of one session.
+pub const max_history_bytes: usize = 768 * 1024 * 1024;
+/// Uploaded resources (images, PDFs to insert/stamp) kept for later ops.
+pub const max_blobs = 32;
+pub const max_blob_bytes: usize = 512 * 1024 * 1024;
+
+pub const Snapshot = struct {
+    bytes: []u8,
+    /// Label of the edit that leads away from this snapshot.
+    label: []const u8,
+};
+
+pub const Session = struct {
+    id: [12]u8,
+    name: []u8,
+    mutex: Io.Mutex = .init,
+    bytes: []u8,
+    version: u32 = 1,
+    undo: std.ArrayList(Snapshot) = .empty,
+    redo: std.ArrayList(Snapshot) = .empty,
+    /// Lazily parsed view of `bytes` for read-only requests (borrows `bytes`).
+    cached: ?*pdf.Document = null,
+    // Guarded by the store mutex:
+    refs: u32 = 1,
+    removed: bool = false,
+
+    pub fn idSlice(s: *const Session) []const u8 {
+        return &s.id;
+    }
+
+    /// The parsed current document (read-only use; caller holds `mutex`).
+    pub fn doc(s: *Session, gpa: Allocator) !*pdf.Document {
+        if (s.cached) |d| return d;
+        const d = try pdf.Document.open(gpa, s.bytes, .{ .borrow = true });
+        s.cached = d;
+        return d;
+    }
+
+    fn dropCache(s: *Session) void {
+        if (s.cached) |d| d.deinit();
+        s.cached = null;
+    }
+
+    /// Install `new_bytes` (owned by gpa) as the current state; the previous
+    /// state becomes an undo step. Clears redo. Caller holds `mutex`.
+    pub fn commit(s: *Session, gpa: Allocator, new_bytes: []u8, label: []const u8) !void {
+        try s.undo.ensureUnusedCapacity(gpa, 1);
+        s.dropCache();
+        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = label });
+        s.bytes = new_bytes;
+        s.version += 1;
+        for (s.redo.items) |snap| gpa.free(snap.bytes);
+        s.redo.clearRetainingCapacity();
+        s.trimHistory(gpa);
+    }
+
+    pub fn undoStep(s: *Session, gpa: Allocator) !bool {
+        if (s.undo.items.len == 0) return false;
+        try s.redo.ensureUnusedCapacity(gpa, 1);
+        const snap = s.undo.pop().?;
+        s.dropCache();
+        s.redo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label });
+        s.bytes = snap.bytes;
+        s.version += 1;
+        return true;
+    }
+
+    pub fn redoStep(s: *Session, gpa: Allocator) !bool {
+        if (s.redo.items.len == 0) return false;
+        try s.undo.ensureUnusedCapacity(gpa, 1);
+        const snap = s.redo.pop().?;
+        s.dropCache();
+        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label });
+        s.bytes = snap.bytes;
+        s.version += 1;
+        return true;
+    }
+
+    pub fn undoLabel(s: *const Session) ?[]const u8 {
+        if (s.undo.items.len == 0) return null;
+        return s.undo.items[s.undo.items.len - 1].label;
+    }
+
+    pub fn redoLabel(s: *const Session) ?[]const u8 {
+        if (s.redo.items.len == 0) return null;
+        return s.redo.items[s.redo.items.len - 1].label;
+    }
+
+    fn historyBytes(s: *const Session) usize {
+        var n: usize = 0;
+        for (s.undo.items) |snap| n += snap.bytes.len;
+        for (s.redo.items) |snap| n += snap.bytes.len;
+        return n;
+    }
+
+    fn trimHistory(s: *Session, gpa: Allocator) void {
+        while (s.undo.items.len > 0 and (s.undo.items.len > max_undo or s.historyBytes() > max_history_bytes)) {
+            const old = s.undo.orderedRemove(0);
+            gpa.free(old.bytes);
+        }
+    }
+
+    fn destroy(s: *Session, gpa: Allocator) void {
+        s.dropCache();
+        for (s.undo.items) |snap| gpa.free(snap.bytes);
+        for (s.redo.items) |snap| gpa.free(snap.bytes);
+        s.undo.deinit(gpa);
+        s.redo.deinit(gpa);
+        gpa.free(s.bytes);
+        gpa.free(s.name);
+        gpa.destroy(s);
+    }
+};
+
+pub const Blob = struct {
+    id: [12]u8,
+    name: []u8,
+    bytes: []u8,
+};
+
+pub const Store = struct {
+    gpa: Allocator,
+    io: Io,
+    mutex: Io.Mutex = .init,
+    /// Insertion-ordered: listing shows documents in the order they were opened.
+    sessions: std.ArrayList(*Session) = .empty,
+    blobs: std.ArrayList(*Blob) = .empty,
+
+    pub fn init(gpa: Allocator, io: Io) Store {
+        return .{ .gpa = gpa, .io = io };
+    }
+
+    pub fn deinit(st: *Store) void {
+        for (st.sessions.items) |s| s.destroy(st.gpa);
+        st.sessions.deinit(st.gpa);
+        for (st.blobs.items) |b| freeBlob(st.gpa, b);
+        st.blobs.deinit(st.gpa);
+    }
+
+    fn newId(st: *Store) [12]u8 {
+        var raw: [6]u8 = undefined;
+        st.io.random(&raw);
+        return std.fmt.bytesToHex(raw, .lower);
+    }
+
+    pub const OpenError = error{ IncorrectPassword, UnsupportedEncryption, NotAPdf, InvalidPdf, OutOfMemory };
+
+    /// Validate `bytes` as a PDF and register a new session. Always takes
+    /// ownership of `bytes` (gpa), also on error. Encrypted input is decrypted
+    /// with `password` and stored unencrypted (the browser never needs it).
+    pub fn open(st: *Store, name: []const u8, bytes: []u8, password: []const u8) OpenError!*Session {
+        const gpa = st.gpa;
+        var owned = bytes;
+        errdefer gpa.free(owned);
+        {
+            const d = pdf.Document.open(gpa, owned, .{ .borrow = true, .password = password }) catch |err| return switch (err) {
+                error.IncorrectPassword => error.IncorrectPassword,
+                error.UnsupportedEncryption => error.UnsupportedEncryption,
+                error.NotAPdf => error.NotAPdf,
+                error.OutOfMemory => error.OutOfMemory,
+                else => error.InvalidPdf,
+            };
+            defer d.deinit();
+            _ = d.pageCount() catch return error.InvalidPdf;
+            if (d.isEncrypted()) {
+                const plain = pdf.writer.saveToBytes(d, gpa, .{}) catch |err| return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => error.InvalidPdf,
+                };
+                gpa.free(owned);
+                owned = plain;
+            }
+        }
+
+        const s = try gpa.create(Session);
+        errdefer gpa.destroy(s);
+        const name_copy = try gpa.dupe(u8, if (name.len == 0) "document.pdf" else name);
+        errdefer gpa.free(name_copy);
+        s.* = .{ .id = st.newId(), .name = name_copy, .bytes = owned, .refs = 1 };
+
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+        try st.sessions.append(gpa, s);
+        return s;
+    }
+
+    /// Look up a session and take a reference; pair with `release`.
+    pub fn acquire(st: *Store, id: []const u8) ?*Session {
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+        for (st.sessions.items) |s| {
+            if (std.mem.eql(u8, &s.id, id)) {
+                s.refs += 1;
+                return s;
+            }
+        }
+        return null;
+    }
+
+    pub fn release(st: *Store, s: *Session) void {
+        st.mutex.lockUncancelable(st.io);
+        s.refs -= 1;
+        const dead = s.refs == 0;
+        st.mutex.unlock(st.io);
+        if (dead) s.destroy(st.gpa);
+    }
+
+    /// Remove a session from the store; it is freed once the last user releases it.
+    pub fn remove(st: *Store, id: []const u8) bool {
+        st.mutex.lockUncancelable(st.io);
+        var found: ?*Session = null;
+        for (st.sessions.items, 0..) |s, i| {
+            if (std.mem.eql(u8, &s.id, id)) {
+                found = s;
+                _ = st.sessions.orderedRemove(i);
+                break;
+            }
+        }
+        st.mutex.unlock(st.io);
+        const s = found orelse return false;
+        st.release(s); // the store's own reference
+        return true;
+    }
+
+    /// Snapshot of the live sessions (each acquired; release them all).
+    pub fn list(st: *Store, alloc: Allocator) ![]*Session {
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+        const out = try alloc.dupe(*Session, st.sessions.items);
+        for (out) |s| s.refs += 1;
+        return out;
+    }
+
+    /// Keep an uploaded resource. Always takes ownership of `bytes` (gpa).
+    /// Returns the blob id.
+    pub fn putBlob(st: *Store, name: []const u8, bytes: []u8) ![12]u8 {
+        const gpa = st.gpa;
+        errdefer gpa.free(bytes);
+        const b = try gpa.create(Blob);
+        errdefer gpa.destroy(b);
+        b.* = .{ .id = st.newId(), .name = try gpa.dupe(u8, name), .bytes = bytes };
+        errdefer gpa.free(b.name);
+        const id = b.id;
+
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+        try st.blobs.append(gpa, b);
+        var total: usize = 0;
+        for (st.blobs.items) |x| total += x.bytes.len;
+        while (st.blobs.items.len > 1 and (st.blobs.items.len > max_blobs or total > max_blob_bytes)) {
+            const old = st.blobs.orderedRemove(0);
+            total -= old.bytes.len;
+            freeBlob(gpa, old);
+        }
+        return id;
+    }
+
+    /// Copy of a blob's bytes (allocated with `alloc`), or null if unknown/evicted.
+    pub fn blobCopy(st: *Store, alloc: Allocator, id: []const u8) !?[]u8 {
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+        for (st.blobs.items) |b| {
+            if (std.mem.eql(u8, &b.id, id)) return try alloc.dupe(u8, b.bytes);
+        }
+        return null;
+    }
+
+    fn freeBlob(gpa: Allocator, b: *Blob) void {
+        gpa.free(b.bytes);
+        gpa.free(b.name);
+        gpa.destroy(b);
+    }
+};
+
+test "session undo/redo bookkeeping" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var st: Store = .init(gpa, threaded.io());
+    defer st.deinit();
+
+    const bytes = try pdf.document.buildTestPdf(gpa, 2);
+    const s = try st.open("t.pdf", bytes, "");
+    try std.testing.expectEqual(@as(u32, 1), s.version);
+    try s.commit(gpa, try gpa.dupe(u8, "v2"), "edit");
+    try std.testing.expectEqualStrings("v2", s.bytes);
+    try std.testing.expect(try s.undoStep(gpa));
+    try std.testing.expect(std.mem.startsWith(u8, s.bytes, "%PDF-"));
+    try std.testing.expectEqualStrings("edit", s.redoLabel().?);
+    try std.testing.expect(try s.redoStep(gpa));
+    try std.testing.expectEqualStrings("v2", s.bytes);
+    try std.testing.expectEqual(@as(u32, 4), s.version);
+    for (0..max_undo + 5) |_| try s.commit(gpa, try gpa.dupe(u8, "x"), "e");
+    try std.testing.expectEqual(@as(usize, max_undo), s.undo.items.len);
+}

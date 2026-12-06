@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>pdftools</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+  <link rel="modulepreload" href="/pdfjs/pdf.min.mjs">
+  <script type="module" src="/js/app.js"></script>
+</head>
+<body class="no-doc">
+  <header id="toolbar">
+    <div class="group brand">
+      <button id="btn-sidebar" class="icon-btn" data-icon="sidebar" title="Toggle page thumbnails" aria-label="Toggle page thumbnails"></button>
+      <span class="logo">pdftools</span>
+      <span id="doc-name" class="doc-name"></span>
+      <select id="doc-switch" title="Open documents" hidden></select>
+    </div>
+    <div class="group">
+      <button id="btn-open" class="icon-btn" data-icon="open" title="Open PDF (Ctrl+O)" aria-label="Open"></button>
+      <button id="btn-download" class="icon-btn" data-icon="download" title="Download (Ctrl+S)" aria-label="Download"></button>
+      <span class="sep"></span>
+      <button id="btn-undo" class="icon-btn" data-icon="undo" title="Undo (Ctrl+Z)" aria-label="Undo"></button>
+      <button id="btn-redo" class="icon-btn" data-icon="redo" title="Redo (Ctrl+Shift+Z)" aria-label="Redo"></button>
+    </div>
+    <div class="group tools" role="toolbar" aria-label="Tools">
+      <button class="icon-btn tool active" data-tool="select" data-icon="select" aria-label="Select"></button>
+      <button class="icon-btn tool" data-tool="note" data-icon="note" aria-label="Sticky note"></button>
+      <button class="icon-btn tool" data-tool="text" data-icon="text" aria-label="Text box"></button>
+      <button class="icon-btn tool" data-tool="highlight" data-icon="highlight" aria-label="Highlight"></button>
+      <button class="icon-btn tool" data-tool="underline" data-icon="underline" aria-label="Underline"></button>
+      <button class="icon-btn tool" data-tool="strikeout" data-icon="strikeout" aria-label="Strikethrough"></button>
+      <button class="icon-btn tool" data-tool="rect" data-icon="rect" aria-label="Rectangle"></button>
+      <button class="icon-btn tool" data-tool="ellipse" data-icon="ellipse" aria-label="Ellipse"></button>
+      <button class="icon-btn tool" data-tool="ink" data-icon="ink" aria-label="Draw"></button>
+      <button class="icon-btn tool" data-tool="signature" data-icon="signature" aria-label="Sign"></button>
+      <button class="icon-btn tool" data-tool="form" data-icon="form" aria-label="Fill form"></button>
+    </div>
+    <div class="group tool-style" id="tool-style" hidden>
+      <input type="color" id="tool-color" title="Colour" aria-label="Colour">
+      <label id="tool-width-wrap" title="Line width">
+        <select id="tool-width" aria-label="Line width">
+          <option value="0.5">0.5 pt</option><option value="1">1 pt</option><option value="2" selected>2 pt</option>
+          <option value="3">3 pt</option><option value="5">5 pt</option><option value="8">8 pt</option>
+        </select>
+      </label>
+      <label id="tool-font-wrap" title="Font size" hidden>
+        <select id="tool-font" aria-label="Font size">
+          <option>8</option><option>10</option><option>12</option><option selected>14</option><option>18</option>
+          <option>24</option><option>32</option><option>48</option>
+        </select>
+      </label>
+      <label id="tool-fill-wrap" class="check" title="Fill shape" hidden><input type="checkbox" id="tool-fill"> Fill</label>
+    </div>
+    <button id="btn-new-sig" class="btn small" hidden>New signature…</button>
+    <div class="spacer"></div>
+    <div class="group nav">
+      <button id="btn-prev" class="icon-btn" data-icon="prev" title="Previous page" aria-label="Previous page"></button>
+      <input id="page-input" type="text" inputmode="numeric" value="1" aria-label="Page number">
+      <span class="muted">/ <span id="page-count">–</span></span>
+      <button id="btn-next" class="icon-btn" data-icon="next" title="Next page" aria-label="Next page"></button>
+    </div>
+    <div class="group zoom">
+      <button id="btn-zoom-out" class="icon-btn" data-icon="zoomOut" title="Zoom out (Ctrl+-)" aria-label="Zoom out"></button>
+      <select id="zoom-select" aria-label="Zoom">
+        <option value="width">Fit width</option>
+        <option value="fit">Fit page</option>
+        <option value="0.5">50%</option>
+        <option value="0.75">75%</option>
+        <option value="1">100%</option>
+        <option value="1.25">125%</option>
+        <option value="1.5">150%</option>
+        <option value="2">200%</option>
+        <option value="3">300%</option>
+        <option value="4">400%</option>
+        <option data-custom value="custom" hidden>custom</option>
+      </select>
+      <span id="zoom-pct" class="muted zoom-pct"></span>
+      <button id="btn-zoom-in" class="icon-btn" data-icon="zoomIn" title="Zoom in (Ctrl+=)" aria-label="Zoom in"></button>
+    </div>
+    <div class="group">
+      <button id="btn-find" class="icon-btn" data-icon="find" title="Find (Ctrl+F)" aria-label="Find"></button>
+      <div class="menu-wrap">
+        <button id="btn-more" class="icon-btn" data-icon="more" title="More" aria-label="More" aria-haspopup="menu"></button>
+        <div id="more-menu" class="menu" role="menu" hidden></div>
+      </div>
+      <button id="btn-panel" class="icon-btn" data-icon="panel" title="Toggle side panel" aria-label="Toggle side panel"></button>
+    </div>
+    <div class="spinner" aria-hidden="true"></div>
+  </header>
+
+  <div id="findbar" hidden>
+    <input id="find-input" type="search" placeholder="Find in document" aria-label="Find in document">
+    <span id="find-count" class="muted"></span>
+    <button id="find-prev" class="icon-btn" data-icon="prev" title="Previous match (Shift+Enter)" aria-label="Previous match"></button>
+    <button id="find-next" class="icon-btn" data-icon="next" title="Next match (Enter)" aria-label="Next match"></button>
+    <button id="find-close" class="icon-btn" data-icon="close" title="Close (Esc)" aria-label="Close find"></button>
+  </div>
+
+  <main>
+    <aside id="sidebar" aria-label="Pages">
+      <div class="sidebar-head">
+        <span class="title">Pages</span><span id="sel-info" class="muted"></span>
+        <div class="actions">
+          <button id="pg-rotl" class="icon-btn" data-icon="rotateLeft" title="Rotate selected pages left" aria-label="Rotate left"></button>
+          <button id="pg-rotr" class="icon-btn" data-icon="rotateRight" title="Rotate selected pages right" aria-label="Rotate right"></button>
+          <button id="pg-dup" class="icon-btn" data-icon="copy" title="Duplicate selected pages" aria-label="Duplicate"></button>
+          <button id="pg-del" class="icon-btn" data-icon="trash" title="Delete selected pages (Del)" aria-label="Delete"></button>
+          <button id="pg-insert" class="icon-btn" data-icon="insert" title="Insert pages from a PDF…" aria-label="Insert pages"></button>
+          <button id="pg-blank" class="icon-btn" data-icon="blank" title="Insert a blank page" aria-label="Insert blank page"></button>
+        </div>
+      </div>
+      <div id="thumbs" tabindex="0" aria-label="Page thumbnails"></div>
+    </aside>
+
+    <section id="viewer-wrap">
+      <div id="viewer" tabindex="-1"></div>
+      <div id="welcome">
+        <div class="welcome-card">
+          <div class="welcome-icon" data-icon="open"></div>
+          <h1>Open a PDF to start editing</h1>
+          <p>Drop a file anywhere in this window, or</p>
+          <button id="welcome-open" class="btn primary">Choose a PDF…</button>
+          <p class="hint">Annotate, fill and sign forms, rearrange pages, merge, stamp and protect —
+            all processed locally by pdftools.</p>
+        </div>
+      </div>
+      <div id="dropzone" hidden><div>Drop PDF files to open them<br><small>drop onto the page list to insert, or an image onto a page to place it</small></div></div>
+    </section>
+
+    <aside id="panel" aria-label="Document panel"></aside>
+  </main>
+
+  <footer id="statusbar">
+    <span id="status-msg"></span>
+    <span id="status-doc" class="muted"></span>
+  </footer>
+  <div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

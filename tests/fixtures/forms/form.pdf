@@ -1,0 +1,335 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 7 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R 8 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R /Annots [20 0 R 22 0 R 24 0 R 26 0 R 28 0 R 30 0 R 33 0 R 37 0 R 40 0 R 43 0 R 46 0 R 48 0 R 52 0 R 54 0 R 56 0 R] >>
+endobj
+4 0 obj
+<<  /Length 428 >>
+stream
+BT /F1 11 Tf
+1 0 0 1 40 705 Tm (Name) Tj
+1 0 0 1 40 665 Tm (Address) Tj
+1 0 0 1 40 580 Tm (ZIP \(comb\)) Tj
+1 0 0 1 40 540 Tm (Amount) Tj
+1 0 0 1 40 500 Tm (PIN) Tj
+1 0 0 1 40 457 Tm (Agree / Subscribe) Tj
+1 0 0 1 40 417 Tm (Colour) Tj
+1 0 0 1 40 380 Tm (Country) Tj
+1 0 0 1 40 335 Tm (Languages) Tj
+1 0 0 1 40 260 Tm (First / Last) Tj
+1 0 0 1 40 220 Tm (City) Tj
+ET
+BT /F1 16 Tf 1 0 0 1 40 750 Tm (pdftools form fixture) Tj ET
+
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /Helv >>
+endobj
+6 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats /Name /ZaDb >>
+endobj
+7 0 obj
+<< /Fields [20 0 R 22 0 R 24 0 R 26 0 R 28 0 R 30 0 R 33 0 R 36 0 R 46 0 R 48 0 R 50 0 R 56 0 R 58 0 R] /DR << /Font << /Helv 5 0 R /ZaDb 6 0 R >> >> /DA (/Helv 0 Tf 0 g) >>
+endobj
+8 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 9 0 R /Annots [58 0 R] >>
+endobj
+9 0 obj
+<<  /Length 46 >>
+stream
+BT /F1 16 Tf 1 0 0 1 72 720 Tm (Page 2) Tj ET
+
+endstream
+endobj
+20 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [150 700 400 720] /F 4 /DA (/Helv 12 Tf 0 g) /Ff 0 /Q 0 /AP << /N 21 0 R >> /P 3 0 R /TU (Full name) >>
+endobj
+21 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 250 20] /Resources << /Font << /Helv 5 0 R >> >> /Length 12 >>
+stream
+/Tx BMC
+EMC
+
+endstream
+endobj
+22 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (address) /Rect [150 610 400 680] /F 4 /DA (/Helv 10 Tf 0 g) /Ff 4096 /Q 0 /AP << /N 23 0 R >> /P 3 0 R /TU (Postal address) >>
+endobj
+23 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 250 70] /Resources << /Font << /Helv 5 0 R >> >> /Length 12 >>
+stream
+/Tx BMC
+EMC
+
+endstream
+endobj
+24 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (zip) /Rect [150 570 250 590] /F 4 /DA (/Helv 12 Tf 0 g) /Ff 29360128 /Q 1 /AP << /N 25 0 R >> /P 3 0 R /MaxLen 5 >>
+endobj
+25 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources << /Font << /Helv 5 0 R >> >> /Length 12 >>
+stream
+/Tx BMC
+EMC
+
+endstream
+endobj
+26 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (amount) /Rect [150 530 300 550] /F 4 /DA (/Helv 0 Tf 0 0 1 rg) /Ff 0 /Q 2 /AP << /N 27 0 R >> /P 3 0 R >>
+endobj
+27 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 150 20] /Resources << /Font << /Helv 5 0 R >> >> /Length 12 >>
+stream
+/Tx BMC
+EMC
+
+endstream
+endobj
+28 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (pin) /Rect [150 490 250 510] /F 4 /DA (/Helv 12 Tf 0 g) /Ff 8192 /Q 0 /AP << /N 29 0 R >> /P 3 0 R >>
+endobj
+29 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 100 20] /Resources << /Font << /Helv 5 0 R >> >> /Length 12 >>
+stream
+/Tx BMC
+EMC
+
+endstream
+endobj
+30 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /Rect [150 450 165 465] /F 4 /Ff 0 /V /Off /AS /Off /DA (/ZaDb 0 Tf 0 g) /MK << /CA (4) >> /AP << /N << /Yes 31 0 R /Off 32 0 R >> /D << /Yes 31 0 R /Off 32 0 R >> >> /P 3 0 R >>
+endobj
+31 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 15 15] /Resources << /Font << /ZaDb 6 0 R >> >> /Length 73 >>
+stream
+0 0 0 RG 0.5 0.5 14 14 re s
+q BT 0 g /ZaDb 12 Tf 2.25 3.3 Td (4) Tj ET Q
+
+endstream
+endobj
+32 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 15 15] /Length 28 >>
+stream
+0 0 0 RG 0.5 0.5 14 14 re s
+
+endstream
+endobj
+33 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Btn /T (subscribe) /Rect [250 450 265 465] /F 4 /Ff 0 /V /On /AS /On /DA (/ZaDb 0 Tf 0 g) /MK << /CA (4) >> /AP << /N << /On 34 0 R /Off 35 0 R >> /D << /On 34 0 R /Off 35 0 R >> >> /P 3 0 R >>
+endobj
+34 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 15 15] /Resources << /Font << /ZaDb 6 0 R >> >> /Length 73 >>
+stream
+0 0 0 RG 0.5 0.5 14 14 re s
+q BT 0 g /ZaDb 12 Tf 2.25 3.3 Td (4) Tj ET Q
+
+endstream
+endobj
+35 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 15 15] /Length 28 >>
+stream
+0 0 0 RG 0.5 0.5 14 14 re s
+
+endstream
+endobj
+36 0 obj
+<< /FT /Btn /T (color) /TU (Favourite colour) /Ff 49152 /V /Green /DA (/ZaDb 0 Tf 0 g) /Kids [37 0 R 40 0 R 43 0 R] >>
+endobj
+37 0 obj
+<< /Type /Annot /Subtype /Widget /Rect [150 410 164 424] /F 4 /Parent 36 0 R /AS /Off /MK << /CA (l) >> /AP << /N << /Red 38 0 R /Off 39 0 R >> >> /P 3 0 R >>
+endobj
+38 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 14 14] /Length 275 >>
+stream
+0 0 0 RG 0.8 w 13.5 7 m 13.5 10.5899 10.5899 13.5 7 13.5 c 3.41005 13.5 0.5 10.5899 0.5 7 c 0.5 3.41005 3.41005 0.5 7 0.5 c 10.5899 0.5 13.5 3.41005 13.5 7 c s 0 g 10 7 m 10 8.6569 8.6569 10 7 10 c 5.3431 10 4 8.6569 4 7 c 4 5.3431 5.3431 4 7 4 c 8.6569 4 10 5.3431 10 7 c f
+
+endstream
+endobj
+39 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 14 14] /Length 160 >>
+stream
+0 0 0 RG 0.8 w 13.5 7 m 13.5 10.5899 10.5899 13.5 7 13.5 c 3.41005 13.5 0.5 10.5899 0.5 7 c 0.5 3.41005 3.41005 0.5 7 0.5 c 10.5899 0.5 13.5 3.41005 13.5 7 c s
+
+endstream
+endobj
+40 0 obj
+<< /Type /Annot /Subtype /Widget /Rect [210 410 224 424] /F 4 /Parent 36 0 R /AS /Green /MK << /CA (l) >> /AP << /N << /Green 41 0 R /Off 42 0 R >> >> /P 3 0 R >>
+endobj
+41 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 14 14] /Length 275 >>
+stream
+0 0 0 RG 0.8 w 13.5 7 m 13.5 10.5899 10.5899 13.5 7 13.5 c 3.41005 13.5 0.5 10.5899 0.5 7 c 0.5 3.41005 3.41005 0.5 7 0.5 c 10.5899 0.5 13.5 3.41005 13.5 7 c s 0 g 10 7 m 10 8.6569 8.6569 10 7 10 c 5.3431 10 4 8.6569 4 7 c 4 5.3431 5.3431 4 7 4 c 8.6569 4 10 5.3431 10 7 c f
+
+endstream
+endobj
+42 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 14 14] /Length 160 >>
+stream
+0 0 0 RG 0.8 w 13.5 7 m 13.5 10.5899 10.5899 13.5 7 13.5 c 3.41005 13.5 0.5 10.5899 0.5 7 c 0.5 3.41005 3.41005 0.5 7 0.5 c 10.5899 0.5 13.5 3.41005 13.5 7 c s
+
+endstream
+endobj
+43 0 obj
+<< /Type /Annot /Subtype /Widget /Rect [270 410 284 424] /F 4 /Parent 36 0 R /AS /Off /MK << /CA (l) >> /AP << /N << /Blue 44 0 R /Off 45 0 R >> >> /P 3 0 R >>
+endobj
+44 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 14 14] /Length 275 >>
+stream
+0 0 0 RG 0.8 w 13.5 7 m 13.5 10.5899 10.5899 13.5 7 13.5 c 3.41005 13.5 0.5 10.5899 0.5 7 c 0.5 3.41005 3.41005 0.5 7 0.5 c 10.5899 0.5 13.5 3.41005 13.5 7 c s 0 g 10 7 m 10 8.6569 8.6569 10 7 10 c 5.3431 10 4 8.6569 4 7 c 4 5.3431 5.3431 4 7 4 c 8.6569 4 10 5.3431 10 7 c f
+
+endstream
+endobj
+45 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 14 14] /Length 160 >>
+stream
+0 0 0 RG 0.8 w 13.5 7 m 13.5 10.5899 10.5899 13.5 7 13.5 c 3.41005 13.5 0.5 10.5899 0.5 7 c 0.5 3.41005 3.41005 0.5 7 0.5 c 10.5899 0.5 13.5 3.41005 13.5 7 c s
+
+endstream
+endobj
+46 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Ch /T (country) /Ff 131072 /Rect [150 370 300 390] /F 4 /DA (/Helv 11 Tf 0 g) /Opt [(Kenya) (Uganda) [(TZ) (Tanzania)]] /V (Kenya) /AP << /N 47 0 R >> /P 3 0 R >>
+endobj
+47 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 150 20] /Resources << /Font << /Helv 5 0 R >> >> /Length 12 >>
+stream
+/Tx BMC
+EMC
+
+endstream
+endobj
+48 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Ch /T (langs) /Ff 2097152 /Rect [150 290 300 350] /F 4 /DA (/Helv 10 Tf 0 g) /Opt [(English) (French) (Swahili) (German)] /V [(English) (Swahili)] /I [0 2] /AP << /N 49 0 R >> /P 3 0 R >>
+endobj
+49 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 150 60] /Resources << /Font << /Helv 5 0 R >> >> /Length 12 >>
+stream
+/Tx BMC
+EMC
+
+endstream
+endobj
+50 0 obj
+<< /T (person) /Kids [51 0 R] >>
+endobj
+51 0 obj
+<< /T (name) /Parent 50 0 R /Kids [52 0 R 54 0 R] >>
+endobj
+52 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (first) /Rect [150 250 280 270] /F 4 /DA (/Helv 12 Tf 0 g) /Ff 0 /Q 0 /AP << /N 53 0 R >> /P 3 0 R /Parent 51 0 R >>
+endobj
+53 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 130 20] /Resources << /Font << /Helv 5 0 R >> >> /Length 12 >>
+stream
+/Tx BMC
+EMC
+
+endstream
+endobj
+54 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (last) /Rect [290 250 420 270] /F 4 /DA (/Helv 12 Tf 0 g) /Ff 0 /Q 0 /AP << /N 55 0 R >> /P 3 0 R /Parent 51 0 R >>
+endobj
+55 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 130 20] /Resources << /Font << /Helv 5 0 R >> >> /Length 12 >>
+stream
+/Tx BMC
+EMC
+
+endstream
+endobj
+56 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (city) /Rect [150 210 400 230] /F 4 /DA (/Helv 12 Tf 0 g) /Ff 0 /Q 0 /AP << /N 57 0 R >> /P 3 0 R /TU <FEFF004300690074007900202013002000530074006100640074> /V <FEFF005A00FC007200690063006800202013002003A9006D006500670061> /DV (M¸nchen) >>
+endobj
+57 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 250 20] /Resources << /Font << /Helv 5 0 R >> >> /Length 12 >>
+stream
+/Tx BMC
+EMC
+
+endstream
+endobj
+58 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (notes) /Rect [72 600 540 700] /F 4 /DA (/Helv 11 Tf 0 g) /Ff 4096 /Q 0 /AP << /N 59 0 R >> /P 8 0 R /TU (Notes \(page 2\)) /MK << /BC [0 0 1] /BG [0.9 0.95 1] >> /BS << /W 1 /S /S >> >>
+endobj
+59 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 468 100] /Resources << /Font << /Helv 5 0 R >> >> /Length 72 >>
+stream
+0.9 0.95 1 rg 0 0 468 100 re f 0 0 1 RG 0.5 0.5 467 99 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+xref
+0 60
+0000000000 65535 f 
+0000000015 00000 n 
+0000000080 00000 n 
+0000000143 00000 n 
+0000000384 00000 n 
+0000000864 00000 n 
+0000000973 00000 n 
+0000001058 00000 n 
+0000001247 00000 n 
+0000001390 00000 n 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000000000 65535 f 
+0000001487 00000 n 
+0000001664 00000 n 
+0000001817 00000 n 
+0000002005 00000 n 
+0000002158 00000 n 
+0000002335 00000 n 
+0000002488 00000 n 
+0000002655 00000 n 
+0000002808 00000 n 
+0000002971 00000 n 
+0000003124 00000 n 
+0000003372 00000 n 
+0000003585 00000 n 
+0000003712 00000 n 
+0000003960 00000 n 
+0000004173 00000 n 
+0000004300 00000 n 
+0000004435 00000 n 
+0000004610 00000 n 
+0000004985 00000 n 
+0000005245 00000 n 
+0000005424 00000 n 
+0000005799 00000 n 
+0000006059 00000 n 
+0000006235 00000 n 
+0000006610 00000 n 
+0000006870 00000 n 
+0000007087 00000 n 
+0000007240 00000 n 
+0000007482 00000 n 
+0000007635 00000 n 
+0000007684 00000 n 
+0000007753 00000 n 
+0000007930 00000 n 
+0000008083 00000 n 
+0000008259 00000 n 
+0000008412 00000 n 
+0000008712 00000 n 
+0000008865 00000 n 
+0000009112 00000 n 
+trailer
+<< /Size 60 /Root 1 0 R >>
+startxref
+9326
+%%EOF

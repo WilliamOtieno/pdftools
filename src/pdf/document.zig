@@ -1,0 +1,1066 @@
+//! A PDF document: lazy object loading over the cross-reference data, object
+//! streams, decryption, repair of damaged files, page tree access, and
+//! in-memory modification. Serialization lives in writer.zig.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const obj = @import("object.zig");
+const parser_mod = @import("parser.zig");
+const lexer = @import("lexer.zig");
+const filters = @import("filters.zig");
+const crypt = @import("crypt.zig");
+
+const Object = obj.Object;
+const Ref = obj.Ref;
+const Dict = obj.Dict;
+const Array = obj.Array;
+const Stream = obj.Stream;
+const Parser = parser_mod.Parser;
+
+pub const Error = error{
+    NoCatalog,
+    InvalidXref,
+    InvalidPageTree,
+    NotAPdf,
+    PageOutOfRange,
+} || parser_mod.Error || filters.Error || crypt.Error;
+
+pub const XrefEntry = union(enum) {
+    free,
+    offset: u64,
+    compressed: struct { stream: u32, index: u32 },
+};
+
+const Slot = struct {
+    entry: XrefEntry = .free,
+    gen: u16 = 0,
+    /// Set once some xref section (newest first) has described this object.
+    defined: bool = false,
+    value: ?Object = null,
+    loading: bool = false,
+};
+
+const ObjStm = struct {
+    data: []const u8,
+    first: usize,
+    nums: []u32,
+    offsets: []usize,
+};
+
+pub const Version = struct {
+    major: u8 = 1,
+    minor: u8 = 7,
+
+    pub fn atLeast(v: Version, major: u8, minor: u8) bool {
+        return v.major > major or (v.major == major and v.minor >= minor);
+    }
+};
+
+pub const OpenOptions = struct {
+    password: []const u8 = "",
+    /// Keep a reference to the caller's bytes instead of copying them.
+    borrow: bool = false,
+};
+
+/// Highest object number we accept from damaged files.
+const max_object_number = 8_388_607;
+
+pub const Document = struct {
+    gpa: Allocator,
+    arena_state: std.heap.ArenaAllocator,
+    data: []const u8 = "",
+    version: Version = .{},
+    slots: std.ArrayList(Slot) = .empty,
+    trailer: *Dict = undefined,
+    security: ?*crypt.Security = null,
+    /// Object number of the /Encrypt dictionary (never decrypted).
+    encrypt_num: ?u32 = null,
+    objstms: std.AutoHashMapUnmanaged(u32, ObjStm) = .empty,
+    page_cache: ?[]Ref = null,
+    repaired: bool = false,
+
+    // Construction
+
+    /// Parse a PDF from memory.
+    pub fn open(gpa: Allocator, bytes: []const u8, opts: OpenOptions) Error!*Document {
+        const doc = try gpa.create(Document);
+        errdefer gpa.destroy(doc);
+        doc.* = .{ .gpa = gpa, .arena_state = .init(gpa) };
+        errdefer doc.arena_state.deinit();
+        const a = doc.allocator();
+
+        const start = std.mem.indexOf(u8, bytes[0..@min(bytes.len, 4096)], "%PDF-") orelse
+            (std.mem.indexOf(u8, bytes[0..@min(bytes.len, 4096)], "%FDF-") orelse return error.NotAPdf);
+        const body = bytes[start..];
+        doc.data = if (opts.borrow) body else try a.dupe(u8, body);
+        if (doc.data.len >= 8 and doc.data[5] >= '1' and doc.data[5] <= '9' and doc.data[6] == '.') {
+            doc.version = .{ .major = doc.data[5] - '0', .minor = if (doc.data[7] >= '0' and doc.data[7] <= '9') doc.data[7] - '0' else 0 };
+        }
+
+        doc.loadXref() catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try doc.repair(),
+        };
+
+        try doc.setupSecurity(opts.password);
+
+        if (!doc.catalogLooksValid()) {
+            if (doc.repaired) return error.NoCatalog;
+            try doc.repair();
+            try doc.setupSecurity(opts.password);
+            if (!doc.catalogLooksValid()) return error.NoCatalog;
+        }
+        if (doc.repaired) try doc.registerObjStmMembers();
+
+        // A catalog /Version overrides the header when newer.
+        if (doc.catalog() catch null) |cat| {
+            if (cat.getName("Version")) |v| {
+                if (v.len >= 3 and v[1] == '.' and std.ascii.isDigit(v[0]) and std.ascii.isDigit(v[2])) {
+                    const nv: Version = .{ .major = v[0] - '0', .minor = v[2] - '0' };
+                    if (nv.atLeast(doc.version.major, doc.version.minor)) doc.version = nv;
+                }
+            }
+        }
+        return doc;
+    }
+
+    /// A new, empty document with a catalog and an empty page tree.
+    pub fn create(gpa: Allocator) Error!*Document {
+        const doc = try gpa.create(Document);
+        errdefer gpa.destroy(doc);
+        doc.* = .{ .gpa = gpa, .arena_state = .init(gpa) };
+        errdefer doc.arena_state.deinit();
+        const a = doc.allocator();
+        doc.trailer = try Dict.create(a);
+        try doc.slots.append(a, .{ .defined = true, .gen = 65535 });
+
+        const pages_dict = try Dict.create(a);
+        try pages_dict.put(a, "Type", .{ .name = "Pages" });
+        try pages_dict.put(a, "Kids", try Object.newArray(a, &.{}));
+        try pages_dict.put(a, "Count", Object.int(0));
+        const pages_ref = try doc.add(.{ .dict = pages_dict });
+
+        const cat = try Dict.create(a);
+        try cat.put(a, "Type", .{ .name = "Catalog" });
+        try cat.put(a, "Pages", .{ .ref = pages_ref });
+        const cat_ref = try doc.add(.{ .dict = cat });
+        try doc.trailer.put(a, "Root", .{ .ref = cat_ref });
+        return doc;
+    }
+
+    pub fn deinit(doc: *Document) void {
+        const gpa = doc.gpa;
+        doc.arena_state.deinit();
+        gpa.destroy(doc);
+    }
+
+    /// The document arena. Everything attached to the document must be
+    /// allocated from here.
+    pub fn allocator(doc: *Document) Allocator {
+        return doc.arena_state.allocator();
+    }
+
+    pub fn isEncrypted(doc: *const Document) bool {
+        return doc.security != null;
+    }
+
+    // Object access
+
+    pub fn objectCount(doc: *const Document) u32 {
+        return @intCast(doc.slots.items.len);
+    }
+
+    /// Load an indirect object. Missing or free objects are `null`.
+    pub fn get(doc: *Document, ref: Ref) Error!Object {
+        return doc.load(ref.num);
+    }
+
+    pub fn resolve(doc: *Document, o: Object) Error!Object {
+        var cur = o;
+        var depth: usize = 0;
+        while (cur == .ref) : (depth += 1) {
+            if (depth > 32) return .null;
+            cur = try doc.load(cur.ref.num);
+        }
+        return cur;
+    }
+
+    /// Store a new indirect object and return its reference.
+    pub fn add(doc: *Document, o: Object) Error!Ref {
+        const a = doc.allocator();
+        if (doc.slots.items.len == 0) try doc.slots.append(a, .{ .defined = true, .gen = 65535 });
+        const num: u32 = @intCast(doc.slots.items.len);
+        try doc.slots.append(a, .{ .defined = true, .value = o, .entry = .free });
+        return .{ .num = num };
+    }
+
+    /// Replace an indirect object's value.
+    pub fn set(doc: *Document, ref: Ref, o: Object) Error!void {
+        try doc.ensureSlot(ref.num);
+        const slot = &doc.slots.items[ref.num];
+        slot.value = o;
+        slot.defined = true;
+    }
+
+    fn ensureSlot(doc: *Document, num: u32) Allocator.Error!void {
+        if (num < doc.slots.items.len) return;
+        try doc.slots.appendNTimes(doc.allocator(), .{}, num + 1 - doc.slots.items.len);
+    }
+
+    fn load(doc: *Document, num: u32) Error!Object {
+        if (num == 0 or num >= doc.slots.items.len) return .null;
+        const slot = &doc.slots.items[num];
+        if (slot.value) |v| return v;
+        if (slot.loading) return .null; // reference cycle through /Length etc.
+        slot.loading = true;
+        defer doc.slots.items[num].loading = false;
+
+        const entry = slot.entry;
+        const value: Object = switch (entry) {
+            .free => .null,
+            .offset => |off| doc.loadAtOffset(num, off) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => .null,
+            },
+            .compressed => |c| doc.loadCompressed(num, c.stream, c.index) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => .null,
+            },
+        };
+        doc.slots.items[num].value = value;
+        return value;
+    }
+
+    fn lengthResolver(doc: *Document) parser_mod.LengthResolver {
+        return .{ .ctx = doc, .resolveFn = resolveLengthCb };
+    }
+
+    fn resolveLengthCb(ctx: *anyopaque, r: Ref) ?i64 {
+        const doc: *Document = @ptrCast(@alignCast(ctx));
+        const v = doc.load(r.num) catch return null;
+        return v.asInt();
+    }
+
+    fn loadAtOffset(doc: *Document, num: u32, off: u64) Error!Object {
+        if (off < doc.data.len) {
+            if (doc.parseIndirectAt(@intCast(off))) |io| {
+                if (io.ref.num == num) return doc.decryptLoaded(io.ref, io.object);
+            } else |err| if (err == error.OutOfMemory) return err;
+        }
+        // Offset is wrong: look for "num gen obj" in the file.
+        const pos = doc.findObjectHeader(num) orelse return .null;
+        const io = try doc.parseIndirectAt(pos);
+        return doc.decryptLoaded(io.ref, io.object);
+    }
+
+    fn parseIndirectAt(doc: *Document, pos: usize) Error!parser_mod.IndirectObject {
+        var p = Parser.initAt(doc.allocator(), doc.data, pos);
+        p.length_resolver = doc.lengthResolver();
+        return p.parseIndirect();
+    }
+
+    /// Find the last "num gen obj" header for `num` (the newest revision).
+    fn findObjectHeader(doc: *Document, num: u32) ?usize {
+        var buf: [16]u8 = undefined;
+        const needle = std.fmt.bufPrint(&buf, "{d}", .{num}) catch return null;
+        var best: ?usize = null;
+        var i: usize = 0;
+        while (std.mem.indexOfPos(u8, doc.data, i, needle)) |idx| : (i = idx + 1) {
+            if (idx > 0 and std.ascii.isDigit(doc.data[idx - 1])) continue;
+            var k = idx + needle.len;
+            if (k >= doc.data.len or !obj.isWhitespace(doc.data[k])) continue;
+            while (k < doc.data.len and obj.isWhitespace(doc.data[k])) k += 1;
+            const gs = k;
+            while (k < doc.data.len and std.ascii.isDigit(doc.data[k])) k += 1;
+            if (k == gs) continue;
+            while (k < doc.data.len and obj.isWhitespace(doc.data[k])) k += 1;
+            if (std.mem.startsWith(u8, doc.data[k..], "obj")) best = idx;
+        }
+        return best;
+    }
+
+    fn decryptLoaded(doc: *Document, ref: Ref, o: Object) Error!Object {
+        const sec = doc.security orelse return o;
+        if (doc.encrypt_num) |en| if (en == ref.num) return o;
+        try doc.decryptObject(sec, ref, o, 0);
+        return o;
+    }
+
+    fn decryptObject(doc: *Document, sec: *crypt.Security, ref: Ref, o: Object, depth: usize) Error!void {
+        if (depth > 64) return;
+        const a = doc.allocator();
+        switch (o) {
+            .array => |arr| for (arr.items) |*item| {
+                if (item.* == .string) {
+                    item.string.bytes = try sec.decryptString(a, ref, item.string.bytes);
+                } else try doc.decryptObject(sec, ref, item.*, depth + 1);
+            },
+            .dict => |d| try doc.decryptDict(sec, ref, d, depth),
+            .stream => |s| {
+                if (s.dict.isType("XRef")) return;
+                try doc.decryptDict(sec, ref, s.dict, depth);
+                s.data = try sec.decryptStream(a, ref, s.dict, s.data);
+            },
+            else => {},
+        }
+    }
+
+    fn decryptDict(doc: *Document, sec: *crypt.Security, ref: Ref, d: *Dict, depth: usize) Error!void {
+        const a = doc.allocator();
+        const is_sig = d.isType("Sig") or d.isType("DocTimeStamp") or d.contains("ByteRange");
+        for (d.entries.items) |*e| {
+            if (e.value == .string) {
+                if (is_sig and std.mem.eql(u8, e.key, "Contents")) continue;
+                e.value.string.bytes = try sec.decryptString(a, ref, e.value.string.bytes);
+            } else try doc.decryptObject(sec, ref, e.value, depth + 1);
+        }
+    }
+
+    fn loadCompressed(doc: *Document, num: u32, stream_num: u32, index: u32) Error!Object {
+        const os = try doc.getObjStm(stream_num);
+        var off: ?usize = null;
+        if (index < os.nums.len and os.nums[index] == num) {
+            off = os.offsets[index];
+        } else {
+            for (os.nums, 0..) |n, i| if (n == num) {
+                off = os.offsets[i];
+            };
+        }
+        const o = off orelse return .null;
+        if (os.first + o >= os.data.len) return .null;
+        var p = Parser.initAt(doc.allocator(), os.data, os.first + o);
+        p.length_resolver = doc.lengthResolver();
+        return p.parseObject();
+    }
+
+    fn getObjStm(doc: *Document, num: u32) Error!*ObjStm {
+        if (doc.objstms.getPtr(num)) |p| return p;
+        const a = doc.allocator();
+        const o = try doc.load(num);
+        const s = o.asStream() orelse return error.SyntaxError;
+        const data = try doc.decodeStream(s);
+        const n: usize = @intCast(std.math.clamp(s.dict.getInt("N") orelse 0, 0, 1 << 20));
+        const first: usize = @intCast(std.math.clamp(s.dict.getInt("First") orelse 0, 0, @as(i64, @intCast(data.len))));
+        var nums = try a.alloc(u32, n);
+        var offsets = try a.alloc(usize, n);
+        var lx = lexer.Lexer.init(a, data[0..first]);
+        var count: usize = 0;
+        while (count < n) : (count += 1) {
+            const t1 = try lx.next();
+            const t2 = try lx.next();
+            if (t1 != .integer or t2 != .integer) break;
+            nums[count] = @intCast(std.math.clamp(t1.integer, 0, max_object_number));
+            offsets[count] = @intCast(std.math.clamp(t2.integer, 0, @as(i64, @intCast(data.len))));
+        }
+        nums = nums[0..count];
+        offsets = offsets[0..count];
+        try doc.objstms.put(a, num, .{ .data = data, .first = first, .nums = nums, .offsets = offsets });
+        return doc.objstms.getPtr(num).?;
+    }
+
+    // Typed accessors (resolve references)
+
+    /// Resolved value of `d[key]`; null when absent or null.
+    pub fn getObj(doc: *Document, d: *const Dict, key: []const u8) Error!?Object {
+        const v = d.get(key) orelse return null;
+        const r = try doc.resolve(v);
+        return if (r == .null) null else r;
+    }
+
+    pub fn getDict(doc: *Document, d: *const Dict, key: []const u8) Error!?*Dict {
+        const v = (try doc.getObj(d, key)) orelse return null;
+        return v.asDict();
+    }
+
+    pub fn getArray(doc: *Document, d: *const Dict, key: []const u8) Error!?*Array {
+        const v = (try doc.getObj(d, key)) orelse return null;
+        return v.asArray();
+    }
+
+    pub fn getStream(doc: *Document, d: *const Dict, key: []const u8) Error!?*Stream {
+        const v = (try doc.getObj(d, key)) orelse return null;
+        return v.asStream();
+    }
+
+    pub fn getName(doc: *Document, d: *const Dict, key: []const u8) Error!?[]const u8 {
+        const v = (try doc.getObj(d, key)) orelse return null;
+        return v.asName();
+    }
+
+    pub fn getString(doc: *Document, d: *const Dict, key: []const u8) Error!?[]const u8 {
+        const v = (try doc.getObj(d, key)) orelse return null;
+        return v.asString();
+    }
+
+    pub fn getNumber(doc: *Document, d: *const Dict, key: []const u8) Error!?f64 {
+        const v = (try doc.getObj(d, key)) orelse return null;
+        return v.asNumber();
+    }
+
+    pub fn getInt(doc: *Document, d: *const Dict, key: []const u8) Error!?i64 {
+        const v = (try doc.getObj(d, key)) orelse return null;
+        return v.asInt();
+    }
+
+    pub fn getBool(doc: *Document, d: *const Dict, key: []const u8) Error!?bool {
+        const v = (try doc.getObj(d, key)) orelse return null;
+        return v.asBool();
+    }
+
+    pub fn resolveDict(doc: *Document, o: Object) Error!?*Dict {
+        return (try doc.resolve(o)).asDict();
+    }
+
+    pub fn resolveArray(doc: *Document, o: Object) Error!?*Array {
+        return (try doc.resolve(o)).asArray();
+    }
+
+    /// Resolved rectangle `d[key]`, normalized.
+    pub fn getRect(doc: *Document, d: *const Dict, key: []const u8) Error!?[4]f64 {
+        const arr = (try doc.getArray(d, key)) orelse return null;
+        if (arr.items.len < 4) return null;
+        var r: [4]f64 = undefined;
+        for (0..4) |i| r[i] = (try doc.resolve(arr.items[i])).asNumber() orelse return null;
+        return .{ @min(r[0], r[2]), @min(r[1], r[3]), @max(r[0], r[2]), @max(r[1], r[3]) };
+    }
+
+    // Streams
+
+    /// Resolved filter chain of a stream.
+    pub fn streamFilters(doc: *Document, d: *const Dict) Error![]filters.Spec {
+        const a = doc.allocator();
+        const fv = (try doc.getObj(d, "Filter")) orelse (try doc.getObj(d, "F")) orelse return &.{};
+        const pv = (try doc.getObj(d, "DecodeParms")) orelse (try doc.getObj(d, "DP"));
+        var specs: std.ArrayList(filters.Spec) = .empty;
+        switch (fv) {
+            .name => |n| {
+                const f = filters.Filter.fromName(n) orelse return error.UnsupportedFilter;
+                try specs.append(a, .{ .filter = f, .parms = if (pv) |p| p.asDict() else null });
+            },
+            .array => |arr| for (arr.items, 0..) |item, i| {
+                const n = (try doc.resolve(item)).asName() orelse continue;
+                const f = filters.Filter.fromName(n) orelse return error.UnsupportedFilter;
+                var parms: ?*const Dict = null;
+                if (pv) |p| if (p.asArray()) |parr| {
+                    if (i < parr.items.len) parms = (try doc.resolve(parr.items[i])).asDict();
+                };
+                try specs.append(a, .{ .filter = f, .parms = parms });
+            },
+            else => {},
+        }
+        return specs.toOwnedSlice(a);
+    }
+
+    /// Fully decode a stream. Fails with UnsupportedFilter for image codecs.
+    pub fn decodeStream(doc: *Document, s: *const Stream) Error![]const u8 {
+        const specs = try doc.streamFilters(s.dict);
+        if (specs.len == 0) return s.data;
+        const res = try filters.decodeChain(doc.allocator(), s.data, specs);
+        if (res.remaining.len != 0) return error.UnsupportedFilter;
+        return res.data;
+    }
+
+    /// Decode as far as possible, stopping before image codecs.
+    pub fn decodeStreamPartial(doc: *Document, s: *const Stream) Error!filters.DecodeResult {
+        const specs = try doc.streamFilters(s.dict);
+        if (specs.len == 0) return .{ .data = s.data, .remaining = &.{} };
+        return filters.decodeChain(doc.allocator(), s.data, specs);
+    }
+
+    /// Create a new stream object holding `data` (unencoded).
+    pub fn addStream(doc: *Document, dict: ?*Dict, data: []const u8) Error!Ref {
+        return doc.add(try Object.newStream(doc.allocator(), dict, data));
+    }
+
+    // Catalog, info, pages
+
+    pub fn catalog(doc: *Document) Error!*Dict {
+        return (try doc.getDict(doc.trailer, "Root")) orelse error.NoCatalog;
+    }
+
+    pub fn info(doc: *Document) Error!?*Dict {
+        return doc.getDict(doc.trailer, "Info");
+    }
+
+    pub fn ensureInfo(doc: *Document) Error!*Dict {
+        if (try doc.info()) |d| return d;
+        const a = doc.allocator();
+        const d = try Dict.create(a);
+        const r = try doc.add(.{ .dict = d });
+        try doc.trailer.put(a, "Info", .{ .ref = r });
+        return d;
+    }
+
+    fn catalogLooksValid(doc: *Document) bool {
+        const cat = doc.catalog() catch return false;
+        const pages_v = doc.getDict(cat, "Pages") catch return false;
+        return pages_v != null;
+    }
+
+    /// All leaf pages, in order. Cached until `invalidatePages`.
+    pub fn pages(doc: *Document) Error![]const Ref {
+        if (doc.page_cache) |pc| return pc;
+        const a = doc.allocator();
+        var out: std.ArrayList(Ref) = .empty;
+        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer seen.deinit(doc.gpa);
+        const cat = try doc.catalog();
+        const root = cat.get("Pages") orelse return error.InvalidPageTree;
+        if (root == .ref) {
+            try doc.collectPages(root.ref, &out, &seen, 0);
+        }
+        doc.page_cache = try out.toOwnedSlice(a);
+        return doc.page_cache.?;
+    }
+
+    fn collectPages(doc: *Document, ref: Ref, out: *std.ArrayList(Ref), seen: *std.AutoHashMapUnmanaged(u32, void), depth: usize) Error!void {
+        if (depth > 128) return;
+        const gop = try seen.getOrPut(doc.gpa, ref.num);
+        if (gop.found_existing) return;
+        const d = (try doc.resolveDict(.{ .ref = ref })) orelse return;
+        const t = d.getName("Type");
+        const is_node = if (t) |tn| std.mem.eql(u8, tn, "Pages") else d.contains("Kids");
+        if (!is_node) {
+            try out.append(doc.allocator(), ref);
+            return;
+        }
+        const kids = (try doc.getArray(d, "Kids")) orelse return;
+        for (kids.items) |*kid| {
+            switch (kid.*) {
+                .ref => |kr| try doc.collectPages(kr, out, seen, depth + 1),
+                .dict => |kd| {
+                    // Direct page dictionaries are illegal; promote them.
+                    const nr = try doc.add(.{ .dict = kd });
+                    kid.* = .{ .ref = nr };
+                    try kd.put(doc.allocator(), "Parent", .{ .ref = ref });
+                    try doc.collectPages(nr, out, seen, depth + 1);
+                },
+                else => {},
+            }
+        }
+    }
+
+    pub fn invalidatePages(doc: *Document) void {
+        doc.page_cache = null;
+    }
+
+    pub fn pageCount(doc: *Document) Error!usize {
+        return (try doc.pages()).len;
+    }
+
+    /// Page reference by zero-based index.
+    pub fn pageRef(doc: *Document, index: usize) Error!Ref {
+        const ps = try doc.pages();
+        if (index >= ps.len) return error.PageOutOfRange;
+        return ps[index];
+    }
+
+    pub fn pageDict(doc: *Document, index: usize) Error!*Dict {
+        return (try doc.resolveDict(.{ .ref = try doc.pageRef(index) })) orelse error.InvalidPageTree;
+    }
+
+    /// Look up a page attribute, following /Parent for inheritable keys
+    /// (Resources, MediaBox, CropBox, Rotate).
+    pub fn pageAttr(doc: *Document, page: *const Dict, key: []const u8) Error!?Object {
+        var cur: *const Dict = page;
+        var depth: usize = 0;
+        while (depth < 64) : (depth += 1) {
+            if (try doc.getObj(cur, key)) |v| return v;
+            cur = (try doc.getDict(cur, "Parent")) orelse return null;
+        }
+        return null;
+    }
+
+    pub fn pageMediaBox(doc: *Document, page: *const Dict) Error![4]f64 {
+        if (try doc.pageAttr(page, "MediaBox")) |v| {
+            if (v.asArray()) |arr| if (try doc.rectOf(arr)) |r| return r;
+        }
+        return .{ 0, 0, 612, 792 };
+    }
+
+    /// CropBox intersected with MediaBox (defaults to MediaBox).
+    pub fn pageCropBox(doc: *Document, page: *const Dict) Error![4]f64 {
+        const mb = try doc.pageMediaBox(page);
+        if (try doc.pageAttr(page, "CropBox")) |v| {
+            if (v.asArray()) |arr| if (try doc.rectOf(arr)) |r| {
+                const c: [4]f64 = .{ @max(r[0], mb[0]), @max(r[1], mb[1]), @min(r[2], mb[2]), @min(r[3], mb[3]) };
+                if (c[2] > c[0] and c[3] > c[1]) return c;
+            };
+        }
+        return mb;
+    }
+
+    /// Page rotation normalized to 0, 90, 180 or 270.
+    pub fn pageRotation(doc: *Document, page: *const Dict) Error!i64 {
+        const v = (try doc.pageAttr(page, "Rotate")) orelse return 0;
+        const r = v.asInt() orelse return 0;
+        return @mod(@divTrunc(r, 90) * 90, 360);
+    }
+
+    fn rectOf(doc: *Document, arr: *const Array) Error!?[4]f64 {
+        if (arr.items.len < 4) return null;
+        var r: [4]f64 = undefined;
+        for (0..4) |i| r[i] = (try doc.resolve(arr.items[i])).asNumber() orelse return null;
+        return .{ @min(r[0], r[2]), @min(r[1], r[3]), @max(r[0], r[2]), @max(r[1], r[3]) };
+    }
+
+    /// Copy inherited attributes onto the page itself so it no longer
+    /// depends on its ancestors.
+    pub fn materializeInherited(doc: *Document, page: *Dict) Error!void {
+        const a = doc.allocator();
+        for ([_][]const u8{ "Resources", "MediaBox", "CropBox", "Rotate" }) |key| {
+            if (page.contains(key)) continue;
+            const parent = (try doc.getDict(page, "Parent")) orelse break;
+            if (try doc.pageAttr(parent, key)) |v| {
+                try page.put(a, key, try obj.clone(a, v));
+            }
+        }
+        if (!page.contains("MediaBox")) try page.put(a, "MediaBox", try Object.rect(a, .{ 0, 0, 612, 792 }));
+        if (!page.contains("Resources")) try page.put(a, "Resources", try Object.newDict(a));
+    }
+
+    /// Replace the page tree with `page_refs`, in order. Pages must be
+    /// indirect objects of this document. Inherited attributes are copied
+    /// onto each page first. Builds a balanced tree for large documents.
+    pub fn setPages(doc: *Document, page_refs: []const Ref) Error!void {
+        const a = doc.allocator();
+        for (page_refs) |pr| {
+            const pd = (try doc.resolveDict(.{ .ref = pr })) orelse return error.InvalidPageTree;
+            try doc.materializeInherited(pd);
+            if (!pd.contains("Type")) try pd.put(a, "Type", .{ .name = "Page" });
+        }
+        const root_ref = try doc.buildPageNode(page_refs, null);
+        const cat = try doc.catalog();
+        try cat.put(a, "Pages", .{ .ref = root_ref });
+        doc.page_cache = try a.dupe(Ref, page_refs);
+    }
+
+    const fanout = 32;
+
+    fn buildPageNode(doc: *Document, kids: []const Ref, parent: ?Ref) Error!Ref {
+        const a = doc.allocator();
+        const node = try Dict.create(a);
+        try node.put(a, "Type", .{ .name = "Pages" });
+        const node_ref = try doc.add(.{ .dict = node });
+        if (parent) |p| try node.put(a, "Parent", .{ .ref = p });
+        const kids_arr = try a.create(Array);
+        kids_arr.* = .empty;
+        if (kids.len <= fanout) {
+            for (kids) |k| {
+                try kids_arr.append(a, .{ .ref = k });
+                const kd = (try doc.resolveDict(.{ .ref = k })).?;
+                try kd.put(a, "Parent", .{ .ref = node_ref });
+            }
+        } else {
+            // Split into at most `fanout` children of roughly equal size.
+            var chunk: usize = fanout;
+            while (kids.len > chunk * fanout) chunk *= fanout;
+            var i: usize = 0;
+            while (i < kids.len) : (i += chunk) {
+                const end = @min(i + chunk, kids.len);
+                const child = try doc.buildPageNode(kids[i..end], node_ref);
+                try kids_arr.append(a, .{ .ref = child });
+            }
+        }
+        try node.put(a, "Kids", .{ .array = kids_arr });
+        try node.put(a, "Count", Object.int(kids.len));
+        return node_ref;
+    }
+
+    /// Concatenated, decoded content streams of a page.
+    pub fn pageContents(doc: *Document, page: *const Dict) Error![]const u8 {
+        const a = doc.allocator();
+        const c = (try doc.getObj(page, "Contents")) orelse return "";
+        switch (c) {
+            .stream => |s| return doc.decodeStream(s),
+            .array => |arr| {
+                var out: std.ArrayList(u8) = .empty;
+                for (arr.items) |item| {
+                    const s = (try doc.resolve(item)).asStream() orelse continue;
+                    const data = doc.decodeStream(s) catch continue;
+                    try out.appendSlice(a, data);
+                    try out.append(a, '\n');
+                }
+                return out.toOwnedSlice(a);
+            },
+            else => return "",
+        }
+    }
+
+    // Cross-reference loading
+
+    fn findStartXref(doc: *Document) ?u64 {
+        const tail_start = doc.data.len -| 4096;
+        const tail = doc.data[tail_start..];
+        const idx = std.mem.lastIndexOf(u8, tail, "startxref") orelse return null;
+        var lx = lexer.Lexer.init(doc.allocator(), tail[idx + "startxref".len ..]);
+        const t = lx.next() catch return null;
+        if (t != .integer or t.integer < 0) return null;
+        return @intCast(t.integer);
+    }
+
+    fn loadXref(doc: *Document) Error!void {
+        const a = doc.allocator();
+        doc.slots.clearRetainingCapacity();
+        try doc.slots.append(a, .{ .defined = true, .gen = 65535 });
+        var offset = doc.findStartXref() orelse return error.InvalidXref;
+        var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer visited.deinit(doc.gpa);
+        var first = true;
+        while (true) {
+            if (offset >= doc.data.len) return error.InvalidXref;
+            const gop = try visited.getOrPut(doc.gpa, offset);
+            if (gop.found_existing) break;
+            const trailer = try doc.parseXrefSection(@intCast(offset));
+            if (first) {
+                doc.trailer = trailer;
+                first = false;
+            } else {
+                for ([_][]const u8{ "Root", "Info", "ID", "Encrypt" }) |k| {
+                    if (!doc.trailer.contains(k)) if (trailer.get(k)) |v| try doc.trailer.put(a, k, v);
+                }
+            }
+            const prev = trailer.getInt("Prev") orelse break;
+            if (prev < 0) break;
+            offset = @intCast(prev);
+        }
+        if (!doc.trailer.contains("Root")) return error.InvalidXref;
+    }
+
+    const PendingEntry = struct { num: u32, gen: u16, entry: XrefEntry };
+
+    /// Parse one xref section (table or stream) and return its trailer.
+    fn parseXrefSection(doc: *Document, offset: usize) Error!*Dict {
+        const a = doc.allocator();
+        var p = Parser.initAt(a, doc.data, offset);
+        p.lex.skipWhitespace();
+        if (std.mem.startsWith(u8, doc.data[p.lex.pos..], "xref")) {
+            p.lex.pos += 4;
+            var pending: std.ArrayList(PendingEntry) = .empty;
+            defer pending.deinit(doc.gpa);
+            const trailer = try doc.parseXrefTable(&p, &pending);
+            // Hybrid file: the XRefStm has priority over free table entries.
+            if (trailer.getInt("XRefStm")) |xs| {
+                if (xs > 0 and xs < doc.data.len) {
+                    _ = doc.parseXrefStream(@intCast(xs)) catch |err| if (err == error.OutOfMemory) return err;
+                }
+            }
+            for (pending.items) |pe| try doc.defineEntry(pe.num, pe.gen, pe.entry);
+            return trailer;
+        }
+        return doc.parseXrefStream(offset);
+    }
+
+    fn defineEntry(doc: *Document, num: u32, gen: u16, entry: XrefEntry) Error!void {
+        if (num > max_object_number) return;
+        try doc.ensureSlot(num);
+        const slot = &doc.slots.items[num];
+        if (slot.defined) return;
+        slot.* = .{ .entry = entry, .gen = gen, .defined = true };
+    }
+
+    fn parseXrefTable(doc: *Document, p: *Parser, pending: *std.ArrayList(PendingEntry)) Error!*Dict {
+        while (true) {
+            const t = try p.lex.next();
+            switch (t) {
+                .keyword => |k| {
+                    if (std.mem.eql(u8, k, "trailer")) {
+                        const tr = try p.parseObject();
+                        return tr.asDict() orelse error.InvalidXref;
+                    }
+                    return error.InvalidXref;
+                },
+                .integer => |start_i| {
+                    const ct = try p.lex.next();
+                    if (ct != .integer or start_i < 0 or ct.integer < 0) return error.InvalidXref;
+                    var start: u64 = @intCast(start_i);
+                    const count: u64 = @intCast(ct.integer);
+                    var k: u64 = 0;
+                    while (k < count) : (k += 1) {
+                        const save = p.lex.pos;
+                        const o = try p.lex.next();
+                        const g = try p.lex.next();
+                        const ty = try p.lex.next();
+                        if (o != .integer or g != .integer or ty != .keyword) {
+                            p.lex.pos = save;
+                            break;
+                        }
+                        // Common bug: subsection declared as starting at 1
+                        // but listing the free head of the list first.
+                        if (k == 0 and start == 1 and o.integer == 0 and g.integer == 65535 and ty.keyword[0] == 'f') start = 0;
+                        const num = start + k;
+                        if (num > max_object_number) continue;
+                        const gen: u16 = @intCast(std.math.clamp(g.integer, 0, 65535));
+                        const entry: XrefEntry = if (ty.keyword[0] == 'n' and o.integer > 0)
+                            .{ .offset = @intCast(o.integer) }
+                        else
+                            .free;
+                        try pending.append(doc.gpa, .{ .num = @intCast(num), .gen = gen, .entry = entry });
+                    }
+                },
+                else => return error.InvalidXref,
+            }
+        }
+    }
+
+    fn parseXrefStream(doc: *Document, offset: usize) Error!*Dict {
+        const a = doc.allocator();
+        var p = Parser.initAt(a, doc.data, offset);
+        p.length_resolver = doc.lengthResolver();
+        const io = try p.parseIndirect();
+        const s = io.object.asStream() orelse return error.InvalidXref;
+        const d = s.dict;
+        const w_arr = (d.get("W") orelse return error.InvalidXref).asArray() orelse return error.InvalidXref;
+        if (w_arr.items.len < 3) return error.InvalidXref;
+        var w: [3]usize = undefined;
+        for (0..3) |i| w[i] = @intCast(std.math.clamp(w_arr.items[i].asInt() orelse 0, 0, 8));
+        const row = w[0] + w[1] + w[2];
+        if (row == 0) return error.InvalidXref;
+
+        // Xref streams are never encrypted; decode directly.
+        const specs = try doc.streamFilters(d);
+        const res = try filters.decodeChain(a, s.data, specs);
+        const data = res.data;
+
+        const size = d.getInt("Size") orelse 0;
+        var index_buf = [_]i64{ 0, size };
+        var index: []const i64 = &index_buf;
+        var index_list: std.ArrayList(i64) = .empty;
+        if (d.get("Index")) |iv| if (iv.asArray()) |ia| {
+            for (ia.items) |item| try index_list.append(a, item.asInt() orelse 0);
+            if (index_list.items.len >= 2) index = index_list.items;
+        };
+
+        var pos: usize = 0;
+        var pair: usize = 0;
+        while (pair + 1 < index.len) : (pair += 2) {
+            const start = index[pair];
+            const count = index[pair + 1];
+            if (start < 0 or count < 0) continue;
+            var k: i64 = 0;
+            while (k < count) : (k += 1) {
+                if (pos + row > data.len) return d;
+                const f1 = if (w[0] == 0) 1 else readBE(data[pos .. pos + w[0]]);
+                const f2 = readBE(data[pos + w[0] .. pos + w[0] + w[1]]);
+                const f3 = readBE(data[pos + w[0] + w[1] .. pos + row]);
+                pos += row;
+                const num = start + k;
+                if (num > max_object_number) continue;
+                const entry: XrefEntry = switch (f1) {
+                    0 => .free,
+                    1 => .{ .offset = f2 },
+                    2 => .{ .compressed = .{ .stream = @intCast(@min(f2, max_object_number)), .index = @intCast(@min(f3, std.math.maxInt(u32))) } },
+                    else => .free, // unknown types are treated as null objects
+                };
+                const gen: u16 = if (f1 == 1) @intCast(@min(f3, 65535)) else 0;
+                try doc.defineEntry(@intCast(num), gen, entry);
+            }
+        }
+        return d;
+    }
+
+    fn readBE(bytes: []const u8) u64 {
+        var v: u64 = 0;
+        for (bytes) |b| v = (v << 8) | b;
+        return v;
+    }
+
+    // Security
+
+    fn setupSecurity(doc: *Document, password: []const u8) Error!void {
+        doc.security = null;
+        doc.encrypt_num = null;
+        const ev = doc.trailer.get("Encrypt") orelse return;
+        if (ev == .ref) doc.encrypt_num = ev.ref.num;
+        const ed = (try doc.resolve(ev)).asDict() orelse return;
+        var id0: []const u8 = "";
+        if (doc.trailer.get("ID")) |idv| if (idv.asArray()) |ida| {
+            if (ida.items.len > 0) id0 = ida.items[0].asString() orelse "";
+        };
+        doc.security = try crypt.Security.open(doc.allocator(), ed, id0, password);
+        // Anything loaded before we knew the key is still encrypted: drop it.
+        for (doc.slots.items, 0..) |*slot, i| {
+            if (doc.encrypt_num) |en| if (en == i) continue;
+            if (slot.entry != .free) slot.value = null;
+        }
+        doc.objstms.clearRetainingCapacity();
+        doc.page_cache = null;
+    }
+
+    // Repair
+
+    /// Rebuild the cross-reference information by scanning the whole file.
+    fn repair(doc: *Document) Error!void {
+        const a = doc.allocator();
+        doc.repaired = true;
+        doc.slots.clearRetainingCapacity();
+        try doc.slots.append(a, .{ .defined = true, .gen = 65535 });
+        doc.objstms.clearRetainingCapacity();
+        doc.page_cache = null;
+        const data = doc.data;
+
+        var i: usize = 0;
+        while (std.mem.indexOfPos(u8, data, i, "obj")) |idx| {
+            i = idx + 3;
+            if (idx + 3 < data.len and obj.isRegularChar(data[idx + 3])) continue;
+            if (idx == 0 or !obj.isWhitespace(data[idx - 1])) continue;
+            var j = idx;
+            while (j > 0 and obj.isWhitespace(data[j - 1])) j -= 1;
+            const gen_end = j;
+            while (j > 0 and std.ascii.isDigit(data[j - 1])) j -= 1;
+            if (j == gen_end or gen_end - j > 5) continue;
+            const gen_start = j;
+            if (j == 0 or !obj.isWhitespace(data[j - 1])) continue;
+            while (j > 0 and obj.isWhitespace(data[j - 1])) j -= 1;
+            const num_end = j;
+            while (j > 0 and std.ascii.isDigit(data[j - 1])) j -= 1;
+            if (j == num_end or num_end - j > 10) continue;
+            if (j > 0 and obj.isRegularChar(data[j - 1])) continue;
+            const num = std.fmt.parseInt(u32, data[j..num_end], 10) catch continue;
+            const gen = std.fmt.parseInt(u16, data[gen_start..gen_end], 10) catch continue;
+            if (num == 0 or num > max_object_number) continue;
+            try doc.ensureSlot(num);
+            // Later definitions (incremental updates) win.
+            doc.slots.items[num] = .{ .entry = .{ .offset = j }, .gen = gen, .defined = true };
+        }
+
+        // Trailers: the last one with a /Root wins; merge missing keys.
+        var trailer: ?*Dict = null;
+        i = 0;
+        while (std.mem.indexOfPos(u8, data, i, "trailer")) |idx| {
+            i = idx + 7;
+            var p = Parser.initAt(a, data, idx + 7);
+            const t = p.parseObject() catch continue;
+            const td = t.asDict() orelse continue;
+            if (trailer) |prev| {
+                if (td.contains("Root")) {
+                    for (prev.entries.items) |e| if (!td.contains(e.key)) try td.put(a, e.key, e.value);
+                    trailer = td;
+                } else {
+                    for (td.entries.items) |e| if (!prev.contains(e.key)) try prev.put(a, e.key, e.value);
+                }
+            } else trailer = td;
+        }
+
+        if (trailer == null or !trailer.?.contains("Root")) {
+            // Look for xref streams and a catalog among the objects found.
+            const t = trailer orelse try Dict.create(a);
+            var n: u32 = 1;
+            while (n < doc.slots.items.len) : (n += 1) {
+                if (doc.slots.items[n].entry != .offset) continue;
+                const o = doc.load(n) catch continue;
+                const d = o.asDict() orelse continue;
+                if (d.isType("XRef")) {
+                    for ([_][]const u8{ "Root", "Info", "ID", "Encrypt" }) |k| {
+                        if (d.get(k)) |v| try t.put(a, k, v);
+                    }
+                } else if (d.isType("Catalog") and !t.contains("Root")) {
+                    try t.put(a, "Root", .{ .ref = .{ .num = n, .gen = doc.slots.items[n].gen } });
+                }
+            }
+            trailer = t;
+        }
+        doc.trailer = trailer.?;
+        _ = doc.trailer.remove("Prev");
+        _ = doc.trailer.remove("XRefStm");
+        // Values loaded during the scan are re-read later with decryption.
+        for (doc.slots.items) |*slot| slot.value = null;
+    }
+
+    /// After repair (and security setup), register objects that live inside
+    /// object streams.
+    fn registerObjStmMembers(doc: *Document) Error!void {
+        var n: u32 = 1;
+        const count: u32 = @intCast(doc.slots.items.len);
+        while (n < count) : (n += 1) {
+            if (doc.slots.items[n].entry != .offset) continue;
+            const o = doc.load(n) catch continue;
+            const s = o.asStream() orelse continue;
+            if (!s.dict.isType("ObjStm")) continue;
+            const os = doc.getObjStm(n) catch continue;
+            for (os.nums, 0..) |member, idx| {
+                if (member == 0 or member > max_object_number) continue;
+                try doc.ensureSlot(member);
+                const slot = &doc.slots.items[member];
+                if (slot.entry == .free) {
+                    slot.* = .{ .entry = .{ .compressed = .{ .stream = n, .index = @intCast(idx) } }, .defined = true };
+                }
+            }
+        }
+    }
+};
+
+/// A minimal valid PDF with correct xref offsets, built at test time.
+pub fn buildTestPdf(alloc: Allocator, page_count: usize) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(alloc);
+    errdefer aw.deinit();
+    const w = &aw.writer;
+    var offsets: std.ArrayList(usize) = .empty;
+    defer offsets.deinit(alloc);
+    try w.writeAll("%PDF-1.4\n");
+    try offsets.append(alloc, w.end);
+    try w.writeAll("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    try offsets.append(alloc, w.end);
+    try w.writeAll("2 0 obj\n<< /Type /Pages /MediaBox [0 0 612 792] /Kids [");
+    for (0..page_count) |i| try w.print("{d} 0 R ", .{3 + i * 2});
+    try w.print("] /Count {d} >>\nendobj\n", .{page_count});
+    for (0..page_count) |i| {
+        const content = try std.fmt.allocPrint(alloc, "BT /F1 24 Tf 72 700 Td (Page {d}) Tj ET", .{i + 1});
+        defer alloc.free(content);
+        try offsets.append(alloc, w.end);
+        try w.print("{d} 0 obj\n<< /Type /Page /Parent 2 0 R /Contents {d} 0 R /Resources << /Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >> >> >>\nendobj\n", .{ 3 + i * 2, 4 + i * 2 });
+        try offsets.append(alloc, w.end);
+        try w.print("{d} 0 obj\n<< /Length {d} >>\nstream\n{s}\nendstream\nendobj\n", .{ 4 + i * 2, content.len, content });
+    }
+    const xref_pos = w.end;
+    try w.print("xref\n0 {d}\n0000000000 65535 f \n", .{offsets.items.len + 1});
+    for (offsets.items) |o| try w.print("{d:0>10} 00000 n \n", .{o});
+    try w.print("trailer\n<< /Size {d} /Root 1 0 R >>\nstartxref\n{d}\n%%EOF\n", .{ offsets.items.len + 1, xref_pos });
+    return aw.toOwnedSlice();
+}
+
+test "open simple document" {
+    const gpa = std.testing.allocator;
+    const bytes = try buildTestPdf(gpa, 3);
+    defer gpa.free(bytes);
+    const doc = try Document.open(gpa, bytes, .{});
+    defer doc.deinit();
+    try std.testing.expect(!doc.repaired);
+    try std.testing.expectEqual(@as(usize, 3), try doc.pageCount());
+    const p2 = try doc.pageDict(1);
+    const mb = try doc.pageMediaBox(p2);
+    try std.testing.expectEqual(@as(f64, 612), mb[2]);
+    const content = try doc.pageContents(p2);
+    try std.testing.expect(std.mem.indexOf(u8, content, "(Page 2)") != null);
+}
+
+test "repair broken xref" {
+    const gpa = std.testing.allocator;
+    const bytes = try buildTestPdf(gpa, 2);
+    defer gpa.free(bytes);
+    // Corrupt the startxref offset.
+    const idx = std.mem.lastIndexOf(u8, bytes, "startxref\n").? + "startxref\n".len;
+    bytes[idx] = '9';
+    bytes[idx + 1] = '9';
+    const doc = try Document.open(gpa, bytes, .{});
+    defer doc.deinit();
+    try std.testing.expectEqual(@as(usize, 2), try doc.pageCount());
+}
+
+test "create and set pages" {
+    const gpa = std.testing.allocator;
+    const doc = try Document.create(gpa);
+    defer doc.deinit();
+    const a = doc.allocator();
+    var refs: [70]Ref = undefined;
+    for (&refs) |*r| {
+        const pd = try Dict.create(a);
+        try pd.put(a, "Type", .{ .name = "Page" });
+        r.* = try doc.add(.{ .dict = pd });
+    }
+    try doc.setPages(&refs);
+    doc.invalidatePages();
+    const ps = try doc.pages();
+    try std.testing.expectEqual(@as(usize, 70), ps.len);
+    try std.testing.expectEqual(refs[69].num, ps[69].num);
+}

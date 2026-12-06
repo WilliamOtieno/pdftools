@@ -1,0 +1,211 @@
+//! pdftools — PDF toolkit CLI.
+//!
+//! Dispatch rules:
+//!   * invoked as `pdftk`, `pdfjam`, `convert`/`magick` (e.g. via symlink):
+//!     behave like that tool;
+//!   * `pdftools <command> ...` for the named commands below;
+//!   * `pdftools <file.pdf|-|H=file.pdf> ...` is treated as pdftk syntax.
+
+const std = @import("std");
+const pdf = @import("pdf");
+const common = @import("cli/common.zig");
+const basic = @import("cli/basic.zig");
+const pdftk = @import("cli/pdftk.zig");
+const jam = @import("cli/jam.zig");
+const forms = @import("cli/forms.zig");
+const text = @import("cli/text.zig");
+const convert = @import("cli/convert.zig");
+const serve = @import("cli/serve.zig");
+
+const Ctx = common.Ctx;
+const Command = common.Command;
+
+pub const version = "0.1.0";
+
+pub const commands = [_]Command{
+    .{ .name = "info", .summary = "Show document information, metadata and page sizes", .usage = basic.info_usage, .run = basic.runInfo },
+    .{ .name = "merge", .aliases = &.{"cat"}, .summary = "Concatenate PDFs or page ranges into one file", .usage = basic.merge_usage, .run = basic.runMerge },
+    .{ .name = "split", .aliases = &.{"burst"}, .summary = "Split into single pages or chunks", .usage = basic.split_usage, .run = basic.runSplit },
+    .{ .name = "pages", .aliases = &.{"select"}, .summary = "Select, reorder, or delete pages", .usage = basic.pages_usage, .run = basic.runPages },
+    .{ .name = "rotate", .summary = "Rotate pages", .usage = basic.rotate_usage, .run = basic.runRotate },
+    .{ .name = "stamp", .summary = "Overlay a PDF page (or image) on pages", .usage = basic.stamp_usage, .run = basic.runStamp },
+    .{ .name = "background", .summary = "Put a PDF page (or image) behind pages", .usage = basic.background_usage, .run = basic.runBackground },
+    .{ .name = "meta", .summary = "Get or set document metadata", .usage = basic.meta_usage, .run = basic.runMeta },
+    .{ .name = "attach", .summary = "Attach files to a PDF", .usage = basic.attach_usage, .run = basic.runAttach },
+    .{ .name = "unpack", .summary = "Extract attached files", .usage = basic.unpack_usage, .run = basic.runUnpack },
+    .{ .name = "compress", .aliases = &.{"optimize"}, .summary = "Rewrite with compressed streams and object streams", .usage = basic.compress_usage, .run = basic.runCompress },
+    .{ .name = "uncompress", .aliases = &.{"decompress"}, .summary = "Rewrite with decoded streams (for inspection)", .usage = basic.uncompress_usage, .run = basic.runUncompress },
+    .{ .name = "encrypt", .summary = "Password-protect a PDF", .usage = basic.encrypt_usage, .run = basic.runEncrypt },
+    .{ .name = "decrypt", .summary = "Remove password protection", .usage = basic.decrypt_usage, .run = basic.runDecrypt },
+    .{ .name = "fields", .summary = "List form fields (pdftk dump_data_fields format)", .usage = forms.fields_usage, .run = forms.runFields },
+    .{ .name = "fill", .summary = "Fill form fields from FDF, XFDF or JSON", .usage = forms.fill_usage, .run = forms.runFill },
+    .{ .name = "fdf", .summary = "Export form data as FDF or XFDF", .usage = forms.fdf_usage, .run = forms.runFdf },
+    .{ .name = "flatten", .summary = "Flatten form fields into page content", .usage = forms.flatten_usage, .run = forms.runFlatten },
+    .{ .name = "text", .summary = "Extract text", .usage = text.usage, .run = text.run },
+    .{ .name = "convert", .summary = "Convert images to PDF (ImageMagick-compatible)", .usage = convert.usage, .run = convert.run },
+    .{ .name = "jam", .aliases = &.{"pdfjam"}, .summary = "Scale/offset pages onto paper (pdfjam-compatible)", .usage = jam.usage, .run = jam.run },
+    .{ .name = "pdftk", .summary = "Run with pdftk command-line syntax", .usage = pdftk.usage, .run = pdftk.run },
+    .{ .name = "serve", .summary = "Start the web editor", .usage = serve.usage, .run = serve.run },
+};
+
+pub fn main(init: std.process.Init) !u8 {
+    const arena = init.arena.allocator();
+    const args = try init.minimal.args.toSlice(arena);
+
+    var stdout_buf: [64 * 1024]u8 = undefined;
+    var stderr_buf: [4096]u8 = undefined;
+    var stdout_w = std.Io.File.stdout().writer(init.io, &stdout_buf);
+    var stderr_w = std.Io.File.stderr().writer(init.io, &stderr_buf);
+
+    var ctx: Ctx = .{
+        .gpa = init.gpa,
+        .arena = arena,
+        .io = init.io,
+        .stdout = &stdout_w.interface,
+        .stderr = &stderr_w.interface,
+        .environ = init.environ_map,
+    };
+
+    const status = dispatch(&ctx, args) catch |err| blk: {
+        if (err != error.CommandFailed) {
+            ctx.stderr.print("{s}: error: {s}\n", .{ ctx.prog, @errorName(err) }) catch {};
+            if (@errorReturnTrace()) |trace| {
+                if (std.debug.runtime_safety) std.debug.dumpErrorReturnTrace(trace);
+            }
+        }
+        break :blk @as(u8, 1);
+    };
+    ctx.stdout.flush() catch {};
+    ctx.stderr.flush() catch {};
+    return status;
+}
+
+fn dispatch(ctx: *Ctx, args: []const [:0]const u8) !u8 {
+    const argv: []const []const u8 = @ptrCast(args);
+    const rest = if (argv.len > 1) argv[1..] else &[_][]const u8{};
+
+    if (rest.len == 0) {
+        try printHelp(ctx);
+        return 2;
+    }
+    const cmd_name = rest[0];
+    const cmd_args = rest[1..];
+
+    if (common.eql(cmd_name, "help") or common.eql(cmd_name, "--help") or common.eql(cmd_name, "-h")) {
+        if (cmd_args.len > 0) if (findCommand(cmd_args[0])) |c| {
+            try ctx.stdout.print("{s}\n\n{s}\n", .{ c.summary, c.usage });
+            return 0;
+        };
+        try printHelp(ctx);
+        return 0;
+    }
+    if (common.eql(cmd_name, "version") or common.eql(cmd_name, "--version")) {
+        try ctx.stdout.print("pdftools {s}\n", .{version});
+        return 0;
+    }
+
+    if (findCommand(cmd_name)) |c| {
+        for (cmd_args) |a| if (common.eql(a, "--help") or common.eql(a, "-h")) {
+            try ctx.stdout.print("{s}\n\n{s}\n", .{ c.summary, c.usage });
+            return 0;
+        };
+        try c.run(ctx, cmd_args);
+        return 0;
+    }
+
+    // pdfjam, ImageMagick and pdftk command lines are accepted as they are,
+    // so one binary can be configured in place of all three tools.
+    switch (foreignSyntax(rest)) {
+        .jam => try jam.run(ctx, rest),
+        .convert => try convert.run(ctx, rest),
+        .pdftk => try pdftk.run(ctx, rest),
+        .none => {
+            _ = ctx.fail("unknown command '{s}' (see 'pdftools help')", .{cmd_name}) catch {};
+            return 2;
+        },
+    }
+    return 0;
+}
+
+const Syntax = enum { none, pdftk, jam, convert };
+
+fn foreignSyntax(args: []const []const u8) Syntax {
+    for (args) |a| {
+        if (common.eql(a, "--")) break;
+        if (jam.isOption(a)) return .jam;
+    }
+    // ImageMagick: -option/+option, a "pdf:" output, or an image input.
+    // pdftk never uses dash options ("-" alone is stdin/stdout).
+    for (args) |a| {
+        if (a.len > 1 and (a[0] == '-' or a[0] == '+') and std.ascii.isAlphabetic(a[1])) return .convert;
+    }
+    if (args.len > 0 and std.ascii.startsWithIgnoreCase(args[args.len - 1], "pdf:")) return .convert;
+    if (isImagePath(args[0])) return .convert;
+    if (looksLikePdftkInput(args[0])) return .pdftk;
+    return .none;
+}
+
+fn isImagePath(arg: []const u8) bool {
+    const exts = [_][]const u8{ ".png", ".jpg", ".jpeg", ".jpe", ".jfif" };
+    for (exts) |e| if (std.ascii.endsWithIgnoreCase(arg, e)) return true;
+    return false;
+}
+
+fn findCommand(name: []const u8) ?*const Command {
+    for (&commands) |*c| {
+        if (common.eql(c.name, name)) return c;
+        for (c.aliases) |a| if (common.eql(a, name)) return c;
+    }
+    return null;
+}
+
+fn looksLikePdftkInput(arg: []const u8) bool {
+    if (common.eql(arg, "-")) return true;
+    if (std.ascii.endsWithIgnoreCase(arg, ".pdf")) return true;
+    // Handle assignment: A=file.pdf
+    if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
+        if (eq > 0) {
+            for (arg[0..eq]) |c| if (!std.ascii.isUpper(c)) return false;
+            return true;
+        }
+    }
+    return false;
+}
+
+fn printHelp(ctx: *Ctx) !void {
+    const w = ctx.stdout;
+    try w.print(
+        \\pdftools {s} — PDF toolkit (pdftk / pdfjam / convert compatible)
+        \\
+        \\usage: pdftools <command> [args...]
+        \\       pdftools <pdftk, pdfjam or convert arguments>
+        \\
+        \\commands:
+        \\
+    , .{version});
+    for (commands) |c| {
+        try w.print("  {s:<12} {s}\n", .{ c.name, c.summary });
+    }
+    try w.writeAll(
+        \\
+        \\Run 'pdftools help <command>' for details.
+        \\
+        \\pdftools replaces pdftk, pdfjam and ImageMagick's convert (image to PDF):
+        \\their command lines work unchanged with pdftools as the program name.
+        \\  pdftools in.pdf cat 1-3 output out.pdf
+        \\  pdftools --nup 2x1 --landscape in.pdf --outfile out.pdf
+        \\  pdftools photo.png -alpha off out.pdf
+        \\
+    );
+}
+
+test {
+    _ = common;
+    _ = basic;
+    _ = pdftk;
+    _ = jam;
+    _ = serve;
+    _ = @import("cli/forms.zig");
+    _ = @import("cli/text.zig");
+    _ = @import("cli/convert.zig");
+}

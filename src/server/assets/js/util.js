@@ -1,0 +1,160 @@
+// Small DOM / formatting helpers and the icon set.
+
+export function el(tag, attrs = {}, ...children) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') e.className = v;
+    else if (k === 'style' && typeof v === 'object') Object.assign(e.style, v);
+    else if (k.startsWith('on') && typeof v === 'function') e.addEventListener(k.slice(2), v);
+    else if (k === 'html') e.innerHTML = v;
+    else if (k === 'dataset') Object.assign(e.dataset, v);
+    else if (v === true) e.setAttribute(k, '');
+    else e.setAttribute(k, v);
+  }
+  for (const c of children.flat()) {
+    if (c == null || c === false) continue;
+    e.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  }
+  return e;
+}
+
+export const $ = (sel, root = document) => root.querySelector(sel);
+export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+export function formatBytes(n) {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / 1024 / 1024).toFixed(1)} MB`;
+}
+
+export function hexToRgb(hex) {
+  const m = /^#?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex || '');
+  if (!m) return [0, 0, 0];
+  return [parseInt(m[1], 16) / 255, parseInt(m[2], 16) / 255, parseInt(m[3], 16) / 255];
+}
+
+export function rgbToHex(c) {
+  if (!c) return '#000000';
+  return '#' + c.map((v) => Math.round(Math.max(0, Math.min(1, v)) * 255).toString(16).padStart(2, '0')).join('');
+}
+
+export function debounce(fn, ms) {
+  let t;
+  return (...args) => {
+    clearTimeout(t);
+    t = setTimeout(() => fn(...args), ms);
+  };
+}
+
+export function isTyping(ev) {
+  const t = ev.target;
+  return t && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
+}
+
+export function readFile(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+    r.readAsArrayBuffer(file);
+  });
+}
+
+export function readDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+    r.readAsDataURL(file);
+  });
+}
+
+export function pickFile(accept, multiple = false) {
+  return new Promise((resolve) => {
+    const input = el('input', { type: 'file', accept, multiple, style: { display: 'none' } });
+    input.addEventListener('change', () => {
+      resolve(multiple ? [...input.files] : input.files[0] || null);
+      input.remove();
+    });
+    document.body.append(input);
+    input.click();
+  });
+}
+
+export function saveBlob(blob, name) {
+  const url = URL.createObjectURL(blob);
+  const a = el('a', { href: url, download: name });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+let toastTimer;
+export function toast(msg, kind = 'info', ms = 3500) {
+  const t = document.getElementById('toast');
+  t.textContent = msg;
+  t.className = `show ${kind}`;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => (t.className = ''), ms);
+}
+
+const P = (d) => `<path d="${d}"/>`;
+const svg = (body) =>
+  `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+
+export const icons = {
+  open: svg(P('M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z')),
+  download: svg(P('M12 4v11') + P('m7 10 5 5 5-5') + P('M5 20h14')),
+  undo: svg(P('M9 14 4 9l5-5') + P('M4 9h10a6 6 0 0 1 0 12h-3')),
+  redo: svg(P('m15 14 5-5-5-5') + P('M20 9H10a6 6 0 0 0 0 12h3')),
+  select: svg(P('M5 3l14 8-6 2-3 6z')),
+  note: svg(P('M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-7l-5 4v-4H6a2 2 0 0 1-2-2z') + P('M8 8h8M8 12h5')),
+  text: svg(P('M5 6V4h14v2') + P('M12 4v16') + P('M9 20h6')),
+  highlight: svg(P('m9 11-5 5v4h4l5-5') + P('m14 6 4 4') + P('M9 11 15 5l4 4-6 6z')),
+  underline: svg(P('M7 4v6a5 5 0 0 0 10 0V4') + P('M5 20h14')),
+  strikeout: svg(P('M16 6a4 3 0 0 0-8 0c0 4 8 3 8 7a4 3 0 0 1-8 1') + P('M4 12h16')),
+  rect: svg('<rect x="4" y="6" width="16" height="12" rx="1"/>'),
+  ellipse: svg('<ellipse cx="12" cy="12" rx="9" ry="6.5"/>'),
+  ink: svg(P('M3 17c3-6 5-9 7-9s1 6 3 6 3-5 5-5 2 3 3 4')),
+  signature: svg(P('M3 18c2 0 3-8 5-8s0 8 2 8 3-6 4-6 1 4 3 4 2-2 4-2') + P('M3 21h18')),
+  form: svg('<rect x="3" y="4" width="18" height="16" rx="2"/>' + P('M7 9h6M7 14h10')),
+  find: svg('<circle cx="11" cy="11" r="6"/>' + P('m20 20-4.5-4.5')),
+  zoomIn: svg('<circle cx="11" cy="11" r="6"/>' + P('m20 20-4.5-4.5M11 8v6M8 11h6')),
+  zoomOut: svg('<circle cx="11" cy="11" r="6"/>' + P('m20 20-4.5-4.5M8 11h6')),
+  prev: svg(P('m15 18-6-6 6-6')),
+  next: svg(P('m9 18 6-6-6-6')),
+  more: svg('<circle cx="5" cy="12" r="1.2"/><circle cx="12" cy="12" r="1.2"/><circle cx="19" cy="12" r="1.2"/>'),
+  rotateLeft: svg(P('M4 4v5h5') + P('M4.6 9A8 8 0 1 1 6 17')),
+  rotateRight: svg(P('M20 4v5h-5') + P('M19.4 9A8 8 0 1 0 18 17')),
+  trash: svg(P('M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3')),
+  copy: svg('<rect x="8" y="8" width="12" height="12" rx="2"/>' + P('M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2')),
+  insert: svg(P('M12 5v14M5 12h14')),
+  blank: svg(P('M6 3h9l4 4v14H6z') + P('M14 3v5h5')),
+  close: svg(P('M6 6l12 12M18 6 6 18')),
+  panel: svg('<rect x="3" y="4" width="18" height="16" rx="2"/>' + P('M15 4v16')),
+  sidebar: svg('<rect x="3" y="4" width="18" height="16" rx="2"/>' + P('M9 4v16')),
+  paperclip: svg(P('m20 12-8 8a5 5 0 0 1-7-7l9-9a3.5 3.5 0 0 1 5 5l-9 9a2 2 0 0 1-3-3l8-8')),
+  bookmark: svg(P('M6 3h12v18l-6-4-6 4z')),
+  info: svg('<circle cx="12" cy="12" r="9"/>' + P('M12 11v6M12 7.5v.5')),
+  comment: svg(P('M4 5h16v11H9l-5 4z')),
+  stamp: svg(P('M9 3h6l-1 7h4v4H6v-4h4z') + P('M5 18h14v3H5z')),
+  lock: svg('<rect x="5" y="11" width="14" height="10" rx="2"/>' + P('M8 11V7a4 4 0 0 1 8 0v4')),
+  check: svg(P('m5 12 5 5 9-10')),
+};
+
+export function icon(name) {
+  const span = document.createElement('span');
+  span.className = 'icon';
+  span.innerHTML = icons[name] || '';
+  return span;
+}
+
+/** Fill `[data-icon]` placeholders inside `root`. */
+export function hydrateIcons(root = document) {
+  for (const n of root.querySelectorAll('[data-icon]')) {
+    if (n.querySelector('svg')) continue;
+    n.prepend(icon(n.dataset.icon));
+  }
+}

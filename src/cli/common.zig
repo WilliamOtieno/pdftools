@@ -1,0 +1,179 @@
+//! Shared plumbing for CLI commands: I/O helpers, argument helpers, errors.
+
+const std = @import("std");
+const pdf = @import("pdf");
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+pub const Ctx = struct {
+    gpa: Allocator,
+    /// Freed when the process exits.
+    arena: Allocator,
+    io: Io,
+    stdout: *Io.Writer,
+    stderr: *Io.Writer,
+    environ: *std.process.Environ.Map,
+    /// Program name used in messages.
+    prog: []const u8 = "pdftools",
+
+    /// Read a whole file, or stdin when `path` is "-".
+    pub fn readInput(ctx: *Ctx, path: []const u8) ![]u8 {
+        if (std.mem.eql(u8, path, "-")) {
+            var buf: [64 * 1024]u8 = undefined;
+            var r = Io.File.stdin().reader(ctx.io, &buf);
+            return r.interface.allocRemaining(ctx.arena, .unlimited) catch |err| switch (err) {
+                error.ReadFailed => return r.err orelse error.ReadFailed,
+                else => |e| return e,
+            };
+        }
+        return Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.arena, .unlimited) catch |err| {
+            return ctx.fail("cannot read '{s}': {s}", .{ path, @errorName(err) });
+        };
+    }
+
+    /// Write bytes to a file, or stdout when `path` is "-".
+    pub fn writeOutput(ctx: *Ctx, path: []const u8, bytes: []const u8) !void {
+        if (std.mem.eql(u8, path, "-")) {
+            try ctx.stdout.writeAll(bytes);
+            try ctx.stdout.flush();
+            return;
+        }
+        Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = path, .data = bytes }) catch |err| {
+            return ctx.fail("cannot write '{s}': {s}", .{ path, @errorName(err) });
+        };
+    }
+
+    pub fn openPdf(ctx: *Ctx, path: []const u8, password: ?[]const u8) !*pdf.Document {
+        const bytes = try ctx.readInput(path);
+        return ctx.openPdfBytes(bytes, path, password);
+    }
+
+    pub fn openPdfBytes(ctx: *Ctx, bytes: []const u8, label: []const u8, password: ?[]const u8) !*pdf.Document {
+        return pdf.Document.open(ctx.gpa, bytes, .{ .password = password orelse "", .borrow = true }) catch |err| switch (err) {
+            error.IncorrectPassword => ctx.fail("'{s}' is encrypted: wrong or missing password (use input_pw / --password)", .{label}),
+            error.UnsupportedEncryption => ctx.fail("'{s}' uses an unsupported encryption method", .{label}),
+            error.NotAPdf => ctx.fail("'{s}' is not a PDF file", .{label}),
+            else => ctx.fail("cannot open '{s}': {s}", .{ label, @errorName(err) }),
+        };
+    }
+
+    pub fn savePdf(ctx: *Ctx, doc: *pdf.Document, path: []const u8, opts: pdf.SaveOptions) !void {
+        const bytes = pdf.writer.saveToBytes(doc, ctx.gpa, opts) catch |err| {
+            return ctx.fail("cannot serialize PDF: {s}", .{@errorName(err)});
+        };
+        defer ctx.gpa.free(bytes);
+        try ctx.writeOutput(path, bytes);
+    }
+
+    /// Print "prog: error: ..." and return error.CommandFailed.
+    pub fn fail(ctx: *Ctx, comptime fmt: []const u8, args: anytype) error{CommandFailed} {
+        ctx.stderr.print("{s}: error: ", .{ctx.prog}) catch {};
+        ctx.stderr.print(fmt ++ "\n", args) catch {};
+        ctx.stderr.flush() catch {};
+        return error.CommandFailed;
+    }
+
+    pub fn warn(ctx: *Ctx, comptime fmt: []const u8, args: anytype) void {
+        ctx.stderr.print("{s}: warning: ", .{ctx.prog}) catch {};
+        ctx.stderr.print(fmt ++ "\n", args) catch {};
+        ctx.stderr.flush() catch {};
+    }
+
+    pub fn getenv(ctx: *Ctx, name: []const u8) ?[]const u8 {
+        return ctx.environ.get(name);
+    }
+};
+
+/// Simple flag parser over an argument slice. Supports `--flag value`,
+/// `--flag=value`, short flags, and positional arguments.
+pub const Args = struct {
+    items: []const []const u8,
+    index: usize = 0,
+    positional: std.ArrayList([]const u8) = .empty,
+    /// Value attached via `--flag=value` for the current flag.
+    inline_value: ?[]const u8 = null,
+
+    pub fn init(items: []const []const u8) Args {
+        return .{ .items = items };
+    }
+
+    /// Next flag name (e.g. "--output" or "-o"), or null when done.
+    /// Positional arguments are collected into `positional`.
+    pub fn nextFlag(a: *Args, alloc: Allocator) !?[]const u8 {
+        a.inline_value = null;
+        while (a.index < a.items.len) {
+            const arg = a.items[a.index];
+            a.index += 1;
+            if (std.mem.eql(u8, arg, "--")) {
+                while (a.index < a.items.len) : (a.index += 1) try a.positional.append(alloc, a.items[a.index]);
+                return null;
+            }
+            if (arg.len > 1 and arg[0] == '-' and !isNumberLike(arg)) {
+                if (std.mem.startsWith(u8, arg, "--")) {
+                    if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
+                        a.inline_value = arg[eq + 1 ..];
+                        return arg[0..eq];
+                    }
+                }
+                return arg;
+            }
+            try a.positional.append(alloc, arg);
+        }
+        return null;
+    }
+
+    /// Value for the flag just returned by `nextFlag`.
+    pub fn value(a: *Args, ctx: *Ctx, flag: []const u8) ![]const u8 {
+        if (a.inline_value) |v| return v;
+        if (a.index >= a.items.len) return ctx.fail("missing value for {s}", .{flag});
+        const v = a.items[a.index];
+        a.index += 1;
+        return v;
+    }
+
+    pub fn number(a: *Args, ctx: *Ctx, flag: []const u8) !f64 {
+        const v = try a.value(ctx, flag);
+        return std.fmt.parseFloat(f64, v) catch ctx.fail("{s}: '{s}' is not a number", .{ flag, v });
+    }
+};
+
+fn isNumberLike(s: []const u8) bool {
+    if (s.len < 2) return false;
+    return std.ascii.isDigit(s[1]) or s[1] == '.';
+}
+
+pub fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+/// Parse a length with an optional unit (pt, in, cm, mm); default points.
+pub fn parseLength(text: []const u8) ?f64 {
+    const units = [_]struct { []const u8, f64 }{
+        .{ "pt", 1 }, .{ "bp", 1 }, .{ "in", 72 }, .{ "cm", 72.0 / 2.54 }, .{ "mm", 72.0 / 25.4 }, .{ "px", 0.75 },
+    };
+    const t = std.mem.trim(u8, text, " \t");
+    for (units) |u| {
+        if (std.mem.endsWith(u8, t, u[0])) {
+            const n = std.fmt.parseFloat(f64, std.mem.trim(u8, t[0 .. t.len - u[0].len], " ")) catch return null;
+            return n * u[1];
+        }
+    }
+    return std.fmt.parseFloat(f64, t) catch null;
+}
+
+test "parseLength" {
+    try std.testing.expectApproxEqAbs(@as(f64, 72), parseLength("1in").?, 1e-9);
+    try std.testing.expectApproxEqAbs(@as(f64, 28.3464566929), parseLength("1cm").?, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, -14.1732283), parseLength("-0.5cm").?, 1e-6);
+    try std.testing.expectEqual(@as(f64, 12), parseLength("12").?);
+}
+
+pub const RunFn = *const fn (ctx: *Ctx, args: []const []const u8) anyerror!void;
+
+pub const Command = struct {
+    name: []const u8,
+    aliases: []const []const u8 = &.{},
+    summary: []const u8,
+    usage: []const u8,
+    run: RunFn,
+};

@@ -1,0 +1,1050 @@
+//! JSON API of the web editor.
+//!
+//!   GET    /api/version
+//!   GET    /api/docs                          list open documents
+//!   POST   /api/docs?name=&password=          open a PDF (raw request body)
+//!   GET    /api/docs/:id                      document info (pages, metadata, outline,
+//!                                             attachments, form fields, annotations)
+//!   DELETE /api/docs/:id                      close
+//!   GET    /api/docs/:id/pdf                  current PDF bytes (for PDF.js)
+//!   GET    /api/docs/:id/download?object_streams=1&name=
+//!   POST   /api/docs/:id/download             JSON {object_streams, name, encrypt:{...}}
+//!   POST   /api/docs/:id/ops                  JSON op, or {"ops":[...], "version":N}
+//!   POST   /api/docs/:id/undo | /redo
+//!   GET    /api/docs/:id/text?page=N          extracted text (all pages without `page`)
+//!   GET    /api/docs/:id/attachments/:i       embedded file bytes
+//!   POST   /api/blobs?name=                   upload a resource (image/PDF) for later ops
+//!
+//! Errors are `{"error": message, "code": ErrorName, "status": N}`.
+
+const std = @import("std");
+const pdf = @import("pdf");
+const server = @import("server.zig");
+const session = @import("session.zig");
+const annots = @import("annots.zig");
+const Allocator = std.mem.Allocator;
+const Stringify = std.json.Stringify;
+const Exchange = server.Exchange;
+const Session = session.Session;
+const Status = std.http.Status;
+
+pub const api_version = 1;
+
+pub fn handle(x: *Exchange) !void {
+    var segs: [6][]const u8 = undefined;
+    var n: usize = 0;
+    var it = std.mem.tokenizeScalar(u8, x.path["/api/".len..], '/');
+    while (it.next()) |s| {
+        if (n == segs.len) return x.sendError(.not_found, "NotFound", "no such endpoint");
+        segs[n] = s;
+        n += 1;
+    }
+    const p = segs[0..n];
+    if (n == 0) return x.sendError(.not_found, "NotFound", "no such endpoint");
+
+    if (eql(p[0], "version") and n == 1) {
+        return x.sendJson(.ok, "{\"name\":\"pdftools\",\"api\":1}");
+    }
+    if (eql(p[0], "commands") and n == 1) return listCommands(x);
+    if (eql(p[0], "ops") and n == 1) {
+        const o = try JsonOut.create(x.arena);
+        try o.jw.write(.{ .ops = op_docs });
+        return x.sendJson(.ok, o.bytes());
+    }
+    if (eql(p[0], "blobs") and n == 1) {
+        if (x.method != .POST) return methodNotAllowed(x);
+        return putBlob(x);
+    }
+    if (!eql(p[0], "docs")) return x.sendError(.not_found, "NotFound", "no such endpoint");
+    if (n == 1) return switch (x.method) {
+        .GET => listDocs(x),
+        .POST => openDoc(x),
+        else => methodNotAllowed(x),
+    };
+
+    const store = &x.server.store;
+    const sess = store.acquire(p[1]) orelse return x.sendError(.not_found, "NoSuchDocument", "unknown document id (the server may have been restarted)");
+    defer store.release(sess);
+
+    if (n == 2) return switch (x.method) {
+        .GET, .HEAD => sendInfo(x, sess, .ok, &.{}),
+        .DELETE => {
+            _ = store.remove(&sess.id);
+            return x.sendJson(.ok, "{\"ok\":true}");
+        },
+        else => methodNotAllowed(x),
+    };
+    const sub = p[2];
+    if (n == 3) {
+        if (eql(sub, "pdf")) return if (x.method == .GET or x.method == .HEAD) sendPdf(x, sess, false) else methodNotAllowed(x);
+        if (eql(sub, "download")) return switch (x.method) {
+            .GET, .HEAD => download(x, sess, null),
+            .POST => downloadPost(x, sess),
+            else => methodNotAllowed(x),
+        };
+        if (eql(sub, "ops")) return if (x.method == .POST) applyOps(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "undo") or eql(sub, "redo")) {
+            if (x.method != .POST) return methodNotAllowed(x);
+            return undoRedo(x, sess, eql(sub, "undo"));
+        }
+        if (eql(sub, "text")) return if (x.method == .GET) extractText(x, sess) else methodNotAllowed(x);
+    }
+    if (n == 4 and eql(sub, "attachments")) {
+        if (x.method != .GET) return methodNotAllowed(x);
+        const idx = std.fmt.parseInt(usize, p[3], 10) catch return x.sendError(.bad_request, "BadIndex", "attachment index must be a number");
+        return getAttachment(x, sess, idx);
+    }
+    return x.sendError(.not_found, "NotFound", "no such endpoint");
+}
+
+fn eql(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+fn methodNotAllowed(x: *Exchange) !void {
+    return x.sendError(.method_not_allowed, "MethodNotAllowed", "method not allowed for this endpoint");
+}
+
+const JsonOut = struct {
+    aw: std.Io.Writer.Allocating,
+    jw: Stringify,
+
+    fn create(a: Allocator) !*JsonOut {
+        const o = try a.create(JsonOut);
+        o.aw = .init(a);
+        o.jw = .{ .writer = &o.aw.writer };
+        return o;
+    }
+    fn bytes(o: *JsonOut) []const u8 {
+        return o.aw.written();
+    }
+};
+
+/// The CLI command table of src/main.zig. Under `zig build test` the root
+/// module is the test runner, which has none.
+fn listCommands(x: *Exchange) !void {
+    const root = @import("root");
+    const o = try JsonOut.create(x.arena);
+    const jw = &o.jw;
+    try jw.beginObject();
+    try jw.objectField("commands");
+    try jw.beginArray();
+    if (@hasDecl(root, "commands")) {
+        for (root.commands) |c| {
+            try jw.write(.{ .name = c.name, .aliases = c.aliases, .summary = c.summary, .usage = c.usage });
+        }
+    }
+    try jw.endArray();
+    if (@hasDecl(root, "version")) {
+        try jw.objectField("version");
+        try jw.write(root.version);
+    }
+    try jw.endObject();
+    try x.sendJson(.ok, o.bytes());
+}
+
+// Documents
+
+fn listDocs(x: *Exchange) !void {
+    const store = &x.server.store;
+    const list = try store.list(x.arena);
+    defer for (list) |s| store.release(s);
+    const o = try JsonOut.create(x.arena);
+    const jw = &o.jw;
+    try jw.beginObject();
+    try jw.objectField("docs");
+    try jw.beginArray();
+    for (list) |s| {
+        s.mutex.lockUncancelable(x.io());
+        defer s.mutex.unlock(x.io());
+        try jw.beginObject();
+        try jw.objectField("id");
+        try jw.write(s.idSlice());
+        try jw.objectField("name");
+        try jw.write(s.name);
+        try jw.objectField("version");
+        try jw.write(s.version);
+        try jw.objectField("size");
+        try jw.write(s.bytes.len);
+        try jw.objectField("pageCount");
+        if (s.doc(x.gpa())) |d| try jw.write(d.pageCount() catch 0) else |_| try jw.write(0);
+        try jw.endObject();
+    }
+    try jw.endArray();
+    try jw.endObject();
+    try x.sendJson(.ok, o.bytes());
+}
+
+fn openDoc(x: *Exchange) !void {
+    const gpa = x.gpa();
+    const name = x.queryParam("name") orelse "document.pdf";
+    const password = x.queryParam("password") orelse "";
+    const body = try x.readBody(gpa);
+    if (body.len == 0) {
+        gpa.free(body);
+        return x.sendError(.bad_request, "EmptyBody", "send the PDF file as the request body");
+    }
+    const sess = x.server.store.open(baseName(name), body, password) catch |err| {
+        const msg = switch (err) {
+            error.IncorrectPassword => "the PDF is encrypted: wrong or missing password",
+            error.UnsupportedEncryption => "the PDF uses an unsupported encryption method",
+            error.NotAPdf => "not a PDF file",
+            error.InvalidPdf => "the PDF is damaged beyond repair",
+            error.OutOfMemory => "out of memory",
+        };
+        const status: Status = switch (err) {
+            error.IncorrectPassword => .unauthorized,
+            error.OutOfMemory => .service_unavailable,
+            else => .unprocessable_entity,
+        };
+        return x.sendError(status, @errorName(err), msg);
+    };
+    server.logLine("opened '{s}' as {s} ({d} bytes)", .{ sess.name, sess.idSlice(), sess.bytes.len });
+    const store = &x.server.store;
+    const s = store.acquire(&sess.id) orelse return x.sendError(.gone, "Gone", "document was closed");
+    defer store.release(s);
+    return sendInfo(x, s, .created, &.{});
+}
+
+fn baseName(path: []const u8) []const u8 {
+    var p = path;
+    if (std.mem.lastIndexOfAny(u8, p, "/\\")) |i| p = p[i + 1 ..];
+    return if (p.len == 0) "document.pdf" else p;
+}
+
+fn sendInfo(x: *Exchange, sess: *Session, status: Status, notes: []const []const u8) !void {
+    sess.mutex.lockUncancelable(x.io());
+    defer sess.mutex.unlock(x.io());
+    const o = try JsonOut.create(x.arena);
+    try writeInfo(x, &o.jw, sess, notes);
+    try x.sendJson(status, o.bytes());
+}
+
+fn sectionError(jw: *Stringify, field: []const u8, err: anyerror) !void {
+    try jw.objectField(field);
+    try jw.write(null);
+    var buf: [64]u8 = undefined;
+    const ef = std.fmt.bufPrint(&buf, "{s}Error", .{field}) catch "error";
+    try jw.objectField(ef);
+    try jw.write(@errorName(err));
+}
+
+/// The full document description. Caller holds `sess.mutex`.
+fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, notes: []const []const u8) !void {
+    const arena = x.arena;
+    try jw.beginObject();
+    try jw.objectField("id");
+    try jw.write(sess.idSlice());
+    try jw.objectField("name");
+    try jw.write(sess.name);
+    try jw.objectField("version");
+    try jw.write(sess.version);
+    try jw.objectField("size");
+    try jw.write(sess.bytes.len);
+    try jw.objectField("canUndo");
+    try jw.write(sess.undo.items.len > 0);
+    try jw.objectField("canRedo");
+    try jw.write(sess.redo.items.len > 0);
+    try jw.objectField("undoLabel");
+    try jw.write(sess.undoLabel());
+    try jw.objectField("redoLabel");
+    try jw.write(sess.redoLabel());
+    if (notes.len > 0) {
+        try jw.objectField("notes");
+        try jw.write(notes);
+    }
+
+    const doc = sess.doc(x.gpa()) catch |err| {
+        try jw.objectField("error");
+        try jw.write(@errorName(err));
+        try jw.endObject();
+        return;
+    };
+    try jw.objectField("pdfVersion");
+    try jw.print("\"{d}.{d}\"", .{ doc.version.major, doc.version.minor });
+
+    // Pages.
+    const count = doc.pageCount() catch 0;
+    try jw.objectField("pageCount");
+    try jw.write(count);
+    try jw.objectField("pages");
+    try jw.beginArray();
+    for (0..count) |i| {
+        try jw.beginObject();
+        if (doc.pageDict(i)) |page| {
+            const mb = doc.pageMediaBox(page) catch [4]f64{ 0, 0, 612, 792 };
+            const cb = doc.pageCropBox(page) catch mb;
+            try jw.objectField("w");
+            try jw.write(cb[2] - cb[0]);
+            try jw.objectField("h");
+            try jw.write(cb[3] - cb[1]);
+            try jw.objectField("rotate");
+            try jw.write(doc.pageRotation(page) catch 0);
+            try jw.objectField("mediaBox");
+            try jw.write(mb);
+            try jw.objectField("cropBox");
+            try jw.write(cb);
+        } else |err| {
+            try jw.objectField("error");
+            try jw.write(@errorName(err));
+        }
+        try jw.endObject();
+    }
+    try jw.endArray();
+
+    // Metadata (pdf.meta).
+    if (pdf.meta.getInfo(doc, arena)) |entries| {
+        try jw.objectField("info");
+        try jw.write(entries);
+    } else |err| try sectionError(jw, "info", err);
+
+    if (pdf.meta.outline(doc, arena)) |items| {
+        try jw.objectField("outline");
+        try jw.write(items);
+    } else |err| try sectionError(jw, "outline", err);
+
+    // Attachments (pdf.attach) — without their data.
+    if (pdf.attach.list(doc, arena)) |atts| {
+        try jw.objectField("attachments");
+        try jw.beginArray();
+        for (atts, 0..) |att, i| {
+            try jw.beginObject();
+            try jw.objectField("index");
+            try jw.write(i);
+            try jw.objectField("name");
+            try jw.write(att.name);
+            try jw.objectField("description");
+            try jw.write(att.description);
+            try jw.objectField("size");
+            try jw.write(att.data.len);
+            try jw.objectField("page");
+            try jw.write(att.page);
+            try jw.endObject();
+        }
+        try jw.endArray();
+    } else |err| try sectionError(jw, "attachments", err);
+
+    // Form fields (pdf.forms) — serialized generically (plain data only).
+    if (pdf.forms.listFields(doc, arena)) |fields| {
+        try jw.objectField("fields");
+        try writePlain(jw, fields, 0);
+    } else |err| try sectionError(jw, "fields", err);
+
+    // Annotations, including widgets with their field data (annots.zig).
+    if (annots.list(doc, arena)) |items| {
+        try jw.objectField("annotations");
+        try jw.write(items);
+    } else |err| try sectionError(jw, "annotations", err);
+
+    try jw.endObject();
+}
+
+/// Serialize plain data (numbers, strings, enums, optionals, slices, structs
+/// and tagged unions of those); pointers to single objects (document
+/// internals) are skipped so arbitrary library structs are safe to dump.
+fn writePlain(jw: *Stringify, v: anytype, comptime depth: u32) Stringify.Error!void {
+    const T = @TypeOf(v);
+    if (comptime depth > 6) return jw.write(null);
+    switch (@typeInfo(T)) {
+        .bool, .int, .comptime_int, .null => try jw.write(v),
+        .float, .comptime_float => try jw.write(if (std.math.isFinite(v)) v else 0),
+        .@"enum", .enum_literal => try jw.write(v),
+        .optional => if (v) |inner| try writePlain(jw, inner, depth) else try jw.write(null),
+        .array => |info| {
+            if (info.child == u8) return jw.write(&v);
+            try jw.beginArray();
+            for (v) |item| try writePlain(jw, item, depth + 1);
+            try jw.endArray();
+        },
+        .pointer => |info| switch (info.size) {
+            .slice => {
+                if (info.child == u8) return jw.write(v);
+                try jw.beginArray();
+                for (v) |item| try writePlain(jw, item, depth + 1);
+                try jw.endArray();
+            },
+            .one => switch (@typeInfo(info.child)) {
+                .array => try writePlain(jw, v.*, depth),
+                else => try jw.write(null),
+            },
+            else => try jw.write(null),
+        },
+        .@"struct" => |info| {
+            try jw.beginObject();
+            inline for (info.field_names, info.field_types) |fname, ftype| {
+                if (comptime isPlain(ftype, 0)) {
+                    try jw.objectField(fname);
+                    try writePlain(jw, @field(v, fname), depth + 1);
+                }
+            }
+            try jw.endObject();
+        },
+        .@"union" => |info| {
+            if (info.tag_type == null) return jw.write(null);
+            switch (v) {
+                inline else => |payload| try writePlain(jw, payload, depth + 1),
+            }
+        },
+        else => try jw.write(null),
+    }
+}
+
+fn isPlain(comptime T: type, comptime depth: u32) bool {
+    if (depth > 4) return true;
+    return switch (@typeInfo(T)) {
+        .bool, .int, .float, .@"enum", .comptime_int, .comptime_float => true,
+        .optional => |o| isPlain(o.child, depth + 1),
+        .array => |a| isPlain(a.child, depth + 1),
+        .pointer => |p| p.size == .slice or (p.size == .one and @typeInfo(p.child) == .array),
+        .@"struct", .@"union" => true,
+        else => false,
+    };
+}
+
+// PDF bytes, download
+
+fn contentDisposition(a: Allocator, kind: []const u8, name: []const u8) ![]const u8 {
+    var ascii: std.ArrayList(u8) = .empty;
+    var pct: std.ArrayList(u8) = .empty;
+    for (name) |c| {
+        try ascii.append(a, if (c >= 0x20 and c < 0x7f and c != '"' and c != '\\') c else '_');
+        if (std.ascii.isAlphanumeric(c) or c == '.' or c == '-' or c == '_') {
+            try pct.append(a, c);
+        } else {
+            try pct.print(a, "%{X:0>2}", .{c});
+        }
+    }
+    return std.fmt.allocPrint(a, "{s}; filename=\"{s}\"; filename*=UTF-8''{s}", .{ kind, ascii.items, pct.items });
+}
+
+fn sendPdf(x: *Exchange, sess: *Session, attachment: bool) !void {
+    var ver_buf: [16]u8 = undefined;
+    sess.mutex.lockUncancelable(x.io());
+    const bytes = x.arena.dupe(u8, sess.bytes) catch |err| {
+        sess.mutex.unlock(x.io());
+        return err;
+    };
+    const ver = std.fmt.bufPrint(&ver_buf, "{d}", .{sess.version}) catch "0";
+    const name = try x.arena.dupe(u8, sess.name);
+    sess.mutex.unlock(x.io());
+    try x.send(.ok, "application/pdf", bytes, &.{
+        .{ .name = "cache-control", .value = "no-store" },
+        .{ .name = "x-pdf-version", .value = ver },
+        .{ .name = "content-disposition", .value = try contentDisposition(x.arena, if (attachment) "attachment" else "inline", name) },
+    });
+}
+
+const EncryptReq = struct {
+    user_password: []const u8 = "",
+    owner_password: []const u8 = "",
+    method: []const u8 = "aes_256",
+    print: bool = true,
+    print_high: bool = true,
+    copy: bool = true,
+    modify: bool = true,
+    annotate: bool = true,
+    fill_forms: bool = true,
+    assemble: bool = true,
+    accessibility: bool = true,
+};
+
+const DownloadReq = struct {
+    object_streams: bool = false,
+    uncompress: bool = false,
+    name: ?[]const u8 = null,
+    encrypt: ?EncryptReq = null,
+};
+
+fn downloadPost(x: *Exchange, sess: *Session) !void {
+    const body = try x.readBody(x.arena);
+    const req = std.json.parseFromSliceLeaky(DownloadReq, x.arena, if (body.len == 0) "{}" else body, .{ .ignore_unknown_fields = true }) catch
+        return x.sendError(.bad_request, "InvalidJson", "expected {object_streams, name, encrypt:{user_password, owner_password, method, print, copy, ...}}");
+    return download(x, sess, req);
+}
+
+fn download(x: *Exchange, sess: *Session, req_in: ?DownloadReq) !void {
+    var req = req_in orelse DownloadReq{};
+    if (req_in == null) {
+        req.object_streams = x.queryFlag("object_streams") or x.queryFlag("compress");
+        req.uncompress = x.queryFlag("uncompress");
+        req.name = x.queryParam("name");
+    }
+    const plain = !req.object_streams and !req.uncompress and req.encrypt == null;
+    if (plain and req.name == null) return sendPdf(x, sess, true);
+
+    var name: []const u8 = undefined;
+    var bytes: []const u8 = undefined;
+    {
+        sess.mutex.lockUncancelable(x.io());
+        defer sess.mutex.unlock(x.io());
+        name = try x.arena.dupe(u8, req.name orelse sess.name);
+        if (plain) {
+            bytes = try x.arena.dupe(u8, sess.bytes);
+        } else {
+            var opts: pdf.SaveOptions = .{ .object_streams = req.object_streams, .uncompress = req.uncompress };
+            if (req.encrypt) |e| {
+                const method = std.meta.stringToEnum(pdf.crypt.Method, e.method) orelse
+                    return x.sendError(.bad_request, "BadMethod", "encryption method must be one of rc4_40, rc4_128, aes_128, aes_256");
+                var perms: pdf.crypt.Permissions = .all;
+                perms.print = e.print;
+                perms.print_high = e.print_high;
+                perms.copy = e.copy;
+                perms.modify = e.modify;
+                perms.annotate = e.annotate;
+                perms.fill_forms = e.fill_forms;
+                perms.assemble = e.assemble;
+                perms.accessibility = e.accessibility;
+                opts.encrypt = .{
+                    .method = method,
+                    .user_password = e.user_password,
+                    .owner_password = if (e.owner_password.len > 0) e.owner_password else e.user_password,
+                    .permissions = perms,
+                };
+            }
+            const doc = pdf.Document.open(x.gpa(), sess.bytes, .{ .borrow = true }) catch |err|
+                return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
+            defer doc.deinit();
+            const out = pdf.writer.saveToBytes(doc, x.gpa(), opts) catch |err| {
+                const status: Status = if (err == error.UnsupportedEncryption) .not_implemented else .internal_server_error;
+                const msg = if (err == error.UnsupportedEncryption) "encryption is not available yet (pdf.crypt)" else "cannot serialize the document";
+                return x.sendError(status, @errorName(err), msg);
+            };
+            defer x.gpa().free(out);
+            bytes = try x.arena.dupe(u8, out);
+        }
+    }
+    try x.send(.ok, "application/pdf", bytes, &.{
+        .{ .name = "cache-control", .value = "no-store" },
+        .{ .name = "content-disposition", .value = try contentDisposition(x.arena, "attachment", name) },
+    });
+}
+
+// Undo / redo
+
+fn undoRedo(x: *Exchange, sess: *Session, undo: bool) !void {
+    const changed = blk: {
+        sess.mutex.lockUncancelable(x.io());
+        defer sess.mutex.unlock(x.io());
+        break :blk if (undo) try sess.undoStep(x.gpa()) else try sess.redoStep(x.gpa());
+    };
+    if (!changed) return x.sendError(.conflict, if (undo) "NothingToUndo" else "NothingToRedo", if (undo) "nothing to undo" else "nothing to redo");
+    return sendInfo(x, sess, .ok, &.{});
+}
+
+// Text, attachments, blobs
+
+fn extractText(x: *Exchange, sess: *Session) !void {
+    const gpa = x.gpa();
+    sess.mutex.lockUncancelable(x.io());
+    defer sess.mutex.unlock(x.io());
+    const doc = sess.doc(gpa) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
+    const count = doc.pageCount() catch 0;
+    const o = try JsonOut.create(x.arena);
+    const jw = &o.jw;
+    if (x.queryParam("page")) |ps| {
+        const pi = std.fmt.parseInt(usize, ps, 10) catch return x.sendError(.bad_request, "BadPage", "page must be a zero-based page index");
+        if (pi >= count) return x.sendError(.bad_request, "PageOutOfRange", "page index out of range");
+        const text = pdf.text.extractPage(doc, gpa, pi) catch |err| return textError(x, err);
+        defer gpa.free(text);
+        try jw.beginObject();
+        try jw.objectField("page");
+        try jw.write(pi);
+        try jw.objectField("text");
+        try jw.write(text);
+        try jw.endObject();
+    } else {
+        try jw.beginObject();
+        try jw.objectField("pages");
+        try jw.beginArray();
+        for (0..count) |pi| {
+            const text = pdf.text.extractPage(doc, gpa, pi) catch |err| return textError(x, err);
+            defer gpa.free(text);
+            try jw.write(text);
+        }
+        try jw.endArray();
+        try jw.endObject();
+    }
+    try x.sendJson(.ok, o.bytes());
+}
+
+fn textError(x: *Exchange, err: anyerror) !void {
+    if (err == error.NotImplemented) return x.sendError(.not_implemented, "NotImplemented", "text extraction is not available yet (pdf.text.extractPage)");
+    return x.sendError(.unprocessable_entity, @errorName(err), "text extraction failed");
+}
+
+fn getAttachment(x: *Exchange, sess: *Session, index: usize) !void {
+    var data: []const u8 = undefined;
+    var name: []const u8 = undefined;
+    {
+        sess.mutex.lockUncancelable(x.io());
+        defer sess.mutex.unlock(x.io());
+        const doc = sess.doc(x.gpa()) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
+        const atts = pdf.attach.list(doc, x.arena) catch |err| {
+            if (err == error.NotImplemented) return x.sendError(.not_implemented, "NotImplemented", "attachments are not available yet (pdf.attach.list)");
+            return x.sendError(.unprocessable_entity, @errorName(err), "cannot list attachments");
+        };
+        if (index >= atts.len) return x.sendError(.not_found, "NoSuchAttachment", "attachment index out of range");
+        data = try x.arena.dupe(u8, atts[index].data);
+        name = try x.arena.dupe(u8, atts[index].name);
+    }
+    try x.send(.ok, "application/octet-stream", data, &.{
+        .{ .name = "content-disposition", .value = try contentDisposition(x.arena, "attachment", baseName(name)) },
+    });
+}
+
+fn putBlob(x: *Exchange) !void {
+    const gpa = x.gpa();
+    const name = x.queryParam("name") orelse "upload";
+    const body = try x.readBody(gpa);
+    const size = body.len;
+    if (size == 0) {
+        gpa.free(body);
+        return x.sendError(.bad_request, "EmptyBody", "send the file as the request body");
+    }
+    const id = try x.server.store.putBlob(baseName(name), body);
+    const o = try JsonOut.create(x.arena);
+    try o.jw.write(.{ .id = @as([]const u8, &id), .size = size, .name = baseName(name) });
+    try x.sendJson(.created, o.bytes());
+}
+
+// Edit operations
+
+/// One edit operation. Fields used depend on `op`:
+///   rotate        pages?, angle (90, 180, 270, -90; default 90)
+///   delete        pages
+///   reorder       order (new order of zero-based indices; may omit/duplicate)
+///   move          pages, to (insert before original page index `to`; = count for the end)
+///   duplicate     pages (each copy goes right after its original)
+///   insert        blob | doc | data, source_pages?, at? (default: end)
+///   merge         blob | doc | data (append all pages)
+///   insert_blank  at?, size? [w, h]
+///   set_info      info: {Key: "value" | null}
+///   fill          values: {name: value} | [{name, value}], need_appearances?, flatten?
+///   flatten
+///   add_annot     annot: annots.Spec
+///   delete_annot  page, index
+///   image         blob | data, page, rect, under?, keep_aspect?
+///   stamp         blob | doc | data, mode ("stamp" | "background"), multi?, pages?
+///   attach        blob | data, name, description?, page?
+const OpReq = struct {
+    op: []const u8,
+    pages: ?[]const u32 = null,
+    order: ?[]const u32 = null,
+    angle: ?i64 = null,
+    to: ?u32 = null,
+    at: ?u32 = null,
+    blob: ?[]const u8 = null,
+    data: ?[]const u8 = null,
+    doc: ?[]const u8 = null,
+    source_pages: ?[]const u32 = null,
+    info: ?std.json.Value = null,
+    values: ?std.json.Value = null,
+    annot: ?annots.Spec = null,
+    page: ?u32 = null,
+    index: ?u32 = null,
+    rect: ?[4]f64 = null,
+    under: bool = false,
+    keep_aspect: bool = true,
+    mode: ?[]const u8 = null,
+    multi: bool = false,
+    name: ?[]const u8 = null,
+    description: ?[]const u8 = null,
+    size: ?[2]f64 = null,
+    need_appearances: bool = false,
+    flatten: bool = false,
+};
+
+const OpError = error{ BadRequest, NotImplemented };
+
+/// State shared by the ops of one request. Everything that edited documents
+/// may still reference (input bytes, source documents) lives until after the
+/// result has been serialized.
+const ApplyCtx = struct {
+    x: *Exchange,
+    doc: *pdf.Document,
+    sources: std.ArrayList(*pdf.Document) = .empty,
+    notes: std.ArrayList([]const u8) = .empty,
+    /// Human-readable failure reason for BadRequest.
+    message: []const u8 = "",
+
+    fn fail(c: *ApplyCtx, comptime fmt: []const u8, args: anytype) error{BadRequest} {
+        c.message = std.fmt.allocPrint(c.x.arena, fmt, args) catch "invalid request";
+        return error.BadRequest;
+    }
+
+    fn note(c: *ApplyCtx, comptime fmt: []const u8, args: anytype) void {
+        const s = std.fmt.allocPrint(c.x.arena, fmt, args) catch return;
+        c.notes.append(c.x.arena, s) catch {};
+    }
+
+    fn deinit(c: *ApplyCtx) void {
+        for (c.sources.items) |d| d.deinit();
+    }
+
+    /// Input bytes from `blob`, `data` (base64 or data: URL) or `doc` (another session).
+    fn input(c: *ApplyCtx, op: OpReq, what: []const u8) ![]const u8 {
+        const x = c.x;
+        if (op.blob) |id| {
+            return (try x.server.store.blobCopy(x.arena, id)) orelse c.fail("unknown or expired upload '{s}' for {s}", .{ id, what });
+        }
+        if (op.data) |d| {
+            const b64 = if (std.mem.indexOf(u8, d, "base64,")) |i| d[i + 7 ..] else d;
+            const dec = std.base64.standard.Decoder;
+            const n = dec.calcSizeForSlice(b64) catch return c.fail("{s}: invalid base64 data", .{what});
+            const out = try x.arena.alloc(u8, n);
+            dec.decode(out, b64) catch return c.fail("{s}: invalid base64 data", .{what});
+            return out;
+        }
+        if (op.doc) |id| {
+            const store = &x.server.store;
+            const other = store.acquire(id) orelse return c.fail("unknown document '{s}'", .{id});
+            defer store.release(other);
+            other.mutex.lockUncancelable(x.io());
+            defer other.mutex.unlock(x.io());
+            return try x.arena.dupe(u8, other.bytes);
+        }
+        return c.fail("{s}: missing 'blob', 'data' or 'doc'", .{what});
+    }
+
+    fn sourceDoc(c: *ApplyCtx, op: OpReq) !*pdf.Document {
+        const bytes = try c.input(op, op.op);
+        const d = pdf.Document.open(c.x.gpa(), bytes, .{ .borrow = true }) catch |err|
+            return c.fail("{s}: the source is not a usable PDF ({s})", .{ op.op, @errorName(err) });
+        c.sources.append(c.x.arena, d) catch |err| {
+            d.deinit();
+            return err;
+        };
+        return d;
+    }
+};
+
+/// Reference for every op, served at /api/ops for the docs page.
+pub const OpDoc = struct { name: []const u8, label: []const u8, fields: []const u8 };
+
+pub const op_docs = [_]OpDoc{
+    .{ .name = "rotate", .label = "Rotate pages", .fields = "pages?, angle (90, 180, 270 or -90; default 90)" },
+    .{ .name = "delete", .label = "Delete pages", .fields = "pages" },
+    .{ .name = "reorder", .label = "Reorder pages", .fields = "order (the new page order; pages may be left out or repeated)" },
+    .{ .name = "move", .label = "Move pages", .fields = "pages, to (insert before original page `to`; the page count appends)" },
+    .{ .name = "duplicate", .label = "Duplicate pages", .fields = "pages (each copy goes right after its original)" },
+    .{ .name = "insert", .label = "Insert pages", .fields = "blob | doc | data, source_pages?, at? (default: end)" },
+    .{ .name = "merge", .label = "Append document", .fields = "blob | doc | data" },
+    .{ .name = "insert_blank", .label = "Insert blank page", .fields = "at?, size? [w, h] (default: the size of the neighbouring page)" },
+    .{ .name = "set_info", .label = "Edit properties", .fields = "info: {Key: \"value\" | null}" },
+    .{ .name = "fill", .label = "Fill form", .fields = "values: {name: value} | [{name, value}], need_appearances?, flatten?" },
+    .{ .name = "flatten", .label = "Flatten form", .fields = "annotations? (also bake annotations and stamps)" },
+    .{ .name = "add_field", .label = "Add form field", .fields = "field: {type (text, checkbox, radio, combo, list, signature), page, rect, name?, group? (radio group to join), " ++
+        "tooltip?, required?, read_only?, multiline?, password?, comb?, max_len?, multi_select?, editable?, options? ([\"a\", ...] or [{value, label}]), " ++
+        "value?, default_value?, export_value?, font_size? (0 = auto), alignment? (left, center, right), color?, border_color?, background_color? ([] = none), border_width?}" },
+    .{ .name = "update_field", .label = "Edit form field", .fields = "name, set: {the add_field properties except type, page, rect and group}; page + index select the radio button whose export_value changes" },
+    .{ .name = "add_annot", .label = "Add annotation", .fields = "annot: {page, type (text, freetext, square, circle, line, highlight, underline, strikeout, squiggly, ink), " ++
+        "rect?, color?, fill?, opacity?, width?, contents?, author?, font_size?, quads?, paths?, line?}" },
+    .{ .name = "update_annot", .label = "Edit annotation", .fields = "page, index, rect?, to_page?, set?: {color, fill, width, opacity, contents, font_size}" },
+    .{ .name = "move_annot", .label = "Move", .fields = "page, index, rect, to_page? (annotations and form widgets)" },
+    .{ .name = "delete_annot", .label = "Delete", .fields = "page, index (a widget takes its field along when it is the field's last one)" },
+    .{ .name = "flatten_annots", .label = "Flatten annotations", .fields = "pages? or page + index (one annotation); widgets are left alone" },
+    .{ .name = "image", .label = "Place image", .fields = "blob | data, page, rect, keep_aspect? (default true), description?, flatten? (draw into the page content), under? (behind the content)" },
+    .{ .name = "stamp", .label = "Stamp", .fields = "blob | doc | data, mode (stamp | background), multi?, pages?" },
+    .{ .name = "background", .label = "Add background", .fields = "as stamp, with mode background" },
+    .{ .name = "attach", .label = "Attach file", .fields = "blob | data, name, description?, page?" },
+};
+
+fn opLabel(op: []const u8) []const u8 {
+    for (op_docs) |d| if (eql(d.name, op)) return d.label;
+    return op;
+}
+
+fn applyOps(x: *Exchange, sess: *Session) !void {
+    const arena = x.arena;
+    const gpa = x.gpa();
+    const body = try x.readBody(arena);
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch
+        return x.sendError(.bad_request, "InvalidJson", "request body must be a JSON object");
+    if (root != .object) return x.sendError(.bad_request, "InvalidJson", "request body must be a JSON object");
+
+    var ops: std.ArrayList(OpReq) = .empty;
+    const popts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+    if (root.object.get("ops")) |list| {
+        if (list != .array) return x.sendError(.bad_request, "InvalidJson", "'ops' must be an array");
+        for (list.array.items, 0..) |item, i| {
+            const op = std.json.parseFromValueLeaky(OpReq, arena, item, popts) catch |err| {
+                const msg = try std.fmt.allocPrint(arena, "ops[{d}]: invalid operation ({s})", .{ i, @errorName(err) });
+                return x.sendError(.bad_request, "InvalidOp", msg);
+            };
+            try ops.append(arena, op);
+        }
+    } else {
+        const op = std.json.parseFromValueLeaky(OpReq, arena, root, popts) catch |err| {
+            const msg = try std.fmt.allocPrint(arena, "invalid operation ({s})", .{@errorName(err)});
+            return x.sendError(.bad_request, "InvalidOp", msg);
+        };
+        try ops.append(arena, op);
+    }
+    if (ops.items.len == 0) return x.sendError(.bad_request, "NoOps", "no operations given");
+    const expected: ?i64 = if (root.object.get("version")) |v| (if (v == .integer) v.integer else null) else null;
+
+    var notes: []const []const u8 = &.{};
+    {
+        sess.mutex.lockUncancelable(x.io());
+        defer sess.mutex.unlock(x.io());
+        if (expected) |ev| if (ev != sess.version) {
+            const msg = try std.fmt.allocPrint(arena, "the document changed (version {d}, expected {d}); reload and retry", .{ sess.version, ev });
+            return x.sendError(.conflict, "VersionConflict", msg);
+        };
+
+        const doc = pdf.Document.open(gpa, sess.bytes, .{ .borrow = true }) catch |err|
+            return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
+        defer doc.deinit();
+        var c: ApplyCtx = .{ .x = x, .doc = doc };
+        defer c.deinit();
+
+        for (ops.items, 0..) |op, i| {
+            applyOne(&c, op) catch |err| {
+                const where = if (ops.items.len > 1) try std.fmt.allocPrint(arena, "ops[{d}] ({s}): ", .{ i, op.op }) else try std.fmt.allocPrint(arena, "{s}: ", .{op.op});
+                const status: Status, const msg: []const u8 = switch (err) {
+                    error.BadRequest => .{ .unprocessable_entity, c.message },
+                    error.NotImplemented => .{ .not_implemented, "this operation is not available yet (library function not implemented)" },
+                    error.UnsupportedEncryption => .{ .not_implemented, "encryption is not available yet" },
+                    error.OutOfMemory => .{ .service_unavailable, "out of memory" },
+                    error.PageOutOfRange => .{ .unprocessable_entity, "page index out of range" },
+                    error.AnnotationNotFound => .{ .not_found, "annotation not found (the document may have changed)" },
+                    error.CannotDeleteFormField => .{ .unprocessable_entity, "form field widgets cannot be deleted as annotations" },
+                    error.UnsupportedAnnotationType => .{ .unprocessable_entity, "unsupported annotation type" },
+                    error.InvalidAnnotation => .{ .unprocessable_entity, "invalid annotation geometry" },
+                    else => .{ .unprocessable_entity, @errorName(err) },
+                };
+                const full = try std.mem.concat(arena, u8, &.{ where, msg });
+                return x.sendError(status, @errorName(err), full);
+            };
+        }
+
+        const out = pdf.writer.saveToBytes(doc, gpa, .{}) catch |err|
+            return x.sendError(.internal_server_error, @errorName(err), "cannot serialize the edited document");
+        const label = if (ops.items.len == 1) opLabel(ops.items[0].op) else blk: {
+            const first = opLabel(ops.items[0].op);
+            var same = true;
+            for (ops.items) |op| same = same and eql(op.op, ops.items[0].op);
+            break :blk if (same) first else "Multiple edits";
+        };
+        sess.commit(gpa, out, label) catch |err| {
+            gpa.free(out);
+            return err;
+        };
+        notes = c.notes.items;
+    }
+    return sendInfo(x, sess, .ok, notes);
+}
+
+fn allPages(a: Allocator, n: usize) ![]u32 {
+    const out = try a.alloc(u32, n);
+    for (out, 0..) |*p, i| p.* = @intCast(i);
+    return out;
+}
+
+fn checkPages(c: *ApplyCtx, pages: []const u32, count: usize) !void {
+    for (pages) |p| if (p >= count) return c.fail("page index {d} out of range (document has {d} pages)", .{ p, count });
+}
+
+fn contains(list: []const u32, v: u32) bool {
+    return std.mem.indexOfScalar(u32, list, v) != null;
+}
+
+fn applyOne(c: *ApplyCtx, op: OpReq) !void {
+    const doc = c.doc;
+    const arena = c.x.arena;
+    const gpa = c.x.gpa();
+    const count = try doc.pageCount();
+    const name = op.op;
+
+    if (eql(name, "rotate")) {
+        const pages = op.pages orelse try allPages(arena, count);
+        try checkPages(c, pages, count);
+        const angle = @mod(op.angle orelse 90, 360);
+        const rot: pdf.pagespec.Rotation = switch (angle) {
+            0 => return,
+            90 => .right,
+            180 => .down,
+            270 => .left,
+            else => return c.fail("angle must be a multiple of 90", .{}),
+        };
+        try pdf.ops.rotatePages(doc, pages, rot);
+    } else if (eql(name, "delete")) {
+        const pages = op.pages orelse return c.fail("missing 'pages'", .{});
+        try checkPages(c, pages, count);
+        var keep: std.ArrayList(u32) = .empty;
+        for (0..count) |i| if (!contains(pages, @intCast(i))) try keep.append(arena, @intCast(i));
+        if (keep.items.len == 0) return c.fail("cannot delete every page", .{});
+        try pdf.ops.selectPages(doc, keep.items);
+    } else if (eql(name, "reorder")) {
+        const order = op.order orelse return c.fail("missing 'order'", .{});
+        if (order.len == 0) return c.fail("'order' is empty", .{});
+        try checkPages(c, order, count);
+        try pdf.ops.selectPages(doc, order);
+    } else if (eql(name, "move")) {
+        const pages = op.pages orelse return c.fail("missing 'pages'", .{});
+        try checkPages(c, pages, count);
+        const to = @min(op.to orelse return c.fail("missing 'to'", .{}), @as(u32, @intCast(count)));
+        const moving = try arena.dupe(u32, pages);
+        std.mem.sort(u32, moving, {}, std.sort.asc(u32));
+        var order: std.ArrayList(u32) = .empty;
+        var inserted = false;
+        for (0..count) |i| {
+            const idx: u32 = @intCast(i);
+            if (!inserted and idx >= to) {
+                try order.appendSlice(arena, moving);
+                inserted = true;
+            }
+            if (!contains(moving, idx)) try order.append(arena, idx);
+        }
+        if (!inserted) try order.appendSlice(arena, moving);
+        try pdf.ops.selectPages(doc, order.items);
+    } else if (eql(name, "duplicate")) {
+        const pages = op.pages orelse return c.fail("missing 'pages'", .{});
+        try checkPages(c, pages, count);
+        var order: std.ArrayList(u32) = .empty;
+        for (0..count) |i| {
+            try order.append(arena, @intCast(i));
+            if (contains(pages, @intCast(i))) try order.append(arena, @intCast(i));
+        }
+        try pdf.ops.selectPages(doc, order.items);
+    } else if (eql(name, "insert") or eql(name, "merge")) {
+        const src = try c.sourceDoc(op);
+        const src_count = try src.pageCount();
+        const sp = op.source_pages orelse try allPages(arena, src_count);
+        for (sp) |p| if (p >= src_count) return c.fail("source page {d} out of range (source has {d} pages)", .{ p, src_count });
+        const at: usize = if (eql(name, "merge")) count else @min(op.at orelse count, count);
+        try pdf.ops.insertPages(doc, src, sp, at);
+        c.note("inserted {d} page(s)", .{sp.len});
+    } else if (eql(name, "insert_blank")) {
+        try insertBlank(c, op, count);
+    } else if (eql(name, "set_info")) {
+        const info = op.info orelse return c.fail("missing 'info' object", .{});
+        if (info != .object) return c.fail("'info' must be an object", .{});
+        var it = info.object.iterator();
+        while (it.next()) |e| {
+            const key = e.key_ptr.*;
+            if (key.len == 0 or key.len > 127) return c.fail("invalid metadata key", .{});
+            const value: ?[]const u8 = switch (e.value_ptr.*) {
+                .string => |s| if (s.len == 0) null else s,
+                .null => null,
+                else => return c.fail("metadata values must be strings or null", .{}),
+            };
+            try pdf.meta.setInfo(doc, try doc.allocator().dupe(u8, key), if (value) |v| try doc.allocator().dupe(u8, v) else null);
+        }
+    } else if (eql(name, "fill")) {
+        const values = try fieldValues(c, op.values orelse return c.fail("missing 'values'", .{}));
+        const report = try pdf.forms.setValues(doc, gpa, values, .{ .need_appearances = op.need_appearances, .flatten = op.flatten });
+        c.note("filled {d} field(s)", .{report.filled});
+        if (report.unknown.len > 0) c.note("unknown fields: {d}", .{report.unknown.len});
+    } else if (eql(name, "flatten")) {
+        try pdf.forms.flatten(doc, gpa);
+    } else if (eql(name, "add_annot")) {
+        const spec = op.annot orelse return c.fail("missing 'annot'", .{});
+        var nonce: u64 = undefined;
+        c.x.io().random(std.mem.asBytes(&nonce));
+        const now = std.Io.Timestamp.now(c.x.io(), .real).toSeconds();
+        _ = try annots.add(doc, spec, now, nonce);
+    } else if (eql(name, "delete_annot")) {
+        const page = op.page orelse return c.fail("missing 'page'", .{});
+        const index = op.index orelse return c.fail("missing 'index'", .{});
+        try annots.delete(doc, page, index);
+    } else if (eql(name, "image")) {
+        const bytes = try c.input(op, "image");
+        const page = op.page orelse return c.fail("missing 'page'", .{});
+        if (page >= count) return c.fail("page index {d} out of range", .{page});
+        const rect = op.rect orelse return c.fail("missing 'rect'", .{});
+        try pdf.ops.placeImage(doc, bytes, .{ .page = page, .rect = rect, .under = op.under, .keep_aspect = op.keep_aspect });
+    } else if (eql(name, "stamp") or eql(name, "background")) {
+        const overlay = try c.sourceDoc(op);
+        const mode_name = op.mode orelse name;
+        const mode = std.meta.stringToEnum(pdf.ops.OverlayMode, mode_name) orelse return c.fail("mode must be 'stamp' or 'background'", .{});
+        if (op.pages) |p| try checkPages(c, p, count);
+        try pdf.ops.overlayPdf(doc, overlay, .{ .mode = mode, .multi = op.multi, .pages = op.pages });
+    } else if (eql(name, "attach")) {
+        const bytes = try c.input(op, "attach");
+        const fname = op.name orelse return c.fail("missing 'name'", .{});
+        if (op.page) |p| if (p >= count) return c.fail("page index {d} out of range", .{p});
+        const a = doc.allocator();
+        try pdf.attach.add(doc, try a.dupe(u8, baseName(fname)), try a.dupe(u8, bytes), .{
+            .page = op.page,
+            .description = try a.dupe(u8, op.description orelse ""),
+        });
+    } else {
+        return c.fail("unknown operation '{s}'", .{name});
+    }
+}
+
+fn fieldValues(c: *ApplyCtx, v: std.json.Value) ![]pdf.forms.FieldValue {
+    const arena = c.x.arena;
+    var out: std.ArrayList(pdf.forms.FieldValue) = .empty;
+    switch (v) {
+        .object => |obj| {
+            var it = obj.iterator();
+            while (it.next()) |e| try out.append(arena, .{ .name = e.key_ptr.*, .value = try scalarString(c, e.value_ptr.*) });
+        },
+        .array => |arr| for (arr.items) |item| {
+            if (item != .object) return c.fail("'values' entries must be {{name, value}} objects", .{});
+            const n = item.object.get("name") orelse return c.fail("'values' entry without 'name'", .{});
+            if (n != .string) return c.fail("field names must be strings", .{});
+            const val = item.object.get("value") orelse .null;
+            try out.append(arena, .{ .name = n.string, .value = try scalarString(c, val) });
+        },
+        else => return c.fail("'values' must be an object or an array", .{}),
+    }
+    return out.toOwnedSlice(arena);
+}
+
+fn scalarString(c: *ApplyCtx, v: std.json.Value) ![]const u8 {
+    return switch (v) {
+        .string => |s| s,
+        .bool => |b| if (b) "Yes" else "Off",
+        .null => "",
+        .integer => |i| try std.fmt.allocPrint(c.x.arena, "{d}", .{i}),
+        .float => |f| try std.fmt.allocPrint(c.x.arena, "{d}", .{f}),
+        .number_string => |s| s,
+        else => c.fail("field values must be strings, numbers or booleans", .{}),
+    };
+}
+
+/// A new empty page (core Document API: page object + page tree rebuild).
+fn insertBlank(c: *ApplyCtx, op: OpReq, count: usize) !void {
+    const doc = c.doc;
+    const a = doc.allocator();
+    const at = @min(op.at orelse count, count);
+    var size: [2]f64 = .{ 612, 792 };
+    if (op.size) |s| {
+        if (!(s[0] >= 3 and s[1] >= 3 and s[0] <= 14400 and s[1] <= 14400)) return c.fail("page size must be between 3 and 14400 points", .{});
+        size = s;
+    } else if (count > 0) {
+        const near = try doc.pageDict(if (at > 0) at - 1 else 0);
+        const cb = try doc.pageCropBox(near);
+        size = .{ cb[2] - cb[0], cb[3] - cb[1] };
+    }
+    const pd = try pdf.Dict.create(a);
+    try pd.put(a, "Type", .{ .name = "Page" });
+    try pd.put(a, "MediaBox", try pdf.Object.rect(a, .{ 0, 0, size[0], size[1] }));
+    try pd.put(a, "Resources", try pdf.Object.newDict(a));
+    const ref = try doc.add(.{ .dict = pd });
+    const old = try doc.pages();
+    var refs: std.ArrayList(pdf.Ref) = .empty;
+    try refs.appendSlice(c.x.arena, old[0..at]);
+    try refs.append(c.x.arena, ref);
+    try refs.appendSlice(c.x.arena, old[at..]);
+    try doc.setPages(refs.items);
+}
+
+test "writePlain skips document internals" {
+    const T = struct {
+        name: []const u8,
+        rect: ?[4]f64 = null,
+        kids: []const []const u8 = &.{},
+        dict: ?*pdf.Dict = null,
+        kind: enum { a, b } = .b,
+    };
+    var aw: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer aw.deinit();
+    var jw: Stringify = .{ .writer = &aw.writer };
+    const items = [_]T{.{ .name = "f", .rect = .{ 1, 2, 3, 4 }, .kids = &.{"k"} }};
+    try writePlain(&jw, @as([]const T, &items), 0);
+    try std.testing.expectEqualStrings("[{\"name\":\"f\",\"rect\":[1,2,3,4],\"kids\":[\"k\"],\"kind\":\"b\"}]", aw.written());
+}

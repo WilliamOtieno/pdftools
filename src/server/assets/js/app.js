@@ -1,0 +1,815 @@
+// pdftools web editor — application shell: document lifecycle, toolbar,
+// keyboard shortcuts, drag & drop, find, and the op pipeline (every edit is a
+// server op; afterwards the new PDF is reloaded into PDF.js in place).
+
+import { api } from './api.js';
+import { Viewer, loadPdf, destroyPdf } from './viewer.js';
+import { Thumbs } from './thumbs.js';
+import { Tools, TOOL_INFO } from './tools.js';
+import { Panels } from './panels.js';
+import * as dialogs from './dialogs.js';
+import { $, $$, el, formatBytes, hydrateIcons, icon, isTyping, pickFile, readFile, readDataUrl, saveBlob, toast } from './util.js';
+
+const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5, 6, 8];
+
+class App {
+  constructor() {
+    this.info = null;
+    this.docId = null;
+    this.opChain = Promise.resolve();
+    this.busyCount = 0;
+    this.viewer = new Viewer($('#viewer'), {
+      onPageChange: (i) => this.onPageChange(i),
+      onPageRendered: (v) => {
+        this.tools.decorate(v);
+        this.find.decorate(v);
+      },
+    });
+    this.viewer.onZoom = () => this.updateZoomUi();
+    this.thumbs = new Thumbs($('#thumbs'), this);
+    this.tools = new Tools(this);
+    this.panels = new Panels($('#panel'), this);
+    this.find = new Find(this);
+    hydrateIcons();
+    this.bindToolbar();
+    this.bindKeys();
+    this.bindDrop();
+    this.updateUi();
+    this.init();
+  }
+
+  async init() {
+    try {
+      const { docs } = await api.listDocs();
+      this.renderDocList(docs);
+      const want = decodeURIComponent(location.hash.slice(1));
+      const doc = docs.find((d) => d.id === want) || docs[docs.length - 1];
+      if (doc) await this.load(doc.id);
+      else this.updateUi();
+    } catch (err) {
+      this.error(err);
+    }
+  }
+
+  author() {
+    return localStorage.getItem('pdftools.author') || '';
+  }
+
+  // Document lifecycle
+
+  async load(id, { keepScroll = false, info = null } = {}) {
+    this.busy(true);
+    try {
+      const inf = info || (await api.info(id));
+      const bytes = await api.pdfBytes(id, inf.version);
+      const pdf = await loadPdf(bytes);
+      const same = this.docId === id;
+      if (!same) {
+        this.tools.select(null);
+        this.thumbs.clearSelection();
+        this.find.reset();
+      }
+      this.docId = id;
+      this.info = inf;
+      if (location.hash.slice(1) !== id) history.replaceState(null, '', `#${id}`);
+      await this.viewer.open(pdf, inf, { keepScroll: keepScroll && same });
+      this.thumbs.open(pdf, inf);
+      this.find.invalidate();
+      this.panels.render();
+      this.updateUi();
+      document.title = `${inf.name} — pdftools`;
+    } finally {
+      this.busy(false);
+    }
+  }
+
+  async openFiles(files) {
+    let lastId = null;
+    for (const file of files) {
+      if (!/\.pdf$/i.test(file.name) && file.type !== 'application/pdf') {
+        toast(`${file.name}: not a PDF`, 'error');
+        continue;
+      }
+      this.busy(true);
+      try {
+        let password = '';
+        for (;;) {
+          try {
+            const info = await api.open(file, password);
+            lastId = info.id;
+            this.status(`Opened ${info.name}`);
+            break;
+          } catch (err) {
+            if (err.status === 401) {
+              this.busy(false);
+              const pw = await dialogs.promptPassword(file.name);
+              this.busy(true);
+              if (pw == null) break;
+              password = pw;
+              continue;
+            }
+            throw err;
+          }
+        }
+      } catch (err) {
+        this.error(err);
+      } finally {
+        this.busy(false);
+      }
+    }
+    if (lastId) {
+      await this.refreshDocList();
+      await this.load(lastId);
+    }
+  }
+
+  async refreshDocList() {
+    try {
+      const { docs } = await api.listDocs();
+      this.renderDocList(docs);
+    } catch {}
+  }
+
+  renderDocList(docs) {
+    const sel = $('#doc-switch');
+    sel.replaceChildren(...docs.map((d) => el('option', { value: d.id }, d.name)));
+    sel.value = this.docId || '';
+    sel.hidden = docs.length < 2;
+  }
+
+  async closeDoc() {
+    if (!this.docId) return;
+    if (this.info?.canUndo && !(await dialogs.confirmDialog('Close document', `Close "${this.info.name}"? Unsaved edits live only on this server session; download first to keep them.`, 'Close', true))) return;
+    await api.close(this.docId).catch(() => {});
+    this.viewer.close();
+    this.thumbs.clear();
+    this.docId = null;
+    this.info = null;
+    history.replaceState(null, '', '#');
+    this.panels.render();
+    const { docs } = await api.listDocs();
+    this.renderDocList(docs);
+    if (docs.length) await this.load(docs[docs.length - 1].id);
+    else this.updateUi();
+  }
+
+  // Ops
+
+  /** Queue `ops`; resolves true on success. Ops are serialized client-side. */
+  runOps(ops, okMessage) {
+    const run = async () => {
+      if (!this.docId) return false;
+      this.busy(true);
+      try {
+        const info = await api.ops(this.docId, ops, this.info.version);
+        await this.load(this.docId, { keepScroll: true, info });
+        this.status(info.notes?.length ? info.notes.join('; ') : `${info.undoLabel || 'Edit'} (rev ${info.version})`);
+        if (okMessage) toast(okMessage, 'ok', 2000);
+        return true;
+      } catch (err) {
+        this.error(err);
+        if (err.status === 409 && err.code === 'VersionConflict') await this.load(this.docId, { keepScroll: true });
+        return false;
+      } finally {
+        this.busy(false);
+      }
+    };
+    const p = this.opChain.then(run, run);
+    this.opChain = p.catch(() => {});
+    return p;
+  }
+
+  async undo() {
+    if (!this.info?.canUndo) return;
+    await this.tools.commitPending();
+    this.opChain = this.opChain.then(async () => {
+      try {
+        const info = await api.undo(this.docId);
+        await this.load(this.docId, { keepScroll: true, info });
+        this.status(`Undid: ${info.redoLabel || 'edit'}`);
+      } catch (err) {
+        this.error(err);
+      }
+    });
+    return this.opChain;
+  }
+
+  async redo() {
+    if (!this.info?.canRedo) return;
+    this.opChain = this.opChain.then(async () => {
+      try {
+        const info = await api.redo(this.docId);
+        await this.load(this.docId, { keepScroll: true, info });
+        this.status(`Redid: ${info.undoLabel || 'edit'}`);
+      } catch (err) {
+        this.error(err);
+      }
+    });
+    return this.opChain;
+  }
+
+  rotatePages(pages, angle) {
+    return this.runOps([{ op: 'rotate', pages, angle }]);
+  }
+
+  async deletePages(pages) {
+    if (!pages.length) return;
+    if (pages.length >= this.info.pageCount) return toast('A document needs at least one page', 'error');
+    if (pages.length > 1 && !(await dialogs.confirmDialog('Delete pages', `Delete ${pages.length} pages?`, 'Delete', true))) return;
+    const ok = await this.runOps([{ op: 'delete', pages }], `Deleted ${pages.length} page${pages.length > 1 ? 's' : ''}`);
+    if (ok) this.thumbs.clearSelection();
+  }
+
+  async duplicatePages(pages) {
+    return this.runOps([{ op: 'duplicate', pages }]);
+  }
+
+  async movePages(pages, to) {
+    const sorted = [...pages].sort((a, b) => a - b);
+    // No-op when dropping a contiguous block onto itself.
+    if (sorted.every((p, i) => p === sorted[0] + i) && to >= sorted[0] && to <= sorted[sorted.length - 1] + 1) return;
+    const ok = await this.runOps([{ op: 'move', pages: sorted, to }]);
+    if (ok) {
+      const before = sorted.filter((p) => p < to).length;
+      const start = to - before;
+      this.thumbs.selected = new Set(sorted.map((_, i) => start + i));
+      this.thumbs.refreshClasses();
+    }
+  }
+
+  async insertFiles(files, at) {
+    for (const f of files) {
+      if (/^image\/(png|jpeg)$/.test(f.type)) {
+        toast('Drop images onto a page to place them', 'info');
+        continue;
+      }
+      if (!/\.pdf$/i.test(f.name) && f.type !== 'application/pdf') {
+        toast(`${f.name}: not a PDF`, 'error');
+        continue;
+      }
+      const blob = await api.blob(f, f.name).catch((e) => this.error(e));
+      if (!blob) return;
+      const ok = await this.runOps([{ op: 'insert', blob: blob.id, at }], `Inserted ${f.name}`);
+      if (!ok) return;
+    }
+  }
+
+  async insertFromFile() {
+    if (!this.docId) return;
+    const f = await pickFile('application/pdf,.pdf');
+    if (!f) return;
+    const data = await readFile(f);
+    let count = 0;
+    try {
+      const pdf = await loadPdf(new Uint8Array(data.slice(0)));
+      count = pdf.numPages;
+      destroyPdf(pdf);
+    } catch {
+      return toast(`${f.name}: cannot read this PDF`, 'error');
+    }
+    const sel = this.thumbs.selection();
+    const choice = await dialogs.insertPositionDialog(f.name, count, this.info.pageCount, sel[sel.length - 1]);
+    if (!choice) return;
+    const blob = await api.blob(new Blob([data]), f.name).catch((e) => this.error(e));
+    if (!blob) return;
+    const op = { op: 'insert', blob: blob.id, at: choice.at };
+    if (choice.pages) op.source_pages = choice.pages;
+    await this.runOps([op], `Inserted pages from ${f.name}`);
+  }
+
+  async appendFile() {
+    const f = await pickFile('application/pdf,.pdf');
+    if (!f) return;
+    const blob = await api.blob(f, f.name).catch((e) => this.error(e));
+    if (blob) await this.runOps([{ op: 'merge', blob: blob.id }], `Appended ${f.name}`);
+  }
+
+  insertBlank() {
+    const sel = this.thumbs.selection();
+    return this.runOps([{ op: 'insert_blank', at: sel[sel.length - 1] + 1 }], 'Inserted a blank page');
+  }
+
+  async overlayFile() {
+    const f = await pickFile('application/pdf,.pdf');
+    if (!f) return;
+    const sel = this.thumbs.selection();
+    const choice = await dialogs.stampDialog(f.name, `Selected pages (${sel.map((p) => p + 1).join(', ')})`);
+    if (!choice) return;
+    const blob = await api.blob(f, f.name).catch((e) => this.error(e));
+    if (!blob) return;
+    const op = { op: 'stamp', blob: blob.id, mode: choice.mode, multi: choice.multi };
+    if (choice.selected) op.pages = sel;
+    await this.runOps([op], choice.mode === 'stamp' ? 'Stamp applied' : 'Background applied');
+  }
+
+  async attachFile() {
+    const f = await pickFile('*/*');
+    if (!f) return;
+    const blob = await api.blob(f, f.name).catch((e) => this.error(e));
+    if (blob) await this.runOps([{ op: 'attach', blob: blob.id, name: f.name }], `Attached ${f.name}`);
+  }
+
+  async flatten() {
+    if (!(await dialogs.confirmDialog('Flatten form', 'Merge all form fields into the page content? Fields will no longer be editable.', 'Flatten'))) return;
+    await this.runOps([{ op: 'flatten' }], 'Form flattened');
+  }
+
+  fillFields(values) {
+    return this.runOps([{ op: 'fill', values }]);
+  }
+
+  addAnnot(annot) {
+    return this.runOps([{ op: 'add_annot', annot }]);
+  }
+
+  async deleteAnnot(page, index) {
+    const ok = await this.runOps([{ op: 'delete_annot', page, index }], 'Annotation deleted');
+    if (ok) this.tools.select(null);
+  }
+
+  placeImage(page, rect, dataUrl) {
+    return this.runOps([{ op: 'image', page, rect, data: dataUrl, keep_aspect: true }], 'Image placed');
+  }
+
+  async download() {
+    if (!this.docId) return;
+    await this.tools.commitPending();
+    const opts = await dialogs.downloadDialog(this.info.name);
+    if (!opts) return;
+    this.busy(true);
+    try {
+      const blob = await api.download(this.docId, opts);
+      saveBlob(blob, opts.name);
+      this.status(`Downloaded ${opts.name} (${formatBytes(blob.size)})`);
+    } catch (err) {
+      this.error(err);
+    } finally {
+      this.busy(false);
+    }
+  }
+
+  async showText() {
+    const page = this.viewer.current;
+    try {
+      const { text } = await api.text(this.docId, page);
+      await dialogs.textViewer(`Text of page ${page + 1}`, text);
+    } catch (err) {
+      this.error(err);
+    }
+  }
+
+  // UI
+
+  busy(on) {
+    this.busyCount += on ? 1 : -1;
+    document.body.classList.toggle('busy', this.busyCount > 0);
+  }
+
+  status(msg) {
+    $('#status-msg').textContent = msg;
+  }
+
+  error(err) {
+    console.error(err);
+    toast(err?.message || String(err), 'error', 6000);
+    this.status(`Error: ${err?.message || err}`);
+  }
+
+  onPageChange(i) {
+    $('#page-input').value = String(i + 1);
+    this.thumbs.setCurrent(i);
+  }
+
+  onPageSelection() {
+    const n = this.thumbs.selected.size;
+    $('#sel-info').textContent = n > 1 ? `${n} selected` : '';
+  }
+
+  onToolChange(t) {
+    for (const b of $$('[data-tool]')) b.classList.toggle('active', b.dataset.tool === t);
+    const style = $('#tool-style');
+    const showColor = !['select', 'form', 'signature'].includes(t);
+    style.hidden = !showColor;
+    $('#tool-color').value = this.tools.color;
+    $('#tool-width-wrap').hidden = !['rect', 'ellipse', 'ink'].includes(t);
+    $('#tool-font-wrap').hidden = t !== 'text';
+    $('#tool-fill-wrap').hidden = !['rect', 'ellipse'].includes(t);
+    $('#btn-new-sig').hidden = t !== 'signature';
+    const hint = {
+      note: 'Click on a page to add a sticky note',
+      text: 'Click or drag to add a text box; Ctrl+Enter to finish',
+      highlight: 'Select text (or drag a box) to highlight it',
+      underline: 'Select text to underline it',
+      strikeout: 'Select text to strike it out',
+      rect: 'Drag to draw a rectangle',
+      ellipse: 'Drag to draw an ellipse',
+      ink: 'Draw freehand; strokes are saved after a short pause',
+      signature: 'Click or drag on a page to place your signature',
+      form: 'Fill the fields on the page; changes are saved as you go',
+      select: '',
+    }[t];
+    this.status(hint || '');
+  }
+
+  updateZoomUi() {
+    const sel = $('#zoom-select');
+    const mode = this.viewer.zoomMode;
+    const custom = sel.querySelector('option[data-custom]');
+    if (typeof mode === 'string') {
+      sel.value = mode;
+      custom.hidden = true;
+    } else {
+      const pct = Math.round(mode * 100);
+      const preset = [...sel.options].find((o) => o.value === String(mode));
+      if (preset) {
+        sel.value = preset.value;
+        custom.hidden = true;
+      } else {
+        custom.hidden = false;
+        custom.value = String(mode);
+        custom.textContent = `${pct}%`;
+        sel.value = custom.value;
+      }
+    }
+    $('#zoom-pct').textContent = `${Math.round(this.viewer.zoom * 100)}%`;
+  }
+
+  zoomStep(dir) {
+    const z = this.viewer.zoom;
+    const next = dir > 0 ? ZOOM_STEPS.find((s) => s > z + 0.01) : [...ZOOM_STEPS].reverse().find((s) => s < z - 0.01);
+    if (next) this.viewer.setZoom(next);
+  }
+
+  togglePanel(force) {
+    const on = force ?? document.body.classList.contains('no-panel');
+    document.body.classList.toggle('no-panel', !on);
+  }
+
+  updateUi() {
+    const info = this.info;
+    const has = !!info;
+    document.body.classList.toggle('has-doc', has);
+    $('#welcome').hidden = has;
+    for (const id of ['#btn-download', '#btn-find', '#btn-more', '#btn-prev', '#btn-next', '#page-input', '#zoom-select', '#btn-zoom-in', '#btn-zoom-out']) $(id).disabled = !has;
+    for (const b of $$('[data-tool]')) b.disabled = !has;
+    $('#btn-undo').disabled = !info?.canUndo;
+    $('#btn-redo').disabled = !info?.canRedo;
+    $('#btn-undo').title = info?.canUndo ? `Undo ${info.undoLabel} (Ctrl+Z)` : 'Undo (Ctrl+Z)';
+    $('#btn-redo').title = info?.canRedo ? `Redo ${info.redoLabel} (Ctrl+Shift+Z)` : 'Redo (Ctrl+Shift+Z)';
+    $('#page-count').textContent = has ? String(info.pageCount) : '–';
+    $('#doc-name').textContent = has ? info.name : '';
+    $('#status-doc').textContent = has ? `${info.pageCount} page${info.pageCount === 1 ? '' : 's'} · ${formatBytes(info.size)} · rev ${info.version}` : '';
+    const sel = $('#doc-switch');
+    if (has) sel.value = info.id;
+    this.updateZoomUi();
+  }
+
+  bindToolbar() {
+    $('#btn-open').addEventListener('click', async () => {
+      const files = await pickFile('application/pdf,.pdf', true);
+      if (files?.length) this.openFiles(files);
+    });
+    $('#welcome-open').addEventListener('click', () => $('#btn-open').click());
+    $('#btn-download').addEventListener('click', () => this.download());
+    $('#btn-undo').addEventListener('click', () => this.undo());
+    $('#btn-redo').addEventListener('click', () => this.redo());
+    $('#doc-switch').addEventListener('change', (ev) => this.load(ev.target.value));
+    for (const b of $$('[data-tool]')) {
+      const t = b.dataset.tool;
+      b.title = `${TOOL_INFO[t].label} (${TOOL_INFO[t].key.toUpperCase()})`;
+      b.addEventListener('click', () => this.tools.setTool(t));
+    }
+    $('#tool-color').addEventListener('input', (ev) => (this.tools.color = ev.target.value));
+    $('#tool-width').addEventListener('change', (ev) => (this.tools.width = Number(ev.target.value)));
+    $('#tool-font').addEventListener('change', (ev) => (this.tools.fontSize = Number(ev.target.value)));
+    $('#tool-fill').addEventListener('change', (ev) => (this.tools.fillShapes = ev.target.checked));
+    $('#btn-new-sig').addEventListener('click', () => this.tools.newSignature());
+    $('#btn-prev').addEventListener('click', () => this.viewer.scrollToPage(this.viewer.current - 1));
+    $('#btn-next').addEventListener('click', () => this.viewer.scrollToPage(this.viewer.current + 1));
+    $('#page-input').addEventListener('change', (ev) => {
+      const n = parseInt(ev.target.value, 10);
+      if (n >= 1) this.viewer.scrollToPage(n - 1);
+    });
+    $('#zoom-select').addEventListener('change', (ev) => {
+      const v = ev.target.value;
+      this.viewer.setZoom(v === 'width' || v === 'fit' ? v : Number(v));
+    });
+    $('#btn-zoom-in').addEventListener('click', () => this.zoomStep(1));
+    $('#btn-zoom-out').addEventListener('click', () => this.zoomStep(-1));
+    $('#btn-find').addEventListener('click', () => this.find.open());
+    $('#btn-sidebar').addEventListener('click', () => document.body.classList.toggle('no-sidebar'));
+    $('#btn-panel').addEventListener('click', () => this.togglePanel());
+
+    // Sidebar page actions.
+    $('#pg-rotl').addEventListener('click', () => this.rotatePages(this.thumbs.selection(), -90));
+    $('#pg-rotr').addEventListener('click', () => this.rotatePages(this.thumbs.selection(), 90));
+    $('#pg-dup').addEventListener('click', () => this.duplicatePages(this.thumbs.selection()));
+    $('#pg-del').addEventListener('click', () => this.deletePages(this.thumbs.selection()));
+    $('#pg-insert').addEventListener('click', () => this.insertFromFile());
+    $('#pg-blank').addEventListener('click', () => this.insertBlank());
+
+    // "More" menu.
+    const menu = $('#more-menu');
+    const items = [
+      ['Insert pages from file…', 'insert', () => this.insertFromFile()],
+      ['Append PDF…', 'insert', () => this.appendFile()],
+      ['Insert blank page', 'blank', () => this.insertBlank()],
+      ['Stamp / background PDF…', 'stamp', () => this.overlayFile()],
+      ['Attach file…', 'paperclip', () => this.attachFile()],
+      ['Flatten form fields', 'form', () => this.flatten()],
+      ['Extract text of this page', 'text', () => this.showText()],
+      ['New signature…', 'signature', () => this.tools.newSignature()],
+      [
+        'Set author name…',
+        'comment',
+        async () => {
+          const v = await dialogs.promptText('Author name', 'Used for new comments', this.author());
+          if (v != null) localStorage.setItem('pdftools.author', v.trim());
+        },
+      ],
+      ['Close document', 'close', () => this.closeDoc()],
+    ];
+    for (const [label, ic, fn] of items) {
+      menu.append(
+        el('button', { role: 'menuitem', onclick: () => {
+          menu.hidden = true;
+          fn();
+        } }, icon(ic), el('span', {}, label)),
+      );
+    }
+    $('#btn-more').addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      menu.hidden = !menu.hidden;
+    });
+    document.addEventListener('click', (ev) => {
+      if (!menu.hidden && !menu.contains(ev.target)) menu.hidden = true;
+    });
+  }
+
+  bindKeys() {
+    document.addEventListener('keydown', (ev) => {
+      const mod = ev.metaKey || ev.ctrlKey;
+      const k = ev.key.toLowerCase();
+      if (document.querySelector('.modal-backdrop')) return;
+      if (mod && k === 'o') {
+        ev.preventDefault();
+        $('#btn-open').click();
+        return;
+      }
+      if (!this.info) return;
+      if (mod && k === 's') {
+        ev.preventDefault();
+        this.download();
+      } else if (mod && k === 'f') {
+        ev.preventDefault();
+        this.find.open();
+      } else if (mod && (k === '=' || k === '+')) {
+        ev.preventDefault();
+        this.zoomStep(1);
+      } else if (mod && k === '-') {
+        ev.preventDefault();
+        this.zoomStep(-1);
+      } else if (mod && k === '0') {
+        ev.preventDefault();
+        this.viewer.setZoom('width');
+      }
+      if (isTyping(ev)) return;
+      if (mod && k === 'z') {
+        ev.preventDefault();
+        if (ev.shiftKey) this.redo();
+        else this.undo();
+      } else if (mod && k === 'y') {
+        ev.preventDefault();
+        this.redo();
+      } else if (mod && k === 'a' && document.activeElement === $('#thumbs')) {
+        ev.preventDefault();
+        this.thumbs.selectAll();
+      } else if (!mod && !ev.altKey) {
+        if (k === 'escape') {
+          if (this.find.active) this.find.close();
+          else if (this.tools.tool !== 'select') this.tools.setTool('select');
+          else {
+            this.tools.select(null);
+            this.thumbs.clearSelection();
+          }
+        } else if (k === 'delete' || k === 'backspace') {
+          if (this.tools.selected) {
+            ev.preventDefault();
+            this.deleteAnnot(this.tools.selected.page, this.tools.selected.index);
+          } else if (document.activeElement === $('#thumbs') && this.thumbs.selected.size) {
+            ev.preventDefault();
+            this.deletePages(this.thumbs.selection());
+          }
+        } else if (k === 'pagedown' || (k === 'arrowright' && !this.canScrollX()) || k === 'j') {
+          ev.preventDefault();
+          this.viewer.scrollToPage(this.viewer.current + 1);
+        } else if (k === 'pageup' || (k === 'arrowleft' && !this.canScrollX()) || k === 'k') {
+          ev.preventDefault();
+          this.viewer.scrollToPage(this.viewer.current - 1);
+        } else if (k === 'home') {
+          ev.preventDefault();
+          this.viewer.scrollToPage(0);
+        } else if (k === 'end') {
+          ev.preventDefault();
+          this.viewer.scrollToPage(this.info.pageCount - 1);
+        } else {
+          const t = Object.entries(TOOL_INFO).find(([, v]) => v.key === k);
+          if (t) {
+            ev.preventDefault();
+            this.tools.setTool(t[0]);
+          }
+        }
+      }
+    });
+  }
+
+  canScrollX() {
+    const c = $('#viewer');
+    return c.scrollWidth > c.clientWidth + 2;
+  }
+
+  bindDrop() {
+    const zone = $('#dropzone');
+    let depth = 0;
+    const hasFiles = (ev) => [...(ev.dataTransfer?.types || [])].includes('Files');
+    window.addEventListener('dragenter', (ev) => {
+      if (!hasFiles(ev)) return;
+      depth++;
+      zone.hidden = false;
+    });
+    window.addEventListener('dragleave', (ev) => {
+      if (!hasFiles(ev)) return;
+      depth = Math.max(0, depth - 1);
+      if (!depth) zone.hidden = true;
+    });
+    window.addEventListener('dragover', (ev) => {
+      if (hasFiles(ev)) ev.preventDefault();
+    });
+    window.addEventListener('drop', async (ev) => {
+      if (!hasFiles(ev)) return;
+      ev.preventDefault();
+      depth = 0;
+      zone.hidden = true;
+      const files = [...ev.dataTransfer.files];
+      const images = files.filter((f) => /^image\/(png|jpeg)$/.test(f.type));
+      const v = this.viewer.viewFor(document.elementFromPoint(ev.clientX, ev.clientY));
+      if (images.length && v?.viewport) {
+        // Image dropped on a page: place it there (200 pt wide).
+        const r = v.div.getBoundingClientRect();
+        const [x, y] = [ev.clientX - r.left, ev.clientY - r.top];
+        const [px, py] = this.viewer.toPdfPoint(v, x, y);
+        const url = await readDataUrl(images[0]);
+        const w = 200;
+        await this.placeImage(v.index, [px - w / 2, py - w / 2, px + w / 2, py + w / 2], url);
+        return;
+      }
+      const pdfs = files.filter((f) => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');
+      if (pdfs.length) this.openFiles(pdfs);
+      else if (files.length) toast('Drop PDF files to open them', 'error');
+    });
+  }
+}
+
+// Find (client-side, over PDF.js text content)
+
+class Find {
+  constructor(app) {
+    this.app = app;
+    this.bar = $('#findbar');
+    this.input = $('#find-input');
+    this.count = $('#find-count');
+    this.results = [];
+    this.cur = -1;
+    this.index = null;
+    this.active = false;
+    this.input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault();
+        this.next(ev.shiftKey ? -1 : 1);
+      } else if (ev.key === 'Escape') this.close();
+    });
+    this.input.addEventListener('input', () => {
+      clearTimeout(this.t);
+      this.t = setTimeout(() => this.search(), 250);
+    });
+    $('#find-prev').addEventListener('click', () => this.next(-1));
+    $('#find-next').addEventListener('click', () => this.next(1));
+    $('#find-close').addEventListener('click', () => this.close());
+  }
+
+  open() {
+    this.active = true;
+    this.bar.hidden = false;
+    this.input.focus();
+    this.input.select();
+  }
+
+  close() {
+    this.active = false;
+    this.bar.hidden = true;
+    this.results = [];
+    this.cur = -1;
+    this.redecorate();
+  }
+
+  reset() {
+    this.close();
+    this.index = null;
+  }
+
+  invalidate() {
+    this.index = null;
+    if (this.active && this.input.value) this.search(true);
+  }
+
+  async buildIndex() {
+    const pdf = this.app.viewer.pdf;
+    const pages = [];
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const tc = await (await pdf.getPage(i)).getTextContent();
+      let text = '';
+      const starts = [];
+      for (const item of tc.items) {
+        starts.push(text.length);
+        text += item.str;
+        if (item.hasEOL) text += ' ';
+      }
+      pages.push({ text: text.toLowerCase(), starts });
+      if (pdf !== this.app.viewer.pdf) return null;
+    }
+    return { pdf, pages };
+  }
+
+  async search(keepPos = false) {
+    const q = this.input.value.trim().toLowerCase();
+    const prev = this.results[this.cur];
+    this.results = [];
+    this.cur = -1;
+    if (!q || !this.app.viewer.pdf) {
+      this.count.textContent = '';
+      this.redecorate();
+      return;
+    }
+    this.count.textContent = '…';
+    if (!this.index || this.index.pdf !== this.app.viewer.pdf) this.index = await this.buildIndex();
+    if (!this.index) return;
+    this.index.pages.forEach((p, page) => {
+      let at = p.text.indexOf(q);
+      while (at >= 0) {
+        const items = [];
+        for (let i = 0; i < p.starts.length; i++) {
+          const s = p.starts[i];
+          const e = i + 1 < p.starts.length ? p.starts[i + 1] : p.text.length;
+          if (e > at && s < at + q.length) items.push(i);
+        }
+        this.results.push({ page, items });
+        at = p.text.indexOf(q, at + q.length);
+      }
+    });
+    if (this.results.length) {
+      const from = keepPos && prev ? this.results.findIndex((r) => r.page >= prev.page) : this.results.findIndex((r) => r.page >= this.app.viewer.current);
+      this.go(from < 0 ? 0 : from, !keepPos);
+    } else {
+      this.count.textContent = 'No matches';
+      this.redecorate();
+    }
+  }
+
+  next(dir) {
+    if (!this.results.length) return this.search();
+    this.go((this.cur + dir + this.results.length) % this.results.length, true);
+  }
+
+  go(k, scroll) {
+    this.cur = k;
+    this.count.textContent = `${k + 1} of ${this.results.length}`;
+    const r = this.results[k];
+    if (scroll) this.app.viewer.scrollToPage(r.page);
+    this.redecorate();
+    setTimeout(() => {
+      const span = document.querySelector('.textLayer .highlight.selected');
+      span?.scrollIntoView({ block: 'center', inline: 'nearest' });
+    }, 350);
+  }
+
+  redecorate() {
+    for (const v of this.app.viewer.views) this.decorate(v);
+  }
+
+  decorate(v) {
+    const divs = v.textLayer?.textDivs;
+    for (const d of v.textLayerDiv.querySelectorAll('.highlight')) d.classList.remove('highlight', 'selected');
+    if (!divs || !this.results.length) return;
+    this.results.forEach((r, k) => {
+      if (r.page !== v.index) return;
+      for (const i of r.items) {
+        const d = divs[i];
+        if (!d) continue;
+        d.classList.add('highlight');
+        if (k === this.cur) d.classList.add('selected');
+      }
+    });
+  }
+}
+
+window.app = new App();

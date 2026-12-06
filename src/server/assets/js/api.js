@@ -1,0 +1,70 @@
+// Thin client for the pdftools JSON API (see src/server/api.zig).
+
+export class ApiError extends Error {
+  constructor(message, status, code) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
+async function check(res) {
+  if (res.ok) return res;
+  let msg = `${res.status} ${res.statusText}`;
+  let code = '';
+  try {
+    const j = await res.json();
+    if (j.error) msg = j.error;
+    code = j.code || '';
+  } catch {}
+  throw new ApiError(msg, res.status, code);
+}
+
+async function json(method, path, body) {
+  const opts = { method, headers: {} };
+  if (body !== undefined) {
+    opts.headers['content-type'] = 'application/json';
+    opts.body = JSON.stringify(body);
+  }
+  const res = await check(await fetch(path, opts));
+  return res.json();
+}
+
+const enc = encodeURIComponent;
+
+export const api = {
+  listDocs: () => json('GET', '/api/docs'),
+  info: (id) => json('GET', `/api/docs/${id}`),
+  close: (id) => json('DELETE', `/api/docs/${id}`),
+  async open(file, password) {
+    let url = `/api/docs?name=${enc(file.name || 'document.pdf')}`;
+    if (password) url += `&password=${enc(password)}`;
+    const res = await check(await fetch(url, { method: 'POST', body: file, headers: { 'content-type': 'application/pdf' } }));
+    return res.json();
+  },
+  async pdfBytes(id, version) {
+    const res = await check(await fetch(`/api/docs/${id}/pdf?v=${version}`, { cache: 'no-store' }));
+    return new Uint8Array(await res.arrayBuffer());
+  },
+  ops: (id, ops, version) => json('POST', `/api/docs/${id}/ops`, { ops, version }),
+  undo: (id) => json('POST', `/api/docs/${id}/undo`),
+  redo: (id) => json('POST', `/api/docs/${id}/redo`),
+  text: (id, page) => json('GET', `/api/docs/${id}/text${page == null ? '' : `?page=${page}`}`),
+  async download(id, options) {
+    const res = await check(
+      await fetch(`/api/docs/${id}/download`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(options || {}),
+      }),
+    );
+    return res.blob();
+  },
+  attachmentUrl: (id, index) => `/api/docs/${id}/attachments/${index}`,
+  async blob(file, name) {
+    const res = await check(
+      await fetch(`/api/blobs?name=${enc(name || file.name || 'upload')}`, { method: 'POST', body: file }),
+    );
+    return res.json();
+  },
+};

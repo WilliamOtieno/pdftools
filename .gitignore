@@ -1,0 +1,19 @@
+# Build output
+.zig-cache/
+zig-cache/
+zig-out/
+
+# Markdown and assistant files stay local; README.md is the exception
+*.md
+!/README.md
+docs/
+.claude/
+CLAUDE.md
+.playwright-mcp/
+
+# Python helper caches
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store

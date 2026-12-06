@@ -1,0 +1,34 @@
+//! pdf — a pure-Zig PDF library.
+//!
+//! Core: `Document` (parse, lazy load, repair, decrypt, modify) and
+//! `writer` (full rewrite with renumbering, compression, object streams,
+//! encryption). Higher-level operations live in their own modules.
+
+pub const object = @import("object.zig");
+pub const lexer = @import("lexer.zig");
+pub const parser = @import("parser.zig");
+pub const filters = @import("filters.zig");
+pub const crypt = @import("crypt.zig");
+pub const textstr = @import("textstr.zig");
+pub const document = @import("document.zig");
+pub const writer = @import("writer.zig");
+pub const importer = @import("importer.zig");
+pub const pagespec = @import("pagespec.zig");
+pub const ops = @import("ops.zig");
+pub const forms = @import("forms.zig");
+pub const text = @import("text.zig");
+pub const image = @import("image.zig");
+pub const meta = @import("meta.zig");
+pub const attach = @import("attach.zig");
+
+pub const Object = object.Object;
+pub const Ref = object.Ref;
+pub const Dict = object.Dict;
+pub const Array = object.Array;
+pub const Stream = object.Stream;
+pub const Document = document.Document;
+pub const SaveOptions = writer.SaveOptions;
+
+test {
+    @import("std").testing.refAllDecls(@This());
+}

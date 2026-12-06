@@ -1,0 +1,107 @@
+//! CLI: `pdftools serve` — the web editor.
+const std = @import("std");
+const pdf = @import("pdf");
+const common = @import("common.zig");
+const server = @import("../server/server.zig");
+const Ctx = common.Ctx;
+const eql = common.eql;
+
+pub const usage =
+    \\usage: pdftools serve [--host 127.0.0.1] [--port 8080] [--open] [file.pdf...]
+    \\
+    \\Start the web editor (an Acrobat-like PDF editor in the browser) and
+    \\preload the given files. Binds to localhost by default; every edit is
+    \\done by pdftools itself, the browser only renders pages (PDF.js).
+    \\
+    \\  --host ADDR       address to bind (default 127.0.0.1; 0.0.0.0 for all)
+    \\  --port N, -p N    port (default 8080; 0 picks a free port)
+    \\  --open            open the editor in the default browser
+    \\  --password PW     password for the preloaded encrypted files
+    \\  --max-upload MB   request body limit in megabytes (default 200)
+    \\  --quiet           do not log requests
+    \\  --dev-assets DIR  serve the UI from DIR (src/server/assets) instead of
+    \\                    the embedded copy (for UI development)
+    \\
+;
+
+pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
+    var opts: server.Options = .{};
+    var open_browser = false;
+    var password: []const u8 = "";
+    var a = common.Args.init(args);
+    while (try a.nextFlag(ctx.arena)) |flag| {
+        if (eql(flag, "--host")) {
+            opts.host = try a.value(ctx, flag);
+        } else if (eql(flag, "--port") or eql(flag, "-p")) {
+            const v = try a.value(ctx, flag);
+            opts.port = std.fmt.parseInt(u16, v, 10) catch return ctx.fail("serve: invalid port '{s}'", .{v});
+        } else if (eql(flag, "--open")) {
+            open_browser = true;
+        } else if (eql(flag, "--password")) {
+            password = try a.value(ctx, flag);
+        } else if (eql(flag, "--max-upload")) {
+            const mb = try a.number(ctx, flag);
+            if (!(mb >= 1 and mb <= 1 << 20)) return ctx.fail("serve: --max-upload must be between 1 and 1048576 (MB)", .{});
+            opts.max_body = @intFromFloat(mb * 1024 * 1024);
+        } else if (eql(flag, "--dev-assets")) {
+            opts.assets_dir = try a.value(ctx, flag);
+        } else if (eql(flag, "--quiet") or eql(flag, "-q")) {
+            opts.log_requests = false;
+        } else if (eql(flag, "--help") or eql(flag, "-h")) {
+            try ctx.stdout.writeAll(usage);
+            return;
+        } else {
+            return ctx.fail("serve: unknown option '{s}'\n{s}", .{ flag, usage });
+        }
+    }
+
+    var srv: server.Server = .init(ctx.gpa, ctx.io, opts);
+    defer srv.deinit();
+
+    for (a.positional.items) |path| {
+        const data = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.gpa, .limited(opts.max_body)) catch |err| {
+            ctx.warn("cannot read '{s}': {s}", .{ path, @errorName(err) });
+            continue;
+        };
+        const s = srv.store.open(std.fs.path.basename(path), data, password) catch |err| {
+            ctx.warn("cannot open '{s}': {s}", .{ path, @errorName(err) });
+            continue;
+        };
+        try ctx.stderr.print("loaded {s} (id {s})\n", .{ path, s.idSlice() });
+    }
+
+    srv.listen() catch |err| {
+        return ctx.fail("serve: cannot listen on {s}:{d}: {s}", .{ opts.host, opts.port, @errorName(err) });
+    };
+    var url_buf: [128]u8 = undefined;
+    const url = srv.url(&url_buf);
+    try ctx.stdout.print("pdftools editor running at {s}\n(press Ctrl+C to stop)\n", .{url});
+    try ctx.stdout.flush();
+    try ctx.stderr.flush();
+
+    if (open_browser) openBrowser(ctx, url);
+    try srv.run();
+}
+
+fn openBrowser(ctx: *Ctx, url: []const u8) void {
+    const builtin = @import("builtin");
+    const argv: []const []const u8 = switch (builtin.os.tag) {
+        .macos => &.{ "open", url },
+        .windows => &.{ "rundll32", "url.dll,FileProtocolHandler", url },
+        else => &.{ "xdg-open", url },
+    };
+    var child = std.process.spawn(ctx.io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    }) catch |err| {
+        ctx.warn("cannot open a browser: {s}", .{@errorName(err)});
+        return;
+    };
+    _ = child.wait(ctx.io) catch {};
+}
+
+test {
+    _ = server;
+}
