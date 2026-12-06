@@ -10,6 +10,37 @@ is all that needs to be installed.
 
 ![Web editor](screenshots/editor.png)
 
+## Installing
+
+| System | Command |
+|---|---|
+| macOS, Linux (Homebrew) | `brew install williamotieno/tap/pdftools` |
+| Debian, Ubuntu | apt repository, below |
+| Fedora, RHEL | dnf repository, below |
+| Arch Linux (AUR) | `yay -S pdftools-bin` |
+| Windows (Scoop) | `scoop bucket add williamotieno https://github.com/WilliamOtieno/scoop-bucket` then `scoop install pdftools` |
+| Windows (winget) | `winget install WilliamOtieno.pdftools` |
+
+Debian and Ubuntu (amd64, arm64):
+
+```sh
+curl -fsSL https://williamotieno.github.io/pdftools/pdftools.gpg | sudo tee /usr/share/keyrings/pdftools.gpg > /dev/null
+echo "deb [signed-by=/usr/share/keyrings/pdftools.gpg] https://williamotieno.github.io/pdftools/deb stable main" | sudo tee /etc/apt/sources.list.d/pdftools.list
+sudo apt update && sudo apt install pdftools
+```
+
+Fedora, RHEL and derivatives (x86_64, aarch64):
+
+```sh
+sudo curl -fsSL -o /etc/yum.repos.d/pdftools.repo https://williamotieno.github.io/pdftools/pdftools.repo
+sudo dnf install pdftools
+```
+
+The repositories and packages are signed with the key
+`6431 1D11 7FE2 C615 73EC  6367 2149 B377 2ED0 7FFF`.
+Static binaries for every platform are on the
+[releases page](https://github.com/WilliamOtieno/pdftools/releases).
+
 ## Building
 
 Requires [Zig 0.17.1](https://ziglang.org/download/).
@@ -199,6 +230,22 @@ arm64), and the pdftk comparison on Linux.
 
 `pdftools serve --dev-assets src/server/assets` serves the UI files from disk,
 so changes to the HTML, CSS and JavaScript show up on reload without a rebuild.
+
+### Releasing
+
+The version lives in `build.zig.zon`. Bump it, commit, then tag and push:
+
+```sh
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+The release workflow builds the archives, `.deb` and `.rpm` packages, publishes
+the GitHub release and the signed apt and dnf repositories (GitHub Pages), and
+updates the Homebrew tap, Scoop bucket, AUR package and winget. It needs these
+repository secrets: `PACKAGE_SIGNING_KEY` (armored private GPG key),
+`TAP_TOKEN` (token that can push to the tap and bucket repositories),
+`AUR_SSH_KEY` and `WINGET_TOKEN`. The packaging workflow installs every package
+with each package manager on every push.
 
 ## Limitations
 
