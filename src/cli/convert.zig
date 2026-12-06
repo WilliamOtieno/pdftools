@@ -4,8 +4,8 @@
 //!   pdftools convert a.png b.jpg -o out.pdf [--page a4|letter|WxH[pt|in|mm|cm]]
 //!                    [--margin L] [--dpi N] [--alpha-off] [--background COLOR] [--shrink-only]
 //!
-//! ImageMagick form (also when invoked as `convert` / `magick`):
-//!   convert [options] input... output
+//! ImageMagick form (also accepted by plain `pdftools`):
+//!   pdftools convert [options] input... output
 //!   inputs: file, `-` (stdin), `png:-`, `jpg:file`, `file[0]`
 //!   output: `file.pdf`, `pdf:file`, `pdf:-` / `-` (stdout)
 //!   options: -alpha off|remove|on|set|..., -background COLOR, -flatten,

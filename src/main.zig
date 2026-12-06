@@ -1,10 +1,6 @@
-//! pdftools — PDF toolkit CLI.
-//!
-//! Dispatch rules:
-//!   * invoked as `pdftk`, `pdfjam`, `convert`/`magick` (e.g. via symlink):
-//!     behave like that tool;
-//!   * `pdftools <command> ...` for the named commands below;
-//!   * `pdftools <file.pdf|-|H=file.pdf> ...` is treated as pdftk syntax.
+//! pdftools command line. `pdftools <command> ...` runs one of the commands
+//! below; any other argument list is read as a pdftk, pdfjam or ImageMagick
+//! convert command line (see foreignSyntax).
 
 const std = @import("std");
 const pdf = @import("pdf");
@@ -134,8 +130,12 @@ fn foreignSyntax(args: []const []const u8) Syntax {
         if (common.eql(a, "--")) break;
         if (jam.isOption(a)) return .jam;
     }
+    // pdftk: inputs, then an operation. Checked before the ImageMagick
+    // options because a pdftk password may start with '-'.
+    if (looksLikePdftkInput(args[0])) {
+        for (args) |a| if (pdftk.isOperation(a) or common.eql(a, "output")) return .pdftk;
+    }
     // ImageMagick: -option/+option, a "pdf:" output, or an image input.
-    // pdftk never uses dash options ("-" alone is stdin/stdout).
     for (args) |a| {
         if (a.len > 1 and (a[0] == '-' or a[0] == '+') and std.ascii.isAlphabetic(a[1])) return .convert;
     }
@@ -197,6 +197,23 @@ fn printHelp(ctx: *Ctx) !void {
         \\  pdftools photo.png -alpha off out.pdf
         \\
     );
+}
+
+test foreignSyntax {
+    const t = std.testing;
+    const S = []const []const u8;
+    try t.expectEqual(Syntax.pdftk, foreignSyntax(@as(S, &.{ "in.pdf", "cat", "1-3", "output", "o.pdf" })));
+    try t.expectEqual(Syntax.pdftk, foreignSyntax(@as(S, &.{ "tpl.pdf", "fill_form", "-", "output", "-", "flatten" })));
+    try t.expectEqual(Syntax.pdftk, foreignSyntax(@as(S, &.{ "A=-", "B=s.pdf", "cat", "A1", "B2", "output", "-" })));
+    try t.expectEqual(Syntax.pdftk, foreignSyntax(@as(S, &.{ "in.pdf", "output", "o.pdf", "user_pw", "-secret" })));
+    try t.expectEqual(Syntax.pdftk, foreignSyntax(@as(S, &.{"in.pdf"})));
+    try t.expectEqual(Syntax.jam, foreignSyntax(@as(S, &.{ "--paper", "letterpaper", "--scale", "0.3", "s.pdf", "--outfile", "o.pdf" })));
+    try t.expectEqual(Syntax.jam, foreignSyntax(@as(S, &.{ "in.pdf", "--nup", "2x1" })));
+    try t.expectEqual(Syntax.jam, foreignSyntax(@as(S, &.{ "--a4paper", "in.pdf" })));
+    try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "-", "-alpha", "off", "pdf:-" })));
+    try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "in.png", "out.pdf" })));
+    try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "-", "out.pdf", "+matte" })));
+    try t.expectEqual(Syntax.none, foreignSyntax(@as(S, &.{"bogus"})));
 }
 
 test {

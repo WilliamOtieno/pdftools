@@ -41,7 +41,7 @@ const option_words = [_][]const u8{
     "verbose",    "dont_ask",      "do_ask",
 };
 
-fn isOperation(s: []const u8) bool {
+pub fn isOperation(s: []const u8) bool {
     for (operations) |o| if (std.mem.eql(u8, o, s)) return true;
     return false;
 }
