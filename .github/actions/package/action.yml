@@ -1,0 +1,59 @@
+name: Package
+description: Build the release binaries and package them into dist/ (Ubuntu x86_64 runner, Zig set up)
+
+inputs:
+  signing-key:
+    description: Armored private GPG key; signs the .rpm packages and is imported into GNUPGHOME for scripts/repo.sh
+    required: true
+
+outputs:
+  version:
+    description: The version in build.zig.zon
+    value: ${{ steps.version.outputs.version }}
+  fingerprint:
+    description: Fingerprint of the signing key
+    value: ${{ steps.key.outputs.fingerprint }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install packaging tools
+      shell: bash
+      run: |
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends dpkg-dev createrepo-c > /dev/null
+        v=2.49.0
+        f=nfpm_${v}_Linux_x86_64.tar.gz
+        curl -fsSLO "https://github.com/goreleaser/nfpm/releases/download/v$v/$f"
+        curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v$v/checksums.txt" | grep " $f\$" | sha256sum -c -
+        sudo tar -xzf "$f" -C /usr/local/bin nfpm
+        rm "$f"
+        nfpm --version | grep -m1 GitVersion
+
+    - id: key
+      name: Import the signing key
+      shell: bash
+      env:
+        SIGNING_KEY: ${{ inputs.signing-key }}
+      run: |
+        export GNUPGHOME=$RUNNER_TEMP/gnupg
+        install -d -m 700 "$GNUPGHOME"
+        echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+        printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/signing-key.asc"
+        gpg --batch --quiet --import "$RUNNER_TEMP/signing-key.asc"
+        fpr=$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')
+        [ -n "$fpr" ] || { echo "no secret key in signing-key"; exit 1; }
+        echo "fingerprint=$fpr" >> "$GITHUB_OUTPUT"
+
+    - id: version
+      name: Read the version
+      shell: bash
+      run: echo "version=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",.*/\1/p' build.zig.zon)" >> "$GITHUB_OUTPUT"
+
+    - name: Build release binaries
+      shell: bash
+      run: zig build release
+
+    - name: Package
+      shell: bash
+      run: RPM_SIGNING_KEY=$RUNNER_TEMP/signing-key.asc bash scripts/package.sh

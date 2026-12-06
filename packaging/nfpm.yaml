@@ -1,0 +1,52 @@
+# .deb and .rpm packages. scripts/package.sh fills in VERSION, ARCH (amd64
+# or arm64), BINARY, STAGE and RPM_SIGNING_KEY (empty: unsigned .rpm).
+name: pdftools
+version: ${VERSION}
+release: 1
+arch: ${ARCH}
+platform: linux
+section: text
+priority: optional
+maintainer: williamotieno <jimmywilliamotieno@gmail.com>
+vendor: williamotieno
+homepage: https://github.com/WilliamOtieno/pdftools
+license: MIT
+description: |-
+  PDF toolkit that replaces pdftk, pdfjam and ImageMagick convert
+  Merges, splits, rotates and stamps pages, fills and flattens forms (FDF,
+  XFDF, JSON), extracts text, encrypts and decrypts, turns PNG and JPEG
+  images into PDFs, and serves a browser-based PDF editor. pdftk, pdfjam
+  and convert command lines work unchanged with pdftools as the program.
+
+contents:
+  - src: ${BINARY}
+    dst: /usr/bin/pdftools
+    file_info:
+      mode: 0755
+  - src: ${STAGE}/copyright
+    dst: /usr/share/doc/pdftools/copyright
+    file_info:
+      mode: 0644
+    packager: deb
+  - src: LICENSE
+    dst: /usr/share/licenses/pdftools/LICENSE
+    type: license
+    file_info:
+      mode: 0644
+    packager: rpm
+  - src: ${STAGE}/THIRD_PARTY_LICENSES
+    dst: /usr/share/licenses/pdftools/THIRD_PARTY_LICENSES
+    type: license
+    file_info:
+      mode: 0644
+    packager: rpm
+  - src: README.md
+    dst: /usr/share/doc/pdftools/README.md
+    file_info:
+      mode: 0644
+
+rpm:
+  summary: PDF toolkit that replaces pdftk, pdfjam and ImageMagick convert
+  group: Applications/Publishing
+  signature:
+    key_file: ${RPM_SIGNING_KEY}

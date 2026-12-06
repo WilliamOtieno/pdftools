@@ -1,0 +1,252 @@
+name: Packaging
+
+# Builds every package with a throwaway signing key, then installs it the
+# way users will (apt, dnf, makepkg, brew, scoop, winget) and runs the smoke
+# tests against the installed binary. Archives are served from 127.0.0.1.
+
+on:
+  push:
+    branches: [master, packaging]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: packaging-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: 0.17.1
+  BASE_URL: http://127.0.0.1:8000
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+      - id: testkey
+        name: Make a throwaway signing key
+        run: |
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          gpg --batch --quiet --passphrase '' --quick-gen-key "pdftools CI test key" rsa3072 sign never
+          { echo 'key<<END_OF_KEY'; gpg --batch --armor --export-secret-keys; echo END_OF_KEY; } >> "$GITHUB_OUTPUT"
+      - id: package
+        uses: ./.github/actions/package
+        with:
+          signing-key: ${{ steps.testkey.outputs.key }}
+      - name: Manifests
+        run: |
+          bash scripts/manifests.sh
+          bash scripts/manifests.sh "$BASE_URL" dist/manifests-test
+      - name: Repository site
+        run: SIGNING_KEY=${{ steps.package.outputs.fingerprint }} bash scripts/repo.sh site file:///site
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist
+          include-hidden-files: true
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: site
+          path: site
+          if-no-files-found: error
+
+  apt:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: site
+          path: site
+      - name: Install from the apt repository
+        run: |
+          sudo mv site /site
+          sudo chmod -R a+rX /site
+          sudo install -m 644 /site/pdftools.gpg /usr/share/keyrings/pdftools.gpg
+          echo "deb [signed-by=/usr/share/keyrings/pdftools.gpg] file:/site/deb stable main" | sudo tee /etc/apt/sources.list.d/pdftools.list
+          sudo apt-get update -o Dir::Etc::sourcelist=sources.list.d/pdftools.list -o Dir::Etc::sourceparts=- -o APT::Get::List-Cleanup=0
+          sudo apt-get install -y pdftools
+          dpkg -s pdftools | grep -E '^(Version|Architecture):'
+          test -x /usr/bin/pdftools
+          pdftools version
+      - run: bash scripts/smoke.sh /usr/bin/pdftools
+
+  dnf:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    container: fedora:latest
+    steps:
+      - run: dnf install -y -q git-core
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: site
+          path: /site
+      - name: Install from the dnf repository
+        run: |
+          cp /site/pdftools.repo /etc/yum.repos.d/
+          dnf install -y pdftools
+          rpm -q --qf '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}\n' pdftools
+          rpm -K /site/rpm/*.rpm
+          test -x /usr/bin/pdftools
+          pdftools version
+      - run: bash scripts/smoke.sh /usr/bin/pdftools
+
+  aur:
+    needs: build
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - run: pacman -Syu --noconfirm --needed base-devel git python namcap > /dev/null
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Check .SRCINFO against makepkg
+        run: |
+          useradd -m builder
+          for d in manifests manifests-test; do
+            mkdir "/tmp/$d"
+            cp "dist/$d/aur/PKGBUILD" "dist/$d/aur/.SRCINFO" "/tmp/$d/"
+            chown -R builder "/tmp/$d"
+            (cd "/tmp/$d" && sudo -u builder makepkg --printsrcinfo | diff -u .SRCINFO -)
+          done
+      - name: Build and install the package
+        run: |
+          (cd dist && python -m http.server 8000 --bind 127.0.0.1 > /dev/null 2>&1 &)
+          for _ in $(seq 1 50); do curl -sf "$BASE_URL/SHA256SUMS" > /dev/null && break; sleep 0.2; done
+          cd /tmp/manifests-test
+          sudo -u builder makepkg --noconfirm
+          pacman -U --noconfirm pdftools-bin-*.pkg.tar.zst
+          namcap PKGBUILD pdftools-bin-*.pkg.tar.zst || true
+          test -x /usr/bin/pdftools
+          pdftools version
+      - run: bash scripts/smoke.sh /usr/bin/pdftools
+
+  brew:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Homebrew on Linux
+        if: runner.os == 'Linux'
+        run: |
+          if [ ! -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+            NONINTERACTIVE=1 bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+          fi
+          echo /home/linuxbrew/.linuxbrew/bin >> "$GITHUB_PATH"
+      - name: Audit the release formula
+        run: |
+          brew tap-new --no-git local/pdftools
+          cp dist/manifests/homebrew/pdftools.rb "$(brew --repository local/pdftools)/Formula/"
+          brew trust --formula local/pdftools/pdftools
+          brew style local/pdftools/pdftools
+          brew audit --strict local/pdftools/pdftools
+      - name: Install and test
+        run: |
+          (cd dist && python3 -m http.server 8000 --bind 127.0.0.1 > /dev/null 2>&1 &)
+          for _ in $(seq 1 50); do curl -sf "$BASE_URL/SHA256SUMS" > /dev/null && break; sleep 0.2; done
+          cp dist/manifests-test/homebrew/pdftools.rb "$(brew --repository local/pdftools)/Formula/"
+          brew install local/pdftools/pdftools
+          brew test local/pdftools/pdftools
+          test "$(brew list --versions pdftools)" = "pdftools ${{ needs.build.outputs.version }}"
+      - run: bash scripts/smoke.sh "$(brew --prefix)/bin/pdftools"
+
+  scoop:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-11-arm]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - uses: actions/setup-python@v7
+        with:
+          python-version: 3.x
+      - name: Install Scoop
+        shell: pwsh
+        run: |
+          Invoke-Expression "& {$(Invoke-RestMethod get.scoop.sh)} -RunAsAdmin"
+          Add-Content $env:GITHUB_PATH "$env:USERPROFILE\scoop\shims"
+      - name: Install pdftools
+        shell: pwsh
+        run: |
+          Start-Process python -ArgumentList '-m', 'http.server', '8000', '--bind', '127.0.0.1' -WorkingDirectory dist -WindowStyle Hidden
+          foreach ($i in 1..50) { try { Invoke-WebRequest "$env:BASE_URL/SHA256SUMS" -UseBasicParsing | Out-Null; break } catch { Start-Sleep -Milliseconds 200 } }
+          scoop install (Resolve-Path dist/manifests-test/scoop/pdftools.json).Path
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          pdftools version
+      - shell: bash
+        run: bash scripts/smoke.sh "$(cygpath -u "$USERPROFILE")/scoop/apps/pdftools/current/pdftools"
+
+  winget:
+    needs: build
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - uses: actions/setup-python@v7
+        with:
+          python-version: 3.x
+      - name: Set up winget
+        run: |
+          if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+            Install-PackageProvider -Name NuGet -Force | Out-Null
+            Install-Module Microsoft.WinGet.Client -Force -Repository PSGallery | Out-Null
+            Repair-WinGetPackageManager -AllUsers -Latest
+          }
+          winget --version
+      - name: Validate the release manifests
+        run: |
+          winget validate --manifest dist/manifests/winget
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Install from the test manifests
+        run: |
+          winget settings --enable LocalManifestFiles
+          Start-Process python -ArgumentList '-m', 'http.server', '8000', '--bind', '127.0.0.1' -WorkingDirectory dist -WindowStyle Hidden
+          foreach ($i in 1..50) { try { Invoke-WebRequest "$env:BASE_URL/SHA256SUMS" -UseBasicParsing | Out-Null; break } catch { Start-Sleep -Milliseconds 200 } }
+          winget install --manifest dist/manifests-test/winget --accept-package-agreements --accept-source-agreements --disable-interactivity
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Add-Content $env:GITHUB_PATH "$env:LOCALAPPDATA\Microsoft\WinGet\Links"
+      - shell: bash
+        run: bash scripts/smoke.sh "$(cygpath -u "$LOCALAPPDATA")/Microsoft/WinGet/Links/pdftools"
