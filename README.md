@@ -17,9 +17,7 @@ is all that needs to be installed.
 | macOS, Linux (Homebrew) | `brew install williamotieno/tap/pdftools` |
 | Debian, Ubuntu | apt repository, below |
 | Fedora, RHEL | dnf repository, below |
-| Arch Linux (AUR) | `yay -S pdftools-bin` |
 | Windows (Scoop) | `scoop bucket add williamotieno https://github.com/WilliamOtieno/scoop-bucket` then `scoop install pdftools` |
-| Windows (winget) | `winget install WilliamOtieno.pdftools` |
 
 Debian and Ubuntu (amd64, arm64):
 

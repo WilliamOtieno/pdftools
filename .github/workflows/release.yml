@@ -55,6 +55,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
       - uses: actions/download-artifact@v8
         with:
           name: dist
@@ -64,19 +65,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.build.outputs.version }}
         run: |
-          cat > notes.txt <<EOF
-          Install with a package manager:
-
-          | | |
-          |---|---|
-          | Homebrew (macOS, Linux) | \`brew install williamotieno/tap/pdftools\` |
-          | Debian, Ubuntu, Fedora, RHEL | signed apt and dnf repositories: $SITE_URL |
-          | Arch Linux (AUR) | \`yay -S pdftools-bin\` |
-          | Scoop (Windows) | \`scoop bucket add williamotieno https://github.com/WilliamOtieno/scoop-bucket\` then \`scoop install pdftools\` |
-          | winget (Windows) | \`winget install WilliamOtieno.pdftools\` |
-
-          Or download an archive below. SHA256SUMS has their checksums.
-          EOF
+          bash scripts/release-notes.sh "$SITE_URL" > notes.txt
           files=(dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/SHA256SUMS)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
