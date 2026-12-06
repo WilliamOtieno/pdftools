@@ -355,7 +355,7 @@ export async function insertPositionDialog(fileName, count, pageCount, current) 
     el('option', { value: 'start' }, 'At the beginning'),
     el('option', { value: 'end' }, 'At the end'),
   );
-  sel.value = 'end';
+  sel.value = 'after';
   const range = el('input', { type: 'text', placeholder: `all (1-${count})` });
   const v = await modal({
     title: 'Insert pages',

@@ -303,7 +303,7 @@ class App {
     if (!choice) return;
     const blob = await api.blob(f, f.name).catch((e) => this.error(e));
     if (!blob) return;
-    const op = { op: 'stamp', blob: blob.id, mode: choice.mode, multi: choice.multi };
+    const op = { op: choice.mode, blob: blob.id, multi: choice.multi };
     if (choice.selected) op.pages = sel;
     await this.runOps([op], choice.mode === 'stamp' ? 'Stamp applied' : 'Background applied');
   }
@@ -522,6 +522,14 @@ class App {
     $('#btn-undo').addEventListener('click', () => this.undo());
     $('#btn-redo').addEventListener('click', () => this.redo());
     $('#doc-switch').addEventListener('change', (ev) => this.load(ev.target.value));
+    window.addEventListener('hashchange', async () => {
+      const want = decodeURIComponent(location.hash.slice(1));
+      if (!want || want === this.docId) return;
+      const { docs } = await api.listDocs();
+      this.renderDocList(docs);
+      if (docs.some((d) => d.id === want)) await this.load(want);
+      else if (this.docId) history.replaceState(null, '', `#${this.docId}`);
+    });
     for (const b of $$('[data-tool]')) {
       const t = b.dataset.tool;
       b.title = `${TOOL_INFO[t].label} (${TOOL_INFO[t].key.toUpperCase()})`;
@@ -720,7 +728,7 @@ class App {
       const images = files.filter((f) => /^image\/(png|jpeg)$/.test(f.type));
       const v = this.viewer.viewFor(document.elementFromPoint(ev.clientX, ev.clientY));
       if (images.length && v?.viewport) {
-        // Image dropped on a page: place it there (200 pt wide).
+        // Image dropped on a page: centre it there, fitted into 200 x 200 pt.
         const r = v.div.getBoundingClientRect();
         const [x, y] = [ev.clientX - r.left, ev.clientY - r.top];
         const [px, py] = this.viewer.toPdfPoint(v, x, y);
