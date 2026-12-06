@@ -157,7 +157,7 @@ operation on the server, with undo and redo.
 - Comments: sticky notes, text boxes, rectangles, ellipses, freehand ink,
   highlight, underline and strike-out
 - Signatures drawn, typed or uploaded, and images dropped on a page
-- Metadata, bookmarks, attachments and text search
+- Metadata editing, bookmark navigation, file attachments and text search
 - Light and dark theme, following the system setting until changed
 - Download with optional encryption and object streams
 

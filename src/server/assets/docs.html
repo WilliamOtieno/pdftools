@@ -72,7 +72,7 @@ zig build test                     # unit tests
 zig build -Doptimize=ReleaseFast   # optimized build
 zig build release                  # Linux, macOS and Windows binaries in zig-out/release/</pre>
         <p>Start the editor, optionally preloading files, and open
-          <a href="http://localhost:8080/">http://localhost:8080/</a>:</p>
+          <a href="/" id="editor-url">http://localhost:8080/</a>:</p>
 <pre>zig-out/bin/pdftools serve contract.pdf form.pdf
 zig-out/bin/pdftools serve --port 0 --open      # pick a free port, open a browser</pre>
         <p>The server binds to 127.0.0.1 unless <code>--host</code> says otherwise, and on a loopback

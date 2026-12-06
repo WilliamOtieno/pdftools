@@ -52,7 +52,7 @@ const EDITOR = {
   images: {
     head: ['Action', 'How'],
     rows: [
-      ['Place an image', 'Drop a PNG or JPEG onto a page; it is placed 200 pt wide at the drop point. It stays a movable stamp annotation until flattened.'],
+      ['Place an image', 'Drop a PNG or JPEG onto a page; it is centred on the drop point, at most 200 pt wide and tall. It stays a movable stamp annotation until flattened.'],
       ['Place a signature', 'Sign tool, or click a signature field with the Fill form tool. Signatures are image stamps as well.'],
       ['Flatten annotations', 'More menu: draws all annotations, images and signatures into the page content.'],
       ['Flatten form fields', 'More menu, or the Form tab: draws the fields into the page content and removes the form.'],
@@ -253,6 +253,8 @@ async function main() {
   }
   if (ops.status === 'fulfilled') renderOps(ops.value);
   else fail(document.getElementById('op-table'), 'the op reference', ops.reason);
+
+  document.getElementById('editor-url').textContent = `${location.origin}/`;
 
   // Generated sections change the layout, so jump to the anchor again.
   if (location.hash) document.getElementById(decodeURIComponent(location.hash.slice(1)))?.scrollIntoView();
