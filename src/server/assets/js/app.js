@@ -575,6 +575,7 @@ class App {
       ['Stamp / background PDF…', 'stamp', () => this.overlayFile()],
       ['Attach file…', 'paperclip', () => this.attachFile()],
       ['Prepare form (add fields)', 'prepare', () => this.tools.setTool('prepare')],
+      'highlight',
       ['Flatten annotations', 'flatten', () => this.flattenAnnotations()],
       ['Flatten form fields', 'form', () => this.flatten()],
       ['Extract text of this page', 'text', () => this.showText()],
@@ -590,7 +591,25 @@ class App {
       ['Documentation', 'help', () => window.open('/docs', '_blank', 'noopener')],
       ['Close document', 'close', () => this.closeDoc()],
     ];
-    for (const [label, ic, fn] of items) {
+    const highlight = el(
+      'button',
+      {
+        role: 'menuitemcheckbox',
+        onclick: () => {
+          menu.hidden = true;
+          this.tools.setHighlightFields(!this.tools.highlightFields);
+        },
+      },
+      icon('form'),
+      el('span', {}, 'Highlight fields'),
+      el('span', { class: 'menu-check' }, icon('check')),
+    );
+    for (const item of items) {
+      if (item === 'highlight') {
+        menu.append(highlight);
+        continue;
+      }
+      const [label, ic, fn] = item;
       menu.append(
         el('button', { role: 'menuitem', onclick: () => {
           menu.hidden = true;
@@ -601,6 +620,14 @@ class App {
     $('#btn-more').addEventListener('click', (ev) => {
       ev.stopPropagation();
       menu.hidden = !menu.hidden;
+      if (menu.hidden) return;
+      highlight.setAttribute('aria-checked', String(this.tools.highlightFields));
+      // The menu opens leftwards from its button; on a wrapped toolbar that
+      // button can sit near the left edge, so keep the menu in the window.
+      menu.style.left = menu.style.right = menu.style.maxHeight = '';
+      const r = menu.getBoundingClientRect();
+      if (r.left < 4) Object.assign(menu.style, { left: '0', right: 'auto' });
+      menu.style.maxHeight = `${Math.max(160, innerHeight - r.top - 8)}px`;
     });
     document.addEventListener('click', (ev) => {
       if (!menu.hidden && !menu.contains(ev.target)) menu.hidden = true;

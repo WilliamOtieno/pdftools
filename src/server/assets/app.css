@@ -54,6 +54,10 @@
   --page-editor-bg: rgb(255 255 255 / 0.85);
   --page-muted: #6b7280;
   --page-input-bg: rgb(232 240 254);
+  /* Highlighted form fields; over white paper the fill matches --page-input-bg. */
+  --field-fill: rgb(37 99 235 / 0.1);
+  --field-line: rgb(37 99 235 / 0.45);
+  --field-required: #dc2626;
   --page-veil: rgb(255 255 255 / 0.65);
   --page-veil-line: #9ca3af;
   --find-hit: rgb(255 200 0 / 0.45);
@@ -136,7 +140,17 @@ button, input, select, textarea { font: inherit; color: inherit; }
 }
 #toolbar .group { display: flex; align-items: center; gap: 2px; }
 #toolbar .group + .group { padding-left: 6px; border-left: 1px solid var(--border); }
-#toolbar .group.brand { border-left: none; padding-left: 0; min-width: 0; }
+/* The brand group counts as its minimum when the toolbar decides to wrap,
+   then takes the free space before the spacer does, up to its full width:
+   a long document name is cut short before any group moves to a second row. */
+#toolbar .group.brand { border-left: none; padding-left: 0; flex: 100 1 0; min-width: 140px; max-width: max-content; }
+#toolbar .brand > * { flex-shrink: 0; }
+#toolbar .brand > :is(.doc-name, #doc-switch) { flex-shrink: 1; min-width: 0; }
+/* With several documents open the switcher shows the name already. */
+#toolbar .brand:has(#doc-switch:not([hidden])) { min-width: 200px; }
+#toolbar .brand:has(#doc-switch:not([hidden])) .doc-name { display: none; }
+/* A group that wraps onto a row of its own stays at the right. */
+#toolbar > .group.end { margin-left: auto; }
 #toolbar .spacer { flex: 1; }
 #toolbar .sep { width: 1px; height: 20px; background: var(--border); margin: 0 4px; }
 .logo { font-weight: 700; letter-spacing: -0.01em; color: var(--accent); margin: 0 6px 0 2px; }
@@ -208,6 +222,7 @@ input[type='color'] { width: 32px; height: 28px; padding: 1px; border: 1px solid
   box-shadow: var(--shadow-menu);
   padding: 4px;
   z-index: 50;
+  overflow-y: auto;
 }
 .menu button {
   display: flex;
@@ -222,6 +237,8 @@ input[type='color'] { width: 32px; height: 28px; padding: 1px; border: 1px solid
   text-align: left;
 }
 .menu button:hover { background: var(--accent-soft); }
+.menu-check { margin-left: auto; color: var(--accent); }
+.menu [aria-checked='false'] .menu-check { visibility: hidden; }
 
 .spinner {
   position: absolute;
@@ -353,6 +370,11 @@ body[data-tool='prepare'] .annot-box.widget { background: var(--sel-fill); outli
 .annot-box.selected { outline: 1.5px solid var(--sel) !important; outline-offset: 0; background: var(--sel-fill); box-shadow: 0 0 0 2.5px var(--sel-halo); }
 .annot-box.dragging { opacity: 0.9; z-index: 3; }
 .annot-box .ghost { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; box-shadow: var(--shadow-menu); }
+/* Highlight fields (More menu): a tint under each form field outside the
+   form tools, a red edge on required ones. */
+.field-spot { position: absolute; border-radius: 2px; pointer-events: none; }
+body.hl-fields .field-spot { background: var(--field-fill); box-shadow: inset 0 0 0 1px var(--field-line); }
+body.hl-fields .field-spot.required { box-shadow: inset 0 0 0 1px var(--field-required); }
 .drag-origin { position: absolute; background: var(--page-veil); outline: 1px dashed var(--page-veil-line); pointer-events: none; }
 .field-tag {
   display: none;
@@ -443,6 +465,8 @@ body[data-tool='form'] .formLayer > * { pointer-events: auto; }
   font-family: Helvetica, Arial, sans-serif;
 }
 .formLayer .form-input:focus { outline: 2px solid var(--sel); background: var(--paper); }
+body.hl-fields .formLayer .form-input.required { border-color: var(--field-required); }
+body.hl-fields .formLayer :is(input[type='checkbox'], input[type='radio']).form-input.required { outline: 1px solid var(--field-required); outline-offset: 1px; }
 select.form-input option { background: var(--paper); color: var(--page-ink); }
 .formLayer textarea.form-input { resize: none; padding: 2px 3px; line-height: 1.15; }
 .formLayer input[type='checkbox'].form-input, .formLayer input[type='radio'].form-input { accent-color: var(--sel); background: none; border: none; }

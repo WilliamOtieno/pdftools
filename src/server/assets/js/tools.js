@@ -59,6 +59,9 @@ const DEFAULT_COLORS = {
   signature: '#1a237e',
 };
 const SKIP_SUBTYPES = new Set(['Popup', 'Link']);
+// Field kinds filled on the page; push buttons are left alone.
+const FILLABLE = new Set(['text', 'checkbox', 'radio', 'combo', 'list', 'signature']);
+const FF_REQUIRED = 1 << 1;
 
 export class Tools {
   constructor(app) {
@@ -76,12 +79,29 @@ export class Tools {
     /** page -> {strokes, timer, svg}: strokes are sent together after a pause. */
     this.pendingInk = new Map();
     this.editor = null;
+    /** True while a page's layers are rebuilt, so inputs removed then do not send their value. */
+    this.rebuilding = false;
     try {
       this.signature = JSON.parse(localStorage.getItem('pdftools.signature') || 'null');
     } catch {
       this.signature = null;
     }
+    let highlight = 'on';
+    try {
+      highlight = localStorage.getItem('pdftools.highlightFields') || 'on';
+    } catch {}
+    this.setHighlightFields(highlight !== 'off', false);
     document.addEventListener('pointerup', (ev) => this.onDocPointerUp(ev));
+  }
+
+  /** Tint every form field on the page (More menu, remembered). */
+  setHighlightFields(on, save = true) {
+    this.highlightFields = on;
+    document.body.classList.toggle('hl-fields', on);
+    if (!save) return;
+    try {
+      localStorage.setItem('pdftools.highlightFields', on ? 'on' : 'off');
+    } catch {}
   }
 
   get color() {
@@ -151,17 +171,28 @@ export class Tools {
   decorate(v) {
     this.bindPage(v);
     const info = this.app.info;
-    v.annotLayer.replaceChildren();
-    v.formLayer.replaceChildren();
+    // A fill sends the document back and rebuilds the page; keep the Fill
+    // form input being typed in focused, with what was typed since.
+    const focus = this.focusedField(v);
+    this.rebuilding = true;
+    try {
+      v.annotLayer.replaceChildren();
+      v.formLayer.replaceChildren();
+    } finally {
+      this.rebuilding = false;
+    }
     if (!info?.annotations) return;
     const anns = info.annotations.filter((a) => a.page === v.index);
+    const widgets = anns.filter((a) => a.widget && !a.hidden && FILLABLE.has(a.widget.kind));
+    if (this.tool === 'form') this.decorateForm(v, widgets);
+    else if (this.tool !== 'prepare') this.decorateFields(v, widgets);
     for (const a of anns) {
       if (a.hidden || SKIP_SUBTYPES.has(a.subtype)) continue;
       // Prepare form edits fields only; the other tools leave fields alone.
       if (a.widget ? !this.editing : this.tool === 'prepare') continue;
       v.annotLayer.append(this.annotBox(v, a));
     }
-    if (this.tool === 'form') this.decorateForm(v, anns.filter((a) => a.widget));
+    if (focus) this.restoreFocus(v, focus);
     if (this.selected?.page === v.index) this.showSelection();
   }
 
@@ -366,7 +397,6 @@ export class Tools {
     const scale = viewer.scale;
     for (const a of widgets) {
       const w = a.widget;
-      if (a.hidden || w.kind === 'button' || w.kind === 'unknown') continue;
       const [x, y, width, height] = viewer.toViewRect(v, a.rect);
       const style = { left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px` };
       const fs = w.font_size ? w.font_size * scale : Math.max(8, Math.min(height * 0.62, 14 * scale));
@@ -377,7 +407,7 @@ export class Tools {
         input.value = w.value || '';
         if (w.max_len) input.maxLength = w.max_len;
         input.style.fontSize = `${fs}px`;
-        input.addEventListener('change', () => this.app.fillFields({ [w.name]: input.value }));
+        this.sendValue(input, w);
       } else if (w.kind === 'checkbox') {
         input = el('input', { type: 'checkbox', title });
         const st = w.state ?? w.value;
@@ -394,7 +424,7 @@ export class Tools {
         for (const o of opts) input.append(el('option', { value: o.value }, o.label));
         input.value = w.value || '';
         input.style.fontSize = `${fs}px`;
-        input.addEventListener('change', () => this.app.fillFields({ [w.name]: input.value }));
+        this.sendValue(input, w);
       } else if (w.kind === 'signature') {
         input = el('button', { class: 'sig-field', title }, 'Click to sign');
         input.addEventListener('click', async () => {
@@ -403,10 +433,62 @@ export class Tools {
         });
       } else continue;
       input.classList.add('form-input');
+      if (w.flags & FF_REQUIRED) input.classList.add('required');
       if (w.read_only) input.disabled = true;
       Object.assign(input.style, style);
+      Object.assign(input.dataset, { page: String(a.page), index: String(a.index) });
       v.formLayer.append(input);
     }
+  }
+
+  /** Fill the field of a text or choice input when it changes, or on blur:
+   *  text put back after a rebuild fires no change event. */
+  sendValue(input, w) {
+    let sent = w.value || '';
+    const send = async () => {
+      if (this.rebuilding || input.value === sent) return;
+      const prev = sent;
+      sent = input.value;
+      if (!(await this.app.fillFields({ [w.name]: input.value }))) sent = prev;
+    };
+    input.addEventListener('change', send);
+    input.addEventListener('blur', send);
+  }
+
+  /** Highlight fields: a tint under every field, below the selection boxes of the Select tool. */
+  decorateFields(v, widgets) {
+    for (const a of widgets) {
+      const w = a.widget;
+      const [x, y, width, height] = this.app.viewer.toViewRect(v, a.rect);
+      v.annotLayer.append(
+        el('div', {
+          class: `field-spot${w.flags & FF_REQUIRED ? ' required' : ''}`,
+          style: { left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px` },
+        }),
+      );
+    }
+  }
+
+  /** The Fill form input of page `v` that has the focus, with its unsent text. */
+  focusedField(v) {
+    const e = document.activeElement;
+    if (!e?.matches?.('.form-input') || !v.formLayer.contains(e)) return null;
+    const text = e.matches('input:not([type="checkbox"], [type="radio"]), textarea, select');
+    const caret = text && e.tagName !== 'SELECT';
+    return {
+      index: e.dataset.index,
+      value: text ? e.value : null,
+      start: caret ? e.selectionStart : null,
+      end: caret ? e.selectionEnd : null,
+    };
+  }
+
+  restoreFocus(v, f) {
+    const e = v.formLayer.querySelector(`.form-input[data-index="${f.index}"]`);
+    if (!e) return;
+    if (f.value != null) e.value = f.value;
+    e.focus({ preventScroll: true });
+    if (f.start != null) e.setSelectionRange(f.start, f.end);
   }
 
   // Pointer interaction
