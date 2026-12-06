@@ -1312,7 +1312,7 @@ const FontInfo = struct {
     }
 
     fn encode(f: *const FontInfo, a: Allocator, utf8: []const u8) ![]const u8 {
-        if (!f.symbolic) return std14.encodeWinAnsiLossy(a, utf8, null);
+        if (!f.symbolic) return std14.encodeWinAnsiItext(a, utf8);
         var out: std.ArrayList(u8) = .empty;
         const view = std.unicode.Utf8View.init(utf8) catch return utf8;
         var it = view.iterator();

@@ -597,6 +597,37 @@ pub fn encodeWinAnsiLossy(alloc: Allocator, utf8: []const u8, replacement: ?u8) 
     return out.toOwnedSlice(alloc);
 }
 
+/// WinAnsi encoding as iText does it (pdftk's form appearances): characters
+/// the encoding lacks become a 0 byte per UTF-16 unit, with no look-alikes
+/// or transliteration. Invalid UTF-8 is copied as is.
+pub fn encodeWinAnsiItext(alloc: Allocator, utf8: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.ensureTotalCapacity(alloc, utf8.len);
+    const view = std.unicode.Utf8View.init(utf8) catch {
+        try out.appendSlice(alloc, utf8);
+        return out.toOwnedSlice(alloc);
+    };
+    var it = view.iterator();
+    while (it.nextCodepoint()) |cp| {
+        const code: ?u8 = if (cp < 0x80 or (cp >= 0xA0 and cp <= 0xFF)) @intCast(cp) else for (winansi_high, 0..) |c, i| {
+            if (c != 0 and c == cp) break @intCast(0x80 + i);
+        } else null;
+        if (code) |b| {
+            try out.append(alloc, b);
+        } else try out.appendNTimes(alloc, 0, if (cp > 0xFFFF) 2 else 1);
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test encodeWinAnsiItext {
+    const a = std.testing.allocator;
+    // Bytes pdftk-java 3.3.3 writes for this value.
+    const got = try encodeWinAnsiItext(a, "a\u{141}b\u{3a9}c\u{20ac}d\u{2713}e\u{4e2d}f\u{1f600}g\u{2019}h\u{a0}i");
+    defer a.free(got);
+    try std.testing.expectEqualSlices(u8, "a\x00b\x00c\x80d\x00e\x00f\x00\x00g\x92h\xa0i", got);
+}
+
 test "std14 lookup and widths" {
     try std.testing.expectEqual(@as(?u16, 667), charWidth("Helvetica", 'A'));
     try std.testing.expectEqual(@as(?u16, 278), charWidth("ABCDEF+Arial", ' '));
