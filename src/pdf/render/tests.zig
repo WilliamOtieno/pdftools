@@ -267,6 +267,36 @@ test "broken content does not crash" {
     try expectColor(white, r.px(50, 50), 0);
 }
 
+test "forms that draw each other stop at the page's work limit" {
+    // The form draws itself 8 times per level: 8^24 runs within the depth
+    // limit, each form decoded again every time, before the work limit.
+    var r = try renderPdf(.{
+        .content = "1 0 0 rg 0 0 50 50 re f /X Do",
+        .resources = "<</XObject<</X 5 0 R>>>>",
+    }, &.{"<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Resources<</XObject<</X 5 0 R>>>>/Length L>>\nstream\n0 0 1 rg 60 60 1 1 re f /X Do /X Do /X Do /X Do /X Do /X Do /X Do /X Do\nendstream"}, .{ .max_ops = 20_000 });
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 1), r.warnings);
+    try expectColor(red, r.px(20, 80), 0);
+    try expectColor(blue, r.px(60, 39), 0);
+}
+
+test "dash patterns too fine or too long to draw are stroked solid" {
+    // A pattern of 0.02 units is far below a pixel at 72 dpi.
+    var fine = try renderPdf(.{ .content = "4 w [0.01 0.01] 0 d 10 50 m 90 50 l S" }, &.{}, .{});
+    defer fine.deinit();
+    try expectColor(black, fine.px(51, 49), 0);
+    // Ten million dashes along the path: drawn solid instead, so x = 51,
+    // in the gap of the first pattern after x = 50, is painted too.
+    var long = try renderPdf(.{ .content = "4 w [1 1] 0 d 10 50 m 10000000 50 l S" }, &.{}, .{});
+    defer long.deinit();
+    try expectColor(black, long.px(51, 49), 0);
+    // An ordinary pattern is still dashed.
+    var dashed = try renderPdf(.{ .content = "4 w [10 10] 0 d 10 50 m 90 50 l S" }, &.{}, .{});
+    defer dashed.deinit();
+    try expectColor(black, dashed.px(15, 49), 0);
+    try expectColor(white, dashed.px(25, 49), 0);
+}
+
 test "page too large" {
     const gpa = testing.allocator;
     const doc = try makePdf(gpa, .{ .media = "[0 0 14400 14400]", .content = "" }, &.{});

@@ -39,6 +39,14 @@ pub const Lexer = struct {
     /// Used for decoded strings and escaped names. Plain names and keywords
     /// are returned as slices of `data` (zero copy).
     alloc: Allocator,
+    /// Where the next indirect object starts, when known: an unterminated
+    /// string stops there instead of running to the end of the file (which,
+    /// for each of many damaged objects, took quadratic time and memory).
+    object_end: usize = std.math.maxInt(usize),
+
+    fn stringEnd(l: *const Lexer) usize {
+        return @min(l.data.len, l.object_end);
+    }
 
     pub fn init(alloc: Allocator, data: []const u8) Lexer {
         return .{ .data = data, .alloc = alloc };
@@ -66,8 +74,24 @@ pub const Lexer = struct {
     }
 
     pub fn next(l: *Lexer) Error!Token {
-        l.skipWhitespace();
-        if (l.pos >= l.data.len) return .eof;
+        // Stray ')' and '>' are skipped: loop rather than recurse, so a long
+        // run of them cannot overflow the stack.
+        while (true) {
+            l.skipWhitespace();
+            if (l.pos >= l.data.len) return .eof;
+            switch (l.data[l.pos]) {
+                '>' => if (l.pos + 1 >= l.data.len or l.data[l.pos + 1] != '>') {
+                    l.pos += 1;
+                    continue;
+                },
+                ')' => {
+                    l.pos += 1;
+                    continue;
+                },
+                else => {},
+            }
+            break;
+        }
         const c = l.data[l.pos];
         switch (c) {
             '[' => {
@@ -94,19 +118,10 @@ pub const Lexer = struct {
                 return .{ .hex_string = try l.readHexString() };
             },
             '>' => {
-                if (l.pos + 1 < l.data.len and l.data[l.pos + 1] == '>') {
-                    l.pos += 2;
-                    return .dict_end;
-                }
-                // Stray '>' — skip it and keep going.
-                l.pos += 1;
-                return l.next();
+                l.pos += 2;
+                return .dict_end;
             },
             '(' => return .{ .string = try l.readLiteralString() },
-            ')' => {
-                l.pos += 1;
-                return l.next();
-            },
             '/' => return .{ .name = try l.readName() },
             '0'...'9', '+', '-', '.' => return l.readNumberOrKeyword(),
             else => {
@@ -157,7 +172,8 @@ pub const Lexer = struct {
         l.pos += 1; // '<'
         var out: std.ArrayList(u8) = .empty;
         var hi: ?u8 = null;
-        while (l.pos < l.data.len) {
+        const end = l.stringEnd();
+        while (l.pos < end) {
             const c = l.data[l.pos];
             l.pos += 1;
             if (c == '>') break;
@@ -178,10 +194,11 @@ pub const Lexer = struct {
 
     fn readLiteralString(l: *Lexer) Error![]const u8 {
         l.pos += 1; // '('
+        const end = l.stringEnd();
         // Fast path: no escapes, no nested parens, no CR.
         {
             var i = l.pos;
-            while (i < l.data.len) : (i += 1) {
+            while (i < end) : (i += 1) {
                 const c = l.data[i];
                 if (c == '\\' or c == '(' or c == '\r') break;
                 if (c == ')') {
@@ -193,7 +210,7 @@ pub const Lexer = struct {
         }
         var out: std.ArrayList(u8) = .empty;
         var depth: usize = 1;
-        while (l.pos < l.data.len) {
+        while (l.pos < end) {
             const c = l.data[l.pos];
             l.pos += 1;
             switch (c) {
@@ -212,7 +229,7 @@ pub const Lexer = struct {
                     try out.append(l.alloc, '\n');
                 },
                 '\\' => {
-                    if (l.pos >= l.data.len) break;
+                    if (l.pos >= end) break;
                     const e = l.data[l.pos];
                     l.pos += 1;
                     switch (e) {
@@ -228,7 +245,7 @@ pub const Lexer = struct {
                         '0'...'7' => {
                             var v: u32 = e - '0';
                             var k: usize = 0;
-                            while (k < 2 and l.pos < l.data.len and l.data[l.pos] >= '0' and l.data[l.pos] <= '7') : (k += 1) {
+                            while (k < 2 and l.pos < end and l.data[l.pos] >= '0' and l.data[l.pos] <= '7') : (k += 1) {
                                 v = v * 8 + (l.data[l.pos] - '0');
                                 l.pos += 1;
                             }
@@ -301,5 +318,18 @@ test "lexer tokens" {
     try std.testing.expect((try l.next()) == .array_begin);
     try std.testing.expect((try l.next()).isKeyword("true"));
     try std.testing.expect((try l.next()) == .array_end);
+    try std.testing.expect((try l.next()) == .eof);
+}
+
+test "long runs of stray delimiters do not recurse" {
+    const gpa = std.testing.allocator;
+    const data = try gpa.alloc(u8, 2_000_001);
+    defer gpa.free(data);
+    for (data, 0..) |*b, i| b.* = if (i % 2 == 0) ')' else '>';
+    data[data.len - 1] = 'x';
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var l = Lexer.init(arena.allocator(), data);
+    try std.testing.expect((try l.next()).isKeyword("x"));
     try std.testing.expect((try l.next()) == .eof);
 }

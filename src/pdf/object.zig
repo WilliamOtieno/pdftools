@@ -139,7 +139,8 @@ pub const Object = union(enum) {
     pub fn asInt(o: Object) ?i64 {
         return switch (o) {
             .integer => |i| i,
-            .real => |r| if (std.math.isFinite(r)) @intFromFloat(@round(r)) else null,
+            // Out-of-range reals (and NaN, inf) have no integer value.
+            .real => |r| if (@abs(r) < 9.0e18) @intFromFloat(@round(r)) else null,
             else => null,
         };
     }
@@ -477,6 +478,13 @@ test "serialize basic objects" {
         "<</Type/Page/Count 3/Scale 0.5/Title(a\\(b\\)c)/Kids[4 0 R null]/Odd#20Name/A#20B#23>>",
         s,
     );
+}
+
+test "asInt of out-of-range reals" {
+    try std.testing.expectEqual(@as(?i64, 3), (Object{ .real = 2.5 }).asInt());
+    try std.testing.expectEqual(@as(?i64, null), (Object{ .real = 1e19 }).asInt());
+    try std.testing.expectEqual(@as(?i64, null), (Object{ .real = -1e300 }).asInt());
+    try std.testing.expectEqual(@as(?i64, null), (Object{ .real = std.math.nan(f64) }).asInt());
 }
 
 test "writeReal" {

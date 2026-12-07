@@ -78,6 +78,13 @@ pub const Document = struct {
     objstms: std.AutoHashMapUnmanaged(u32, ObjStm) = .empty,
     page_cache: ?[]Ref = null,
     repaired: bool = false,
+    /// Offset of the last "num gen obj" header of each object number, for
+    /// objects whose xref offset is wrong; built on the first miss.
+    headers: ?std.AutoHashMapUnmanaged(u32, usize) = null,
+    endstream_cache: parser_mod.EndstreamCache = .{},
+    /// Sorted file offsets of the objects in the xref (see `objectEnd`);
+    /// rebuilt after the xref changes.
+    object_offsets: ?[]u64 = null,
 
     // Construction
 
@@ -289,7 +296,7 @@ pub const Document = struct {
             } else |err| if (err == error.OutOfMemory) return err;
         }
         // Offset is wrong: look for "num gen obj" in the file.
-        const pos = doc.findObjectHeader(num) orelse return .null;
+        const pos = (try doc.findObjectHeader(num)) orelse return .null;
         const io = try doc.parseIndirectAt(pos);
         return doc.decryptLoaded(io.ref, io.object);
     }
@@ -297,27 +304,60 @@ pub const Document = struct {
     fn parseIndirectAt(doc: *Document, pos: usize) Error!parser_mod.IndirectObject {
         var p = Parser.initAt(doc.allocator(), doc.data, pos);
         p.length_resolver = doc.lengthResolver();
+        p.endstream_cache = &doc.endstream_cache;
+        p.lex.object_end = try doc.objectEnd(pos);
         return p.parseIndirect();
     }
 
+    /// Where the object at `pos` ends at the latest: the next offset the
+    /// xref gives for any object (objects in a file do not overlap).
+    fn objectEnd(doc: *Document, pos: usize) Allocator.Error!usize {
+        const offsets = doc.object_offsets orelse blk: {
+            var list: std.ArrayList(u64) = .empty;
+            for (doc.slots.items) |slot| switch (slot.entry) {
+                .offset => |o| try list.append(doc.allocator(), o),
+                else => {},
+            };
+            std.mem.sort(u64, list.items, {}, std.sort.asc(u64));
+            doc.object_offsets = list.items;
+            break :blk list.items;
+        };
+        const i = std.sort.upperBound(u64, offsets, @as(u64, pos), struct {
+            fn order(key: u64, item: u64) std.math.Order {
+                return std.math.order(key, item);
+            }
+        }.order);
+        return if (i < offsets.len) @intCast(@min(offsets[i], std.math.maxInt(usize))) else std.math.maxInt(usize);
+    }
+
     /// Find the last "num gen obj" header for `num` (the newest revision).
-    fn findObjectHeader(doc: *Document, num: u32) ?usize {
-        var buf: [16]u8 = undefined;
-        const needle = std.fmt.bufPrint(&buf, "{d}", .{num}) catch return null;
-        var best: ?usize = null;
+    /// The whole file is indexed once: searching it again for every
+    /// misplaced object took quadratic time.
+    fn findObjectHeader(doc: *Document, num: u32) Allocator.Error!?usize {
+        if (doc.headers == null) doc.headers = try doc.indexObjectHeaders();
+        return doc.headers.?.get(num);
+    }
+
+    fn indexObjectHeaders(doc: *Document) Allocator.Error!std.AutoHashMapUnmanaged(u32, usize) {
+        const data = doc.data;
+        var map: std.AutoHashMapUnmanaged(u32, usize) = .empty;
         var i: usize = 0;
-        while (std.mem.indexOfPos(u8, doc.data, i, needle)) |idx| : (i = idx + 1) {
-            if (idx > 0 and std.ascii.isDigit(doc.data[idx - 1])) continue;
-            var k = idx + needle.len;
-            if (k >= doc.data.len or !obj.isWhitespace(doc.data[k])) continue;
-            while (k < doc.data.len and obj.isWhitespace(doc.data[k])) k += 1;
-            const gs = k;
-            while (k < doc.data.len and std.ascii.isDigit(doc.data[k])) k += 1;
-            if (k == gs) continue;
-            while (k < doc.data.len and obj.isWhitespace(doc.data[k])) k += 1;
-            if (std.mem.startsWith(u8, doc.data[k..], "obj")) best = idx;
+        while (std.mem.indexOfPos(u8, data, i, "obj")) |o| : (i = o + 3) {
+            // Backwards from "obj": [ws] gen-digits ws+ num-digits.
+            var k = o;
+            while (k > 0 and obj.isWhitespace(data[k - 1])) k -= 1;
+            const gen_end = k;
+            while (k > 0 and std.ascii.isDigit(data[k - 1])) k -= 1;
+            if (k == gen_end or k == 0 or !obj.isWhitespace(data[k - 1])) continue;
+            while (k > 0 and obj.isWhitespace(data[k - 1])) k -= 1;
+            const num_end = k;
+            while (k > 0 and std.ascii.isDigit(data[k - 1])) k -= 1;
+            const digits = data[k..num_end];
+            if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) continue;
+            const num = std.fmt.parseInt(u32, digits, 10) catch continue;
+            try map.put(doc.allocator(), num, k); // later headers win
         }
-        return best;
+        return map;
     }
 
     fn decryptLoaded(doc: *Document, ref: Ref, o: Object) Error!Object {
@@ -715,10 +755,19 @@ pub const Document = struct {
         switch (c) {
             .stream => |s| return doc.decodeStream(s),
             .array => |arr| {
+                // A stream listed many times is decoded once, and repeated
+                // only while the result stays below 64 MiB: a long /Contents
+                // array naming one big stream would otherwise copy it over
+                // and over.
+                var decoded: std.AutoHashMapUnmanaged(*const Stream, ?[]const u8) = .empty;
+                defer decoded.deinit(doc.gpa);
                 var out: std.ArrayList(u8) = .empty;
                 for (arr.items) |item| {
                     const s = (try doc.resolve(item)).asStream() orelse continue;
-                    const data = doc.decodeStream(s) catch continue;
+                    const gop = try decoded.getOrPut(doc.gpa, s);
+                    if (!gop.found_existing) gop.value_ptr.* = doc.decodeStream(s) catch null;
+                    const data = gop.value_ptr.* orelse continue;
+                    if (gop.found_existing and out.items.len + data.len > 64 << 20) continue;
                     try out.appendSlice(a, data);
                     try out.append(a, '\n');
                 }
@@ -743,6 +792,7 @@ pub const Document = struct {
     fn loadXref(doc: *Document) Error!void {
         const a = doc.allocator();
         doc.slots.clearRetainingCapacity();
+        doc.object_offsets = null;
         try doc.slots.append(a, .{ .defined = true, .gen = 65535 });
         var offset = doc.findStartXref() orelse return error.InvalidXref;
         var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -792,12 +842,20 @@ pub const Document = struct {
         return doc.parseXrefStream(offset);
     }
 
+    /// Highest object number accepted from this file. A file cannot hold
+    /// many more objects than it has bytes; numbers beyond that would only
+    /// allocate empty slots (8 million of them for one hostile header).
+    fn maxObjectNumber(doc: *const Document) u32 {
+        return @intCast(@min(max_object_number, @max(1 << 18, doc.data.len)));
+    }
+
     fn defineEntry(doc: *Document, num: u32, gen: u16, entry: XrefEntry) Error!void {
-        if (num > max_object_number) return;
+        if (num > doc.maxObjectNumber()) return;
         try doc.ensureSlot(num);
         const slot = &doc.slots.items[num];
         if (slot.defined) return;
         slot.* = .{ .entry = entry, .gen = gen, .defined = true };
+        doc.object_offsets = null;
     }
 
     fn parseXrefTable(doc: *Document, p: *Parser, pending: *std.ArrayList(PendingEntry)) Error!*Dict {
@@ -830,7 +888,7 @@ pub const Document = struct {
                         // but listing the free head of the list first.
                         if (k == 0 and start == 1 and o.integer == 0 and g.integer == 65535 and ty.keyword[0] == 'f') start = 0;
                         const num = start + k;
-                        if (num > max_object_number) continue;
+                        if (num > doc.maxObjectNumber()) continue;
                         const gen: u16 = @intCast(std.math.clamp(g.integer, 0, 65535));
                         const entry: XrefEntry = if (ty.keyword[0] == 'n' and o.integer > 0)
                             .{ .offset = @intCast(o.integer) }
@@ -885,8 +943,8 @@ pub const Document = struct {
                 const f2 = readBE(data[pos + w[0] .. pos + w[0] + w[1]]);
                 const f3 = readBE(data[pos + w[0] + w[1] .. pos + row]);
                 pos += row;
-                const num = start + k;
-                if (num > max_object_number) continue;
+                const num = start +| k; // a hostile start must not overflow
+                if (num > doc.maxObjectNumber()) continue;
                 const entry: XrefEntry = switch (f1) {
                     0 => .free,
                     1 => .{ .offset = f2 },
@@ -935,6 +993,7 @@ pub const Document = struct {
         const a = doc.allocator();
         doc.repaired = true;
         doc.slots.clearRetainingCapacity();
+        doc.object_offsets = null;
         try doc.slots.append(a, .{ .defined = true, .gen = 65535 });
         doc.objstms.clearRetainingCapacity();
         doc.page_cache = null;
@@ -959,10 +1018,11 @@ pub const Document = struct {
             if (j > 0 and obj.isRegularChar(data[j - 1])) continue;
             const num = std.fmt.parseInt(u32, data[j..num_end], 10) catch continue;
             const gen = std.fmt.parseInt(u16, data[gen_start..gen_end], 10) catch continue;
-            if (num == 0 or num > max_object_number) continue;
+            if (num == 0 or num > doc.maxObjectNumber()) continue;
             try doc.ensureSlot(num);
             // Later definitions (incremental updates) win.
             doc.slots.items[num] = .{ .entry = .{ .offset = j }, .gen = gen, .defined = true };
+            doc.object_offsets = null;
         }
 
         // Trailers: the last one with a /Root wins; merge missing keys.
@@ -970,7 +1030,10 @@ pub const Document = struct {
         i = 0;
         while (std.mem.indexOfPos(u8, data, i, "trailer")) |idx| {
             i = idx + 7;
-            var p = Parser.initAt(a, data, idx + 7);
+            // Parse up to the next "trailer" only: an unterminated string or
+            // dictionary after each of many "trailer"s took quadratic time.
+            const next = std.mem.indexOfPos(u8, data, i, "trailer") orelse data.len;
+            var p = Parser.initAt(a, data[0..next], idx + 7);
             const t = p.parseObject() catch continue;
             const td = t.asDict() orelse continue;
             if (trailer) |prev| {
@@ -1020,7 +1083,7 @@ pub const Document = struct {
             if (!s.dict.isType("ObjStm")) continue;
             const os = doc.getObjStm(n) catch continue;
             for (os.nums, 0..) |member, idx| {
-                if (member == 0 or member > max_object_number) continue;
+                if (member == 0 or member > doc.maxObjectNumber()) continue;
                 try doc.ensureSlot(member);
                 const slot = &doc.slots.items[member];
                 if (slot.entry == .free) {
@@ -1086,6 +1149,32 @@ test "repair broken xref" {
     const doc = try Document.open(gpa, bytes, .{});
     defer doc.deinit();
     try std.testing.expectEqual(@as(usize, 2), try doc.pageCount());
+}
+
+test "hostile object numbers, xref indexes and trailers" {
+    const gpa = std.testing.allocator;
+    // One object numbered near the limit must not allocate 8 million slots.
+    const big = "%PDF-1.4\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\n8388607 0 obj null endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n";
+    const d1 = try Document.open(gpa, big, .{});
+    defer d1.deinit();
+    try std.testing.expect(d1.slots.items.len <= (1 << 18) + 1);
+
+    // An xref stream /Index start near the i64 limit.
+    const xs = "%PDF-1.5\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\n" ++
+        "3 0 obj << /Type /XRef /W [1 1 1] /Index [9223372036854775807 2 0 3] /Size 3 /Root 1 0 R /Length 15 >>\nstream\n" ++
+        "\x01\x00\x00\x01\x00\x00\x00\x00\x00\x01\x09\x00\x01\x3a\x00\nendstream endobj\nstartxref\n110\n%%EOF\n";
+    const d2 = try Document.open(gpa, xs, .{});
+    defer d2.deinit();
+    try std.testing.expect(!d2.repaired);
+    try std.testing.expectEqual(@as(usize, 0), try d2.pageCount());
+
+    // Many "trailer(" (each starting an unterminated string) and
+    // misplaced objects: both used to take quadratic time.
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "%PDF-1.4\n");
+    for (0..200_000) |_| try buf.appendSlice(gpa, "trailer(");
+    try std.testing.expectError(error.NoCatalog, Document.open(gpa, buf.items, .{}));
 }
 
 test "create and set pages" {

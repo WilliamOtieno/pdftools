@@ -13,6 +13,36 @@ const Dict = obj.Dict;
 
 pub const Error = document.Error;
 
+/// `name` (from a document) as a plain file name to extract to: no
+/// directory part, not "." or "..", and control characters (which could
+/// drive a terminal when listed) replaced by '_', as is ':' on Windows
+/// (drive letters, alternate data streams). Null when nothing is left.
+pub fn safeFileName(alloc: Allocator, name: []const u8) Allocator.Error!?[]const u8 {
+    const base = std.fs.path.basename(name);
+    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return null;
+    const windows = @import("builtin").os.tag == .windows;
+    for (base) |c| {
+        if (c < 0x20 or c == 0x7F or (windows and c == ':')) break;
+    } else return base;
+    const out = try alloc.dupe(u8, base);
+    for (out) |*c| {
+        if (c.* < 0x20 or c.* == 0x7F or (windows and c.* == ':')) c.* = '_';
+    }
+    return out;
+}
+
+test safeFileName {
+    const a = std.testing.allocator;
+    try std.testing.expectEqualStrings("evil.txt", (try safeFileName(a, "../../evil.txt")).?);
+    try std.testing.expectEqualStrings("abs.txt", (try safeFileName(a, "/tmp/abs.txt")).?);
+    try std.testing.expect(try safeFileName(a, "..") == null);
+    try std.testing.expect(try safeFileName(a, "a/.") == null);
+    try std.testing.expect(try safeFileName(a, "") == null);
+    const esc = (try safeFileName(a, "\x1b]0;x\x07.txt")).?;
+    defer a.free(esc);
+    try std.testing.expectEqualStrings("_]0;x_.txt", esc);
+}
+
 pub const Attachment = struct {
     name: []const u8,
     description: []const u8 = "",

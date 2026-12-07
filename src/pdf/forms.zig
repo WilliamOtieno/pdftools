@@ -379,6 +379,13 @@ const DumpCtx = struct {
     gpa: Allocator,
     w: *Writer,
     utf8: bool,
+    /// Work done so far (see `dump_budget`).
+    spent: usize = 0,
+
+    /// Cap on kid visits (weighted by their allocations) plus field-name
+    /// bytes built: a hierarchy that lists the same kids many times at every
+    /// level would otherwise take exponential time and memory.
+    const dump_budget: usize = 64 << 20;
 
     /// Escape text for output: pdftk writes UTF-8 as-is in utf8 mode, else
     /// XML 1.0 escapes with numeric entities for everything >= U+007F.
@@ -514,6 +521,8 @@ const DumpCtx = struct {
         const prev = try acc.clone(c.a);
         var ret = false;
         for (kids.items) |item| {
+            c.spent += 256;
+            if (c.spent > dump_budget) return ret;
             const kid = switch (try c.doc.resolve(item)) {
                 .dict => |d| d,
                 else => continue,
@@ -534,6 +543,8 @@ const DumpCtx = struct {
             if (kid.get("T") != null) {
                 if (try c.doc.getObj(kid, "T")) |tv| if (tv.asString()) |t| {
                     const part = try c.pdfString(t);
+                    c.spent += acc.tt.len + part.len;
+                    if (c.spent > dump_budget) return ret;
                     acc.tt = if (acc.tt.len > 0) try std.mem.concat(c.a, u8, &.{ acc.tt, ".", part }) else part;
                 };
             }
@@ -819,7 +830,12 @@ fn walkTree(m: *Model, kids: *const Array, prefix: []const u8, visited: *std.Aut
             name = if (prefix.len > 0) try std.mem.concat(m.a, u8, &.{ prefix, ".", part }) else part;
             has_t = true;
         };
-        const sub = try doc.getArray(d, "Kids");
+        var sub = try doc.getArray(d, "Kids");
+        // A Kids array shared with an earlier node adds nothing new; shared
+        // by thousands of fields it was scanned and copied for each.
+        if (sub) |sk| if ((try visited.getOrPut(m.a, @intFromPtr(sk))).found_existing) {
+            sub = null;
+        };
         var child_fields = false;
         if (sub) |sk| for (sk.items) |k| {
             if ((try doc.resolve(k)).asDict()) |kd| {
@@ -1146,7 +1162,15 @@ const TreeNode = struct {
     fn set(root: *TreeNode, a: Allocator, full: []const u8, value: fdf.Node.Value) !void {
         var parts: std.ArrayList([]const u8) = .empty;
         var tok = std.mem.tokenizeScalar(u8, full, '.');
-        while (tok.next()) |p| try parts.append(a, p);
+        while (tok.next()) |p| {
+            // The FDF writers recurse per level: past 64 levels, keep the
+            // rest of a (hostile) name as one part.
+            if (parts.items.len == 63) {
+                try parts.append(a, full[tok.index - p.len ..]);
+                break;
+            }
+            try parts.append(a, p);
+        }
         if (parts.items.len == 0) return;
         var cur = root;
         for (parts.items, 0..) |p, i| {
@@ -2057,7 +2081,7 @@ fn writeListContent(a: Allocator, w: *Writer, b: Box, lay: ListLayout) !usize {
         offset_x *= 2;
     }
     const leading = (font.bbox[3] - font.bbox[1]) * size / 1000.0;
-    const max_fit: i64 = @as(i64, @intFromFloat(@trunc(h / leading))) + 1;
+    const max_fit: i64 = @as(i64, javaInt(h / leading)) + 1;
     var last: i64 = @as(i64, @intCast(top_choice)) + @divTrunc(max_fit, 2) + 1;
     var first: i64 = last - max_fit;
     if (first < 0) {
@@ -2782,6 +2806,22 @@ fn buildFormFixture(gpa: Allocator) ![]u8 {
 fn parseObj(a: Allocator, src: []const u8) !Object {
     var p = @import("parser.zig").Parser.init(a, src);
     return p.parseObject();
+}
+
+test "fields sharing one Kids array" {
+    const gpa = std.testing.allocator;
+    // Thousands of fields sharing a large Kids array took gigabytes.
+    const pdf = "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [10 0 R 11 0 R 12 0 R] >> >> endobj\n" ++
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Annots [8 0 R 9 0 R] >> endobj\n" ++
+        "7 0 obj [8 0 R 9 0 R] endobj\n8 0 obj << /Subtype /Widget /Rect [0 0 9 9] >> endobj\n9 0 obj << /Subtype /Widget /Rect [0 0 9 9] >> endobj\n" ++
+        "10 0 obj << /FT /Tx /T (a) /Kids 7 0 R >> endobj\n11 0 obj << /FT /Tx /T (b) /Kids 7 0 R >> endobj\n" ++
+        "12 0 obj << /FT /Tx /T (c) /Kids 7 0 R >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n";
+    const doc = try Document.open(gpa, pdf, .{});
+    defer doc.deinit();
+    const fields = try listFields(doc, gpa);
+    try std.testing.expectEqual(@as(usize, 3), fields.len);
+    try std.testing.expectEqual(@as(usize, 2), fields[0].widgets.len);
+    try std.testing.expectEqual(@as(usize, 0), fields[1].widgets.len);
 }
 
 test "dump, fill and flatten an in-memory form" {

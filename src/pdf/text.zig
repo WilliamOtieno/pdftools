@@ -168,7 +168,7 @@ pub const CMap = struct {
         const n = @min(r.base.len, tmp.len);
         @memcpy(tmp[0..n], r.base[0..n]);
         // Increment the last UTF-16 unit (carrying into the previous byte).
-        const last = (@as(u32, tmp[n - 2]) << 8 | tmp[n - 1]) + off;
+        const last = (@as(u32, tmp[n - 2]) << 8 | tmp[n - 1]) +% off;
         tmp[n - 2] = @truncate(last >> 8);
         tmp[n - 1] = @truncate(last);
         return utf16ToUtf8(tmp[0..n], buf);
@@ -177,7 +177,7 @@ pub const CMap = struct {
     fn cid(m: *const CMap, code: u32, len: u8) ?u32 {
         if (m.cid_chars.get(key(code, len))) |c| return c;
         for (m.cid_ranges.items) |r| {
-            if (r.len == len and code >= r.lo and code <= r.hi) return r.cid + (code - r.lo);
+            if (r.len == len and code >= r.lo and code <= r.hi) return std.math.add(u32, r.cid, code - r.lo) catch null;
         }
         if (m.base) |b| return b.cid(code, len);
         return null;
@@ -221,7 +221,7 @@ fn tokenBytes(t: lexer.Token) ?[]const u8 {
 fn tokenInt(t: lexer.Token) ?i64 {
     return switch (t) {
         .integer => |v| v,
-        .real => |v| @intFromFloat(v),
+        .real => |v| (Object{ .real = @trunc(v) }).asInt(),
         else => null,
     };
 }
@@ -279,15 +279,16 @@ fn parseCMap(a: Allocator, data: []const u8, m: *CMap) !void {
                         const lo = tokenBytes(lx.next() catch break) orelse break;
                         const hi = tokenBytes(lx.next() catch break) orelse break;
                         const c = tokenInt(lx.next() catch break) orelse break;
-                        if (lo.len == 0 or lo.len > 4 or c < 0) continue;
-                        try m.cid_ranges.append(a, .{ .lo = beCode(lo), .hi = beCode(hi), .len = @intCast(lo.len), .cid = @intCast(c) });
+                        if (lo.len == 0 or lo.len > 4) continue;
+                        const first = std.math.cast(u32, c) orelse continue;
+                        try m.cid_ranges.append(a, .{ .lo = beCode(lo), .hi = beCode(hi), .len = @intCast(lo.len), .cid = first });
                     }
                 } else if (std.mem.eql(u8, kw, "begincidchar")) {
                     while (true) {
                         const src = tokenBytes(lx.next() catch break) orelse break;
                         const c = tokenInt(lx.next() catch break) orelse break;
-                        if (src.len == 0 or src.len > 4 or c < 0) continue;
-                        try m.cid_chars.put(a, CMap.key(beCode(src), @intCast(src.len)), @intCast(c));
+                        if (src.len == 0 or src.len > 4) continue;
+                        try m.cid_chars.put(a, CMap.key(beCode(src), @intCast(src.len)), std.math.cast(u32, c) orelse continue);
                     }
                 } else if (std.mem.eql(u8, kw, "usecmap")) {
                     if (prev == .name) usePredefined(a, prev.name, m) catch {};
@@ -508,6 +509,12 @@ const GState = struct {
 };
 
 const max_form_depth = 12;
+/// Per-page caps on form XObject and appearance-stream runs and the bytes
+/// they interpret, and on collected glyphs. Forms that draw other forms
+/// many times over grow exponentially with nesting.
+const max_form_runs = 1 << 17;
+const max_form_bytes = 256 << 20;
+const max_glyphs = 1 << 21;
 
 const Extractor = struct {
     doc: *Document,
@@ -519,6 +526,10 @@ const Extractor = struct {
     fonts: std.AutoHashMapUnmanaged(usize, *Font) = .empty,
     glyphs: std.ArrayList(Glyph) = .empty,
     form_stack: std.ArrayList(usize) = .empty,
+    /// Decoded forms and appearance streams, by stream ("" when corrupt).
+    form_data: std.AutoHashMapUnmanaged(usize, []const u8) = .empty,
+    form_runs_left: usize = 0,
+    form_bytes_left: usize = 0,
     seq: u32 = 0,
 
     fn init(doc: *Document, gpa: Allocator) Extractor {
@@ -530,12 +541,27 @@ const Extractor = struct {
         ex.page_arena.deinit();
         ex.fonts.deinit(ex.gpa);
         ex.form_stack.deinit(ex.gpa);
+        ex.form_data.deinit(ex.gpa);
+    }
+
+    /// The decoded content of a form or appearance stream, or null once
+    /// this page's form budget is spent.
+    fn formContent(ex: *Extractor, s: *const Stream) !?[]const u8 {
+        const gop = try ex.form_data.getOrPut(ex.gpa, @intFromPtr(s));
+        if (!gop.found_existing) gop.value_ptr.* = ex.doc.decodeStream(s) catch "";
+        const data = gop.value_ptr.*;
+        if (ex.form_runs_left == 0 or data.len > ex.form_bytes_left) return null;
+        ex.form_runs_left -= 1;
+        ex.form_bytes_left -= data.len;
+        return data;
     }
 
     fn page(ex: *Extractor, index: usize, w: *std.Io.Writer) !void {
         _ = ex.page_arena.reset(.retain_capacity);
         ex.glyphs = .empty;
         ex.seq = 0;
+        ex.form_runs_left = max_form_runs;
+        ex.form_bytes_left = max_form_bytes;
         const doc = ex.doc;
         const pd = try doc.pageDict(index);
         const res = if (try doc.pageAttr(pd, "Resources")) |r| r.asDict() else null;
@@ -714,7 +740,7 @@ const Extractor = struct {
             const sx = (rect[2] - rect[0]) / bw;
             const sy = (rect[3] - rect[1]) / bh;
             const fit: Matrix = .{ sx, 0, 0, sy, rect[0] - lo[0] * sx, rect[1] - lo[1] * sy };
-            const data = doc.decodeStream(s) catch continue;
+            const data = (try ex.formContent(s)) orelse return;
             var gs: GState = .{ .ctm = mul(m, fit) };
             const res = try doc.getDict(s.dict, "Resources");
             ex.run(data, res, &gs, 1) catch |err| switch (err) {
@@ -776,7 +802,7 @@ const Extractor = struct {
         if (!std.mem.eql(u8, st, "Form")) return;
         const id = @intFromPtr(s);
         for (ex.form_stack.items) |f| if (f == id) return; // cycle
-        const data = doc.decodeStream(s) catch return;
+        const data = (try ex.formContent(s)) orelse return;
         const form_res = (doc.getDict(s.dict, "Resources") catch null) orelse res;
         var inner = gs.*;
         inner.ctm = mul(matrixFrom(doc, s.dict.get("Matrix")), gs.ctm);
@@ -815,7 +841,7 @@ const Extractor = struct {
             // Em size: length of the text-space unit vector perpendicular to the baseline.
             const up = if (f.vertical) [2]f64{ m[0], m[1] } else [2]f64{ m[2], m[3] };
             const size = @abs(fs) * f.em * @sqrt(up[0] * up[0] + up[1] * up[1]);
-            if (size > 0.01 and std.math.isFinite(o[0]) and std.math.isFinite(o[1])) {
+            if (size > 0.01 and std.math.isFinite(o[0]) and std.math.isFinite(o[1]) and ex.glyphs.items.len < max_glyphs) {
                 const text = if (uni.len > 0) try a.dupe(u8, uni) else "";
                 try ex.glyphs.append(a, .{
                     .x = o[0],
@@ -962,7 +988,7 @@ const Extractor = struct {
         if (try doc.getArray(fd, "Widths")) |warr| {
             const first = (try doc.getInt(fd, "FirstChar")) orelse 0;
             for (warr.items, 0..) |item, k| {
-                const code = first + @as(i64, @intCast(k));
+                const code = first +| @as(i64, @intCast(k));
                 if (code < 0 or code > 255) continue;
                 const wv = (try doc.resolve(item)).asNumber() orelse continue;
                 const c: usize = @intCast(code);
@@ -1009,10 +1035,10 @@ const Extractor = struct {
             var code: i64 = 0;
             for (d.items) |item| switch (try doc.resolve(item)) {
                 .integer => |v| code = v,
-                .real => |v| code = @intFromFloat(v),
+                .real => |v| code = (Object{ .real = @trunc(v) }).asInt() orelse -1,
                 .name => |n| {
                     if (code >= 0 and code <= 255) names[@intCast(code)] = n;
-                    code += 1;
+                    code +|= 1;
                 },
                 else => {},
             };
@@ -1080,17 +1106,16 @@ const Extractor = struct {
             if (second.asArray()) |list| {
                 for (list.items, 0..) |wv, k| {
                     const w = (try doc.resolve(wv)).asNumber() orelse continue;
-                    const cid: i64 = first + @as(i64, @intCast(k));
-                    if (cid < 0) continue;
-                    try f.cid_widths.put(a, @intCast(cid), @floatCast(w / 1000));
+                    const cid = std.math.cast(u32, first +| @as(i64, @intCast(k))) orelse continue;
+                    try f.cid_widths.put(a, cid, @floatCast(w / 1000));
                 }
                 i += 2;
             } else {
                 const last = second.asInt() orelse break;
                 if (i + 2 >= items.len) break;
                 const w = (try doc.resolve(items[i + 2])).asNumber() orelse 0;
-                if (first >= 0 and last >= first) {
-                    try f.cid_width_ranges.append(a, .{ .lo = @intCast(first), .hi = @intCast(last), .w = @floatCast(w / 1000) });
+                if (first >= 0 and last >= first and first <= std.math.maxInt(u32)) {
+                    try f.cid_width_ranges.append(a, .{ .lo = @intCast(first), .hi = @intCast(@min(last, std.math.maxInt(u32))), .w = @floatCast(w / 1000) });
                 }
                 i += 3;
             }
@@ -1113,17 +1138,17 @@ const Extractor = struct {
             if (second.asArray()) |list| {
                 var k: usize = 0;
                 while (k < list.items.len) : (k += 3) {
-                    const cid = first + @as(i64, @intCast(k / 3));
+                    const cid = std.math.cast(u32, first +| @as(i64, @intCast(k / 3))) orelse continue;
                     const w = (try doc.resolve(list.items[k])).asNumber() orelse continue;
-                    if (cid >= 0) try f.cid_vadvances.put(a, @intCast(cid), @floatCast(@abs(w) / 1000));
+                    try f.cid_vadvances.put(a, cid, @floatCast(@abs(w) / 1000));
                 }
                 i += 2;
             } else {
                 const last = second.asInt() orelse break;
                 if (i + 2 >= items.len) break;
                 const w = (try doc.resolve(items[i + 2])).asNumber() orelse 1000;
-                if (first >= 0 and last >= first) {
-                    try f.cid_vadvance_ranges.append(a, .{ .lo = @intCast(first), .hi = @intCast(last), .w = @floatCast(@abs(w) / 1000) });
+                if (first >= 0 and last >= first and first <= std.math.maxInt(u32)) {
+                    try f.cid_vadvance_ranges.append(a, .{ .lo = @intCast(first), .hi = @intCast(@min(last, std.math.maxInt(u32))), .w = @floatCast(@abs(w) / 1000) });
                 }
                 i += 5;
             }
@@ -1685,4 +1710,25 @@ test "rotated page and form xobject" {
     const t = try extractPage(doc, gpa, 0);
     defer gpa.free(t);
     try testing.expectEqualStrings("Top\nInside\n", t);
+}
+
+test "forms drawn exponentially often are cut off" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Forms 6..16 each draw the next one 8 times; 17 shows text.
+    var objs: std.ArrayList([]const u8) = .empty;
+    try objs.append(a, "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>");
+    for (6..17) |n| {
+        const body = "/X Do /X Do /X Do /X Do /X Do /X Do /X Do /X Do";
+        try objs.append(a, try std.fmt.allocPrint(a, "<< /Subtype /Form /BBox [0 0 9 9] /Resources << /XObject << /X {d} 0 R >> >> /Length {d} >>\nstream\n{s}\nendstream", .{ n + 1, body.len, body }));
+    }
+    const leaf = "BT /F1 12 Tf 10 10 Td (x) Tj ET";
+    try objs.append(a, try std.fmt.allocPrint(a, "<< /Subtype /Form /BBox [0 0 9 9] /Resources << /Font << /F1 5 0 R >> >> /Length {d} >>\nstream\n{s}\nendstream", .{ leaf.len, leaf }));
+    const doc = try testDoc(gpa, "/X Do", objs.items, "/F1 5 0 R >> /XObject << /X 6 0 R");
+    defer doc.deinit();
+    const t = try extractPage(doc, gpa, 0);
+    defer gpa.free(t);
+    try testing.expect(std.mem.indexOfScalar(u8, t, 'x') != null);
 }

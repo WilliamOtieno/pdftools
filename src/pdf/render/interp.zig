@@ -37,11 +37,18 @@ const tolerance = 0.2;
 /// Thinnest stroke drawn, in device pixels.
 const min_line_width = 1.0;
 const max_depth = 24;
+/// Per-page work limits. Forms, patterns, groups and Type 3 glyphs can draw
+/// each other several times per level, which multiplies within max_depth: a
+/// page stops drawing, with a warning, once it has run `Options.max_ops`
+/// operators or interpreted this many bytes of content.
+const max_content_bytes = 256 << 20;
 
 pub const Options = struct {
     /// Device pixels per PDF unit (dpi / 72).
     scale: f64 = 1,
     annotations: bool = true,
+    /// Operators run on a page before drawing stops (see max_content_bytes).
+    max_ops: usize = 1 << 24,
     /// Refuse pages larger than this many pixels.
     max_pixels: u64 = 100_000_000,
     /// Page background; null leaves it transparent.
@@ -105,6 +112,8 @@ pub const Renderer = struct {
     warnings: std.ArrayList([]const u8) = .empty,
     oc_off: std.AutoHashMapUnmanaged(u32, void) = .empty,
     oc_loaded: bool = false,
+    /// Decoded form, pattern, group and glyph streams, by address.
+    decoded: std.AutoHashMapUnmanaged(usize, document.Error![]const u8) = .empty,
 
     pub fn init(gpa: Allocator, doc: *Document, opts: Options) Renderer {
         return .{
@@ -130,6 +139,21 @@ pub const Renderer = struct {
     fn warnCb(ctx: *anyopaque, msg: []const u8) void {
         const r: *Renderer = @ptrCast(@alignCast(ctx));
         r.warn("{s}", .{msg});
+    }
+
+    /// The content of a form, pattern, group or glyph stream, decoded once
+    /// however often it is drawn.
+    fn streamContent(r: *Renderer, s: *const Stream) document.Error![]const u8 {
+        const gop = try r.decoded.getOrPut(r.arena(), @intFromPtr(s));
+        if (!gop.found_existing) {
+            const res = r.doc.decodeStream(s);
+            if (res) |_| {} else |err| if (err == error.OutOfMemory) {
+                r.decoded.removeByPtr(gop.key_ptr);
+                return err;
+            }
+            gop.value_ptr.* = res;
+        }
+        return gop.value_ptr.*;
     }
 
     /// Record a warning once.
@@ -317,7 +341,11 @@ const Interp = struct {
     depth: usize = 0,
     /// Inside a Type 3 glyph declared with d1: colour operators are ignored.
     in_d1: bool = false,
+    /// Operators run and content bytes left on this page (Options.max_ops,
+    /// max_content_bytes); once either runs out, drawing stops.
     ops_seen: usize = 0,
+    bytes_left: usize = max_content_bytes,
+    over_budget: bool = false,
 
     fn deinit(it: *Interp) void {
         it.resetState();
@@ -395,6 +423,7 @@ const Interp = struct {
     // Content streams
 
     fn runContent(it: *Interp, data: []const u8, resources: ?*Dict) Allocator.Error!void {
+        if (!it.charge(data.len)) return;
         const saved_res = it.resources;
         it.resources = resources;
         defer it.resources = saved_res;
@@ -414,7 +443,11 @@ const Interp = struct {
         const base_hidden = it.hidden_count;
         var ops = content.Iterator.init(it.arena, data);
         defer ops.deinit();
-        while (true) {
+        while (!it.over_budget) {
+            if (it.ops_seen >= it.r.opts.max_ops) {
+                it.stopDrawing();
+                break;
+            }
             const op = ops.next() catch break orelse break;
             it.ops_seen += 1;
             it.execute(op) catch |err| switch (err) {
@@ -426,6 +459,24 @@ const Interp = struct {
         while (it.stack.items.len > base_stack) it.restore();
         it.mc_hidden.shrinkRetainingCapacity(@min(base_mc, it.mc_hidden.items.len));
         it.hidden_count = base_hidden;
+    }
+
+    /// Count `n` bytes of content against the page's budget: false once it
+    /// is spent.
+    fn charge(it: *Interp, n: usize) bool {
+        if (it.over_budget) return false;
+        if (n > it.bytes_left) {
+            it.stopDrawing();
+            return false;
+        }
+        it.bytes_left -= n;
+        return true;
+    }
+
+    fn stopDrawing(it: *Interp) void {
+        if (it.over_budget) return;
+        it.over_budget = true;
+        it.r.warn("the page is too complex to draw in full: stopped after {d} operators", .{it.ops_seen});
     }
 
     fn execute(it: *Interp, op: content.Op) anyerror!void {
@@ -1071,7 +1122,7 @@ const Interp = struct {
         const procs = f.char_procs orelse return;
         const name = f.names[@as(u8, @truncate(code.code))] orelse return;
         const s = (try it.doc.getStream(procs, name)) orelse return;
-        const data = it.doc.decodeStream(s) catch return;
+        const data = it.r.streamContent(s) catch return;
         try it.save();
         defer it.restore();
         // Font matrix maps glyph space to text space (em units here).
@@ -1204,7 +1255,7 @@ const Interp = struct {
     fn drawForm(it: *Interp, s: *Stream) anyerror!void {
         if (it.depth >= max_depth) return;
         const doc = it.doc;
-        const data = doc.decodeStream(s) catch |err| {
+        const data = it.r.streamContent(s) catch |err| {
             if (err == error.OutOfMemory) return err;
             it.r.warn("cannot decode a form XObject ({s})", .{@errorName(err)});
             return;
@@ -1256,7 +1307,7 @@ const Interp = struct {
     fn renderGroupInto(it: *Interp, bm: *Bitmap, s: *Stream, ctm_in: Matrix, apply_matrix: bool) anyerror!void {
         if (it.depth >= max_depth) return;
         const doc = it.doc;
-        const data = doc.decodeStream(s) catch return;
+        const data = it.r.streamContent(s) catch return;
         const ctm = if (apply_matrix) (try it.formMatrix(s.dict)).mul(ctm_in) else ctm_in;
         const res = (try doc.getDict(s.dict, "Resources")) orelse it.resources;
         const saved_target = it.target;
@@ -1503,7 +1554,7 @@ const Interp = struct {
         var bm = try Bitmap.init(it.gpa(), .{ .x0 = 0, .y0 = 0, .x1 = tile_w, .y1 = tile_h });
         errdefer bm.deinit(it.gpa());
         const to_tile = Matrix{ .a = tw / xstep, .d = th / ystep };
-        const data = doc.decodeStream(s) catch return null;
+        const data = it.r.streamContent(s) catch return null;
         const res = (try doc.getDict(d, "Resources")) orelse it.resources;
         // Draw the cell content at every offset that overlaps the tile.
         const cell_w = xstep * reps_x;

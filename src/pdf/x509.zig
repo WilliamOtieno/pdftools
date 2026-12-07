@@ -442,6 +442,8 @@ pub const Certificate = struct {
     signature: []const u8,
     /// basicConstraints cA (null without the extension).
     is_ca: ?bool = null,
+    /// basicConstraints pathLenConstraint: how many intermediates may follow.
+    path_len: ?u64 = null,
     /// keyUsage bits as in the BIT STRING, first octet in the high byte.
     key_usage: ?u16 = null,
     subject_key_id: ?[]const u8 = null,
@@ -462,7 +464,9 @@ pub const Certificate = struct {
         var version: i64 = 1;
         if (try t.optional(der.tag.context(0, true))) |v| {
             var vr = v.reader();
-            version = (try (try vr.expect(der.tag.integer)).smallInt()) + 1;
+            const v0 = try (try vr.expect(der.tag.integer)).smallInt();
+            if (v0 < 0 or v0 > 2) return error.InvalidDer; // v1, v2 or v3
+            version = v0 + 1;
         }
         const serial = try t.expect(der.tag.integer);
         _ = try t.expect(der.tag.sequence); // signature algorithm, repeated
@@ -504,6 +508,7 @@ pub const Certificate = struct {
         if (id.isOid(oids.basic_constraints)) {
             var br = (try der.parse(value)).reader();
             c.is_ca = if (try br.optional(der.tag.boolean)) |b| (b.body.len == 1 and b.body[0] != 0) else false;
+            if (try br.optional(der.tag.integer)) |n| c.path_len = std.math.cast(u64, try n.smallInt()) orelse return error.InvalidDer;
         } else if (id.isOid(oids.key_usage)) {
             const bs = try der.parse(value);
             if (bs.tag != der.tag.bit_string or bs.body.len < 2) return error.InvalidDer;
@@ -666,11 +671,23 @@ pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certi
     var chain: std.ArrayList([]const u8) = .empty;
     var cur = leaf;
     var depth: usize = 0;
+    // Non-self-issued intermediates between the leaf and `cur`.
+    var intermediates: u64 = 0;
+    const max_issuer_checks = 16;
+    var issuer_checks: usize = 0;
     while (depth < 12) : (depth += 1) {
         try chain.append(a, try formatName(a, cur.subject));
         if (depth > 0) {
             if (!cur.validAt(at)) return untrusted(a, chain.items, "issuer certificate '{s}' was not valid at the signing time", .{try displayName(a, cur.subject)});
-            if (cur.version >= 3 and !(cur.is_ca orelse false)) return untrusted(a, chain.items, "issuer certificate '{s}' is not a CA certificate", .{try displayName(a, cur.subject)});
+            // RFC 5280 6.1.4 (k), (n): an intermediate must be a v3 CA
+            // certificate (v1 and v2 have no basicConstraints) allowed to
+            // sign certificates.
+            if (!(cur.is_ca orelse false)) return untrusted(a, chain.items, "issuer certificate '{s}' is not a CA certificate", .{try displayName(a, cur.subject)});
+            if (cur.key_usage) |ku| if (ku & Certificate.key_usage_cert_sign == 0)
+                return untrusted(a, chain.items, "issuer certificate '{s}' may not sign certificates", .{try displayName(a, cur.subject)});
+            if (cur.path_len) |n| if (intermediates > n)
+                return untrusted(a, chain.items, "issuer certificate '{s}' allows {d} intermediate certificate(s) below it", .{ try displayName(a, cur.subject), n });
+            if (!cur.selfIssued()) intermediates += 1;
         }
         // The certificate itself is a trusted root (same name and key).
         if (rootFor(roots, nameBody(cur.subject))) |root| {
@@ -680,6 +697,10 @@ pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certi
         if (rootFor(roots, nameBody(cur.issuer))) |root| {
             if (cur.signedBy(&root)) {
                 if (!root.validAt(at)) return untrusted(a, chain.items, "root certificate '{s}' was not valid at the signing time", .{try displayName(a, root.subject)});
+                // A pinned end-entity certificate is trusted itself (above),
+                // not as an issuer of others.
+                const ku_ok = if (root.key_usage) |ku| ku & Certificate.key_usage_cert_sign != 0 else true;
+                if (!(root.is_ca orelse true) or !ku_ok) return untrusted(a, chain.items, "trusted certificate '{s}' is not a CA certificate", .{try displayName(a, root.subject)});
                 try chain.append(a, try formatName(a, root.subject));
                 return .{ .trusted = true, .message = try std.fmt.allocPrint(a, "chain to trusted root '{s}'", .{try displayName(a, root.subject)}), .chain = chain.items };
             }
@@ -689,7 +710,12 @@ pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certi
             return untrusted(a, chain.items, "root '{s}' is not trusted", .{try displayName(a, cur.subject)});
         }
         const next = for (pool) |*c| {
-            if (c != cur and !std.mem.eql(u8, c.der, cur.der) and cur.signedBy(c)) break c;
+            if (c == cur or std.mem.eql(u8, c.der, cur.der) or !std.mem.eql(u8, cur.issuer, c.subject)) continue;
+            // Every candidate costs a public-key operation; a signature
+            // carrying thousands of same-named decoys must not.
+            if (issuer_checks == max_issuer_checks) return untrusted(a, chain.items, "too many candidate issuer certificates", .{});
+            issuer_checks += 1;
+            if (cur.signedBy(c)) break c;
         } else return untrusted(a, chain.items, "issuer '{s}' not found among the signature's certificates or the trusted roots", .{try displayName(a, cur.issuer)});
         cur = next;
     }
@@ -698,6 +724,22 @@ pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certi
 
 fn untrusted(a: Allocator, chain: []const []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!Trust {
     return .{ .trusted = false, .message = try std.fmt.allocPrint(a, fmt, args), .chain = chain };
+}
+
+/// Add a trusted certificate to `roots` the way std's Bundle indexes them
+/// (by the contents of the subject Name), but parsed with this module's
+/// bounds-checked reader: std's certificate parser trusts the lengths it
+/// reads, and a malformed --trust file made it read out of bounds.
+pub fn addRoot(gpa: Allocator, roots: *Bundle, cert_der: []const u8) (Error || Allocator.Error)!void {
+    const c = try Certificate.parse(cert_der);
+    const start = std.math.cast(u32, roots.bytes.items.len) orelse return error.OutOfMemory;
+    if (c.der.len > std.math.maxInt(u32) - start) return error.OutOfMemory;
+    const body = nameBody(c.subject);
+    const off: u32 = @intCast(@intFromPtr(body.ptr) - @intFromPtr(c.der.ptr));
+    try roots.bytes.appendSlice(gpa, c.der);
+    const key: std.crypto.Certificate.der.Element.Slice = .{ .start = start + off, .end = start + off + @as(u32, @intCast(body.len)) };
+    const gop = try roots.map.getOrPutContext(gpa, key, .{ .cb = roots });
+    if (gop.found_existing) roots.bytes.items.len = start else gop.value_ptr.* = start;
 }
 
 /// A root certificate of `roots` with subject `body`. Roots come from the
@@ -747,6 +789,135 @@ test "parse certificate and verify its self-signature" {
 
     // Truncations never read out of bounds.
     for (0..blocks[0].der.len) |n| _ = Certificate.parse(blocks[0].der[0..n]) catch continue;
+}
+
+test "issuers must be CA certificates within their path length" {
+    // A root; a v1 certificate (no basicConstraints) it issued, and a leaf
+    // issued by that; a CA with pathLenConstraint 0 and a sub-CA under it
+    // that issued a leaf.
+    const root =
+        \\-----BEGIN CERTIFICATE-----
+        \\MIIBlTCCATugAwIBAgIUE9UuBw6b1YWJ1PzoAkWdBvLq1CwwCgYIKoZIzj0EAwIw
+        \\GDEWMBQGA1UEAwwNUG9DIFRlc3QgUm9vdDAeFw0yNjEyMDcwOTMwNDVaFw0zNjEy
+        \\MDQwOTMwNDVaMBgxFjAUBgNVBAMMDVBvQyBUZXN0IFJvb3QwWTATBgcqhkjOPQIB
+        \\BggqhkjOPQMBBwNCAAQb1kGcGalno5WaBEguIeLa/4lDpyeAMymsAXWbuQGNdMwI
+        \\Dy+SUj3B7B8LGOcfB1QZ329pVbtVx52m7H+IEg6Oo2MwYTAdBgNVHQ4EFgQUoQAi
+        \\zSuKk1CdgLXUh4X098L7ikIwHwYDVR0jBBgwFoAUoQAizSuKk1CdgLXUh4X098L7
+        \\ikIwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAgQwCgYIKoZIzj0EAwID
+        \\SAAwRQIgFzXuyJF1ycSZ8MdQGrKn8rUNbFvc4BBDj33QTC+dk2gCIQCzbimlKO7r
+        \\Ahp1B1G2k8BiNI8A9jDnDYtq6afy2DgOJQ==
+        \\-----END CERTIFICATE-----
+    ;
+    const v1 =
+        \\-----BEGIN CERTIFICATE-----
+        \\MIIBGzCBwgIBBzAKBggqhkjOPQQDAjAYMRYwFAYDVQQDDA1Qb0MgVGVzdCBSb290MB4XDTI2MTIw
+        \\NzA5MzEyM1oXDTI3MTIwNzA5MzEyM1owHDEaMBgGA1UEAwwRUG9DIHYxIEVuZCBFbnRpdHkwWTAT
+        \\BgcqhkjOPQIBBggqhkjOPQMBBwNCAAQvt90tyzbUPEBPLoCyYlvvDMYBAnSigpcGmDrBoYlCh1AF
+        \\IYZgCcmYyCSaWZQi/K3Jo7ESNGgJNOhn2wVAF1sHMAoGCCqGSM49BAMCA0gAMEUCIQD/PLV8RjcV
+        \\LIE+eh6HO4DlI0n1xgCWH71vQlIiAzP13AIgQAoBF4BETo5UQ28bysAebCiQMOXQZM3x6s3RTh+Q
+        \\C8c=
+        \\-----END CERTIFICATE-----
+    ;
+    const leaf =
+        \\-----BEGIN CERTIFICATE-----
+        \\MIIBmDCCAT+gAwIBAgIBYzAKBggqhkjOPQQDAjAcMRowGAYDVQQDDBFQb0MgdjEg
+        \\RW5kIEVudGl0eTAeFw0yNjEyMDcwOTMxMjNaFw0yNzEyMDcwOTMxMjNaMCMxITAf
+        \\BgNVBAMMGFBvQyBMZWFmIElzc3VlZCBCeSB2MSBFRTBZMBMGByqGSM49AgEGCCqG
+        \\SM49AwEHA0IABE1jNit4uUGlzIxmaYLgp1qPBpQ9zZeMZvCNqWszyCKhIV/906oj
+        \\54/FT6IphRDfup91TnD3EhYTAyj/uPIOhWajazBpMAwGA1UdEwEB/wQCMAAwDgYD
+        \\VR0PAQH/BAQDAgbAMB0GA1UdDgQWBBRR8gl3+9dKcnS9fcLcKU4MifqyczAqBgNV
+        \\HSMEIzAhoRykGjAYMRYwFAYDVQQDDA1Qb0MgVGVzdCBSb290ggEHMAoGCCqGSM49
+        \\BAMCA0cAMEQCIHdtWlJpGWXtHW/EpDoWax6EhqpfaCLaQItKbNTcTW6UAiAB5pye
+        \\jWjbCv8qQyP2ot0e5dnGGRynBxOqlB2KCqC/Fw==
+        \\-----END CERTIFICATE-----
+    ;
+    const int0 =
+        \\-----BEGIN CERTIFICATE-----
+        \\MIIBhzCCAS2gAwIBAgIBHjAKBggqhkjOPQQDAjAYMRYwFAYDVQQDDA1Qb0MgVGVz
+        \\dCBSb290MB4XDTI2MTIwNzA5MzE1MFoXDTI3MTIwNzA5MzE1MFowGjEYMBYGA1UE
+        \\AwwPUG9DIENBIHBhdGhsZW4wMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAECWax
+        \\XuLB77XIwyDSp3gKDrE7+xC8DHy2k2/sFlLnt4XpjZHrfr0gbCzXomHoHV/6hvwl
+        \\dIgw7T/5wz5qdRSXa6NmMGQwEgYDVR0TAQH/BAgwBgEB/wIBADAOBgNVHQ8BAf8E
+        \\BAMCAgQwHQYDVR0OBBYEFMIMqUdTNr5QMgPT9GF/bnaUnik+MB8GA1UdIwQYMBaA
+        \\FKEAIs0ripNQnYC11IeF9PfC+4pCMAoGCCqGSM49BAMCA0gAMEUCIQCBirsMwTj4
+        \\dECuTFyIuWrYNnPJaW/6bsaedJ3B3bkUlQIgXvWpfSh+hY3P15oDPViXo5i7CKJM
+        \\LUiM2G7DaNve33s=
+        \\-----END CERTIFICATE-----
+    ;
+    const int1 =
+        \\-----BEGIN CERTIFICATE-----
+        \\MIIBkDCCATagAwIBAgIBHzAKBggqhkjOPQQDAjAaMRgwFgYDVQQDDA9Qb0MgQ0Eg
+        \\cGF0aGxlbjAwHhcNMjYxMjA3MDkzMTUwWhcNMjcxMjA3MDkzMTUwWjAkMSIwIAYD
+        \\VQQDDBlQb0MgU3ViIENBIHVuZGVyIHBhdGhsZW4wMFkwEwYHKoZIzj0CAQYIKoZI
+        \\zj0DAQcDQgAEU6yCCVWlaJ5jm5L4cNHe7hJOS/4T0b2WBLOpTa2lDhe1UdnU19bT
+        \\88vKt6rEGIHUmHEqwbjAn8rjutN2vF04uKNjMGEwDwYDVR0TAQH/BAUwAwEB/zAO
+        \\BgNVHQ8BAf8EBAMCAgQwHQYDVR0OBBYEFPV7gSaxiwFjR47dyVyOCTjNDk+VMB8G
+        \\A1UdIwQYMBaAFMIMqUdTNr5QMgPT9GF/bnaUnik+MAoGCCqGSM49BAMCA0gAMEUC
+        \\IQDKqznreXbw6zpegMqr5W/tphexOhZYC1HtXnHtrFvleQIgLa3QS4U6puNZqFl8
+        \\LMGBCpQr/3ahsKl6sVDC3j+3YQE=
+        \\-----END CERTIFICATE-----
+    ;
+    const leaf_pl =
+        \\-----BEGIN CERTIFICATE-----
+        \\MIIBlTCCATygAwIBAgIBIDAKBggqhkjOPQQDAjAkMSIwIAYDVQQDDBlQb0MgU3Vi
+        \\IENBIHVuZGVyIHBhdGhsZW4wMB4XDTI2MTIwNzA5MzE1MFoXDTI3MTIwNzA5MzE1
+        \\MFowIzEhMB8GA1UEAwwYUG9DIExlYWYgSXNzdWVkIEJ5IHYxIEVFMFkwEwYHKoZI
+        \\zj0CAQYIKoZIzj0DAQcDQgAETWM2K3i5QaXMjGZpguCnWo8GlD3Nl4xm8I2pazPI
+        \\IqEhX/3TqiPnj8VPoimFEN+6n3VOcPcSFhMDKP+48g6FZqNgMF4wDAYDVR0TAQH/
+        \\BAIwADAOBgNVHQ8BAf8EBAMCBsAwHQYDVR0OBBYEFFHyCXf710pydL19wtwpTgyJ
+        \\+rJzMB8GA1UdIwQYMBaAFPV7gSaxiwFjR47dyVyOCTjNDk+VMAoGCCqGSM49BAMC
+        \\A0cAMEQCIBTgxbnL8aPHTmoKy1BmLy8p/Glk2Af+DirAeC4IgPbIAiA0AptQuvwo
+        \\9/1hmfeZln+CdLPBK5dcc1vDDYEYjUgUvg==
+        \\-----END CERTIFICATE-----
+    ;
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var certs: [6]Certificate = undefined;
+    for (&certs, [_][]const u8{ root, v1, leaf, int0, int1, leaf_pl }) |*c, pem| {
+        c.* = try Certificate.parse((try der.pemBlocks(a, pem))[0].der);
+    }
+    try t.expectEqual(@as(i64, 1), certs[1].version);
+    try t.expectEqual(@as(?u64, 0), certs[3].path_len);
+    const at = 1796688000; // 2026-12-08
+    var roots: Bundle = .empty;
+    defer roots.deinit(t.allocator);
+    try addRoot(t.allocator, &roots, certs[0].der);
+    try addRoot(t.allocator, &roots, certs[0].der); // once only
+    try t.expectEqual(certs[0].der.len, roots.bytes.items.len);
+    try t.expectEqual(@as(?u32, 0), roots.find(nameBody(certs[0].subject)));
+    // Truncated or overlong certificates are refused, not read past.
+    try t.expectError(error.InvalidDer, addRoot(t.allocator, &roots, certs[1].der[0 .. certs[1].der.len - 1]));
+
+    const by_v1 = try evaluateTrust(a, &certs[2], &.{certs[1]}, &roots, at);
+    try t.expect(!by_v1.trusted);
+    try t.expect(std.mem.indexOf(u8, by_v1.message, "not a CA") != null);
+    const too_deep = try evaluateTrust(a, &certs[5], &.{ certs[4], certs[3] }, &roots, at);
+    try t.expect(!too_deep.trusted);
+    try t.expect(std.mem.indexOf(u8, too_deep.message, "allows 0") != null);
+    // The sub-CA itself is within the limit.
+    try t.expect((try evaluateTrust(a, &certs[4], &.{certs[3]}, &roots, at)).trusted);
+
+    // Same-named decoys with other keys: each costs a signature check, so
+    // only so many are tried.
+    var pool: [17]Certificate = undefined;
+    const key_end = @intFromPtr(certs[3].spki.ptr) - @intFromPtr(certs[3].der.ptr) + certs[3].spki.len;
+    for (&pool, 0..) |*c, k| {
+        const copy = try a.dupe(u8, certs[3].der);
+        copy[key_end - 1 - k] ^= 1;
+        c.* = try Certificate.parse(copy);
+    }
+    pool[16] = certs[3];
+    try t.expect((try evaluateTrust(a, &certs[4], pool[1..], &roots, at)).trusted);
+    const decoys = try evaluateTrust(a, &certs[4], &pool, &roots, at);
+    try t.expectEqualStrings("too many candidate issuer certificates", decoys.message);
+
+    // Version numbers beyond v3 are rejected, not overflowed.
+    const copy = try a.dupe(u8, certs[0].der);
+    const vpos = std.mem.indexOf(u8, copy, &.{ 0xA0, 0x03, 0x02, 0x01, 0x02 }).?;
+    copy[vpos + 4] = 0x7F;
+    try t.expectError(error.InvalidDer, Certificate.parse(copy));
 }
 
 test "RSA PKCS#1 v1.5 and PSS checks" {

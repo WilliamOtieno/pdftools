@@ -81,6 +81,9 @@ const FdfCtx = struct {
     alloc: Allocator,
     objects: std.AutoHashMapUnmanaged(u32, Object) = .empty,
     out: std.ArrayList(FieldValue) = .empty,
+    /// Field dictionaries already walked: a hostile FDF can list the same
+    /// kids many times at every level (exponential time otherwise).
+    seen: std.AutoHashMapUnmanaged(*const Dict, void) = .empty,
 
     fn resolve(c: *FdfCtx, o: Object) Object {
         var cur = o;
@@ -155,6 +158,7 @@ fn kidNode(c: *FdfCtx, kids: *const Array, name: []const u8, inherited_v: ?Objec
     if (depth > 64) return;
     for (kids.items) |kid| {
         const kd = c.resolve(kid).asDict() orelse continue;
+        if ((try c.seen.getOrPut(c.alloc, kd)).found_existing) continue;
         var v = inherited_v;
         if (kd.get("V")) |vv| {
             const rv = c.resolve(vv);
@@ -382,6 +386,9 @@ pub fn parseXfdf(alloc: Allocator, data: []const u8) Error![]FieldValue {
         } else if (std.mem.eql(u8, tag, "field")) {
             const nm = (try attrValue(alloc, attrs, "name")) orelse "";
             if (!self_closing) {
+                // Every value joins the whole stack into its name: deep
+                // nesting would cost quadratic memory.
+                if (stack.items.len >= 64) return error.InvalidXfdf;
                 try stack.append(alloc, nm);
                 try cur_values.append(alloc, .empty);
             }
@@ -431,7 +438,7 @@ pub fn parseJson(alloc: Allocator, data: []const u8) Error![]FieldValue {
     };
     var out: std.ArrayList(FieldValue) = .empty;
     switch (root) {
-        .object => |o| try jsonObject(alloc, &out, o, ""),
+        .object => |o| try jsonObject(alloc, &out, o, "", 0),
         .array => |arr| for (arr.items) |item| {
             const o = switch (item) {
                 .object => |o| o,
@@ -450,12 +457,13 @@ pub fn parseJson(alloc: Allocator, data: []const u8) Error![]FieldValue {
     return out.toOwnedSlice(alloc);
 }
 
-fn jsonObject(alloc: Allocator, out: *std.ArrayList(FieldValue), o: std.json.ObjectMap, prefix: []const u8) Error!void {
+fn jsonObject(alloc: Allocator, out: *std.ArrayList(FieldValue), o: std.json.ObjectMap, prefix: []const u8, depth: usize) Error!void {
+    if (depth > 64) return error.InvalidJson; // deeper than any field name
     var it = o.iterator();
     while (it.next()) |e| {
         const name = if (prefix.len == 0) e.key_ptr.* else try std.mem.concat(alloc, u8, &.{ prefix, ".", e.key_ptr.* });
         switch (e.value_ptr.*) {
-            .object => |sub| try jsonObject(alloc, out, sub, name),
+            .object => |sub| try jsonObject(alloc, out, sub, name, depth + 1),
             else => try jsonValue(alloc, out, name, e.value_ptr.*),
         }
     }
@@ -688,6 +696,30 @@ test "parse JSON" {
     try std.testing.expectEqual(@as(?bool, true), vals[1].checked);
     try std.testing.expectEqualStrings("42", vals[2].value);
     try std.testing.expectEqualStrings("person.name.first", vals[4].name);
+}
+
+test "hostile nesting and shared kids" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Each field lists the next one 8 times: 8^40 paths without dedup.
+    var fdf_src: std.ArrayList(u8) = .empty;
+    try fdf_src.appendSlice(a, "%FDF-1.2\n1 0 obj<</FDF<</Fields[2 0 R]>>>>endobj\n");
+    for (2..42) |n| try fdf_src.print(a, "{d} 0 obj<</T(a)/Kids[{d} 0 R {d} 0 R {d} 0 R {d} 0 R {d} 0 R {d} 0 R {d} 0 R {d} 0 R]>>endobj\n", .{ n, n + 1, n + 1, n + 1, n + 1, n + 1, n + 1, n + 1, n + 1 });
+    try fdf_src.appendSlice(a, "42 0 obj<</T(z)/V(v)>>endobj\ntrailer<</Root 1 0 R>>\n%%EOF");
+    const vals = try parseFdf(a, fdf_src.items);
+    try std.testing.expectEqual(@as(usize, 1), vals.len);
+
+    var json: std.ArrayList(u8) = .empty;
+    for (0..100_000) |_| try json.appendSlice(a, "{\"a\":");
+    try json.append(a, '1');
+    for (0..100_000) |_| try json.append(a, '}');
+    try std.testing.expectError(error.InvalidJson, parseJson(a, json.items));
+
+    var xfdf: std.ArrayList(u8) = .empty;
+    try xfdf.appendSlice(a, "<xfdf><fields>");
+    for (0..100_000) |_| try xfdf.appendSlice(a, "<field name=\"a\"><value>x</value>");
+    try std.testing.expectError(error.InvalidXfdf, parseXfdf(a, xfdf.items));
 }
 
 test "write FDF in pdftk layout" {

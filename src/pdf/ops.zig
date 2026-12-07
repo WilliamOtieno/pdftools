@@ -370,15 +370,17 @@ fn mergeOutline(out: *Document, src: *Document, im: *Importer, root: *?Ref, last
     const nl = (try im.importRef(last_v.ref)) orelse return;
 
     const rd = (try out.resolveDict(.{ .ref = rr })).?;
+    // /First and /Last of a damaged outline may not be dictionaries.
+    const fd = (try out.resolveDict(.{ .ref = nf })) orelse return;
+    if ((try out.resolveDict(.{ .ref = nl })) == null) return;
     if (last.*) |prev| {
-        const pd = (try out.resolveDict(.{ .ref = prev })).?;
+        const pd = (try out.resolveDict(.{ .ref = prev })) orelse return;
         try pd.put(a, "Next", .{ .ref = nf });
-        const fd = (try out.resolveDict(.{ .ref = nf })).?;
         try fd.put(a, "Prev", .{ .ref = prev });
     } else try rd.put(a, "First", .{ .ref = nf });
     last.* = nl;
     const c = (try src.getInt(od, "Count")) orelse 0;
-    count.* += if (c != 0) @intCast(@abs(c)) else 1;
+    count.* +|= if (c != 0) std.math.cast(i64, @abs(c)) orelse std.math.maxInt(i64) else 1;
 }
 
 fn collectNamedDests(out: *Document, src: *Document, im: *Importer, dests: *std.ArrayList(nametree.NameEntry)) Error!void {
@@ -541,23 +543,36 @@ pub fn pruneAcroForm(doc: *Document) Error!void {
         for (annots.items) |item| if (item == .ref) try on_page.put(doc.gpa, item.ref.num, {});
     }
 
+    var memo: FieldMemo = .empty;
+    defer memo.deinit(doc.gpa);
     var kept: std.ArrayList(Object) = .empty;
     for (fields.items) |f| {
-        if (try keepField(doc, f, &on_page, 0)) try kept.append(a, f);
+        if (try keepField(doc, f, &on_page, &memo, 0)) try kept.append(a, f);
     }
     fields.items.len = 0;
     try fields.appendSlice(a, kept.items);
     if (fields.items.len == 0 and af.get("XFA") == null) _ = cat.remove("AcroForm");
 }
 
-fn keepField(doc: *Document, f: Object, on_page: *const std.AutoHashMapUnmanaged(u32, void), depth: usize) Error!bool {
+/// Results per field dictionary: a hostile form can list the same kids
+/// many times at every level (exponential time otherwise).
+const FieldMemo = std.AutoHashMapUnmanaged(*const Dict, bool);
+
+fn keepField(doc: *Document, f: Object, on_page: *const std.AutoHashMapUnmanaged(u32, void), memo: *FieldMemo, depth: usize) Error!bool {
     if (depth > 32) return true;
     const fd = (try doc.resolveDict(f)) orelse return false;
+    if (memo.get(fd)) |keep| return keep;
+    const keep = try keepFieldDict(doc, f, fd, on_page, memo, depth);
+    try memo.put(doc.gpa, fd, keep);
+    return keep;
+}
+
+fn keepFieldDict(doc: *Document, f: Object, fd: *Dict, on_page: *const std.AutoHashMapUnmanaged(u32, void), memo: *FieldMemo, depth: usize) Error!bool {
     const is_widget = std.mem.eql(u8, fd.getName("Subtype") orelse "", "Widget");
     if (try doc.getArray(fd, "Kids")) |kids| {
         var k: usize = 0;
         for (kids.items) |kid| {
-            if (try keepField(doc, kid, on_page, depth + 1)) {
+            if (try keepField(doc, kid, on_page, memo, depth + 1)) {
                 kids.items[k] = kid;
                 k += 1;
             }
@@ -803,9 +818,16 @@ pub const JamOptions = struct {
     pdfjam_compat: bool = true,
 };
 
+/// A count of TeX scaled points, saturated at TeX's largest dimension
+/// (pdfpages stops beyond it), so hostile page boxes cannot overflow.
+fn texInt(sp: f64) i64 {
+    if (std.math.isNan(sp)) return 0;
+    return @intFromFloat(std.math.clamp(sp, -0x3FFFFFFF, 0x3FFFFFFF));
+}
+
 /// TeX scaled points for a length in PDF points (bp).
 fn texSp(bp: f64) i64 {
-    return @intFromFloat(@floor(bp * 7227.0 / 7200.0 * 65536.0 + 0.5));
+    return texInt(@floor(bp * 7227.0 / 7200.0 * 65536.0 + 0.5));
 }
 
 /// The decimal TeX's print_scaled (and so \strip@pt) writes for `v` sp.
@@ -832,7 +854,7 @@ fn texPrintScaled(v: i64) f64 {
 /// pdftex's size of an included PDF page box: (int)(bp * 65781.76), with
 /// the floating-point truncation (400bp -> 26312703sp, not ...704).
 fn texSpPage(bp: f64) i64 {
-    return @intFromFloat(@trunc(bp * 65781.76));
+    return texInt(@trunc(bp * 65781.76));
 }
 
 /// pdfpages' auto-scale factor along one axis. calc evaluates the divisor
@@ -884,7 +906,7 @@ pub fn jam(gpa: Allocator, src: *Document, pages: []const u32, opts: JamOptions)
     const rule: f64 = if (opts.frame) 0.4 * 72.0 / 72.27 else 0;
     const delta = opts.delta orelse [2]f64{ -rule, -rule };
     const user_scale = if (opts.pdfjam_compat)
-        texPrintScaled(@intFromFloat(@round(opts.scale * 65536.0)))
+        texPrintScaled(texInt(@round(opts.scale * 65536.0)))
     else
         opts.scale;
     const template = try getPlaced(out, src, &im, &forms, gpa, pages[0], opts.angle);
@@ -1039,4 +1061,7 @@ test "TeX arithmetic helpers" {
     try std.testing.expectEqual(@as(f64, 1.00047), texPrintScaled(texFit(612, 612, 1, 0, 0).?));
     try std.testing.expectEqual(@as(f64, 0.97313), texPrintScaled(texFit(595.276, 612, 1, 0, 0).?));
     try std.testing.expectEqual(@as(f64, 0.2), texPrintScaled(13107));
+    // A hostile page box saturates instead of overflowing.
+    _ = texFit(612, 1e300, 1, 0, 0);
+    _ = texFit(std.math.inf(f64), std.math.nan(f64), 4, 0, -1e300);
 }

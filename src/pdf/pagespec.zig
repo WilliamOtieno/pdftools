@@ -32,7 +32,8 @@ pub const Rotation = enum {
     down,
 
     /// Apply to an existing /Rotate value.
-    pub fn apply(r: Rotation, current: i64) i64 {
+    pub fn apply(r: Rotation, current_raw: i64) i64 {
+        const current = @mod(current_raw, 360); // a hostile /Rotate must not overflow
         const v: i64 = switch (r) {
             .none => current,
             .north => 0,
@@ -198,6 +199,12 @@ pub fn resolveList(alloc: Allocator, ranges: []const Range, count: usize) ![]u32
         try out.appendSlice(alloc, idx);
     }
     return out.toOwnedSlice(alloc);
+}
+
+test "rotation of extreme /Rotate values" {
+    try std.testing.expectEqual(@as(i64, 146), Rotation.right.apply(std.math.minInt(i64) + 64));
+    try std.testing.expectEqual(@as(i64, 0), Rotation.right.apply(-90));
+    try std.testing.expectEqual(@as(i64, 187), Rotation.down.apply(std.math.maxInt(i64)));
 }
 
 test "parse pdftk ranges" {

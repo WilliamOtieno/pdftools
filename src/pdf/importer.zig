@@ -29,6 +29,14 @@ pub const Importer = struct {
     placed: std.AutoHashMapUnmanaged(u32, void) = .empty,
     /// Dictionary keys dropped during import (e.g. "SE" for outlines).
     skip_keys: []const []const u8 = &.{},
+    /// Indirect objects reserved in the destination but not copied yet.
+    /// Copying each one where it is referenced would recurse once per
+    /// reference, and a long chain (n 0 obj [n+1 0 R]) overflows the stack:
+    /// the outermost importRef copies them in a loop instead.
+    pending: std.ArrayList(Pending) = .empty,
+    draining: bool = false,
+
+    const Pending = struct { src: Ref, dst: Ref };
 
     pub fn init(gpa: Allocator, dst: *Document, src: *Document) Error!Importer {
         var im: Importer = .{ .gpa = gpa, .dst = dst, .src = src };
@@ -41,6 +49,7 @@ pub const Importer = struct {
         im.selected_pages.deinit(im.gpa);
         im.all_pages.deinit(im.gpa);
         im.placed.deinit(im.gpa);
+        im.pending.deinit(im.gpa);
     }
 
     /// Declare which source pages will be imported (before importing any).
@@ -51,18 +60,25 @@ pub const Importer = struct {
     /// Import an indirect object; null if it is missing or an unselected page.
     pub fn importRef(im: *Importer, r: Ref) Error!?Ref {
         if (im.map.get(r.num)) |m| return m;
-        if (im.all_pages.contains(r.num)) {
-            // Pages are always imported as pages (never via /Parent chains).
-            if (!im.selected_pages.contains(r.num)) return null;
-            return try im.importPageFresh(r, true);
-        }
-        const v = try im.src.get(r);
-        if (v == .null) return null;
+        const is_page = im.all_pages.contains(r.num);
+        // Pages are always imported as pages (never via /Parent chains).
+        if (is_page and !im.selected_pages.contains(r.num)) return null;
+        if (!is_page and try im.src.get(r) == .null) return null;
         // Reserve the number first so cycles terminate.
         const nr = try im.dst.add(.null);
         try im.map.put(im.gpa, r.num, nr);
-        const copied = try im.importObject(v);
-        try im.dst.set(nr, copied);
+        try im.pending.append(im.gpa, .{ .src = r, .dst = nr });
+        if (im.draining) return nr;
+        im.draining = true;
+        defer im.draining = false;
+        errdefer im.pending.clearRetainingCapacity();
+        while (im.pending.pop()) |p| {
+            if (im.all_pages.contains(p.src.num)) {
+                try im.importPageInto(p.src, p.dst, true);
+            } else {
+                try im.dst.set(p.dst, try im.importObject(try im.src.get(p.src)));
+            }
+        }
         return nr;
     }
 
@@ -121,10 +137,16 @@ pub const Importer = struct {
     }
 
     fn importPageFresh(im: *Importer, page: Ref, first_time: bool) Error!Ref {
-        const a = im.dst.allocator();
-        const src_page = (try im.src.resolveDict(.{ .ref = page })) orelse return error.InvalidPageTree;
+        if ((try im.src.resolveDict(.{ .ref = page })) == null) return error.InvalidPageTree;
         const nr = try im.dst.add(.null);
         if (first_time) try im.map.put(im.gpa, page.num, nr);
+        try im.importPageInto(page, nr, first_time);
+        return nr;
+    }
+
+    fn importPageInto(im: *Importer, page: Ref, nr: Ref, first_time: bool) Error!void {
+        const a = im.dst.allocator();
+        const src_page = (try im.src.resolveDict(.{ .ref = page })) orelse return error.InvalidPageTree;
 
         const nd = try im.importDict(src_page, &.{ "Parent", "Annots", "B", "StructParents" });
         for ([_][]const u8{ "Resources", "MediaBox", "CropBox", "Rotate" }) |key| {
@@ -155,7 +177,6 @@ pub const Importer = struct {
             }
             if (na.items.len > 0) try nd.put(a, "Annots", .{ .array = na });
         }
-        return nr;
     }
 };
 
@@ -180,4 +201,20 @@ test "import pages between documents" {
     // MediaBox was inherited from the source page tree.
     const mb = try dst.pageMediaBox(try dst.pageDict(1));
     try std.testing.expectEqual(@as(f64, 792), mb[3]);
+}
+
+test "long reference chains do not recurse" {
+    const gpa = std.testing.allocator;
+    const src = try Document.create(gpa);
+    defer src.deinit();
+    const dst = try Document.create(gpa);
+    defer dst.deinit();
+    const a = src.allocator();
+    var prev = try src.add(Object.int(7));
+    for (0..200_000) |_| prev = try src.add(try Object.newArray(a, &.{.{ .ref = prev }}));
+    var im = try Importer.init(gpa, dst, src);
+    defer im.deinit();
+    var r = (try im.importRef(prev)).?;
+    for (0..200_000) |_| r = (try dst.get(r)).array.items[0].ref;
+    try std.testing.expectEqual(@as(?i64, 7), (try dst.get(r)).asInt());
 }

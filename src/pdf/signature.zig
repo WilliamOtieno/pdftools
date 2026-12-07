@@ -135,7 +135,7 @@ pub const Roots = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => r.problem = "the system's trusted certificates could not be read",
         };
-        for (files) |f| r.bundle.addCertsFromFilePath(gpa, io, epoch, std.Io.Dir.cwd(), f) catch |err| switch (err) {
+        for (files) |f| r.addFile(gpa, io, f) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 failed.* = f;
@@ -148,6 +148,18 @@ pub const Roots = struct {
             r.problem = if (system) "no trusted root certificates found on this system" else "no trusted root certificates given";
         }
         return r;
+    }
+
+    /// The certificates of a PEM (or DER) file.
+    fn addFile(r: *Roots, gpa: Allocator, io: std.Io, path: []const u8) !void {
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
+        defer gpa.free(data);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        for (try der.pemBlocks(arena.allocator(), data)) |b| {
+            if (b.label.len > 0 and !std.mem.eql(u8, b.label, "CERTIFICATE")) continue;
+            try x509.addRoot(gpa, &r.bundle, b.der);
+        }
     }
 
     pub fn deinit(r: *Roots, gpa: Allocator) void {
@@ -173,7 +185,9 @@ pub fn verify(doc: *Document, a: Allocator, file: []const u8, opts: Options) ![]
         const annots = (try doc.getArray(pd, "Annots")) orelse continue;
         for (annots.items) |e| if (e == .ref) try pages.put(a, e.ref.num, i);
     }
-    var ctx: Ctx = .{ .doc = doc, .a = a, .file = file, .opts = opts };
+    var ctx: Ctx = .{ .doc = doc, .a = a, .file = file, .opts = opts, .contents_left = file.len + (1 << 20) };
+    // Fields sharing a signature dictionary share its verdict.
+    var checked: std.AutoHashMapUnmanaged(*const Dict, usize) = .empty;
     for (fields) |f| {
         var s: Signature = .{ .field = try a.dupe(u8, f.name) };
         for (f.widgets) |wr| {
@@ -186,6 +200,21 @@ pub fn verify(doc: *Document, a: Allocator, file: []const u8, opts: Options) ![]
         }
         if (try doc.getDict(f.dict, "V")) |v| {
             s.signed = true;
+            const gop = try checked.getOrPut(a, v);
+            if (gop.found_existing) {
+                var same = out.items[gop.value_ptr.*];
+                same.field = s.field;
+                same.page = s.page;
+                same.visible = s.visible;
+                try out.append(a, same);
+                continue;
+            }
+            gop.value_ptr.* = out.items.len;
+            if (checked.count() > max_signatures) {
+                s.integrity = .{ .status = .unknown, .message = "not checked: the document has too many signatures" };
+                try out.append(a, s);
+                continue;
+            }
             ctx.check(&s, v) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
@@ -232,7 +261,12 @@ fn walk(doc: *Document, a: Allocator, arr: *const Array, prefix: []const u8, ft_
             name = if (prefix.len > 0) try std.mem.concat(a, u8, &.{ prefix, ".", part }) else part;
         }
         const ft = (try doc.getName(d, "FT")) orelse ft_in;
-        const kids = try doc.getArray(d, "Kids");
+        var kids = try doc.getArray(d, "Kids");
+        // A Kids array shared with an earlier field adds nothing new (and
+        // shared by thousands, it was scanned and copied for each).
+        if (kids) |ks| if ((try seen.getOrPut(a, @intFromPtr(ks))).found_existing) {
+            kids = null;
+        };
         var child_fields = false;
         if (kids) |ks| for (ks.items) |k| {
             if (try doc.resolveDict(k)) |kd| child_fields = child_fields or kd.contains("T");
@@ -257,12 +291,20 @@ fn isVisible(doc: *Document, w: *const Dict) !bool {
     return f & (2 | 32) == 0; // Hidden, NoView
 }
 
+/// Signatures checked in one document; each costs a pass over the file
+/// and a few public-key operations.
+const max_signatures = 100;
+
 const Ctx = struct {
     doc: *Document,
     a: Allocator,
     file: []const u8,
     opts: Options,
     sections: ?[]const Section = null,
+    /// What is left of the /Contents bytes to check. Genuine signatures
+    /// hold distinct strings of the file; dictionaries sharing one large
+    /// string would multiply the work.
+    contents_left: usize,
 
     fn check(c: *Ctx, s: *Signature, v: *Dict) !void {
         const doc = c.doc;
@@ -281,6 +323,11 @@ const Ctx = struct {
             s.integrity = .{ .status = .failed, .message = "the signature dictionary has no /Contents" };
             return;
         };
+        if (contents.len > c.contents_left) {
+            s.integrity = .{ .status = .unknown, .message = "not checked: the signatures' /Contents add up to more than the file holds" };
+            return;
+        }
+        c.contents_left -= contents.len;
         const parts = try c.byteRange(s, v, contents);
 
         const sf = s.sub_filter orelse "";
@@ -424,9 +471,9 @@ const Ctx = struct {
         var problems: std.ArrayList([]const u8) = .empty;
         if (first_start != 0) try problems.append(a, "does not start at the beginning of the file");
         if (r.len == 4) {
-            const gap_start: usize = @intCast((try c.doc.resolve(r[1])).asInt().?);
+            const gap_start: usize = @intCast(first_start + (try c.doc.resolve(r[1])).asInt().?);
             const gap_end: usize = @intCast((try c.doc.resolve(r[2])).asInt().?);
-            if (!gapIsContents(a, file, gap_start, gap_end, contents)) {
+            if (!gapIsContents(file, gap_start, gap_end, contents)) {
                 return c.badRange(s, "the unsigned gap in /ByteRange is not this signature's /Contents");
             }
         } else {
@@ -591,13 +638,43 @@ fn dupe(a: Allocator, s: ?[]const u8) !?[]const u8 {
 }
 
 /// Whether the hex string between `start` and `end` in `file` holds
-/// exactly `contents`.
-fn gapIsContents(a: Allocator, file: []const u8, start: usize, end: usize, contents: []const u8) bool {
+/// exactly `contents`. Compared in place: the gap can be far larger than
+/// `contents`, and is checked once per signature.
+fn gapIsContents(file: []const u8, start: usize, end: usize, contents: []const u8) bool {
     if (end <= start + 1 or end > file.len or file[start] != '<' or file[end - 1] != '>') return false;
-    var lx = @import("lexer.zig").Lexer.init(a, file[start..end]);
-    const tok = lx.next() catch return false;
-    if (tok != .hex_string or lx.pos != end - start) return false;
-    return std.mem.eql(u8, tok.hex_string, contents);
+    const body = file[start + 1 .. end - 1];
+    if (body.len > 0 and body[0] == '<') return false; // a dictionary
+    var n: usize = 0;
+    var hi: ?u8 = null;
+    for (body) |ch| {
+        const v: u8 = switch (ch) {
+            '0'...'9' => ch - '0',
+            'a'...'f' => ch - 'a' + 10,
+            'A'...'F' => ch - 'A' + 10,
+            '>' => return false, // the string ends inside the gap
+            else => continue,
+        };
+        if (hi) |h| {
+            if (n == contents.len or contents[n] != (h << 4) | v) return false;
+            n += 1;
+            hi = null;
+        } else hi = v;
+    }
+    if (hi) |h| {
+        if (n == contents.len or contents[n] != h << 4) return false;
+        n += 1;
+    }
+    return n == contents.len;
+}
+
+test gapIsContents {
+    const file = "ab<0A1b 2>cd<<>><1>";
+    try std.testing.expect(gapIsContents(file, 2, 10, "\x0a\x1b\x20"));
+    try std.testing.expect(!gapIsContents(file, 2, 10, "\x0a\x1b"));
+    try std.testing.expect(!gapIsContents(file, 2, 10, "\x0a\x1b\x20\x00"));
+    try std.testing.expect(!gapIsContents(file, 12, 16, ""));
+    try std.testing.expect(gapIsContents(file, 16, 19, "\x10"));
+    try std.testing.expect(!gapIsContents(file, 2, 19, "\x0a\x1b\x20"));
 }
 
 /// The data ends with "%%EOF" and an optional end-of-line.
@@ -706,7 +783,7 @@ fn readSection(doc: *Document, a: Allocator, off: usize, nums: *std.ArrayList(u3
                         _ = try p.lex.next();
                         const ty = try p.lex.next();
                         if (o != .integer or ty != .keyword) return null;
-                        if (ty.keyword[0] == 'n' and start + k <= std.math.maxInt(u32)) try nums.append(a, @intCast(start + k));
+                        if (ty.keyword[0] == 'n' and start +| k <= std.math.maxInt(u32)) try nums.append(a, @intCast(start + k));
                     }
                 },
                 else => return null,
@@ -742,7 +819,7 @@ fn readSection(doc: *Document, a: Allocator, off: usize, nums: *std.ArrayList(u3
                 for (data[pos .. pos + w[0]]) |b| typ = (typ << 8) | b;
             }
             pos += row;
-            const num = index.items[pair] + k;
+            const num = index.items[pair] +| k;
             if (typ != 0 and num >= 0 and num <= std.math.maxInt(u32)) try nums.append(a, @intCast(num));
         }
     }
@@ -788,7 +865,7 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
     var broken: usize = 0;
     for (sigs, 0..) |s, i| {
         if (i > 0) try w.writeByte('\n');
-        try w.print("Signature field: {s}", .{s.field});
+        try w.print("Signature field: {f}", .{safe(s.field)});
         if (s.page) |p| try w.print(" (page {d}{s})", .{ p + 1, if (s.visible) "" else ", invisible" });
         try w.writeByte('\n');
         if (!s.signed) {
@@ -800,18 +877,18 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
         try w.print("  Signed:       {s}\n", .{if (s.document_timestamp) "yes (document time stamp)" else "yes"});
         if (s.signer) |sg| {
             const who = sg.common_name orelse sg.subject;
-            if (sg.organization) |o| try w.print("  Signer:       {s} ({s})\n", .{ who, o }) else try w.print("  Signer:       {s}\n", .{who});
-            try w.print("  Issuer:       {s}\n", .{sg.issuer});
+            if (sg.organization) |o| try w.print("  Signer:       {f} ({f})\n", .{ safe(who), safe(o) }) else try w.print("  Signer:       {f}\n", .{safe(who)});
+            try w.print("  Issuer:       {f}\n", .{safe(sg.issuer)});
         }
         if (s.signing_time) |t| try w.print("  Signing time: {s} ({s})\n", .{ try der.formatTime(a, t), s.signing_time_source orelse "?" });
-        if (s.timestamp) |ts| try w.print("  Time stamp:   {s} by {s}: {s}\n", .{ try der.formatTime(a, ts.time), ts.authority orelse "unknown authority", ts.check.message });
-        if (s.name) |n| try w.print("  Name:         {s}\n", .{n});
-        if (s.reason) |r| try w.print("  Reason:       {s}\n", .{r});
-        if (s.location) |l| try w.print("  Location:     {s}\n", .{l});
-        if (s.contact) |c| try w.print("  Contact:      {s}\n", .{c});
-        try w.print("  SubFilter:    {s}\n", .{s.sub_filter orelse "(none)"});
+        if (s.timestamp) |ts| try w.print("  Time stamp:   {s} by {f}: {f}\n", .{ try der.formatTime(a, ts.time), safe(ts.authority orelse "unknown authority"), safe(ts.check.message) });
+        if (s.name) |n| try w.print("  Name:         {f}\n", .{safe(n)});
+        if (s.reason) |r| try w.print("  Reason:       {f}\n", .{safe(r)});
+        if (s.location) |l| try w.print("  Location:     {f}\n", .{safe(l)});
+        if (s.contact) |c| try w.print("  Contact:      {f}\n", .{safe(c)});
+        try w.print("  SubFilter:    {f}\n", .{safe(s.sub_filter orelse "(none)")});
         if (s.digest_algorithm != null or s.signature_algorithm != null) {
-            try w.print("  Algorithms:   {s}, {s}\n", .{ s.digest_algorithm orelse "?", s.signature_algorithm orelse "?" });
+            try w.print("  Algorithms:   {f}, {f}\n", .{ safe(s.digest_algorithm orelse "?"), safe(s.signature_algorithm orelse "?") });
         }
         if (s.certification) |p| try w.print("  Certifies:    {s}\n", .{switch (p) {
             1 => "no changes allowed",
@@ -820,7 +897,7 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
         }});
         try verdict(w, "Integrity", s.integrity);
         try verdict(w, "Coverage", s.coverage.check);
-        if (s.coverage.later_changes.len > 0) try w.print("                later changes: {s}\n", .{try std.mem.join(a, "; ", s.coverage.later_changes)});
+        if (s.coverage.later_changes.len > 0) try w.print("                later changes: {f}\n", .{safe(try std.mem.join(a, "; ", s.coverage.later_changes))});
         try verdict(w, "Certificate", s.certificate);
         try verdict(w, "Trust", s.trust);
     }
@@ -830,7 +907,49 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
 fn verdict(w: *Writer, label: []const u8, c: Check) !void {
     try w.print("  {s}:", .{label});
     try w.splatByteAll(' ', 13 - label.len);
-    try w.print("{s} - {s}\n", .{ @tagName(c.status), c.message });
+    try w.print("{s} - {f}\n", .{ @tagName(c.status), safe(c.message) });
+}
+
+/// A string from the document or its certificates, for a terminal:
+/// control characters (which could move the cursor or fake lines of the
+/// report) and bidirectional overrides are shown as '?'.
+fn safe(s: []const u8) Safe {
+    return .{ .s = s };
+}
+
+const Safe = struct {
+    s: []const u8,
+
+    pub fn format(v: Safe, w: *Writer) Writer.Error!void {
+        const s = v.s;
+        var i: usize = 0;
+        while (i < s.len) {
+            const c = s[i];
+            const n: usize = if (c < 0x20 or c == 0x7F)
+                1
+            else if (c == 0xC2 and i + 1 < s.len and s[i + 1] >= 0x80 and s[i + 1] <= 0x9F)
+                2 // C1 controls
+            else if (c == 0xE2 and i + 2 < s.len and ((s[i + 1] == 0x80 and s[i + 2] >= 0xA8 and s[i + 2] <= 0xAE) or
+                (s[i + 1] == 0x81 and s[i + 2] >= 0xA6 and s[i + 2] <= 0xA9)))
+                3 // line/paragraph separators, embeddings, overrides, isolates
+            else
+                0;
+            if (n > 0) {
+                try w.writeByte('?');
+                i += n;
+            } else {
+                try w.writeByte(c);
+                i += 1;
+            }
+        }
+    }
+};
+
+test safe {
+    var buf: [64]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try w.print("{f}", .{safe("ok\n  Integrity:    ok\x1b[2K \u{202E}x\u{85}é")});
+    try std.testing.expectEqualStrings("ok?  Integrity:    ok?[2K ?x?é", w.buffered());
 }
 
 /// The report as JSON: {"signatures": [...]}, with a "note" when one is
@@ -925,6 +1044,55 @@ pub fn writeJson(jw: *std.json.Stringify, a: Allocator, sigs: []const Signature,
 fn isoTime(a: Allocator, t: i64) ![]const u8 {
     const s = try der.formatTime(a, t); // "YYYY-MM-DD HH:MM:SS UTC"
     return std.fmt.allocPrint(a, "{s}T{s}Z", .{ s[0..10], s[11..19] });
+}
+
+test "xref sections numbered near the i64 limit" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const head = "%PDF-1.5\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\n";
+    const stream = head ++
+        "3 0 obj << /Type /XRef /W [1 1 1] /Index [9223372036854775807 2 0 3] /Size 3 /Root 1 0 R /Length 15 >>\nstream\n" ++
+        "\x01\x00\x00\x01\x00\x00\x00\x00\x00\x01\x09\x00\x01\x3a\x00\nendstream endobj\nstartxref\n110\n%%EOF\n";
+    const table = head ++ "xref\n9223372036854775807 2\n0000000009 00000 n \n0000000009 00000 n \n0 3\n" ++
+        "0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \ntrailer << /Size 3 /Root 1 0 R >>\nstartxref\n110\n%%EOF\n";
+    for ([_][]const u8{ stream, table }) |bytes| {
+        const doc = try Document.open(gpa, bytes, .{});
+        defer doc.deinit();
+        const secs = try xrefSections(doc, arena.allocator());
+        try std.testing.expectEqual(@as(usize, 1), secs.len);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, secs[0].nums);
+    }
+}
+
+test "fields sharing signature dictionaries, /Contents and kids" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a, "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [10 0 R 11 0 R 12 0 R 13 0 R 14 0 R 15 0 R " ++
+        "20 0 R 21 0 R 22 0 R 23 0 R 24 0 R 25 0 R] >> >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n" ++
+        "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Annots [8 0 R] >> endobj\n" ++
+        "7 0 obj [8 0 R] endobj\n8 0 obj << /Subtype /Widget /Rect [0 0 9 9] >> endobj\n4 0 obj <");
+    try b.appendNTimes(a, '0', 600_000); // 300 KB of /Contents
+    try b.appendSlice(a, "> endobj\n5 0 obj << /Type /Sig /SubFilter /adbe.pkcs7.detached /Contents 4 0 R /ByteRange [0 1 2 3] >> endobj\n");
+    for (0..6) |i| try b.print(a, "{d} 0 obj << /FT /Sig /T (s{d}) /V 5 0 R /Kids 7 0 R >> endobj\n", .{ 10 + i, i });
+    for (0..6) |i| try b.print(a, "{d} 0 obj << /FT /Sig /T (d{d}) /V << /Type /Sig /SubFilter /adbe.pkcs7.detached /Contents 4 0 R /ByteRange [0 1 2 3] >> >> endobj\n", .{ 20 + i, i });
+    try b.appendSlice(a, "trailer << /Root 1 0 R >>\n%%EOF\n");
+    const doc = try Document.open(t.allocator, b.items, .{});
+    defer doc.deinit();
+    const sigs = try verify(doc, a, b.items, .{});
+    try t.expectEqual(@as(usize, 12), sigs.len);
+    // The shared widget belongs to the first field only.
+    try t.expectEqual(@as(?usize, 0), sigs[0].page);
+    try t.expectEqual(@as(?usize, null), sigs[1].page);
+    // Fields sharing a dictionary share its one check.
+    for (sigs[1..6]) |s| try t.expectEqualStrings(sigs[0].integrity.message, s.integrity.message);
+    try t.expect(!std.mem.startsWith(u8, sigs[6].integrity.message, "not checked"));
+    // Distinct dictionaries sharing one large /Contents are checked until
+    // a file's worth of /Contents is used up.
+    try t.expect(std.mem.startsWith(u8, sigs[11].integrity.message, "not checked"));
 }
 
 test parsePdfDate {
