@@ -10,18 +10,28 @@ const Object = obj.Object;
 const Dict = obj.Dict;
 
 pub const NameEntry = struct { key: []const u8, value: Object };
+
+/// Nodes already walked: a hostile tree can list the same kid many times
+/// at every level, which without this takes exponential time.
+const Seen = std.AutoHashMapUnmanaged(*const Dict, void);
+
+fn firstVisit(doc: *Document, seen: *Seen, node: *const Dict) document.Error!bool {
+    return !(try seen.getOrPut(doc.gpa, node)).found_existing;
+}
 pub const NumberEntry = struct { key: i64, value: Object };
 
 /// All (key, value) pairs of a name tree, in tree order. Values are
 /// returned unresolved (often references).
 pub fn flattenNames(doc: *Document, alloc: Allocator, root: *const Dict) document.Error![]NameEntry {
     var out: std.ArrayList(NameEntry) = .empty;
-    try walkNames(doc, alloc, root, &out, 0);
+    var seen: Seen = .empty;
+    defer seen.deinit(doc.gpa);
+    try walkNames(doc, alloc, root, &out, 0, &seen);
     return out.toOwnedSlice(alloc);
 }
 
-fn walkNames(doc: *Document, alloc: Allocator, node: *const Dict, out: *std.ArrayList(NameEntry), depth: usize) document.Error!void {
-    if (depth > 32) return;
+fn walkNames(doc: *Document, alloc: Allocator, node: *const Dict, out: *std.ArrayList(NameEntry), depth: usize, seen: *Seen) document.Error!void {
+    if (depth > 32 or !try firstVisit(doc, seen, node)) return;
     if (try doc.getArray(node, "Names")) |names| {
         var i: usize = 0;
         while (i + 1 < names.items.len) : (i += 2) {
@@ -32,18 +42,20 @@ fn walkNames(doc: *Document, alloc: Allocator, node: *const Dict, out: *std.Arra
     if (try doc.getArray(node, "Kids")) |kids| {
         for (kids.items) |kid| {
             const kd = (try doc.resolveDict(kid)) orelse continue;
-            try walkNames(doc, alloc, kd, out, depth + 1);
+            try walkNames(doc, alloc, kd, out, depth + 1, seen);
         }
     }
 }
 
 /// Look up a single name.
 pub fn lookupName(doc: *Document, root: *const Dict, key: []const u8) document.Error!?Object {
-    return lookupNameDepth(doc, root, key, 0);
+    var seen: Seen = .empty;
+    defer seen.deinit(doc.gpa);
+    return lookupNameDepth(doc, root, key, 0, &seen);
 }
 
-fn lookupNameDepth(doc: *Document, node: *const Dict, key: []const u8, depth: usize) document.Error!?Object {
-    if (depth > 32) return null;
+fn lookupNameDepth(doc: *Document, node: *const Dict, key: []const u8, depth: usize, seen: *Seen) document.Error!?Object {
+    if (depth > 32 or !try firstVisit(doc, seen, node)) return null;
     if (try doc.getArray(node, "Names")) |names| {
         var i: usize = 0;
         while (i + 1 < names.items.len) : (i += 2) {
@@ -61,7 +73,7 @@ fn lookupNameDepth(doc: *Document, node: *const Dict, key: []const u8, depth: us
                     if (std.mem.order(u8, key, lo) == .lt or std.mem.order(u8, key, hi) == .gt) continue;
                 }
             }
-            if (try lookupNameDepth(doc, kd, key, depth + 1)) |v| return v;
+            if (try lookupNameDepth(doc, kd, key, depth + 1, seen)) |v| return v;
         }
     }
     return null;
@@ -92,7 +104,9 @@ pub fn buildNames(doc: *Document, entries: []NameEntry) document.Error!*Dict {
 
 pub fn flattenNumbers(doc: *Document, alloc: Allocator, root: *const Dict) document.Error![]NumberEntry {
     var out: std.ArrayList(NumberEntry) = .empty;
-    try walkNumbers(doc, alloc, root, &out, 0);
+    var seen: Seen = .empty;
+    defer seen.deinit(doc.gpa);
+    try walkNumbers(doc, alloc, root, &out, 0, &seen);
     std.mem.sort(NumberEntry, out.items, {}, struct {
         fn lt(_: void, x: NumberEntry, y: NumberEntry) bool {
             return x.key < y.key;
@@ -101,8 +115,8 @@ pub fn flattenNumbers(doc: *Document, alloc: Allocator, root: *const Dict) docum
     return out.toOwnedSlice(alloc);
 }
 
-fn walkNumbers(doc: *Document, alloc: Allocator, node: *const Dict, out: *std.ArrayList(NumberEntry), depth: usize) document.Error!void {
-    if (depth > 32) return;
+fn walkNumbers(doc: *Document, alloc: Allocator, node: *const Dict, out: *std.ArrayList(NumberEntry), depth: usize, seen: *Seen) document.Error!void {
+    if (depth > 32 or !try firstVisit(doc, seen, node)) return;
     if (try doc.getArray(node, "Nums")) |nums| {
         var i: usize = 0;
         while (i + 1 < nums.items.len) : (i += 2) {
@@ -113,7 +127,7 @@ fn walkNumbers(doc: *Document, alloc: Allocator, node: *const Dict, out: *std.Ar
     if (try doc.getArray(node, "Kids")) |kids| {
         for (kids.items) |kid| {
             const kd = (try doc.resolveDict(kid)) orelse continue;
-            try walkNumbers(doc, alloc, kd, out, depth + 1);
+            try walkNumbers(doc, alloc, kd, out, depth + 1, seen);
         }
     }
 }
@@ -129,4 +143,30 @@ pub fn buildNumbers(doc: *Document, entries: []const NumberEntry) document.Error
     const d = try Dict.create(a);
     try d.put(a, "Nums", .{ .array = arr });
     return d;
+}
+
+test "shared kids are walked once" {
+    const gpa = std.testing.allocator;
+    const doc = try Document.create(gpa);
+    defer doc.deinit();
+    const a = doc.allocator();
+    // 30 levels, each listing the level below 8 times: 8^30 paths.
+    const leaf = try Dict.create(a);
+    try leaf.put(a, "Names", try Object.newArray(a, &.{ Object.str("a"), Object.int(1) }));
+    try leaf.put(a, "Nums", try Object.newArray(a, &.{ Object.int(0), Object.int(1) }));
+    var below = try doc.add(.{ .dict = leaf });
+    for (0..30) |_| {
+        const node = try Dict.create(a);
+        const kids: [8]Object = @splat(.{ .ref = below });
+        try node.put(a, "Kids", try Object.newArray(a, &kids));
+        below = try doc.add(.{ .dict = node });
+    }
+    const root = (try doc.resolveDict(.{ .ref = below })).?;
+    const names = try flattenNames(doc, gpa, root);
+    defer gpa.free(names);
+    try std.testing.expectEqual(@as(usize, 1), names.len);
+    const nums = try flattenNumbers(doc, gpa, root);
+    defer gpa.free(nums);
+    try std.testing.expectEqual(@as(usize, 1), nums.len);
+    try std.testing.expect(try lookupName(doc, root, "b") == null);
 }

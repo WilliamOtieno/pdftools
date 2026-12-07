@@ -543,23 +543,36 @@ pub fn pruneAcroForm(doc: *Document) Error!void {
         for (annots.items) |item| if (item == .ref) try on_page.put(doc.gpa, item.ref.num, {});
     }
 
+    var memo: FieldMemo = .empty;
+    defer memo.deinit(doc.gpa);
     var kept: std.ArrayList(Object) = .empty;
     for (fields.items) |f| {
-        if (try keepField(doc, f, &on_page, 0)) try kept.append(a, f);
+        if (try keepField(doc, f, &on_page, &memo, 0)) try kept.append(a, f);
     }
     fields.items.len = 0;
     try fields.appendSlice(a, kept.items);
     if (fields.items.len == 0 and af.get("XFA") == null) _ = cat.remove("AcroForm");
 }
 
-fn keepField(doc: *Document, f: Object, on_page: *const std.AutoHashMapUnmanaged(u32, void), depth: usize) Error!bool {
+/// Results per field dictionary: a hostile form can list the same kids
+/// many times at every level (exponential time otherwise).
+const FieldMemo = std.AutoHashMapUnmanaged(*const Dict, bool);
+
+fn keepField(doc: *Document, f: Object, on_page: *const std.AutoHashMapUnmanaged(u32, void), memo: *FieldMemo, depth: usize) Error!bool {
     if (depth > 32) return true;
     const fd = (try doc.resolveDict(f)) orelse return false;
+    if (memo.get(fd)) |keep| return keep;
+    const keep = try keepFieldDict(doc, f, fd, on_page, memo, depth);
+    try memo.put(doc.gpa, fd, keep);
+    return keep;
+}
+
+fn keepFieldDict(doc: *Document, f: Object, fd: *Dict, on_page: *const std.AutoHashMapUnmanaged(u32, void), memo: *FieldMemo, depth: usize) Error!bool {
     const is_widget = std.mem.eql(u8, fd.getName("Subtype") orelse "", "Widget");
     if (try doc.getArray(fd, "Kids")) |kids| {
         var k: usize = 0;
         for (kids.items) |kid| {
-            if (try keepField(doc, kid, on_page, depth + 1)) {
+            if (try keepField(doc, kid, on_page, memo, depth + 1)) {
                 kids.items[k] = kid;
                 k += 1;
             }
