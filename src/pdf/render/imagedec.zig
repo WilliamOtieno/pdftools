@@ -1,0 +1,543 @@
+//! Image XObjects and inline images -> RGBA pixels.
+//!
+//! Handles every stream filter of filters.zig plus DCTDecode (jpeg.zig)
+//! and CCITTFaxDecode (ccitt.zig); JPXDecode and JBIG2Decode are reported
+//! as unsupported. Samples of 1-16 bits are unpacked, mapped through the
+//! /Decode array and converted to sRGB by the colour space (with lookup
+//! tables for 8-bit and indexed data). Transparency comes from /ImageMask
+//! (stencil masks), colour-key /Mask arrays, explicit /Mask images and
+//! /SMask soft masks (with /Matte). Images much larger than their size on
+//! the page are box-filtered down by an integer factor while unpacking.
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const document = @import("../document.zig");
+const Document = document.Document;
+const object = @import("../object.zig");
+const Object = object.Object;
+const Dict = object.Dict;
+const filters = @import("../filters.zig");
+const color = @import("color.zig");
+const canvas = @import("canvas.zig");
+const jpeg = @import("jpeg.zig");
+const ccitt = @import("ccitt.zig");
+
+pub const Rgba = canvas.Rgba;
+
+pub const Error = error{ UnsupportedImage, InvalidImage, ImageTooLarge } || color.Error;
+
+pub const Image = struct {
+    width: u32,
+    height: u32,
+    /// Non-premultiplied RGBA, rows top to bottom (gpa-owned).
+    pixels: []Rgba,
+    /// Stencil mask: only the alpha matters; colour comes from the fill.
+    stencil: bool = false,
+    interpolate: bool = false,
+    /// Every pixel is opaque.
+    opaque_: bool = true,
+
+    pub fn deinit(img: *Image, gpa: Allocator) void {
+        gpa.free(img.pixels);
+        img.* = undefined;
+    }
+};
+
+pub const Ctx = struct {
+    doc: *Document,
+    gpa: Allocator,
+    /// For colour spaces and other parse results.
+    arena: Allocator,
+    resources: ?*const Dict,
+    max_pixels: u64 = 1 << 28,
+};
+
+pub const Codec = enum { none, dct, ccitt, jpx, jbig2 };
+
+fn get2(d: *const Dict, short: []const u8, long: []const u8) ?Object {
+    return d.get(long) orelse d.get(short);
+}
+
+/// The image codec a stream uses, if any (for warnings).
+pub fn codecOf(doc: *Document, d: *const Dict) Codec {
+    const specs = doc.streamFilters(d) catch return .none;
+    for (specs) |s| switch (s.filter) {
+        .dct => return .dct,
+        .ccitt => return .ccitt,
+        .jpx => return .jpx,
+        .jbig2 => return .jbig2,
+        else => {},
+    };
+    return .none;
+}
+
+/// Decode an image. `target` is the approximate size in device pixels the
+/// image is drawn at (used to downsample large images).
+pub fn decode(ctx: Ctx, d: *const Dict, raw: []const u8, target: [2]f64) Error!Image {
+    return decodeImpl(ctx, d, raw, target, 0);
+}
+
+const Raw = struct {
+    data: []const u8,
+    width: u32,
+    height: u32,
+    bpc: u32,
+    ncomp: usize,
+    /// Decoded by the JPEG codec: samples are already 8-bit components.
+    from_jpeg: bool = false,
+    owned: ?[]u8 = null,
+};
+
+fn decodeImpl(ctx: Ctx, d: *const Dict, raw: []const u8, target: [2]f64, depth: usize) Error!Image {
+    const doc = ctx.doc;
+    if (depth > 2) return error.InvalidImage;
+    const w_i = (try doc.resolve(get2(d, "W", "Width") orelse return error.InvalidImage)).asInt() orelse return error.InvalidImage;
+    const h_i = (try doc.resolve(get2(d, "H", "Height") orelse return error.InvalidImage)).asInt() orelse return error.InvalidImage;
+    if (w_i <= 0 or h_i <= 0 or w_i > 1 << 20 or h_i > 1 << 20) return error.InvalidImage;
+    const width: u32 = @intCast(w_i);
+    const height: u32 = @intCast(h_i);
+    if (@as(u64, width) * height > ctx.max_pixels) return error.ImageTooLarge;
+
+    const is_mask = if (get2(d, "IM", "ImageMask")) |v| (try doc.resolve(v)).asBool() orelse false else false;
+    const interpolate = if (get2(d, "I", "Interpolate")) |v| (try doc.resolve(v)).asBool() orelse false else false;
+    var bpc: u32 = if (is_mask) 1 else blk: {
+        const v = get2(d, "BPC", "BitsPerComponent") orelse break :blk 8;
+        break :blk @intCast(std.math.clamp((try doc.resolve(v)).asInt() orelse 8, 1, 16));
+    };
+
+    // Filters.
+    const specs = doc.streamFilters(d) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.UnsupportedImage,
+    };
+    const res = filters.decodeChain(ctx.arena, raw, specs) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidImage,
+    };
+    var data = res.data;
+    var jpeg_comps: usize = 0;
+    var owned: ?[]u8 = null;
+    defer if (owned) |o| ctx.gpa.free(o);
+    if (res.remaining.len > 0) {
+        const codec = res.remaining[0];
+        switch (codec.filter) {
+            .dct => {
+                var ct: ?u1 = null;
+                if (codec.parms) |p| if (p.getInt("ColorTransform")) |v| {
+                    ct = if (v == 0) 0 else 1;
+                };
+                var img = jpeg.decode(ctx.gpa, data, .{ .max_pixels = ctx.max_pixels, .color_transform = ct }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.ImageTooLarge => return error.ImageTooLarge,
+                    else => return error.InvalidImage,
+                };
+                owned = img.data;
+                data = img.data;
+                jpeg_comps = img.components;
+                bpc = 8;
+                // The JPEG header is authoritative for the sample layout.
+                if (img.width != width or img.height != height) {
+                    if (@as(u64, img.width) * img.height * img.components > data.len) return error.InvalidImage;
+                }
+                _ = &img;
+                if (img.width != width or img.height != height) {
+                    // Rare: trust the JPEG size.
+                    return finish(ctx, d, .{ .data = data, .width = img.width, .height = img.height, .bpc = 8, .ncomp = jpeg_comps, .from_jpeg = true }, is_mask, interpolate, target, depth);
+                }
+            },
+            .ccitt => {
+                const p = codec.parms;
+                var params: ccitt.Params = .{ .columns = width, .rows = height };
+                if (p) |pd| {
+                    if (pd.getInt("K")) |k| params.k = @intCast(std.math.clamp(k, -1, 1 << 20));
+                    if (pd.getInt("Columns")) |c| params.columns = @intCast(std.math.clamp(c, 1, 1 << 20));
+                    if (pd.getInt("Rows")) |r| params.rows = @intCast(std.math.clamp(r, 0, 1 << 20));
+                    if (pd.get("BlackIs1")) |v| params.black_is_1 = v.asBool() orelse false;
+                    if (pd.get("EncodedByteAlign")) |v| params.encoded_byte_align = v.asBool() orelse false;
+                    if (pd.get("EndOfLine")) |v| params.end_of_line = v.asBool() orelse false;
+                    if (pd.get("EndOfBlock")) |v| params.end_of_block = v.asBool() orelse true;
+                }
+                if (params.rows == 0) params.rows = height;
+                const out = ccitt.decode(ctx.gpa, data, params) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return error.InvalidImage,
+                };
+                owned = out.data;
+                if (params.columns != width) {
+                    return finish(ctx, d, .{ .data = out.data, .width = params.columns, .height = out.rows, .bpc = 1, .ncomp = 1 }, is_mask, interpolate, target, depth);
+                }
+                data = out.data;
+                bpc = 1;
+            },
+            else => return error.UnsupportedImage,
+        }
+    }
+    var ncomp: usize = 1;
+    if (jpeg_comps > 0) ncomp = jpeg_comps;
+    return finish(ctx, d, .{ .data = data, .width = width, .height = height, .bpc = bpc, .ncomp = ncomp, .from_jpeg = jpeg_comps > 0 }, is_mask, interpolate, target, depth);
+}
+
+fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: bool, target: [2]f64, depth: usize) Error!Image {
+    const doc = ctx.doc;
+    var raw = raw_in;
+    var cs: *const color.ColorSpace = &color.ColorSpace.gray;
+    if (!is_mask) {
+        if (get2(d, "CS", "ColorSpace")) |cso| {
+            cs = color.load(doc, ctx.arena, cso, ctx.resources) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => if (raw.from_jpeg) byComponents(raw.ncomp) else return error.InvalidImage,
+            };
+        } else if (raw.from_jpeg) {
+            cs = byComponents(raw.ncomp);
+        } else {
+            // JPX carries its own colour space; anything else without one
+            // is malformed: treat as gray.
+            cs = &color.ColorSpace.gray;
+        }
+        if (cs.family == .pattern) cs = &color.ColorSpace.gray;
+        if (raw.from_jpeg) {
+            if (cs.n != raw.ncomp) cs = byComponents(raw.ncomp);
+        } else {
+            raw.ncomp = cs.n;
+        }
+    }
+    if (raw.ncomp == 0 or raw.ncomp > color.max_components) return error.InvalidImage;
+
+    // Decode array.
+    var decode_lo: [color.max_components]f32 = undefined;
+    var decode_hi: [color.max_components]f32 = undefined;
+    var decode_default = true;
+    for (0..raw.ncomp) |k| {
+        const r = if (is_mask) [2]f32{ 0, 1 } else cs.decodeRange(k, raw.bpc);
+        decode_lo[k] = r[0];
+        decode_hi[k] = r[1];
+    }
+    if (get2(d, "D", "Decode")) |dv| {
+        if ((try doc.resolve(dv)).asArray()) |arr| {
+            if (arr.items.len >= 2 * raw.ncomp) {
+                for (0..raw.ncomp) |k| {
+                    const lo: f32 = @floatCast((try doc.resolve(arr.items[2 * k])).asNumber() orelse decode_lo[k]);
+                    const hi: f32 = @floatCast((try doc.resolve(arr.items[2 * k + 1])).asNumber() orelse decode_hi[k]);
+                    if (lo != decode_lo[k] or hi != decode_hi[k]) decode_default = false;
+                    decode_lo[k] = lo;
+                    decode_hi[k] = hi;
+                }
+            }
+        }
+    }
+
+    const w = raw.width;
+    const h = raw.height;
+    const row_bytes = (@as(usize, w) * raw.ncomp * raw.bpc + 7) / 8;
+    // Integer box-filter factors for large images.
+    const fx: u32 = reduceFactor(w, target[0]);
+    const fy: u32 = reduceFactor(h, target[1]);
+    const ow = (w + fx - 1) / fx;
+    const oh = (h + fy - 1) / fy;
+
+    // Colour-key mask ranges.
+    var key: ?[color.max_components][2]u32 = null;
+    var mask_img: ?Image = null;
+    defer if (mask_img) |*m| m.deinit(ctx.gpa);
+    var smask_img: ?Image = null;
+    defer if (smask_img) |*m| m.deinit(ctx.gpa);
+    var matte: ?[3]f32 = null;
+    if (!is_mask and depth == 0) {
+        if (d.get("Mask")) |mo| {
+            const mv = try doc.resolve(mo);
+            switch (mv) {
+                .array => |arr| if (arr.items.len >= 2 * raw.ncomp) {
+                    var k_ranges: [color.max_components][2]u32 = undefined;
+                    for (0..raw.ncomp) |k| {
+                        const lo = (try doc.resolve(arr.items[2 * k])).asInt() orelse 0;
+                        const hi = (try doc.resolve(arr.items[2 * k + 1])).asInt() orelse 0;
+                        k_ranges[k] = .{ @intCast(std.math.clamp(lo, 0, 65535)), @intCast(std.math.clamp(hi, 0, 65535)) };
+                    }
+                    key = k_ranges;
+                },
+                .stream => |s| {
+                    mask_img = decodeImpl(ctx, s.dict, s.data, .{ @floatFromInt(ow), @floatFromInt(oh) }, depth + 1) catch null;
+                },
+                else => {},
+            }
+        }
+        if (try doc.getStream(d, "SMask")) |s| {
+            if (decodeImpl(ctx, s.dict, s.data, .{ @floatFromInt(ow), @floatFromInt(oh) }, depth + 1)) |img| {
+                smask_img = img;
+                if (try doc.getArray(s.dict, "Matte")) |ma| {
+                    if (ma.items.len >= cs.n) {
+                        var comps: [color.max_components]f32 = undefined;
+                        for (0..cs.n) |k| comps[k] = @floatCast((try doc.resolve(ma.items[k])).asNumber() orelse 0);
+                        matte = cs.toRgb(comps[0..cs.n]);
+                    }
+                }
+            } else |err| if (err == error.OutOfMemory) return err;
+        }
+    }
+
+    const pixels = try ctx.gpa.alloc(Rgba, @as(usize, ow) * oh);
+    errdefer ctx.gpa.free(pixels);
+
+    // Per-sample conversion helpers.
+    var conv: Converter = try .init(ctx.arena, cs, raw, is_mask, &decode_lo, &decode_hi, decode_default);
+
+    // Accumulators for box filtering.
+    const acc = try ctx.gpa.alloc([4]u32, ow);
+    defer ctx.gpa.free(acc);
+    const row_rgba = try ctx.gpa.alloc(Rgba, w);
+    defer ctx.gpa.free(row_rgba);
+
+    var oy: u32 = 0;
+    var y: u32 = 0;
+    while (oy < oh) : (oy += 1) {
+        @memset(acc, .{ 0, 0, 0, 0 });
+        var rows_in: u32 = 0;
+        while (rows_in < fy and y < h) : ({
+            rows_in += 1;
+            y += 1;
+        }) {
+            const off = @as(usize, y) * row_bytes;
+            const row: []const u8 = if (off + row_bytes <= raw.data.len) raw.data[off..][0..row_bytes] else &.{};
+            conv.convertRow(row, row_rgba, key);
+            for (row_rgba, 0..) |px, x| {
+                const a = &acc[x / fx];
+                // Premultiply while averaging so transparent pixels don't bleed.
+                const al: u32 = px[3];
+                a[0] += @as(u32, px[0]) * al;
+                a[1] += @as(u32, px[1]) * al;
+                a[2] += @as(u32, px[2]) * al;
+                a[3] += al;
+            }
+        }
+        if (rows_in == 0) rows_in = 1;
+        const out_row = pixels[@as(usize, oy) * ow ..][0..ow];
+        for (out_row, acc, 0..) |*o, a, ox| {
+            const cols_in: u32 = @min(fx, w - @as(u32, @intCast(ox)) * fx);
+            const n = rows_in * cols_in;
+            if (a[3] == 0) {
+                o.* = .{ 0, 0, 0, 0 };
+                continue;
+            }
+            o.* = .{
+                @intCast((a[0] + a[3] / 2) / a[3]),
+                @intCast((a[1] + a[3] / 2) / a[3]),
+                @intCast((a[2] + a[3] / 2) / a[3]),
+                @intCast((a[3] + n / 2) / n),
+            };
+        }
+    }
+
+    var opaque_ = !is_mask and key == null;
+    if (mask_img) |m| {
+        applyAlpha(pixels, ow, oh, m, true);
+        opaque_ = false;
+    }
+    if (smask_img) |m| {
+        applyAlpha(pixels, ow, oh, m, false);
+        opaque_ = false;
+        if (matte) |mt| unMatte(pixels, mt);
+    }
+    if (key != null) opaque_ = false;
+    return .{ .width = ow, .height = oh, .pixels = pixels, .stencil = is_mask, .interpolate = interpolate, .opaque_ = opaque_ };
+}
+
+fn byComponents(n: usize) *const color.ColorSpace {
+    return switch (n) {
+        1 => &color.ColorSpace.gray,
+        4 => &color.ColorSpace.cmyk,
+        else => &color.ColorSpace.rgb,
+    };
+}
+
+fn reduceFactor(src: u32, target: f64) u32 {
+    if (!(target > 0) or !std.math.isFinite(target)) return 1;
+    const f = @floor(@as(f64, @floatFromInt(src)) / @max(1, target));
+    return @intFromFloat(std.math.clamp(f, 1, 64));
+}
+
+/// Multiply image alpha by another image's gray value (soft mask) or by
+/// its stencil alpha (explicit mask), resampling nearest-neighbour.
+fn applyAlpha(pixels: []Rgba, w: u32, h: u32, m: Image, stencil: bool) void {
+    for (0..h) |y| {
+        const my = @min(m.height - 1, @as(u32, @intCast(y * m.height / h)));
+        for (0..w) |x| {
+            const mx = @min(m.width - 1, @as(u32, @intCast(x * m.width / w)));
+            const mp = m.pixels[@as(usize, my) * m.width + mx];
+            const v: u32 = if (stencil) mp[3] else mp[0];
+            const p = &pixels[y * w + x];
+            p[3] = @intCast(@as(u32, p[3]) * v / 255);
+        }
+    }
+}
+
+fn unMatte(pixels: []Rgba, matte: [3]f32) void {
+    for (pixels) |*p| {
+        if (p[3] == 0 or p[3] == 255) continue;
+        const a: f32 = @as(f32, @floatFromInt(p[3])) / 255;
+        for (0..3) |k| {
+            const c: f32 = @as(f32, @floatFromInt(p[k])) / 255;
+            const m = matte[k];
+            const v = (c - m) / a + m;
+            p[k] = @intFromFloat(std.math.clamp(v * 255 + 0.5, 0, 255));
+        }
+    }
+}
+
+/// Converts packed sample rows to RGBA.
+const Converter = struct {
+    cs: *const color.ColorSpace,
+    raw: Raw,
+    is_mask: bool,
+    lo: *const [color.max_components]f32,
+    hi: *const [color.max_components]f32,
+    max_val: f32,
+    /// Single-component spaces with bpc <= 8, and indexed spaces: colour
+    /// per raw sample value.
+    lut: ?[]Rgba = null,
+    fast: enum { none, gray8, rgb8, cmyk8, lut } = .none,
+    comps: [color.max_components]f32 = undefined,
+    cache_key: [color.max_components]u16 = undefined,
+    cache_rgb: Rgba = .{ 0, 0, 0, 255 },
+    cache_valid: bool = false,
+
+    fn init(arena: Allocator, cs: *const color.ColorSpace, raw: Raw, is_mask: bool, lo: *const [color.max_components]f32, hi: *const [color.max_components]f32, default_decode: bool) Allocator.Error!Converter {
+        var c: Converter = .{
+            .cs = cs,
+            .raw = raw,
+            .is_mask = is_mask,
+            .lo = lo,
+            .hi = hi,
+            .max_val = @floatFromInt((@as(u32, 1) << @intCast(@min(raw.bpc, 16))) - 1),
+        };
+        if (is_mask) return c;
+        if (raw.bpc == 8 and default_decode) {
+            switch (cs.family) {
+                .gray => c.fast = .gray8,
+                .rgb => c.fast = .rgb8,
+                .cmyk => c.fast = .cmyk8,
+                else => {},
+            }
+            if (c.fast != .none) return c;
+        }
+        if (raw.ncomp == 1 and raw.bpc <= 8) {
+            const n: usize = @as(usize, 1) << @intCast(raw.bpc);
+            const lut = try arena.alloc(Rgba, n);
+            for (lut, 0..) |*e, v| {
+                const f = lo[0] + @as(f32, @floatFromInt(v)) * (hi[0] - lo[0]) / c.max_val;
+                const rgb = cs.toRgb(&.{f});
+                e.* = .{ toByte(rgb[0]), toByte(rgb[1]), toByte(rgb[2]), 255 };
+            }
+            c.lut = lut;
+            c.fast = .lut;
+        }
+        return c;
+    }
+
+    fn sample(c: *const Converter, row: []const u8, idx: usize) u32 {
+        const bpc = c.raw.bpc;
+        switch (bpc) {
+            8 => return if (idx < row.len) row[idx] else 0,
+            16 => return if (2 * idx + 1 < row.len) (@as(u32, row[2 * idx]) << 8) | row[2 * idx + 1] else 0,
+            1, 2, 4 => {
+                const bit = idx * bpc;
+                const byte_i = bit / 8;
+                if (byte_i >= row.len) return 0;
+                const shift: u3 = @intCast(8 - bpc - (bit % 8));
+                return (row[byte_i] >> shift) & @as(u8, @intCast((@as(u16, 1) << @intCast(bpc)) - 1));
+            },
+            else => {
+                // Arbitrary bit widths (e.g. 12): read big-endian bits.
+                var v: u32 = 0;
+                var b = idx * bpc;
+                for (0..bpc) |_| {
+                    const byte_i = b / 8;
+                    if (byte_i >= row.len) return v;
+                    v = (v << 1) | ((row[byte_i] >> @intCast(7 - b % 8)) & 1);
+                    b += 1;
+                }
+                return v;
+            },
+        }
+    }
+
+    fn convertRow(c: *Converter, row: []const u8, out: []Rgba, key: ?[color.max_components][2]u32) void {
+        const n = c.raw.ncomp;
+        const w = out.len;
+        if (c.is_mask) {
+            // Stencil: Decode [0 1] (default) paints where the sample is 0.
+            const invert = c.lo[0] > c.hi[0];
+            for (out, 0..) |*o, x| {
+                const s = c.sample(row, x);
+                const paint = (s == 0) != invert;
+                o.* = .{ 0, 0, 0, if (paint) 255 else 0 };
+            }
+            return;
+        }
+        switch (c.fast) {
+            .gray8 => for (out, 0..) |*o, x| {
+                const g = if (x < row.len) row[x] else 0;
+                o.* = .{ g, g, g, 255 };
+            },
+            .rgb8 => for (out, 0..) |*o, x| {
+                if (3 * x + 2 < row.len) {
+                    o.* = .{ row[3 * x], row[3 * x + 1], row[3 * x + 2], 255 };
+                } else o.* = .{ 0, 0, 0, 255 };
+            },
+            .cmyk8 => for (out, 0..) |*o, x| {
+                if (4 * x + 3 < row.len) {
+                    const k = c.cachedCmyk(row[4 * x ..][0..4]);
+                    o.* = k;
+                } else o.* = .{ 0, 0, 0, 255 };
+            },
+            .lut => {
+                const lut = c.lut.?;
+                for (out, 0..) |*o, x| o.* = lut[@min(lut.len - 1, c.sample(row, x))];
+            },
+            .none => for (out, 0..) |*o, x| {
+                var keyv: [color.max_components]u16 = undefined;
+                for (0..n) |k| keyv[k] = @intCast(c.sample(row, x * n + k));
+                if (c.cache_valid and std.mem.eql(u16, keyv[0..n], c.cache_key[0..n])) {
+                    o.* = c.cache_rgb;
+                    continue;
+                }
+                for (0..n) |k| {
+                    const v: f32 = @floatFromInt(keyv[k]);
+                    c.comps[k] = c.lo[k] + v * (c.hi[k] - c.lo[k]) / c.max_val;
+                }
+                const rgb = c.cs.toRgb(c.comps[0..n]);
+                o.* = .{ toByte(rgb[0]), toByte(rgb[1]), toByte(rgb[2]), 255 };
+                c.cache_key = keyv;
+                c.cache_rgb = o.*;
+                c.cache_valid = true;
+            },
+        }
+        if (key) |kr| {
+            for (out, 0..) |*o, x| {
+                var inside = true;
+                for (0..n) |k| {
+                    const s = c.sample(row, x * n + k);
+                    if (s < kr[k][0] or s > kr[k][1]) {
+                        inside = false;
+                        break;
+                    }
+                }
+                if (inside) o[3] = 0;
+            }
+        }
+        _ = w;
+    }
+
+    fn cachedCmyk(c: *Converter, px: *const [4]u8) Rgba {
+        const keyv: [4]u16 = .{ px[0], px[1], px[2], px[3] };
+        if (c.cache_valid and std.mem.eql(u16, &keyv, c.cache_key[0..4])) return c.cache_rgb;
+        const rgb = color.cmykToRgb(@as(f32, @floatFromInt(px[0])) / 255, @as(f32, @floatFromInt(px[1])) / 255, @as(f32, @floatFromInt(px[2])) / 255, @as(f32, @floatFromInt(px[3])) / 255);
+        const out: Rgba = .{ toByte(rgb[0]), toByte(rgb[1]), toByte(rgb[2]), 255 };
+        @memcpy(c.cache_key[0..4], &keyv);
+        c.cache_rgb = out;
+        c.cache_valid = true;
+        return out;
+    }
+};
+
+fn toByte(v: f32) u8 {
+    return @intFromFloat(std.math.clamp(v * 255 + 0.5, 0, 255));
+}

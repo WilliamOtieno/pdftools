@@ -263,7 +263,7 @@ const PostScript = struct {
         // Results are the top n_out values, bottom first.
         const n = out.len;
         for (0..n) |i| {
-            out[i] = if (sp >= n - i) stack[sp - n + i].toNum() else 0;
+            out[i] = if (sp + i >= n) stack[sp + i - n].toNum() else 0;
             if (!std.math.isFinite(out[i])) out[i] = 0;
         }
     }
