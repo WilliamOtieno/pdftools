@@ -550,6 +550,10 @@ const ConnReader = struct {
             .deadline => |d| d,
             .idle => |d| Io.Clock.Timestamp.fromNow(r.io, .{ .raw = d, .clock = .awake }),
         };
+        if (builtin.os.tag == .linux) {
+            try r.waitReadable(deadline);
+            return r.stream.read(r.io, dest);
+        }
         var storage: [1]Io.Operation.Storage = undefined;
         var batch: Io.Batch = .init(&storage);
         batch.addAt(0, .{ .net_read = .{ .socket_handle = r.stream.socket.handle, .data = dest } });
@@ -562,6 +566,32 @@ const ConnReader = struct {
         };
         const result = try batch.next().?.result.net_read;
         return result.data_len;
+    }
+
+    /// Waits until the socket can be read (data, end of stream or an error,
+    /// which the read then reports) or `deadline` passes. On Linux the
+    /// standard library's timed wait makes the poll system call on x86_64,
+    /// which Android's seccomp filter allows only for 32-bit programs: the
+    /// server was killed with SIGSYS on its first request. ppoll is allowed
+    /// everywhere.
+    fn waitReadable(r: *ConnReader, deadline: Io.Clock.Timestamp) !void {
+        const linux = std.os.linux;
+        while (true) {
+            const left = deadline.durationFromNow(r.io).raw.nanoseconds;
+            if (left <= 0) return error.Timeout;
+            var ts: linux.timespec = .{
+                .sec = @intCast(@divTrunc(left, std.time.ns_per_s)),
+                .nsec = @intCast(@rem(left, std.time.ns_per_s)),
+            };
+            var fds = [1]linux.pollfd{.{ .fd = r.stream.socket.handle, .events = linux.POLL.IN }};
+            const rc = linux.ppoll(&fds, fds.len, &ts, null);
+            switch (linux.errno(rc)) {
+                .SUCCESS => if (rc != 0) return,
+                .INTR => try r.io.checkCancel(),
+                .NOMEM => return error.SystemResources,
+                else => |e| return std.posix.unexpectedErrno(e),
+            }
+        }
     }
 };
 
