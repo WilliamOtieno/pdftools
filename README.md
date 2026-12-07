@@ -111,6 +111,9 @@ zig build release                  # binaries for every platform in zig-out/rele
 bash scripts/smoke.sh              # end-to-end checks of zig-out/bin/pdftools
 ```
 
+With make, `make check` runs the unit tests, smoke tests and linters as CI
+does, and `make help` lists the other tasks.
+
 ## License
 
 MIT, see [LICENSE](LICENSE). The bundled PDF.js is under the Apache License 2.0.
