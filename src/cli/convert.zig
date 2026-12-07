@@ -16,6 +16,7 @@ const pdf = @import("pdf");
 const common = @import("common.zig");
 const Ctx = common.Ctx;
 const image = pdf.image;
+const render_cli = @import("render.zig");
 
 pub const usage =
     \\usage: pdftools convert <image...> -o out.pdf [--page a4|letter|WxH[unit]] [--margin L]
@@ -26,6 +27,13 @@ pub const usage =
     \\its image at the image resolution (72 dpi when the file has none).
     \\ImageMagick options understood: -alpha off|remove|on, -background C, -flatten,
     \\-density N, -units, -page Letter|A4|WxH[+X+Y]. Other options are ignored.
+    \\
+    \\PDF to PNG (pages are rendered, see 'pdftools help render'):
+    \\       pdftools convert [-density N] [-background C -flatten] [-alpha off]
+    \\                        [-colorspace Gray] [-quality Q] <in.pdf[N]|pdf:-> <out.png|out-%d.png>
+    \\Pages are rendered at 72 dpi unless -density is given, on a transparent
+    \\background unless -alpha off, -alpha remove or -flatten is given. Several
+    \\pages are written as out-0.png, out-1.png, ... (or by the %d pattern).
 ;
 
 const Settings = struct {
@@ -92,6 +100,8 @@ fn takesArgs(name: []const u8) usize {
 }
 
 pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
+    // PDF in, PNG out: rendering (`pdftools -density 150 in.pdf out.png`).
+    if (render_cli.wantsRaster(args)) return render_cli.runConvert(ctx, args, &one_arg);
     var s: Settings = .{};
     var inputs: std.ArrayList([]const u8) = .empty;
     var output: ?[]const u8 = null;

@@ -154,13 +154,24 @@ pub fn unpredict(alloc: Allocator, data: []const u8, predictor: i64, colors: usi
     if (predictor == 2) {
         // TIFF predictor 2: horizontal differencing.
         const out = try alloc.dupe(u8, data);
-        if (bpc != 8) return out; // only the common 8-bit case is handled
         var row: usize = 0;
         while (row * row_len < out.len) : (row += 1) {
             const start = row * row_len;
             const end = @min(start + row_len, out.len);
-            var i = start + colors;
-            while (i < end) : (i += 1) out[i] +%= out[i - colors];
+            if (bpc == 8) {
+                var i = start + colors;
+                while (i < end) : (i += 1) out[i] +%= out[i - colors];
+                continue;
+            }
+            // Other depths: add samples of bpc bits (big-endian packing).
+            const line = out[start..end];
+            const samples = @min(columns * colors, line.len * 8 / bpc);
+            const mask: u32 = (@as(u32, 1) << @intCast(bpc)) - 1;
+            var s = colors;
+            while (s < samples) : (s += 1) {
+                const v = (getSample(line, s, bpc) + getSample(line, s - colors, bpc)) & mask;
+                setSample(line, s, bpc, v);
+            }
         }
         return out;
     }
@@ -184,6 +195,25 @@ pub fn unpredict(alloc: Allocator, data: []const u8, predictor: i64, colors: usi
         @memcpy(prev, dst);
     }
     return out;
+}
+
+fn getSample(line: []const u8, i: usize, bpc: usize) u32 {
+    if (bpc == 16) return (@as(u32, line[2 * i]) << 8) | line[2 * i + 1];
+    const bit = i * bpc;
+    const shift: u3 = @intCast(8 - bpc - bit % 8);
+    return (line[bit / 8] >> shift) & @as(u8, @intCast((@as(u32, 1) << @intCast(bpc)) - 1));
+}
+
+fn setSample(line: []u8, i: usize, bpc: usize, v: u32) void {
+    if (bpc == 16) {
+        line[2 * i] = @intCast(v >> 8);
+        line[2 * i + 1] = @intCast(v & 0xff);
+        return;
+    }
+    const bit = i * bpc;
+    const shift: u3 = @intCast(8 - bpc - bit % 8);
+    const m: u8 = @intCast(((@as(u32, 1) << @intCast(bpc)) - 1) << shift);
+    line[bit / 8] = (line[bit / 8] & ~m) | (@as(u8, @intCast(v << shift)) & m);
 }
 
 /// Reverse one PNG scanline filter in place. `prev` is the previous

@@ -73,11 +73,14 @@ jobs:
       - name: Install pdftk and Ghostscript
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends pdftk-java ghostscript
+          sudo apt-get install -y --no-install-recommends pdftk-java ghostscript poppler-utils
           pdftk --version | head -1
           gs --version
+          pdftoppm -v 2>&1 | head -1
       - run: zig build -Doptimize=ReleaseSafe
       - run: bash scripts/compat.sh
+      - name: Compare rendering with Ghostscript and pdftoppm
+        run: python3 scripts/render-compare.py --thresholds tests/fixtures/render/thresholds.txt tests/fixtures/render
 
   release:
     name: release binaries
