@@ -180,7 +180,7 @@ sudo apt update &amp;&amp; sudo apt install pdftools</pre>
 <h2>Fedora, RHEL and derivatives (x86_64, aarch64)</h2>
 <pre>sudo curl -fsSL -o /etc/yum.repos.d/pdftools.repo $url/pdftools.repo
 sudo dnf install pdftools</pre>
-<h2>FreeBSD ${freebsd_majors[*]} (amd64, aarch64)</h2>
+<h2>FreeBSD ${freebsd_majors[*]:0:${#freebsd_majors[@]}-1} and ${freebsd_majors[${#freebsd_majors[@]}-1]} (amd64, aarch64)</h2>
 <p>As root:</p>
 <pre>mkdir -p /usr/local/etc/pkg/keys /usr/local/etc/pkg/repos
 fetch -o /usr/local/etc/pkg/keys/pdftools.pub $url/pdftools.pub
