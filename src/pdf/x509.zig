@@ -726,6 +726,22 @@ fn untrusted(a: Allocator, chain: []const []const u8, comptime fmt: []const u8, 
     return .{ .trusted = false, .message = try std.fmt.allocPrint(a, fmt, args), .chain = chain };
 }
 
+/// Add a trusted certificate to `roots` the way std's Bundle indexes them
+/// (by the contents of the subject Name), but parsed with this module's
+/// bounds-checked reader: std's certificate parser trusts the lengths it
+/// reads, and a malformed --trust file made it read out of bounds.
+pub fn addRoot(gpa: Allocator, roots: *Bundle, cert_der: []const u8) (Error || Allocator.Error)!void {
+    const c = try Certificate.parse(cert_der);
+    const start = std.math.cast(u32, roots.bytes.items.len) orelse return error.OutOfMemory;
+    if (c.der.len > std.math.maxInt(u32) - start) return error.OutOfMemory;
+    const body = nameBody(c.subject);
+    const off: u32 = @intCast(@intFromPtr(body.ptr) - @intFromPtr(c.der.ptr));
+    try roots.bytes.appendSlice(gpa, c.der);
+    const key: std.crypto.Certificate.der.Element.Slice = .{ .start = start + off, .end = start + off + @as(u32, @intCast(body.len)) };
+    const gop = try roots.map.getOrPutContext(gpa, key, .{ .cb = roots });
+    if (gop.found_existing) roots.bytes.items.len = start else gop.value_ptr.* = start;
+}
+
 /// A root certificate of `roots` with subject `body`. Roots come from the
 /// system store or user-given files and are parsed with the same care.
 fn rootFor(roots: *const Bundle, body: []const u8) ?Certificate {
@@ -867,8 +883,12 @@ test "issuers must be CA certificates within their path length" {
     const at = 1796688000; // 2026-12-08
     var roots: Bundle = .empty;
     defer roots.deinit(t.allocator);
-    try roots.bytes.appendSlice(t.allocator, certs[0].der);
-    try roots.parseCert(t.allocator, 0, at);
+    try addRoot(t.allocator, &roots, certs[0].der);
+    try addRoot(t.allocator, &roots, certs[0].der); // once only
+    try t.expectEqual(certs[0].der.len, roots.bytes.items.len);
+    try t.expectEqual(@as(?u32, 0), roots.find(nameBody(certs[0].subject)));
+    // Truncated or overlong certificates are refused, not read past.
+    try t.expectError(error.InvalidDer, addRoot(t.allocator, &roots, certs[1].der[0 .. certs[1].der.len - 1]));
 
     const by_v1 = try evaluateTrust(a, &certs[2], &.{certs[1]}, &roots, at);
     try t.expect(!by_v1.trusted);

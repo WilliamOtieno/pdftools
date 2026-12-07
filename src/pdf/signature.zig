@@ -135,7 +135,7 @@ pub const Roots = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => r.problem = "the system's trusted certificates could not be read",
         };
-        for (files) |f| r.bundle.addCertsFromFilePath(gpa, io, epoch, std.Io.Dir.cwd(), f) catch |err| switch (err) {
+        for (files) |f| r.addFile(gpa, io, f) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 failed.* = f;
@@ -148,6 +148,18 @@ pub const Roots = struct {
             r.problem = if (system) "no trusted root certificates found on this system" else "no trusted root certificates given";
         }
         return r;
+    }
+
+    /// The certificates of a PEM (or DER) file.
+    fn addFile(r: *Roots, gpa: Allocator, io: std.Io, path: []const u8) !void {
+        const data = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
+        defer gpa.free(data);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        for (try der.pemBlocks(arena.allocator(), data)) |b| {
+            if (b.label.len > 0 and !std.mem.eql(u8, b.label, "CERTIFICATE")) continue;
+            try x509.addRoot(gpa, &r.bundle, b.der);
+        }
     }
 
     pub fn deinit(r: *Roots, gpa: Allocator) void {
