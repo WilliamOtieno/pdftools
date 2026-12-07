@@ -18,7 +18,7 @@ termux() { adb shell run-as com.termux "$@"; } # in Termux's data directory
 
 cat > "$work/test.sh" <<'EOF'
 set -euo pipefail
-echo "Android $(getprop ro.build.version.release) (API $(getprop ro.build.version.sdk)), $(uname -m)"
+echo "Android $(/system/bin/getprop ro.build.version.release) (API $(/system/bin/getprop ro.build.version.sdk)), $(uname -m)"
 grep -q '^Seccomp:[[:space:]]*2' /proc/self/status || { echo "no seccomp filter: not in the Termux app"; exit 1; }
 cd ~
 dpkg -i pdftools.deb
@@ -28,8 +28,9 @@ cd src
 pdftools version
 bash scripts/smoke.sh "$PREFIX/bin/pdftools"
 EOF
+# Termux can start more than one login shell; mkdir lets only one run the tests.
 cat > "$work/.bash_profile" <<'EOF'
-if [ ! -e ~/test.status ]; then
+if mkdir ~/test.started 2> /dev/null; then
 	bash ~/test.sh > ~/test.log 2>&1
 	echo $? > ~/test.status
 fi

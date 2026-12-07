@@ -48,7 +48,7 @@ pkg install pdftools
 Termux on Android 11 or later (aarch64, x86_64):
 
 ```sh
-mkdir -p $PREFIX/etc/apt/keyrings
+mkdir -p $PREFIX/etc/apt/keyrings $PREFIX/etc/apt/sources.list.d
 curl -fsSL -o $PREFIX/etc/apt/keyrings/pdftools.gpg https://williamotieno.github.io/pdftools/pdftools.gpg
 echo "deb [signed-by=$PREFIX/etc/apt/keyrings/pdftools.gpg] https://williamotieno.github.io/pdftools/termux stable main" > $PREFIX/etc/apt/sources.list.d/pdftools.list
 pkg install pdftools

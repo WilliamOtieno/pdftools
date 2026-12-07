@@ -165,7 +165,7 @@ jobs:
           docker run --rm --privileged -v "$PWD:/src:ro" termux/termux-docker:${{ matrix.arch }} bash -c '
             set -euo pipefail
             PREFIX=${PREFIX:-/data/data/com.termux/files/usr}
-            mkdir -p "$PREFIX/etc/apt/keyrings"
+            mkdir -p "$PREFIX/etc/apt/keyrings" "$PREFIX/etc/apt/sources.list.d"
             cp /src/site/pdftools.gpg "$PREFIX/etc/apt/keyrings/pdftools.gpg"
             echo "deb [signed-by=$PREFIX/etc/apt/keyrings/pdftools.gpg] file:/src/site/termux stable main" > "$PREFIX/etc/apt/sources.list.d/pdftools.list"
             pkg install -y pdftools

@@ -127,7 +127,7 @@ jobs:
             termux/termux-docker:${{ matrix.arch }} bash -c '
             set -euo pipefail
             PREFIX=${PREFIX:-/data/data/com.termux/files/usr}
-            mkdir -p $PREFIX/etc/apt/keyrings
+            mkdir -p $PREFIX/etc/apt/keyrings $PREFIX/etc/apt/sources.list.d
             curl -fsSL -o $PREFIX/etc/apt/keyrings/pdftools.gpg $SITE_URL/pdftools.gpg
             echo "deb [signed-by=$PREFIX/etc/apt/keyrings/pdftools.gpg] $SITE_URL/termux stable main" > $PREFIX/etc/apt/sources.list.d/pdftools.list
             pkg install -y pdftools

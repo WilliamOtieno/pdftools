@@ -187,7 +187,7 @@ fetch -o /usr/local/etc/pkg/keys/pdftools.pub $url/pdftools.pub
 fetch -o /usr/local/etc/pkg/repos/pdftools.conf $url/pdftools.conf
 pkg install pdftools</pre>
 <h2>Termux on Android 11 or later (aarch64, x86_64)</h2>
-<pre>mkdir -p \$PREFIX/etc/apt/keyrings
+<pre>mkdir -p \$PREFIX/etc/apt/keyrings \$PREFIX/etc/apt/sources.list.d
 curl -fsSL -o \$PREFIX/etc/apt/keyrings/pdftools.gpg $url/pdftools.gpg
 echo "deb [signed-by=\$PREFIX/etc/apt/keyrings/pdftools.gpg] $url/termux stable main" &gt; \$PREFIX/etc/apt/sources.list.d/pdftools.list
 pkg install pdftools</pre>
