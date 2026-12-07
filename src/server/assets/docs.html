@@ -4,11 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>pdftools documentation</title>
-  <script>
-    // Theme before first paint; js/theme.js switches it later.
-    try { var theme = localStorage.getItem('pdftools.theme'); } catch (e) {}
-    document.documentElement.dataset.theme = theme === 'dark' || theme === 'light' ? theme : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-  </script>
+  <script src="/js/theme-boot.js"></script>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/docs.css">
@@ -81,11 +77,27 @@ zig build release                  # Linux, macOS and Windows binaries in zig-ou
           <a href="/" id="editor-url">http://localhost:8080/</a>:</p>
 <pre>zig-out/bin/pdftools serve contract.pdf form.pdf
 zig-out/bin/pdftools serve --port 0 --open      # pick a free port, open a browser</pre>
-        <p>The server binds to 127.0.0.1 unless <code>--host</code> says otherwise, and on a loopback
-          address it rejects requests whose <code>Host</code> header is not a local name. Every edit is
+        <p>The server binds to 127.0.0.1 unless <code>--host</code> says otherwise. Every edit is
           performed by pdftools; the browser only renders pages with the bundled PDF.js, so the page works
           offline. Documents are kept in the server's memory: download a document to keep your changes, a
           restart forgets them.</p>
+        <p id="security">There is no login: with <code>--host 0.0.0.0</code>, everyone who can reach the port
+          can open, edit and download the documents, so bind to all addresses on trusted networks only. Web
+          pages open in the same browser are kept out:</p>
+        <ul>
+          <li>Requests must be addressed to <code>localhost</code> (or a name under <code>.localhost</code>), to an
+            IP address, or to a name given with <code>--allow-host</code>; others get 403. This stops a web page
+            from pointing its own domain name at the server (DNS rebinding). To open the editor by a machine
+            name, such as <code>http://mybox.local:8080/</code>, start it with
+            <code>--allow-host mybox.local</code>. Behind a reverse proxy, pass the original
+            <code>Host</code> header on and allow that name.</li>
+          <li>Other sites may not call the API, and requests that change something (<code>POST</code>,
+            <code>DELETE</code>) must come from the editor's own page: browsers mark requests with
+            <code>Origin</code> and <code>Sec-Fetch-Site</code>, and the server refuses the ones from elsewhere.
+            Programs such as curl send neither header and are not affected.</li>
+          <li>No CORS headers are sent, and the pages carry a strict Content-Security-Policy: scripts only from
+            the server, no inline script, no framing by other sites.</li>
+        </ul>
         <h3><code>serve</code> options</h3>
         <pre id="serve-usage" class="loading">Loading…</pre>
       </section>
@@ -455,7 +467,12 @@ pdftools xfa import in.pdf data.xml -o out.pdf</pre>
           </tbody>
         </table>
         <p>Request bodies are limited by <code>serve --max-upload</code> (200 MB by default; larger bodies get
-          413). Errors are JSON: <code>{"error": "message", "code": "ErrorName", "status": 422}</code>.</p>
+          413). Errors are JSON: <code>{"error": "message", "code": "ErrorName", "status": 422}</code>. Requests
+          from other sites or for other host names get 403 (see <a href="#security">Getting started</a>).</p>
+        <p>Limits: up to 512 connections at once (more get 503); a request's headers must arrive within
+          30 seconds, and an idle connection is closed then; a client may not pause for more than 60 seconds
+          while it sends a body (these two timeouts do not apply on Windows yet); up to 256 documents can be
+          open (more get 503 <code>TooManyDocuments</code>).</p>
 
         <h3 id="api-ops">Edit operations</h3>
         <p><code>POST /api/docs/:id/ops</code> takes one op object or a batch:</p>

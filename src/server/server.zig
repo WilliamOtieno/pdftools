@@ -4,8 +4,16 @@
 //! the default `std.Io.Threaded`) per connection, HTTP/1.1 keep-alive, request
 //! bodies up to `max_body` bytes. Static assets (the web UI and PDF.js) are
 //! embedded in the binary; `/api/...` is the JSON API (api.zig).
+//!
+//! There is no authentication, so every request is checked before it is
+//! served (`refusal`): the Host header must name this machine (DNS
+//! rebinding), state-changing requests must come from the editor's own origin
+//! (cross-site request forgery), and other sites may not call the API at all.
+//! No CORS headers are sent, and every response carries a strict
+//! Content-Security-Policy (`security_headers`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const http = std.http;
@@ -16,6 +24,15 @@ pub const api = @import("api.zig");
 pub const annots = @import("annots.zig");
 
 pub const default_max_body: usize = 200 * 1024 * 1024;
+/// Connections served at once; further ones get 503 until some close.
+/// Browsers open at most six per server.
+pub const max_connections = 512;
+/// A request head must arrive within this time after the connection opened
+/// or the previous response was sent: idle keep-alive connections and
+/// clients that send their headers slowly are closed then.
+pub const head_timeout: Io.Duration = .fromSeconds(30);
+/// The longest a client may stay silent while it sends a request body.
+pub const body_timeout: Io.Duration = .fromSeconds(60);
 
 pub const Options = struct {
     host: []const u8 = "127.0.0.1",
@@ -26,6 +43,27 @@ pub const Options = struct {
     /// Development: serve the UI files from this directory (src/server/assets)
     /// instead of the copies embedded in the binary.
     assets_dir: ?[]const u8 = null,
+    /// Host names accepted in the Host header besides localhost and IP
+    /// addresses (`--allow-host`), for a name of this machine on the network.
+    allow_hosts: []const []const u8 = &.{},
+    head_timeout: Io.Duration = head_timeout,
+    body_timeout: Io.Duration = body_timeout,
+};
+
+/// Sent with every response. The policy allows the editor's own files only:
+/// no inline script and no eval (PDF.js runs with `isEvalSupported: false`);
+/// images may also be data: and blob: URLs (signature previews), fonts data:
+/// URLs (PDF.js). Pages may not be framed by other sites, and other sites may
+/// not embed the responses.
+pub const security_headers = [_]http.Header{
+    .{ .name = "x-content-type-options", .value = "nosniff" },
+    .{ .name = "content-security-policy", .value = "default-src 'self'; script-src 'self'; style-src 'self'; " ++
+        "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self'; " ++
+        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" },
+    .{ .name = "x-frame-options", .value = "DENY" },
+    .{ .name = "referrer-policy", .value = "no-referrer" },
+    .{ .name = "cross-origin-opener-policy", .value = "same-origin" },
+    .{ .name = "cross-origin-resource-policy", .value = "same-origin" },
 };
 
 pub const Server = struct {
@@ -36,7 +74,8 @@ pub const Server = struct {
     listener: ?Io.net.Server = null,
     /// Bound address (with the actual port when 0 was requested).
     address: Io.net.IpAddress = undefined,
-    loopback: bool = true,
+    /// Connections being served.
+    active: std.atomic.Value(u32) = .init(0),
 
     pub fn init(gpa: Allocator, io: Io, opts: Options) Server {
         return .{ .gpa = gpa, .io = io, .opts = opts, .store = .init(gpa, io) };
@@ -53,10 +92,6 @@ pub const Server = struct {
         const l = try addr.listen(s.io, .{ .reuse_address = true });
         s.address = l.socket.address;
         s.listener = l;
-        s.loopback = switch (s.address) {
-            .ip4 => |a4| a4.bytes[0] == 127,
-            .ip6 => |a6| Io.net.Ip6Address.isLoopBack(a6),
-        };
     }
 
     pub fn port(s: *const Server) u16 {
@@ -89,22 +124,41 @@ pub const Server = struct {
                 },
                 else => return err,
             };
+            if (s.active.load(.monotonic) >= max_connections) {
+                refuse(s.io, stream);
+                continue;
+            }
+            _ = s.active.fetchAdd(1, .monotonic);
             group.concurrent(s.io, handleConnection, .{ s, stream }) catch {
-                // No thread available: serve inline rather than drop the client.
+                // No thread available: serve inline rather than drop the
+                // client (the read timeouts bound how long this takes).
                 handleConnection(s, stream);
             };
         }
     }
 
+    /// Turn a connection away when `max_connections` are being served.
+    fn refuse(io: Io, stream: Io.net.Stream) void {
+        defer stream.close(io);
+        var buf: [256]u8 = undefined;
+        var sw = stream.writer(io, &buf);
+        sw.interface.writeAll("HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\nconnection: close\r\ncontent-length: 0\r\n\r\n") catch return;
+        sw.interface.flush() catch {};
+    }
+
     fn handleConnection(s: *Server, stream: Io.net.Stream) void {
         const io = s.io;
+        defer _ = s.active.fetchSub(1, .monotonic);
         defer stream.close(io);
         var recv_buf: [32 * 1024]u8 = undefined;
         var send_buf: [64 * 1024]u8 = undefined;
-        var sr = stream.reader(io, &recv_buf);
+        var sr: ConnReader = .init(io, stream, &recv_buf);
         var sw = stream.writer(io, &send_buf);
         var hs: http.Server = .init(&sr.interface, &sw.interface);
         while (hs.reader.state == .ready) {
+            // The whole head within `head_timeout`, then the body (if any)
+            // without long pauses.
+            sr.limit = .{ .deadline = .fromNow(io, .{ .raw = s.opts.head_timeout, .clock = .awake }) };
             var req = hs.receiveHead() catch |err| switch (err) {
                 error.HttpConnectionClosing => return,
                 error.HttpHeadersOversize => {
@@ -114,6 +168,7 @@ pub const Server = struct {
                 },
                 else => return,
             };
+            sr.limit = .{ .idle = s.opts.body_timeout };
             s.handleRequest(&req) catch |err| {
                 if (err != error.WriteFailed and err != error.ReadFailed)
                     logLine("connection error: {s}", .{@errorName(err)});
@@ -142,8 +197,11 @@ pub const Server = struct {
             .content_type = if (req.head.content_type) |ct| try arena.dupe(u8, ct) else null,
         };
 
-        if (s.loopback and !s.hostAllowed(req)) {
-            try x.sendError(.forbidden, "Forbidden", "host not allowed (DNS rebinding protection)");
+        if (refusal(requestFacts(req, x.path), s.opts.allow_hosts)) |why| {
+            // Skip a small body to keep the connection; close it rather
+            // than read a large one.
+            x.keep_alive = req.head.transfer_encoding == .none and (req.head.content_length orelse 0) <= 64 * 1024;
+            try x.sendError(.forbidden, "Forbidden", why);
         } else if (std.mem.startsWith(u8, x.path, "/api/")) {
             api.handle(&x) catch |err| switch (err) {
                 error.WriteFailed, error.ReadFailed => return err,
@@ -166,25 +224,9 @@ pub const Server = struct {
             const dt = t0.untilNow(io, .awake);
             const us: u64 = @intCast(@max(0, @divTrunc(dt.toNanoseconds(), 1000)));
             logLine("{s} {s} {d} {d}.{d}ms {d}B", .{
-                @tagName(x.method), target, @backingInt(x.status), us / 1000, (us % 1000) / 100, x.sent_bytes,
+                @tagName(x.method), logSafe(arena, redactQuery(arena, target)), @backingInt(x.status), us / 1000, (us % 1000) / 100, x.sent_bytes,
             });
         }
-    }
-
-    fn hostAllowed(s: *Server, req: *http.Server.Request) bool {
-        var it = req.iterateHeaders();
-        while (it.next()) |h| {
-            if (!std.ascii.eqlIgnoreCase(h.name, "host")) continue;
-            const host = h.value;
-            const name = if (std.mem.startsWith(u8, host, "[")) blk: {
-                const end = std.mem.indexOfScalar(u8, host, ']') orelse return false;
-                break :blk host[1..end];
-            } else if (std.mem.lastIndexOfScalar(u8, host, ':')) |c| host[0..c] else host;
-            _ = s;
-            return std.ascii.eqlIgnoreCase(name, "localhost") or std.mem.eql(u8, name, "127.0.0.1") or
-                std.mem.eql(u8, name, "::1") or std.ascii.endsWithIgnoreCase(name, ".localhost");
-        }
-        return true; // HTTP/1.0 clients without Host
     }
 
     fn serveStatic(s: *Server, x: *Exchange) !void {
@@ -230,12 +272,14 @@ pub const Exchange = struct {
     }
 
     pub fn send(x: *Exchange, status: http.Status, content_type: []const u8, body: []const u8, extra: []const http.Header) !void {
-        var headers: [12]http.Header = undefined;
+        var headers: [security_headers.len + 8]http.Header = undefined;
         var n: usize = 0;
         headers[n] = .{ .name = "content-type", .value = content_type };
         n += 1;
-        headers[n] = .{ .name = "x-content-type-options", .value = "nosniff" };
-        n += 1;
+        for (security_headers) |h| {
+            headers[n] = h;
+            n += 1;
+        }
         for (extra) |h| {
             if (n == headers.len) break;
             headers[n] = h;
@@ -342,6 +386,259 @@ pub fn percentDecode(a: Allocator, s: []const u8, plus_is_space: bool) ![]u8 {
     return out[0..n];
 }
 
+/// What `refusal` looks at in a request.
+pub const RequestFacts = struct {
+    method: http.Method,
+    path: []const u8,
+    host: ?[]const u8 = null,
+    origin: ?[]const u8 = null,
+    /// Sec-Fetch-Site.
+    fetch_site: ?[]const u8 = null,
+    /// One of these headers came more than once.
+    duplicate: bool = false,
+};
+
+fn requestFacts(req: *const http.Server.Request, path: []const u8) RequestFacts {
+    var f: RequestFacts = .{ .method = req.head.method, .path = path };
+    var it = req.iterateHeaders();
+    while (it.next()) |h| {
+        const slot = if (std.ascii.eqlIgnoreCase(h.name, "host"))
+            &f.host
+        else if (std.ascii.eqlIgnoreCase(h.name, "origin"))
+            &f.origin
+        else if (std.ascii.eqlIgnoreCase(h.name, "sec-fetch-site"))
+            &f.fetch_site
+        else
+            continue;
+        if (slot.* != null) f.duplicate = true;
+        slot.* = h.value;
+    }
+    return f;
+}
+
+/// Why a request must be refused, or null to serve it.
+///
+/// - The Host header must name this machine (`hostAllowed`): a web page that
+///   rebinds its own domain name to this address sends that name.
+/// - Other sites may not use the API, and requests that change state (all
+///   but GET and HEAD) must come from the editor's own origin. Browsers send
+///   Sec-Fetch-Site and Origin with such requests; a request with neither
+///   comes from a program such as curl, not from a web page.
+pub fn refusal(f: RequestFacts, allow_hosts: []const []const u8) ?[]const u8 {
+    if (f.duplicate) return "duplicate Host, Origin or Sec-Fetch-Site header";
+    if (f.host) |h| if (!hostAllowed(h, allow_hosts))
+        return "host not allowed (DNS rebinding protection; see serve --allow-host)";
+    const safe = f.method == .GET or f.method == .HEAD;
+    if (f.fetch_site) |site| {
+        const own = std.ascii.eqlIgnoreCase(site, "same-origin") or std.ascii.eqlIgnoreCase(site, "none");
+        if (!own and (!safe or std.mem.startsWith(u8, f.path, "/api/"))) return "cross-site request refused";
+    }
+    if (!safe) if (f.origin) |origin| if (!sameOrigin(origin, f.host)) return "cross-origin request refused";
+    return null;
+}
+
+/// Whether `origin` ("http://localhost:8080") is the origin the request was
+/// sent to, according to its Host header.
+fn sameOrigin(origin: []const u8, host: ?[]const u8) bool {
+    const h = host orelse return false;
+    // "null" (sandboxed frames, file: pages) and other schemes never match.
+    const rest = if (std.ascii.startsWithIgnoreCase(origin, "http://"))
+        origin["http://".len..]
+    else if (std.ascii.startsWithIgnoreCase(origin, "https://"))
+        origin["https://".len..]
+    else
+        return false;
+    return std.ascii.eqlIgnoreCase(rest, h);
+}
+
+/// Whether a Host header value names this server: an IP address, localhost
+/// or a name under .localhost, or one of `allow_hosts`. DNS rebinding needs
+/// a host name that the attacker controls, so other names are refused; an IP
+/// address cannot be rebound. The port is not compared: it differs behind
+/// forwarded ports (ssh -L, containers) and plays no part in rebinding.
+pub fn hostAllowed(host: []const u8, allow_hosts: []const []const u8) bool {
+    if (host.len == 0) return false;
+    if (host[0] == '[') {
+        const end = std.mem.indexOfScalar(u8, host, ']') orelse return false;
+        if (!validPort(host[end + 1 ..])) return false;
+        const ip = host[1..end];
+        // Zone ids ("%25eth0") need a system lookup; browsers do not send them.
+        if (std.mem.indexOfScalar(u8, ip, '%') != null) return false;
+        _ = Io.net.Ip6Address.parse(ip, 0) catch return false;
+        return true;
+    }
+    const colon = std.mem.lastIndexOfScalar(u8, host, ':');
+    if (!validPort(if (colon) |c| host[c..] else "")) return false;
+    var name = host[0 .. colon orelse host.len];
+    if (Io.net.Ip4Address.parse(name, 0)) |_| return true else |_| {}
+    if (std.mem.endsWith(u8, name, ".")) name = name[0 .. name.len - 1]; // "localhost."
+    if (name.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(name, "localhost") or std.ascii.endsWithIgnoreCase(name, ".localhost")) return true;
+    for (allow_hosts) |a| {
+        const want = if (std.mem.endsWith(u8, a, ".")) a[0 .. a.len - 1] else a;
+        if (std.ascii.eqlIgnoreCase(name, want)) return true;
+    }
+    return false;
+}
+
+/// "", or ":" and at most five digits.
+fn validPort(s: []const u8) bool {
+    if (s.len == 0) return true;
+    if (s[0] != ':' or s.len > 6) return false;
+    for (s[1..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
+/// Socket reader whose reads give up after a while (`limit`), so that idle
+/// or slow clients cannot hold a connection thread forever. On Windows the
+/// standard library has no socket timeouts yet: reads wait as long as the
+/// client keeps the connection open.
+const ConnReader = struct {
+    io: Io,
+    stream: Io.net.Stream,
+    interface: Io.Reader,
+    limit: Limit = .{ .idle = body_timeout },
+    err: ?anyerror = null,
+
+    const Limit = union(enum) {
+        /// Reads fail from this time on.
+        deadline: Io.Clock.Timestamp,
+        /// Each read may wait this long.
+        idle: Io.Duration,
+    };
+
+    fn init(io: Io, stream: Io.net.Stream, buffer: []u8) ConnReader {
+        return .{
+            .io = io,
+            .stream = stream,
+            .interface = .{
+                .vtable = &.{ .stream = streamImpl, .readVec = readVec },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+    }
+
+    fn streamImpl(io_r: *Io.Reader, io_w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const dest = limit.slice(try io_w.writableSliceGreedy(1));
+        var data: [1][]u8 = .{dest};
+        const n = try readVec(io_r, &data);
+        io_w.advance(n);
+        return n;
+    }
+
+    fn readVec(io_r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+        const r: *ConnReader = @alignCast(@fieldParentPtr("interface", io_r));
+        var iovecs: [8][]u8 = undefined;
+        const dest_n, const data_size = try io_r.writableVector(&iovecs, data);
+        const n = r.read(iovecs[0..dest_n]) catch |err| {
+            r.err = err;
+            return error.ReadFailed;
+        };
+        if (n == 0) return error.EndOfStream;
+        if (n > data_size) {
+            io_r.end += n - data_size;
+            return data_size;
+        }
+        return n;
+    }
+
+    fn read(r: *ConnReader, dest: [][]u8) !usize {
+        if (builtin.os.tag == .windows) return r.stream.read(r.io, dest);
+        const deadline = switch (r.limit) {
+            .deadline => |d| d,
+            .idle => |d| Io.Clock.Timestamp.fromNow(r.io, .{ .raw = d, .clock = .awake }),
+        };
+        if (builtin.os.tag == .linux) {
+            try r.waitReadable(deadline);
+            return r.stream.read(r.io, dest);
+        }
+        var storage: [1]Io.Operation.Storage = undefined;
+        var batch: Io.Batch = .init(&storage);
+        batch.addAt(0, .{ .net_read = .{ .socket_handle = r.stream.socket.handle, .data = dest } });
+        batch.awaitConcurrent(r.io, .{ .deadline = deadline }) catch |err| {
+            batch.cancel(r.io);
+            return switch (err) {
+                error.ConcurrencyUnavailable => r.stream.read(r.io, dest),
+                else => |e| e,
+            };
+        };
+        const result = try batch.next().?.result.net_read;
+        return result.data_len;
+    }
+
+    /// Waits until the socket can be read (data, end of stream or an error,
+    /// which the read then reports) or `deadline` passes. On Linux the
+    /// standard library's timed wait makes the poll system call on x86_64,
+    /// which Android's seccomp filter allows only for 32-bit programs: the
+    /// server was killed with SIGSYS on its first request. ppoll is allowed
+    /// everywhere.
+    fn waitReadable(r: *ConnReader, deadline: Io.Clock.Timestamp) !void {
+        const linux = std.os.linux;
+        while (true) {
+            const left = deadline.durationFromNow(r.io).raw.nanoseconds;
+            if (left <= 0) return error.Timeout;
+            var ts: linux.timespec = .{
+                .sec = @intCast(@divTrunc(left, std.time.ns_per_s)),
+                .nsec = @intCast(@rem(left, std.time.ns_per_s)),
+            };
+            var fds = [1]linux.pollfd{.{ .fd = r.stream.socket.handle, .events = linux.POLL.IN }};
+            const rc = linux.ppoll(&fds, fds.len, &ts, null);
+            switch (linux.errno(rc)) {
+                .SUCCESS => if (rc != 0) return,
+                .INTR => try r.io.checkCancel(),
+                .NOMEM => return error.SystemResources,
+                else => |e| return std.posix.unexpectedErrno(e),
+            }
+        }
+    }
+};
+
+/// `s` for the log, with control characters escaped (also the C1 controls
+/// of UTF-8): names and paths from requests may not send escape sequences
+/// to the terminal.
+pub fn logSafe(a: Allocator, s: []const u8) []const u8 {
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f or c == 0xc2) break;
+    } else return s;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        const c1 = c == 0xc2 and i + 1 < s.len and s[i + 1] >= 0x80 and s[i + 1] <= 0x9f;
+        if (c < 0x20 or c == 0x7f) {
+            out.print(a, "\\x{x:0>2}", .{c}) catch return "(unprintable)";
+        } else if (c1) {
+            out.print(a, "\\xc2\\x{x:0>2}", .{s[i + 1]}) catch return "(unprintable)";
+            i += 1;
+        } else {
+            out.append(a, c) catch return "(unprintable)";
+        }
+    }
+    return out.items;
+}
+
+/// `target` with the value of a `password` query parameter hidden.
+fn redactQuery(a: Allocator, target: []const u8) []const u8 {
+    const q = std.mem.indexOfScalar(u8, target, '?') orelse return target;
+    if (std.mem.indexOf(u8, target[q..], "password") == null and std.mem.indexOf(u8, target[q..], "%") == null) return target;
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(a, target[0 .. q + 1]) catch return target[0..q];
+    var it = std.mem.splitScalar(u8, target[q + 1 ..], '&');
+    var first = true;
+    while (it.next()) |kv| {
+        if (!first) out.append(a, '&') catch return target[0..q];
+        first = false;
+        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse kv.len;
+        const key = percentDecode(a, kv[0..eq], true) catch return target[0..q];
+        const shown = if (std.mem.eql(u8, key, "password") and eq < kv.len) "***" else kv[@min(eq + 1, kv.len)..];
+        out.appendSlice(a, kv[0..@min(eq + 1, kv.len)]) catch return target[0..q];
+        out.appendSlice(a, shown) catch return target[0..q];
+    }
+    return out.items;
+}
+
 pub fn logLine(comptime fmt: []const u8, args: anytype) void {
     std.debug.print("[serve] " ++ fmt ++ "\n", args);
 }
@@ -351,6 +648,105 @@ test "percentDecode" {
     defer arena.deinit();
     const r = try percentDecode(arena.allocator(), "a%20b+c%2", true);
     try std.testing.expectEqualStrings("a b c%2", r);
+}
+
+test hostAllowed {
+    const t = std.testing;
+    const none: []const []const u8 = &.{};
+    for ([_][]const u8{
+        "localhost:8080",   "LocalHost",      "localhost.:8080", "app.localhost:8080",
+        "127.0.0.1:8080",   "127.0.0.1",      "[::1]:8080",      "[::1]",
+        "192.168.1.20:443", "[fe80::1]:8080", "0.0.0.0:8080",    "localhost:",
+    }) |h| {
+        t.expect(hostAllowed(h, none)) catch |err| {
+            std.debug.print("refused: {s}\n", .{h});
+            return err;
+        };
+    }
+    for ([_][]const u8{
+        "evil.example:8080", "127.0.0.1.nip.io:8080", "localhost.evil.example", "evil-localhost",
+        "",                  "[::1",                  "[::1]x",                 "[fe80::1%25en0]:8080",
+        "::1",               "localhost:80x",         "localhost:8080:1",       "pdf.lan:8080",
+        "127.1:8080",        "localhost:1234567",     ":8080",                  "[evil.example]:8080",
+    }) |h| {
+        t.expect(!hostAllowed(h, none)) catch |err| {
+            std.debug.print("allowed: {s}\n", .{h});
+            return err;
+        };
+    }
+    try t.expect(hostAllowed("PDF.lan:8080", &.{"pdf.lan"}));
+    try t.expect(hostAllowed("pdf.lan.", &.{"pdf.lan"}));
+    try t.expect(!hostAllowed("x.pdf.lan", &.{"pdf.lan"}));
+}
+
+test refusal {
+    const t = std.testing;
+    const none: []const []const u8 = &.{};
+    const host = "localhost:8080";
+    // What the editor sends.
+    try t.expectEqual(null, refusal(.{ .method = .GET, .path = "/", .host = host, .fetch_site = "none" }, none));
+    try t.expectEqual(null, refusal(.{ .method = .GET, .path = "/api/docs", .host = host, .fetch_site = "same-origin" }, none));
+    try t.expectEqual(null, refusal(.{ .method = .POST, .path = "/api/docs", .host = host, .origin = "http://localhost:8080", .fetch_site = "same-origin" }, none));
+    try t.expectEqual(null, refusal(.{ .method = .DELETE, .path = "/api/docs/x", .host = "[::1]:8080", .origin = "http://[::1]:8080" }, none));
+    // Behind a TLS proxy (with --allow-host).
+    try t.expectEqual(null, refusal(.{ .method = .POST, .path = "/api/docs", .host = "pdf.lan", .origin = "https://pdf.lan" }, &.{"pdf.lan"}));
+    // Programs without Origin and Sec-Fetch-Site (curl), HTTP/1.0 without Host.
+    try t.expectEqual(null, refusal(.{ .method = .POST, .path = "/api/docs", .host = host }, none));
+    try t.expectEqual(null, refusal(.{ .method = .GET, .path = "/api/docs" }, none));
+    // A link from another site to the editor.
+    try t.expectEqual(null, refusal(.{ .method = .GET, .path = "/", .host = host, .fetch_site = "cross-site" }, none));
+
+    // DNS rebinding.
+    try t.expect(refusal(.{ .method = .GET, .path = "/api/docs", .host = "evil.example:8080", .fetch_site = "same-origin" }, none) != null);
+    // Cross-site requests: forms, fetch(no-cors), other local servers.
+    try t.expect(refusal(.{ .method = .POST, .path = "/api/docs", .host = host, .origin = "http://evil.example", .fetch_site = "cross-site" }, none) != null);
+    try t.expect(refusal(.{ .method = .POST, .path = "/api/docs", .host = host, .origin = "http://evil.example" }, none) != null);
+    try t.expect(refusal(.{ .method = .POST, .path = "/api/blobs", .host = host, .origin = "null" }, none) != null);
+    try t.expect(refusal(.{ .method = .POST, .path = "/api/docs", .host = host, .origin = "http://localhost:3000", .fetch_site = "same-site" }, none) != null);
+    try t.expect(refusal(.{ .method = .POST, .path = "/api/docs", .host = host, .fetch_site = "cross-site" }, none) != null);
+    try t.expect(refusal(.{ .method = .POST, .path = "/x", .host = host, .fetch_site = "same-site" }, none) != null);
+    try t.expect(refusal(.{ .method = .POST, .path = "/api/docs", .origin = "http://localhost:8080" }, none) != null);
+    try t.expect(refusal(.{ .method = .GET, .path = "/api/docs/x/pdf", .host = host, .fetch_site = "cross-site" }, none) != null);
+    try t.expect(refusal(.{ .method = .GET, .path = "/api/docs", .host = host, .duplicate = true }, none) != null);
+}
+
+test logSafe {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("plain é.pdf", logSafe(a, "plain é.pdf"));
+    try std.testing.expectEqualStrings("\\x1b[31mred\\x0a\\xc2\\x9b", logSafe(a, "\x1b[31mred\n\xc2\x9b"));
+    try std.testing.expectEqualStrings("/api/docs?name=a.pdf&password=***", redactQuery(a, "/api/docs?name=a.pdf&password=secret"));
+    try std.testing.expectEqualStrings("/api/docs?pass%77ord=***&x", redactQuery(a, "/api/docs?pass%77ord=secret&x"));
+    try std.testing.expectEqualStrings("/api/docs/x/text?page=1", redactQuery(a, "/api/docs/x/text?page=1"));
+}
+
+test "ConnReader gives up on a silent client" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const conn = try listener.accept(io);
+    defer conn.close(io);
+
+    var buf: [64]u8 = undefined;
+    var r: ConnReader = .init(io, conn, &buf);
+    r.limit = .{ .idle = .fromMilliseconds(50) };
+    try std.testing.expectError(error.ReadFailed, r.interface.fill(1));
+    try std.testing.expectEqual(@as(anyerror, error.Timeout), r.err.?);
+
+    var wbuf: [16]u8 = undefined;
+    var w = client.writer(io, &wbuf);
+    try w.interface.writeAll("hi");
+    try w.interface.flush();
+    r.limit = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }) };
+    try r.interface.fill(2);
+    try std.testing.expectEqualStrings("hi", r.interface.buffered());
 }
 
 test {

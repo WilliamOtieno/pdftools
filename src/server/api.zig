@@ -192,26 +192,26 @@ fn openDoc(x: *Exchange) !void {
         gpa.free(body);
         return x.sendError(.bad_request, "EmptyBody", "send the PDF file as the request body");
     }
-    const sess = x.server.store.open(baseName(name), body, password) catch |err| {
+    const store = &x.server.store;
+    const sess = store.open(baseName(name), body, password) catch |err| {
         const msg = switch (err) {
             error.IncorrectPassword => "the PDF is encrypted: wrong or missing password",
             error.UnsupportedEncryption => "the PDF uses an unsupported encryption method",
             error.NotAPdf => "not a PDF file",
             error.InvalidPdf => "the PDF is damaged beyond repair",
             error.OutOfMemory => "out of memory",
+            error.TooManyDocuments => "too many open documents: close some first",
         };
         const status: Status = switch (err) {
             error.IncorrectPassword => .unauthorized,
-            error.OutOfMemory => .service_unavailable,
+            error.OutOfMemory, error.TooManyDocuments => .service_unavailable,
             else => .unprocessable_entity,
         };
         return x.sendError(status, @errorName(err), msg);
     };
-    server.logLine("opened '{s}' as {s} ({d} bytes)", .{ sess.name, sess.idSlice(), sess.bytes.len });
-    const store = &x.server.store;
-    const s = store.acquire(&sess.id) orelse return x.sendError(.gone, "Gone", "document was closed");
-    defer store.release(s);
-    return sendInfo(x, s, .created, .{});
+    defer store.release(sess);
+    server.logLine("opened '{s}' as {s} ({d} bytes)", .{ server.logSafe(x.arena, baseName(name)), sess.idSlice(), body.len });
+    return sendInfo(x, sess, .created, .{});
 }
 
 fn baseName(path: []const u8) []const u8 {
@@ -768,6 +768,11 @@ const OpError = error{ BadRequest, NotImplemented };
 const ApplyCtx = struct {
     x: *Exchange,
     doc: *pdf.Document,
+    /// The edited session (locked).
+    sess: *Session,
+    /// Bytes of the other documents named by `doc` fields, copied before
+    /// `sess` was locked.
+    docs: std.StringHashMapUnmanaged([]const u8) = .empty,
     sources: std.ArrayList(*pdf.Document) = .empty,
     notes: std.ArrayList([]const u8) = .empty,
     select: ?annots.Location = null,
@@ -813,12 +818,8 @@ const ApplyCtx = struct {
             return out;
         }
         if (op.doc) |id| {
-            const store = &x.server.store;
-            const other = store.acquire(id) orelse return c.fail("unknown document '{s}'", .{id});
-            defer store.release(other);
-            other.mutex.lockUncancelable(x.io());
-            defer other.mutex.unlock(x.io());
-            return try x.arena.dupe(u8, other.bytes);
+            if (eql(id, &c.sess.id)) return try x.arena.dupe(u8, c.sess.bytes);
+            return c.docs.get(id) orelse c.fail("unknown document '{s}'", .{id});
         }
         return c.fail("{s}: missing 'blob', 'data' or 'doc'", .{what});
     }
@@ -900,6 +901,19 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
     if (ops.items.len == 0) return x.sendError(.bad_request, "NoOps", "no operations given");
     const expected: ?i64 = if (root.object.get("version")) |v| (if (v == .integer) v.integer else null) else null;
 
+    // Copy the other documents that ops read from before locking this one:
+    // holding two document locks at once could deadlock.
+    var docs: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (ops.items) |op| if (op.doc) |id| {
+        if (eql(id, &sess.id) or docs.contains(id)) continue;
+        const store = &x.server.store;
+        const other = store.acquire(id) orelse continue; // `ApplyCtx.input` reports it
+        defer store.release(other);
+        other.mutex.lockUncancelable(x.io());
+        defer other.mutex.unlock(x.io());
+        try docs.put(arena, id, try arena.dupe(u8, other.bytes));
+    };
+
     var outcome: Outcome = .{};
     {
         sess.mutex.lockUncancelable(x.io());
@@ -912,7 +926,7 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
         const doc = pdf.Document.open(gpa, sess.bytes, .{ .borrow = true }) catch |err|
             return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
         defer doc.deinit();
-        var c: ApplyCtx = .{ .x = x, .doc = doc };
+        var c: ApplyCtx = .{ .x = x, .doc = doc, .sess = sess, .docs = docs };
         defer c.deinit();
 
         for (ops.items, 0..) |op, i| {
@@ -1275,4 +1289,12 @@ test "writePlain skips document internals" {
     const items = [_]T{.{ .name = "f", .rect = .{ 1, 2, 3, 4 }, .kids = &.{"k"} }};
     try writePlain(&jw, @as([]const T, &items), 0);
     try std.testing.expectEqualStrings("[{\"name\":\"f\",\"rect\":[1,2,3,4],\"kids\":[\"k\"],\"kind\":\"b\"}]", aw.written());
+}
+
+test contentDisposition {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const v = try contentDisposition(arena.allocator(), "attachment", "a\"b\r\nX-Evil: 1;\xc3\xa9.pdf");
+    try std.testing.expectEqualStrings("attachment; filename=\"a_b__X-Evil: 1;__.pdf\"; " ++
+        "filename*=UTF-8''a%22b%0D%0AX-Evil%3A%201%3B%C3%A9.pdf", v);
 }

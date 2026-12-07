@@ -191,6 +191,28 @@ id=$(curl -sf --data-binary "@$sign/pyhanko-rsa.pdf" "$url/api/docs?name=signed.
 grep -q '"integrity":{"status":"ok"' <<< "$(curl -sf "$url/api/docs/$id/signatures")" || fail "serve: signatures"
 echo "ok   serve signatures"
 
+# Requests for other host names (DNS rebinding) and from other sites (CSRF)
+# are refused; the editor's own requests, which browsers mark as same-origin,
+# pass.
+status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+same=(-H "Origin: $url" -H 'Sec-Fetch-Site: same-origin')
+expect "serve foreign Host" 403 "$(status -H 'Host: rebind.example:80' "$url/api/docs")"
+expect "serve cross-site read" 403 "$(status -H 'Sec-Fetch-Site: cross-site' "$url/api/docs")"
+expect "serve foreign Origin" 403 "$(status -H 'Origin: http://evil.example' -H 'Content-Type: text/plain' -d x "$url/api/docs/$id/undo")"
+expect "serve cross-site form" 403 "$(status -H 'Sec-Fetch-Site: cross-site' -d a=b "$url/api/blobs")"
+expect "serve other local origin" 403 "$(status -H 'Origin: http://localhost:1' -X DELETE "$url/api/docs/$id")"
+expect "serve same-origin open" 201 "$(status "${same[@]}" -H 'Content-Type: application/pdf' --data-binary "@$letter" "$url/api/docs?name=ui.pdf")"
+expect "serve same-origin edit" 200 "$(status "${same[@]}" -H 'Content-Type: application/json' -d '{"op":"rotate","pages":[0]}' "$url/api/docs/$id/ops")"
+# An op that reads the edited document itself (this used to deadlock it).
+self_insert='{"op":"insert","doc":"'$id'","source_pages":[0]}'
+expect "serve insert from itself" 200 "$(status -m 20 -H 'Content-Type: application/json' -d "$self_insert" "$url/api/docs/$id/ops")"
+expect "serve same-origin close" 200 "$(status "${same[@]}" -X DELETE "$url/api/docs/$id")"
+headers=$(curl -s -D - -o /dev/null -H 'Origin: http://evil.example' "$url/" | tr -d '\r')
+grep -qi "^content-security-policy: default-src 'self'; script-src 'self';" <<< "$headers" || fail "serve: no Content-Security-Policy"
+grep -qi '^x-frame-options: deny' <<< "$headers" || fail "serve: no X-Frame-Options"
+if grep -qi '^access-control-' <<< "$headers"; then fail "serve: CORS header sent"; fi
+echo "ok   serve headers"
+
 # The editor's fill op updates the XFA form data too.
 id=$(curl -sf --data-binary "@$hybrid" "$url/api/docs?name=hybrid.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
 [ -n "$id" ] || fail "serve: XFA upload returned no id"

@@ -6,9 +6,10 @@ export function el(tag, attrs = {}, ...children) {
     if (v == null || v === false) continue;
     if (k === 'class') e.className = v;
     else if (k === 'style' && typeof v === 'object') Object.assign(e.style, v);
-    else if (k.startsWith('on') && typeof v === 'function') e.addEventListener(k.slice(2), v);
-    else if (k === 'html') e.innerHTML = v;
-    else if (k === 'dataset') Object.assign(e.dataset, v);
+    else if (k.startsWith('on')) {
+      // Handlers are functions; a string would be an inline script.
+      if (typeof v === 'function') e.addEventListener(k.slice(2), v);
+    } else if (k === 'dataset') Object.assign(e.dataset, v);
     else if (v === true) e.setAttribute(k, '');
     else e.setAttribute(k, v);
   }

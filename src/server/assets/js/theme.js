@@ -1,6 +1,6 @@
 // Light and dark theme, shared by the editor and the docs page. Each page's
-// <head> applies the stored choice (or the OS preference) before first paint;
-// this module switches it and follows later changes.
+// <head> applies the stored choice (or the OS preference) before first paint
+// with js/theme-boot.js; this module switches it and follows later changes.
 
 const KEY = 'pdftools.theme';
 const media = matchMedia('(prefers-color-scheme: dark)');
