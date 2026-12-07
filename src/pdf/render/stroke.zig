@@ -360,6 +360,7 @@ pub fn stroke(gpa: Allocator, path: *const geom.Path, style_in: Style, tolerance
         dash_total += d;
     }
     if (!(dash_total > 0)) use_dash = false;
+    if (use_dash and !dashesFit(path, style.dash.len, dash_total, tolerance)) use_dash = false;
     if (!use_dash) style.dash = &.{};
     var s: Stroker = .{ .gpa = gpa, .out = out, .style = style, .half = style.width / 2, .tol = @max(tolerance, 1e-9) };
     defer s.deinit();
@@ -425,6 +426,32 @@ pub fn stroke(gpa: Allocator, path: *const geom.Path, style_in: Style, tolerance
         }
     }
     if (have) try s.finishSubpath(false, first_dir);
+}
+
+/// Whether dashing `path` is worth doing: a pattern shorter than half a
+/// pixel (`tolerance` is a fifth of one) can't be seen as dashes, and one
+/// that would need more than max_dashes along the path costs memory and
+/// time out of proportion. Both are stroked solid. Curves are measured
+/// along their control points, which is never shorter than the curve.
+fn dashesFit(path: *const geom.Path, dash_len: usize, dash_total: f64, tolerance: f64) bool {
+    if (dash_total < tolerance * 2.5) return false;
+    const pts = path.points.items;
+    var length: f64 = 0;
+    var pi: usize = 0;
+    var cur: Point = .{ .x = 0, .y = 0 };
+    for (path.verbs.items) |verb| {
+        const n = verb.pointCount();
+        if (verb != .move) {
+            for (pts[pi..][0..n]) |q| {
+                const d = sub(q, cur);
+                length += @sqrt(d.x * d.x + d.y * d.y);
+                cur = q;
+            }
+        } else if (n > 0) cur = pts[pi];
+        pi += n;
+    }
+    const dashes = length / dash_total * @as(f64, @floatFromInt(dash_len));
+    return dashes <= max_dashes;
 }
 
 fn samePoint(a: Point, b: Point) bool {
