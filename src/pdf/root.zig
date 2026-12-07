@@ -19,6 +19,7 @@ pub const forms = @import("forms.zig");
 pub const formedit = @import("formedit.zig");
 pub const text = @import("text.zig");
 pub const cjk = @import("cjk.zig");
+pub const sfnt = @import("sfnt.zig");
 pub const image = @import("image.zig");
 pub const meta = @import("meta.zig");
 pub const attach = @import("attach.zig");
