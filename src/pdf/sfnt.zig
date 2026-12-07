@@ -135,10 +135,15 @@ pub const Cmap = struct {
             },
             4 => {
                 const segs = (be16(d, 6) orelse return) / 2;
+                // Valid segments are disjoint, 0x10000 codes in all;
+                // thousands of overlapping full-range ones took minutes.
+                var budget: u32 = 0x10000;
                 for (0..segs) |s| {
                     const end = be16(d, 14 + s * 2) orelse return;
                     const start = be16(d, 16 + segs * 2 + s * 2) orelse return;
                     if (start > end) continue;
+                    if (end - start >= budget) return;
+                    budget -= @as(u32, end - start) + 1;
                     var code: u32 = start;
                     while (code <= end) : (code += 1) {
                         if (code == 0xFFFF) break;
@@ -404,6 +409,28 @@ test "cmap formats 4 and 12, inverted" {
     const map4 = (try glyphUnicode(a, font4)).?;
     defer a.free(map4);
     try testing.expectEqualSlices(u21, &.{ 0, 0x4E00, 0x4E01 }, map4);
+}
+
+test "overlapping format 4 segments" {
+    const a = testing.allocator;
+    // 4000 segments, each mapping U+0000-FFFE to themselves.
+    const segs = 4000;
+    var f4: std.ArrayList(u8) = .empty;
+    defer f4.deinit(a);
+    var hdr: [14]u8 = @splat(0);
+    std.mem.writeInt(u16, hdr[0..2], 4, .big);
+    std.mem.writeInt(u16, hdr[2..4], 16 + segs * 8, .big);
+    std.mem.writeInt(u16, hdr[6..8], segs * 2, .big);
+    try f4.appendSlice(a, &hdr);
+    for (0..segs) |_| try f4.appendSlice(a, &.{ 0xFF, 0xFE }); // end codes
+    try f4.appendSlice(a, &.{ 0, 0 });
+    for (0..segs) |_| try f4.appendSlice(a, &.{ 0, 0 }); // start codes
+    for (0..segs * 2) |_| try f4.appendSlice(a, &.{ 0, 0 }); // deltas, range offsets
+    const font = try testFont(a, &.{.{ 3, 1, f4.items }});
+    defer a.free(font);
+    const map = (try glyphUnicode(a, font)).?;
+    defer a.free(map);
+    try testing.expectEqual(@as(u21, 'A'), map['A']);
 }
 
 test "CFF ROS" {
