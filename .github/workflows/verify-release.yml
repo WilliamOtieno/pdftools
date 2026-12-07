@@ -122,20 +122,26 @@ jobs:
           fi
       - if: steps.check.outputs.published
         name: Install with pkg in a Termux container
+        # The container's entrypoint switches to Termux's user without the
+        # environment, so the values go into the script itself.
         run: |
-          docker run --rm --privileged -v "$PWD:/src:ro" -e SITE_URL -e VERSION="${{ needs.latest.outputs.version }}" \
-            termux/termux-docker:${{ matrix.arch }} bash -c '
-            set -euo pipefail
-            PREFIX=${PREFIX:-/data/data/com.termux/files/usr}
-            mkdir -p $PREFIX/etc/apt/keyrings $PREFIX/etc/apt/sources.list.d
-            curl -fsSL -o $PREFIX/etc/apt/keyrings/pdftools.gpg $SITE_URL/pdftools.gpg
-            echo "deb [signed-by=$PREFIX/etc/apt/keyrings/pdftools.gpg] $SITE_URL/termux stable main" > $PREFIX/etc/apt/sources.list.d/pdftools.list
-            pkg install -y pdftools
-            test "$(pdftools version)" = "pdftools $VERSION"
-            cp -R /src "$HOME/src"
-            cd "$HOME/src"
-            bash scripts/smoke.sh "$PREFIX/bin/pdftools"
-          '
+          {
+            echo "SITE_URL=$SITE_URL"
+            echo "VERSION=${{ needs.latest.outputs.version }}"
+            cat <<'EOF'
+          set -euo pipefail
+          PREFIX=${PREFIX:-/data/data/com.termux/files/usr}
+          mkdir -p $PREFIX/etc/apt/keyrings $PREFIX/etc/apt/sources.list.d
+          curl -fsSL -o $PREFIX/etc/apt/keyrings/pdftools.gpg $SITE_URL/pdftools.gpg
+          echo "deb [signed-by=$PREFIX/etc/apt/keyrings/pdftools.gpg] $SITE_URL/termux stable main" > $PREFIX/etc/apt/sources.list.d/pdftools.list
+          pkg install -y pdftools
+          test "$(pdftools version)" = "pdftools $VERSION"
+          cp -R /src "$HOME/src"
+          cd "$HOME/src"
+          bash scripts/smoke.sh "$PREFIX/bin/pdftools"
+          EOF
+          } > termux-verify.sh
+          docker run --rm --privileged -v "$PWD:/src:ro" termux/termux-docker:${{ matrix.arch }} bash /src/termux-verify.sh
 
   archives:
     needs: latest
