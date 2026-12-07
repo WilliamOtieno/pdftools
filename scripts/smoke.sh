@@ -26,6 +26,12 @@ pages() { "$bin" info "$1" | tr -d '\r' | sed -n 's/^Pages: //p'; }
 grep -q '^pdftools ' <<< "$("$bin" version)" || fail version
 echo "ok   version"
 
+# Output appended to a file goes after what is already there.
+echo kept > "$out/append.txt"
+"$bin" version >> "$out/append.txt"
+"$bin" no-such-command 2>> "$out/append.txt" || true
+expect "appended output" "kept|pdftools|pdftools:" "$(tr -d '\r' < "$out/append.txt" | cut -d' ' -f1 | paste -sd'|' -)"
+
 # Native commands
 "$bin" merge -o "$out/merge.pdf" "$book:1-3" "$letter"
 expect merge 4 "$(pages "$out/merge.pdf")"

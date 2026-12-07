@@ -50,8 +50,11 @@ pub fn main(init: std.process.Init) !u8 {
 
     var stdout_buf: [64 * 1024]u8 = undefined;
     var stderr_buf: [4096]u8 = undefined;
-    var stdout_w = std.Io.File.stdout().writer(init.io, &stdout_buf);
-    var stderr_w = std.Io.File.stderr().writer(init.io, &stderr_buf);
+    // Streaming, not positional: a positional writer starts at offset 0, so
+    // output redirected with >> (or a log shared with other programs) would
+    // overwrite the start of the file.
+    var stdout_w = std.Io.File.stdout().writerStreaming(init.io, &stdout_buf);
+    var stderr_w = std.Io.File.stderr().writerStreaming(init.io, &stderr_buf);
 
     var ctx: Ctx = .{
         .gpa = init.gpa,
