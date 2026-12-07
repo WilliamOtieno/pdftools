@@ -26,6 +26,8 @@ pub const Snapshot = struct {
     bytes: []u8,
     /// Label of the edit that leads away from this snapshot.
     label: []const u8,
+    /// The snapshot holds the document as it was opened.
+    pristine: bool = false,
 };
 
 pub const Session = struct {
@@ -38,6 +40,11 @@ pub const Session = struct {
     redo: std.ArrayList(Snapshot) = .empty,
     /// Lazily parsed view of `bytes` for read-only requests (borrows `bytes`).
     cached: ?*pdf.Document = null,
+    /// `bytes` is the document as it was opened (no edit, or all undone).
+    pristine: bool = true,
+    /// Signature report (JSON) of an encrypted file as opened: the session
+    /// keeps a decrypted rewrite, on which the signatures no longer verify.
+    opened_signatures: ?[]u8 = null,
     // Guarded by the store mutex:
     refs: u32 = 1,
     removed: bool = false,
@@ -64,8 +71,9 @@ pub const Session = struct {
     pub fn commit(s: *Session, gpa: Allocator, new_bytes: []u8, label: []const u8) !void {
         try s.undo.ensureUnusedCapacity(gpa, 1);
         s.dropCache();
-        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = label });
+        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = label, .pristine = s.pristine });
         s.bytes = new_bytes;
+        s.pristine = false;
         s.version += 1;
         for (s.redo.items) |snap| gpa.free(snap.bytes);
         s.redo.clearRetainingCapacity();
@@ -77,8 +85,9 @@ pub const Session = struct {
         try s.redo.ensureUnusedCapacity(gpa, 1);
         const snap = s.undo.pop().?;
         s.dropCache();
-        s.redo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label });
+        s.redo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine });
         s.bytes = snap.bytes;
+        s.pristine = snap.pristine;
         s.version += 1;
         return true;
     }
@@ -88,8 +97,9 @@ pub const Session = struct {
         try s.undo.ensureUnusedCapacity(gpa, 1);
         const snap = s.redo.pop().?;
         s.dropCache();
-        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label });
+        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine });
         s.bytes = snap.bytes;
+        s.pristine = snap.pristine;
         s.version += 1;
         return true;
     }
@@ -125,6 +135,7 @@ pub const Session = struct {
         s.undo.deinit(gpa);
         s.redo.deinit(gpa);
         gpa.free(s.bytes);
+        if (s.opened_signatures) |j| gpa.free(j);
         gpa.free(s.name);
         gpa.destroy(s);
     }
@@ -143,6 +154,9 @@ pub const Store = struct {
     /// Insertion-ordered: listing shows documents in the order they were opened.
     sessions: std.ArrayList(*Session) = .empty,
     blobs: std.ArrayList(*Blob) = .empty,
+    /// Trusted roots for signature reports, loaded on first use.
+    roots: ?pdf.signature.Roots = null,
+    roots_mutex: Io.Mutex = .init,
 
     pub fn init(gpa: Allocator, io: Io) Store {
         return .{ .gpa = gpa, .io = io };
@@ -153,6 +167,33 @@ pub const Store = struct {
         st.sessions.deinit(st.gpa);
         for (st.blobs.items) |b| freeBlob(st.gpa, b);
         st.blobs.deinit(st.gpa);
+        if (st.roots) |*r| r.deinit(st.gpa);
+    }
+
+    /// The system's trusted root certificates.
+    pub fn trustRoots(st: *Store) *const pdf.signature.Roots {
+        st.roots_mutex.lockUncancelable(st.io);
+        defer st.roots_mutex.unlock(st.io);
+        if (st.roots == null) {
+            var unused: []const u8 = "";
+            st.roots = pdf.signature.Roots.load(st.gpa, st.io, true, &.{}, &unused) catch
+                .{ .problem = "the system's trusted certificates could not be read" };
+        }
+        return &st.roots.?;
+    }
+
+    /// The signature report (JSON, owned by `alloc`) of `doc`, which was
+    /// opened from `file`.
+    pub fn signatureReport(st: *Store, alloc: Allocator, doc: *pdf.Document, file: []const u8, note: ?[]const u8) ![]u8 {
+        var arena: std.heap.ArenaAllocator = .init(st.gpa);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const sigs = try pdf.signature.verify(doc, a, file, st.trustRoots().options());
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        errdefer out.deinit();
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try pdf.signature.writeJson(&jw, a, sigs, note);
+        return out.toOwnedSlice();
     }
 
     fn newId(st: *Store) [12]u8 {
@@ -170,6 +211,8 @@ pub const Store = struct {
         const gpa = st.gpa;
         var owned = bytes;
         errdefer gpa.free(owned);
+        var opened_signatures: ?[]u8 = null;
+        errdefer if (opened_signatures) |j| gpa.free(j);
         {
             const d = pdf.Document.open(gpa, owned, .{ .borrow = true, .password = password }) catch |err| return switch (err) {
                 error.IncorrectPassword => error.IncorrectPassword,
@@ -181,6 +224,13 @@ pub const Store = struct {
             defer d.deinit();
             _ = d.pageCount() catch return error.InvalidPdf;
             if (d.isEncrypted()) {
+                if (pdf.signature.anySigned(d) catch false) {
+                    opened_signatures = st.signatureReport(gpa, d, owned, "checked on the encrypted file as opened; " ++
+                        "the editor works on a decrypted copy, which is not signed") catch |err| switch (err) {
+                        error.OutOfMemory => return error.OutOfMemory,
+                        else => null,
+                    };
+                }
                 const plain = pdf.writer.saveToBytes(d, gpa, .{}) catch |err| return switch (err) {
                     error.OutOfMemory => error.OutOfMemory,
                     else => error.InvalidPdf,
@@ -194,7 +244,7 @@ pub const Store = struct {
         errdefer gpa.destroy(s);
         const name_copy = try gpa.dupe(u8, if (name.len == 0) "document.pdf" else name);
         errdefer gpa.free(name_copy);
-        s.* = .{ .id = st.newId(), .name = name_copy, .bytes = owned, .refs = 1 };
+        s.* = .{ .id = st.newId(), .name = name_copy, .bytes = owned, .refs = 1, .opened_signatures = opened_signatures };
 
         st.mutex.lockUncancelable(st.io);
         defer st.mutex.unlock(st.io);

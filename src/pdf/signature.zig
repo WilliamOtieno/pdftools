@@ -1,0 +1,1044 @@
+//! Digital signature verification: every signature field of a document
+//! with its signer, signing time and the verdicts on integrity (the
+//! /ByteRange digest and the CMS signature), coverage (what the signature
+//! does not cover, and what later incremental updates changed),
+//! certificate validity at signing time and chain trust.
+//!
+//! Supported SubFilters: adbe.pkcs7.detached, ETSI.CAdES.detached,
+//! adbe.pkcs7.sha1 and ETSI.RFC3161 (document time stamps). Revocation
+//! (CRL, OCSP) is not checked.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+const obj = @import("object.zig");
+const document = @import("document.zig");
+const parser_mod = @import("parser.zig");
+const forms = @import("forms.zig");
+const textstr = @import("textstr.zig");
+const der = @import("der.zig");
+const x509 = @import("x509.zig");
+const cms = @import("cms.zig");
+const Document = document.Document;
+const Object = obj.Object;
+const Dict = obj.Dict;
+const Array = obj.Array;
+const Ref = obj.Ref;
+const HashAlg = x509.HashAlg;
+const Bundle = std.crypto.Certificate.Bundle;
+
+pub const Status = enum {
+    ok,
+    /// Not a failure, but worth knowing (later changes, unusual ranges).
+    warning,
+    failed,
+    /// Could not be checked (unsupported format, no trust store).
+    unknown,
+};
+
+pub const Check = struct {
+    status: Status = .unknown,
+    message: []const u8 = "",
+};
+
+pub const Signer = struct {
+    /// Subject common name, organization and the full name.
+    common_name: ?[]const u8,
+    organization: ?[]const u8,
+    subject: []const u8,
+    issuer: []const u8,
+    /// Hexadecimal.
+    serial: []const u8,
+    not_before: i64,
+    not_after: i64,
+};
+
+pub const TimeStampInfo = struct {
+    time: i64,
+    authority: ?[]const u8,
+    check: Check,
+};
+
+pub const Coverage = struct {
+    check: Check = .{},
+    /// The signed ranges reach the end of the file.
+    whole_file: bool = false,
+    /// Bytes the signature covers (up to the end of its revision).
+    signed_bytes: u64 = 0,
+    file_bytes: u64 = 0,
+    /// Incremental updates (cross-reference sections) after the signature.
+    later_updates: usize = 0,
+    /// What those updates changed, e.g. "1 signature field (Sig2)".
+    later_changes: []const []const u8 = &.{},
+};
+
+pub const Signature = struct {
+    /// Full field name.
+    field: []const u8,
+    /// Zero-based page of the field's widget.
+    page: ?usize = null,
+    visible: bool = false,
+    signed: bool = false,
+    /// /Type /DocTimeStamp: a document time stamp, not a signature.
+    document_timestamp: bool = false,
+    filter: ?[]const u8 = null,
+    sub_filter: ?[]const u8 = null,
+    signer: ?Signer = null,
+    /// Unix seconds, and where it came from: "signingTime attribute",
+    /// "/M entry, claimed by the signer" or "time stamp".
+    signing_time: ?i64 = null,
+    signing_time_source: ?[]const u8 = null,
+    /// /Name, /Reason, /Location, /ContactInfo of the signature dictionary.
+    name: ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+    location: ?[]const u8 = null,
+    contact: ?[]const u8 = null,
+    digest_algorithm: ?[]const u8 = null,
+    signature_algorithm: ?[]const u8 = null,
+    /// DocMDP permissions (1, 2 or 3) of a certification signature.
+    certification: ?i64 = null,
+    integrity: Check = .{},
+    coverage: Coverage = .{},
+    certificate: Check = .{},
+    trust: Check = .{},
+    chain: []const []const u8 = &.{},
+    timestamp: ?TimeStampInfo = null,
+
+    /// The signature does not match the document: integrity or the byte
+    /// range failed.
+    pub fn broken(s: *const Signature) bool {
+        return s.signed and (s.integrity.status == .failed or s.coverage.check.status == .failed);
+    }
+};
+
+pub const Options = struct {
+    /// Trusted roots for the chain check; null leaves trust unknown.
+    roots: ?*const Bundle = null,
+    /// Why `roots` is null, shown as the trust verdict.
+    roots_unavailable: []const u8 = "no trusted roots were given",
+};
+
+/// Trusted root certificates: the operating system's store and/or PEM
+/// files. Expired roots are kept, since signatures are checked at their
+/// signing time.
+pub const Roots = struct {
+    bundle: Bundle = .empty,
+    /// Why no roots are available.
+    problem: ?[]const u8 = null,
+
+    /// On error.TrustFileUnreadable, `failed` is set to the file.
+    pub fn load(gpa: Allocator, io: std.Io, system: bool, files: []const []const u8, failed: *[]const u8) (Allocator.Error || error{TrustFileUnreadable})!Roots {
+        var r: Roots = .{};
+        errdefer r.bundle.deinit(gpa);
+        const epoch: std.Io.Timestamp = .{ .nanoseconds = 0 };
+        if (system) r.bundle.rescan(gpa, io, epoch) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => r.problem = "the system's trusted certificates could not be read",
+        };
+        for (files) |f| r.bundle.addCertsFromFilePath(gpa, io, epoch, std.Io.Dir.cwd(), f) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                failed.* = f;
+                return error.TrustFileUnreadable;
+            },
+        };
+        if (r.bundle.map.count() > 0) {
+            r.problem = null;
+        } else if (r.problem == null) {
+            r.problem = if (system) "no trusted root certificates found on this system" else "no trusted root certificates given";
+        }
+        return r;
+    }
+
+    pub fn deinit(r: *Roots, gpa: Allocator) void {
+        r.bundle.deinit(gpa);
+    }
+
+    pub fn options(r: *const Roots) Options {
+        if (r.problem) |p| return .{ .roots_unavailable = p };
+        return .{ .roots = &r.bundle };
+    }
+};
+
+/// Check every signature field of `doc`. `file` is the complete file the
+/// document was opened from (byte ranges count from its first byte).
+/// Everything is allocated in `a`.
+pub fn verify(doc: *Document, a: Allocator, file: []const u8, opts: Options) ![]Signature {
+    var out: std.ArrayList(Signature) = .empty;
+    const fields = try collectFields(doc, a);
+    if (fields.len == 0) return out.items;
+    var pages: std.AutoHashMapUnmanaged(u32, usize) = .empty;
+    for (try doc.pages(), 0..) |p, i| {
+        const pd = (try doc.resolveDict(.{ .ref = p })) orelse continue;
+        const annots = (try doc.getArray(pd, "Annots")) orelse continue;
+        for (annots.items) |e| if (e == .ref) try pages.put(a, e.ref.num, i);
+    }
+    var ctx: Ctx = .{ .doc = doc, .a = a, .file = file, .opts = opts };
+    for (fields) |f| {
+        var s: Signature = .{ .field = try a.dupe(u8, f.name) };
+        for (f.widgets) |wr| {
+            if (pages.get(wr.num)) |pi| {
+                s.page = pi;
+                const wd = (try doc.resolveDict(.{ .ref = wr })) orelse continue;
+                s.visible = try isVisible(doc, wd);
+                break;
+            }
+        }
+        if (try doc.getDict(f.dict, "V")) |v| {
+            s.signed = true;
+            ctx.check(&s, v) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    s.integrity = .{ .status = .failed, .message = try std.fmt.allocPrint(a, "cannot read the signature: {s}", .{@errorName(err)}) };
+                },
+            };
+        }
+        try out.append(a, s);
+    }
+    return out.items;
+}
+
+/// Whether any signature field of `doc` is signed.
+pub fn anySigned(doc: *Document) !bool {
+    var arena: std.heap.ArenaAllocator = .init(doc.gpa);
+    defer arena.deinit();
+    for (try collectFields(doc, arena.allocator())) |f| {
+        if (f.dict.contains("V")) return true;
+    }
+    return false;
+}
+
+const Field = struct { name: []const u8, dict: *Dict, widgets: []const Ref };
+
+/// Terminal signature fields of the AcroForm, in tree order.
+fn collectFields(doc: *Document, a: Allocator) ![]Field {
+    var out: std.ArrayList(Field) = .empty;
+    const cat = try doc.catalog();
+    const af = (try doc.getDict(cat, "AcroForm")) orelse return out.items;
+    const fields = (try doc.getArray(af, "Fields")) orelse return out.items;
+    var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    try walk(doc, a, fields, "", null, &out, &seen, 0);
+    return out.items;
+}
+
+fn walk(doc: *Document, a: Allocator, arr: *const Array, prefix: []const u8, ft_in: ?[]const u8, out: *std.ArrayList(Field), seen: *std.AutoHashMapUnmanaged(usize, void), depth: usize) !void {
+    if (depth > 32) return;
+    for (arr.items) |entry| {
+        const d = (try doc.resolveDict(entry)) orelse continue;
+        if ((try seen.getOrPut(a, @intFromPtr(d))).found_existing) continue;
+        var name = prefix;
+        if (try doc.getString(d, "T")) |t| {
+            const part = try forms.decodeText(a, t);
+            name = if (prefix.len > 0) try std.mem.concat(a, u8, &.{ prefix, ".", part }) else part;
+        }
+        const ft = (try doc.getName(d, "FT")) orelse ft_in;
+        const kids = try doc.getArray(d, "Kids");
+        var child_fields = false;
+        if (kids) |ks| for (ks.items) |k| {
+            if (try doc.resolveDict(k)) |kd| child_fields = child_fields or kd.contains("T");
+        };
+        if (child_fields) {
+            try walk(doc, a, kids.?, name, ft, out, seen, depth + 1);
+            continue;
+        }
+        const is_sig = if (ft) |f| std.mem.eql(u8, f, "Sig") else false;
+        if (!is_sig) continue;
+        var widgets: std.ArrayList(Ref) = .empty;
+        if (entry == .ref and (d.contains("Rect") or d.contains("Subtype"))) try widgets.append(a, entry.ref);
+        if (kids) |ks| for (ks.items) |k| if (k == .ref) try widgets.append(a, k.ref);
+        try out.append(a, .{ .name = name, .dict = d, .widgets = widgets.items });
+    }
+}
+
+fn isVisible(doc: *Document, w: *const Dict) !bool {
+    const r = (try doc.getRect(w, "Rect")) orelse return false;
+    if (r[2] - r[0] < 1 or r[3] - r[1] < 1) return false;
+    const f = (try doc.getInt(w, "F")) orelse 0;
+    return f & (2 | 32) == 0; // Hidden, NoView
+}
+
+const Ctx = struct {
+    doc: *Document,
+    a: Allocator,
+    file: []const u8,
+    opts: Options,
+    sections: ?[]const Section = null,
+
+    fn check(c: *Ctx, s: *Signature, v: *Dict) !void {
+        const doc = c.doc;
+        const a = c.a;
+        s.document_timestamp = v.isType("DocTimeStamp");
+        s.filter = try dupe(a, try doc.getName(v, "Filter"));
+        s.sub_filter = try dupe(a, try doc.getName(v, "SubFilter"));
+        s.name = try c.text(v, "Name");
+        s.reason = try c.text(v, "Reason");
+        s.location = try c.text(v, "Location");
+        s.contact = try c.text(v, "ContactInfo");
+        s.certification = try docMdp(doc, v);
+        const m_time: ?i64 = if (try doc.getString(v, "M")) |m| parsePdfDate(m) else null;
+
+        const contents = (try doc.getString(v, "Contents")) orelse {
+            s.integrity = .{ .status = .failed, .message = "the signature dictionary has no /Contents" };
+            return;
+        };
+        const parts = try c.byteRange(s, v, contents);
+
+        const sf = s.sub_filter orelse "";
+        const Kind = enum { detached, sha1, rfc3161, unsupported };
+        const kind: Kind = if (std.mem.eql(u8, sf, "adbe.pkcs7.detached") or std.mem.eql(u8, sf, "ETSI.CAdES.detached"))
+            .detached
+        else if (std.mem.eql(u8, sf, "adbe.pkcs7.sha1"))
+            .sha1
+        else if (std.mem.eql(u8, sf, "ETSI.RFC3161"))
+            .rfc3161
+        else
+            .unsupported;
+        if (kind == .unsupported) {
+            s.integrity = .{ .status = .unknown, .message = try std.fmt.allocPrint(a, "unsupported SubFilter '{s}'", .{sf}) };
+            s.signing_time = m_time;
+            if (m_time != null) s.signing_time_source = "/M entry, claimed by the signer";
+            return;
+        }
+        // With an invalid byte range (integrity already failed) the signer
+        // is still described.
+        const range_ok = parts != null;
+        const ranges = parts orelse &.{};
+
+        if (kind == .rfc3161) {
+            const ts = cms.parseTimeStamp(a, contents) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    s.integrity = .{ .status = .failed, .message = "the time-stamp token is malformed" };
+                    return;
+                },
+            };
+            try c.describeSigner(s, &ts.sd, &ts.sd.signers[0], ts.result);
+            s.signing_time = ts.time;
+            s.signing_time_source = "time stamp";
+            if (!range_ok) {
+                // keep the byte range verdict
+            } else if (!ts.result.ok()) {
+                s.integrity = .{ .status = .failed, .message = ts.result.problem orelse "the time stamp's signature does not verify" };
+            } else if (!cms.timeStampCovers(&ts, ranges)) {
+                s.integrity = .{ .status = .failed, .message = "the document digest does not match the time stamp's message imprint" };
+            } else {
+                s.integrity = .{ .status = .ok, .message = "the document digest matches the time stamp and its signature verifies" };
+            }
+            if (ts.result.cert) |cert| try c.certChecks(s, cert, ts.sd.certificates, ts.time);
+            return;
+        }
+
+        const sd = cms.parse(a, contents) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                s.integrity = .{ .status = .failed, .message = "the signature value (CMS) is malformed" };
+                return;
+            },
+        };
+        if (sd.signers.len == 0) {
+            s.integrity = .{ .status = .failed, .message = "the signature value has no signer" };
+            return;
+        }
+        const si = &sd.signers[0];
+        var res: cms.Result = undefined;
+        var sha1_ok = true;
+        if (kind == .sha1) {
+            const content = sd.content orelse {
+                s.integrity = .{ .status = .failed, .message = "adbe.pkcs7.sha1 signature without encapsulated digest" };
+                return;
+            };
+            var buf: [HashAlg.max_len]u8 = undefined;
+            sha1_ok = std.mem.eql(u8, HashAlg.sha1.digest(ranges, &buf), content);
+            res = try cms.verifySigner(a, &sd, si, &.{content});
+        } else {
+            res = try cms.verifySigner(a, &sd, si, ranges);
+        }
+        try c.describeSigner(s, &sd, si, res);
+
+        if (!range_ok) {
+            // keep the byte range verdict
+        } else if (res.ok() and sha1_ok) {
+            s.integrity = .{ .status = .ok, .message = "the document digest matches and the signature verifies" };
+        } else if (!sha1_ok) {
+            s.integrity = .{ .status = .failed, .message = "the document's SHA-1 digest does not match the signed one" };
+        } else {
+            s.integrity = .{ .status = if (res.scheme == null or res.digest_alg == null) .unknown else .failed, .message = res.problem orelse "the signature does not verify" };
+            if (res.cert == null) s.integrity.status = .failed;
+        }
+
+        // Signing time: signed attribute, else /M; a verified time stamp
+        // is the better time for the certificate checks.
+        if (res.signing_time) |t| {
+            s.signing_time = t;
+            s.signing_time_source = "signingTime attribute";
+        } else if (m_time) |t| {
+            s.signing_time = t;
+            s.signing_time_source = "/M entry, claimed by the signer";
+        }
+        var check_time = s.signing_time;
+        if (try si.attribute(false, cms.oids.timestamp_token)) |tok| {
+            s.timestamp = try c.timeStamp(tok.raw, si.signature);
+            if (s.timestamp.?.check.status == .ok) check_time = s.timestamp.?.time;
+        }
+        if (res.cert) |cert| try c.certChecks(s, cert, sd.certificates, check_time);
+    }
+
+    fn text(c: *Ctx, d: *const Dict, key: []const u8) !?[]const u8 {
+        const s = (try c.doc.getString(d, key)) orelse return null;
+        return try c.a.dupe(u8, try textstr.toUtf8(c.a, s));
+    }
+
+    /// Validate /ByteRange against the file and return the signed parts.
+    fn byteRange(c: *Ctx, s: *Signature, v: *const Dict, contents: []const u8) !?[]const []const u8 {
+        const a = c.a;
+        const file = c.file;
+        s.coverage.file_bytes = file.len;
+        const arr = (try c.doc.getArray(v, "ByteRange")) orelse {
+            s.coverage.check = .{ .status = .failed, .message = "the signature has no /ByteRange" };
+            s.integrity = .{ .status = .failed, .message = "nothing is signed (no /ByteRange)" };
+            return null;
+        };
+        if (arr.items.len < 2 or arr.items.len % 2 != 0) return c.badRange(s, "malformed /ByteRange");
+        var parts: std.ArrayList([]const u8) = .empty;
+        var end: u64 = 0;
+        var prev_end: u64 = 0;
+        var i: usize = 0;
+        while (i < arr.items.len) : (i += 2) {
+            const start = (try c.doc.resolve(arr.items[i])).asInt() orelse return c.badRange(s, "malformed /ByteRange");
+            const len = (try c.doc.resolve(arr.items[i + 1])).asInt() orelse return c.badRange(s, "malformed /ByteRange");
+            if (start < 0 or len < 0 or @as(u64, @intCast(start)) < prev_end) return c.badRange(s, "malformed /ByteRange");
+            const st: u64 = @intCast(start);
+            const ln: u64 = @intCast(len);
+            if (st + ln > file.len) return c.badRange(s, "/ByteRange reaches past the end of the file");
+            try parts.append(a, file[st .. st + ln]);
+            prev_end = st + ln;
+            end = st + ln;
+        }
+        s.coverage.signed_bytes = end;
+        s.coverage.whole_file = end == file.len;
+
+        // The usual form: [0 a b c], the gap being exactly this signature's
+        // /Contents string.
+        const r = arr.items;
+        const first_start = (try c.doc.resolve(r[0])).asInt().?;
+        var problems: std.ArrayList([]const u8) = .empty;
+        if (first_start != 0) try problems.append(a, "does not start at the beginning of the file");
+        if (r.len == 4) {
+            const gap_start: usize = @intCast((try c.doc.resolve(r[1])).asInt().?);
+            const gap_end: usize = @intCast((try c.doc.resolve(r[2])).asInt().?);
+            if (!gapIsContents(a, file, gap_start, gap_end, contents)) {
+                return c.badRange(s, "the unsigned gap in /ByteRange is not this signature's /Contents");
+            }
+        } else {
+            try problems.append(a, "has an unusual number of ranges");
+        }
+        if (!endsRevision(file[0..end])) try problems.append(a, "does not end at the end of a revision");
+
+        const later = try c.laterChanges(end);
+        s.coverage.later_updates = later.updates;
+        s.coverage.later_changes = later.changes;
+        if (problems.items.len > 0) {
+            s.coverage.check = .{ .status = .warning, .message = try std.fmt.allocPrint(a, "the signed range {s}", .{try std.mem.join(a, " and ", problems.items)}) };
+        } else if (s.coverage.whole_file) {
+            s.coverage.check = .{ .status = .ok, .message = "the signature covers the whole file" };
+        } else {
+            s.coverage.check = .{ .status = .warning, .message = try std.fmt.allocPrint(a, "the signature covers its revision ({d} of {d} bytes); {d} incremental update(s) follow", .{ end, file.len, later.updates }) };
+        }
+        if (s.certification) |p| if (later.updates > 0 and p == 1) {
+            s.coverage.check = .{ .status = .warning, .message = "certified with no changes allowed (DocMDP P=1), but the document was changed afterwards" };
+        };
+        return parts.items;
+    }
+
+    fn badRange(c: *Ctx, s: *Signature, msg: []const u8) ?[]const []const u8 {
+        _ = c;
+        s.coverage.check = .{ .status = .failed, .message = msg };
+        s.integrity = .{ .status = .failed, .message = "the signed byte range is invalid" };
+        return null;
+    }
+
+    fn describeSigner(c: *Ctx, s: *Signature, sd: *const cms.SignedData, si: *const cms.SignerInfo, res: cms.Result) !void {
+        const a = c.a;
+        _ = sd;
+        if (res.digest_alg) |h| s.digest_algorithm = h.name() else {
+            s.digest_algorithm = try der.formatOid(a, (si.digest_alg.child(der.tag.oid) catch return).body);
+        }
+        if (res.cert) |cert| {
+            s.signer = .{
+                .common_name = try dupe(a, try x509.nameAttribute(a, cert.subject, x509.oids.common_name)),
+                .organization = try dupe(a, try x509.nameAttribute(a, cert.subject, x509.oids.organization)),
+                .subject = try x509.formatName(a, cert.subject),
+                .issuer = try x509.formatName(a, cert.issuer),
+                .serial = try std.fmt.allocPrint(a, "{x}", .{cert.serial}),
+                .not_before = cert.not_before,
+                .not_after = cert.not_after,
+            };
+            const key = try cert.public_key.describe(a);
+            s.signature_algorithm = if (res.scheme) |sc| switch (sc) {
+                .ecdsa => key,
+                else => try std.fmt.allocPrint(a, "{s} {s}", .{ key, sc.describe() }), // "RSA 2048-bit PKCS#1 v1.5"
+            } else key;
+        }
+    }
+
+    fn certChecks(c: *Ctx, s: *Signature, cert: *const x509.Certificate, pool: []const x509.Certificate, at_in: ?i64) !void {
+        const a = c.a;
+        const at = at_in orelse {
+            s.certificate = .{ .status = .unknown, .message = "no signing time to check the certificate against" };
+            if (c.opts.roots) |roots| {
+                const now = std.math.clamp(cert.not_before, cert.not_before, cert.not_after);
+                const tr = try x509.evaluateTrust(a, cert, pool, roots, now);
+                s.trust = .{ .status = if (tr.trusted) .ok else .failed, .message = tr.message };
+                s.chain = tr.chain;
+            } else s.trust = .{ .status = .unknown, .message = c.opts.roots_unavailable };
+            return;
+        };
+        const range = try std.fmt.allocPrint(a, "{s} to {s}", .{ try der.formatTime(a, cert.not_before), try der.formatTime(a, cert.not_after) });
+        if (cert.validAt(at)) {
+            s.certificate = .{ .status = .ok, .message = try std.fmt.allocPrint(a, "valid at the signing time ({s})", .{range}) };
+        } else if (at < cert.not_before) {
+            s.certificate = .{ .status = .failed, .message = try std.fmt.allocPrint(a, "not yet valid at the signing time ({s})", .{range}) };
+        } else {
+            s.certificate = .{ .status = .failed, .message = try std.fmt.allocPrint(a, "expired before the signing time ({s})", .{range}) };
+        }
+        if (cert.key_usage) |ku| {
+            if (ku & (x509.Certificate.key_usage_digital_signature | x509.Certificate.key_usage_non_repudiation) == 0 and s.certificate.status == .ok) {
+                s.certificate = .{ .status = .warning, .message = try std.fmt.allocPrint(a, "valid at the signing time ({s}), but its key usage does not include signing", .{range}) };
+            }
+        }
+        if (c.opts.roots) |roots| {
+            const tr = try x509.evaluateTrust(a, cert, pool, roots, at);
+            s.trust = .{ .status = if (tr.trusted) .ok else .failed, .message = tr.message };
+            s.chain = tr.chain;
+        } else {
+            s.trust = .{ .status = .unknown, .message = c.opts.roots_unavailable };
+        }
+    }
+
+    /// A signature time stamp (unsigned attribute) over `signature`.
+    fn timeStamp(c: *Ctx, token: []const u8, signature: []const u8) !TimeStampInfo {
+        const a = c.a;
+        const ts = cms.parseTimeStamp(a, token) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return .{ .time = 0, .authority = null, .check = .{ .status = .failed, .message = "malformed time-stamp token" } },
+        };
+        var info: TimeStampInfo = .{ .time = ts.time, .authority = null, .check = .{} };
+        if (ts.result.cert) |cert| info.authority = try a.dupe(u8, try x509.displayName(a, cert.subject));
+        if (!ts.result.ok()) {
+            info.check = .{ .status = .failed, .message = ts.result.problem orelse "the time stamp's signature does not verify" };
+        } else if (!cms.timeStampCovers(&ts, &.{signature})) {
+            info.check = .{ .status = .failed, .message = "the time stamp is for a different signature" };
+        } else {
+            info.check = .{ .status = .ok, .message = "the time stamp verifies" };
+            if (c.opts.roots) |roots| if (ts.result.cert) |cert| {
+                const tr = try x509.evaluateTrust(a, cert, ts.sd.certificates, roots, ts.time);
+                if (!tr.trusted) info.check = .{ .status = .warning, .message = try std.fmt.allocPrint(a, "the time stamp verifies, but its authority is not trusted: {s}", .{tr.message}) };
+            };
+        }
+        return info;
+    }
+
+    const Later = struct { updates: usize, changes: []const []const u8 };
+
+    /// Incremental updates whose cross-reference sections start at or after
+    /// file offset `end`, and a summary of the objects they define.
+    fn laterChanges(c: *Ctx, end: u64) !Later {
+        const a = c.a;
+        const doc = c.doc;
+        if (c.sections == null) c.sections = try xrefSections(doc, a);
+        const prefix = c.file.len -| doc.data.len;
+        var nums: std.AutoArrayHashMapUnmanaged(u32, void) = .empty;
+        var updates: usize = 0;
+        for (c.sections.?) |sec| {
+            if (sec.offset + prefix < end) continue;
+            updates += 1;
+            for (sec.nums) |n| try nums.put(a, n, {});
+        }
+        if (updates == 0) return .{ .updates = 0, .changes = &.{} };
+
+        const info: ?Ref = if (doc.trailer.get("Info")) |iv| iv.asRef() else null;
+        const Group = struct { label: []const u8, count: usize = 0, names: std.ArrayList([]const u8) = .empty };
+        var groups: std.ArrayList(Group) = .empty;
+        for (nums.keys()) |n| {
+            const o = try doc.get(.{ .num = n });
+            const cls = if (info != null and info.?.num == n) Class{ .label = "document information" } else try classify(doc, a, o);
+            const label = cls.label orelse continue;
+            const g = for (groups.items) |*g| {
+                if (std.mem.eql(u8, g.label, label)) break g;
+            } else blk: {
+                try groups.append(a, .{ .label = label });
+                break :blk &groups.items[groups.items.len - 1];
+            };
+            g.count += 1;
+            if (cls.name) |nm| if (g.names.items.len < 5) try g.names.append(a, nm);
+        }
+        var out: std.ArrayList([]const u8) = .empty;
+        for (groups.items) |g| {
+            if (g.names.items.len > 0) {
+                try out.append(a, try std.fmt.allocPrint(a, "{d} {s} ({s})", .{ g.count, g.label, try std.mem.join(a, ", ", g.names.items) }));
+            } else {
+                try out.append(a, try std.fmt.allocPrint(a, "{d} {s}", .{ g.count, g.label }));
+            }
+        }
+        return .{ .updates = updates, .changes = out.items };
+    }
+};
+
+/// A copy in `a`: the report must not point into the document, which the
+/// caller may close before using it.
+fn dupe(a: Allocator, s: ?[]const u8) !?[]const u8 {
+    return if (s) |v| try a.dupe(u8, v) else null;
+}
+
+/// Whether the hex string between `start` and `end` in `file` holds
+/// exactly `contents`.
+fn gapIsContents(a: Allocator, file: []const u8, start: usize, end: usize, contents: []const u8) bool {
+    if (end <= start + 1 or end > file.len or file[start] != '<' or file[end - 1] != '>') return false;
+    var lx = @import("lexer.zig").Lexer.init(a, file[start..end]);
+    const tok = lx.next() catch return false;
+    if (tok != .hex_string or lx.pos != end - start) return false;
+    return std.mem.eql(u8, tok.hex_string, contents);
+}
+
+/// The data ends with "%%EOF" and an optional end-of-line.
+fn endsRevision(data: []const u8) bool {
+    const t = std.mem.trimEnd(u8, data, "\r\n");
+    return std.mem.endsWith(u8, t, "%%EOF");
+}
+
+/// DocMDP /P of a certification signature.
+fn docMdp(doc: *Document, v: *const Dict) !?i64 {
+    const refs = (try doc.getArray(v, "Reference")) orelse return null;
+    for (refs.items) |r| {
+        const rd = (try doc.resolveDict(r)) orelse continue;
+        const tm = (try doc.getName(rd, "TransformMethod")) orelse continue;
+        if (!std.mem.eql(u8, tm, "DocMDP")) continue;
+        const params = (try doc.getDict(rd, "TransformParams")) orelse return 2;
+        return (try doc.getInt(params, "P")) orelse 2;
+    }
+    return null;
+}
+
+const Class = struct { label: ?[]const u8, name: ?[]const u8 = null };
+
+/// What kind of object a later update wrote, for the coverage summary.
+fn classify(doc: *Document, a: Allocator, o: Object) !Class {
+    const d = o.asDict() orelse return .{ .label = "other object" };
+    if (d.isType("XRef") or d.isType("ObjStm")) return .{ .label = null };
+    if (d.isType("DocTimeStamp")) return .{ .label = "document time stamp" };
+    if (d.isType("Sig") or d.contains("ByteRange")) return .{ .label = "signature value" };
+    if (d.isType("DSS") or d.contains("VRI")) return .{ .label = "validation data (DSS)" };
+    if (d.isType("Catalog")) return .{ .label = "document catalog" };
+    if (d.isType("Pages")) return .{ .label = "page tree node" };
+    if (d.isType("Page")) return .{ .label = "page" };
+    if (d.contains("Fields")) return .{ .label = "form dictionary" };
+    const sub = d.getName("Subtype");
+    if (sub != null and std.mem.eql(u8, sub.?, "Widget") or d.contains("FT")) {
+        var ft: ?[]const u8 = null;
+        var cur: ?*const Dict = d;
+        var depth: usize = 0;
+        var name: std.ArrayList([]const u8) = .empty;
+        while (cur) |cd| : (depth += 1) {
+            if (depth > 32) break;
+            if (ft == null) ft = try doc.getName(cd, "FT");
+            if (try doc.getString(cd, "T")) |t| try name.insert(a, 0, try forms.decodeText(a, t));
+            cur = try doc.getDict(cd, "Parent");
+        }
+        const full = try std.mem.join(a, ".", name.items);
+        const is_sig = if (ft) |f| std.mem.eql(u8, f, "Sig") else false;
+        return .{ .label = if (is_sig) "signature field" else "form field", .name = if (full.len > 0) full else null };
+    }
+    if (sub) |st| {
+        if (d.isType("Annot") or d.contains("Rect")) return .{ .label = "annotation" };
+        if (std.mem.eql(u8, st, "Form")) return .{ .label = "form XObject" };
+        if (std.mem.eql(u8, st, "Image")) return .{ .label = "image" };
+    }
+    if (d.isType("Font") or d.isType("FontDescriptor")) return .{ .label = "font" };
+    if (o == .stream) return .{ .label = if (d.contains("BBox")) "form XObject" else "stream (content or data)" };
+    return .{ .label = "other object" };
+}
+
+const Section = struct { offset: usize, nums: []const u32 };
+
+/// The cross-reference sections of the file, newest first, with the
+/// objects each one marks in use.
+fn xrefSections(doc: *Document, a: Allocator) ![]Section {
+    var out: std.ArrayList(Section) = .empty;
+    var off = doc.startXref() orelse return out.items;
+    var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    while (off < doc.data.len and out.items.len < 4096) {
+        if ((try visited.getOrPut(a, off)).found_existing) break;
+        var nums: std.ArrayList(u32) = .empty;
+        const trailer = (readSection(doc, a, @intCast(off), &nums) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        }) orelse break;
+        if (trailer.getInt("XRefStm")) |xs| if (xs > 0 and xs < doc.data.len) {
+            _ = readSection(doc, a, @intCast(xs), &nums) catch |err| if (err == error.OutOfMemory) return err;
+        };
+        try out.append(a, .{ .offset = @intCast(off), .nums = nums.items });
+        const prev = trailer.getInt("Prev") orelse break;
+        if (prev < 0) break;
+        off = @intCast(prev);
+    }
+    return out.items;
+}
+
+/// Parse one table or stream section; append in-use object numbers.
+fn readSection(doc: *Document, a: Allocator, off: usize, nums: *std.ArrayList(u32)) !?*Dict {
+    var p = parser_mod.Parser.initAt(a, doc.data, off);
+    p.lex.skipWhitespace();
+    if (std.mem.startsWith(u8, doc.data[p.lex.pos..], "xref")) {
+        p.lex.pos += 4;
+        while (true) {
+            const t = try p.lex.next();
+            switch (t) {
+                .keyword => |k| {
+                    if (!std.mem.eql(u8, k, "trailer")) return null;
+                    return (try p.parseObject()).asDict();
+                },
+                .integer => |start| {
+                    const ct = try p.lex.next();
+                    if (ct != .integer or start < 0 or ct.integer < 0) return null;
+                    var k: i64 = 0;
+                    while (k < ct.integer) : (k += 1) {
+                        const o = try p.lex.next();
+                        _ = try p.lex.next();
+                        const ty = try p.lex.next();
+                        if (o != .integer or ty != .keyword) return null;
+                        if (ty.keyword[0] == 'n' and start + k <= std.math.maxInt(u32)) try nums.append(a, @intCast(start + k));
+                    }
+                },
+                else => return null,
+            }
+        }
+    }
+    const io = try p.parseIndirect();
+    const s = io.object.asStream() orelse return null;
+    const d = s.dict;
+    const data = try doc.decodeStream(s);
+    const w_arr = d.get("W") orelse return null;
+    const wa = w_arr.asArray() orelse return null;
+    if (wa.items.len < 3) return null;
+    var w: [3]usize = undefined;
+    for (0..3) |i| w[i] = @intCast(std.math.clamp(wa.items[i].asInt() orelse 0, 0, 8));
+    const row = w[0] + w[1] + w[2];
+    if (row == 0) return null;
+    var index: std.ArrayList(i64) = .empty;
+    if (d.get("Index")) |iv| if (iv.asArray()) |ia| for (ia.items) |item| try index.append(a, item.asInt() orelse 0);
+    if (index.items.len < 2) {
+        index.clearRetainingCapacity();
+        try index.appendSlice(a, &.{ 0, d.getInt("Size") orelse 0 });
+    }
+    var pos: usize = 0;
+    var pair: usize = 0;
+    while (pair + 1 < index.items.len) : (pair += 2) {
+        var k: i64 = 0;
+        while (k < index.items[pair + 1]) : (k += 1) {
+            if (pos + row > data.len) return d;
+            var typ: u64 = 1;
+            if (w[0] > 0) {
+                typ = 0;
+                for (data[pos .. pos + w[0]]) |b| typ = (typ << 8) | b;
+            }
+            pos += row;
+            const num = index.items[pair] + k;
+            if (typ != 0 and num >= 0 and num <= std.math.maxInt(u32)) try nums.append(a, @intCast(num));
+        }
+    }
+    return d;
+}
+
+/// Unix time of a PDF date ("D:YYYYMMDDHHmmSSOHH'mm"), null if malformed.
+pub fn parsePdfDate(s_in: []const u8) ?i64 {
+    var s = s_in;
+    if (std.mem.startsWith(u8, s, "D:")) s = s[2..];
+    if (s.len < 4) return null;
+    const num = struct {
+        fn f(t: []const u8, i: usize, n: usize, default: i64) ?i64 {
+            if (i + n > t.len) return default;
+            return std.fmt.parseInt(i64, t[i .. i + n], 10) catch null;
+        }
+    }.f;
+    const year = num(s, 0, 4, 0) orelse return null;
+    const month = num(s, 4, 2, 1) orelse return null;
+    const day = num(s, 6, 2, 1) orelse return null;
+    const hour = num(s, 8, 2, 0) orelse return null;
+    const minute = num(s, 10, 2, 0) orelse return null;
+    const second = num(s, 12, 2, 0) orelse return null;
+    if (month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or minute > 59 or second > 60) return null;
+    var offset: i64 = 0;
+    if (s.len > 14 and (s[14] == '+' or s[14] == '-')) {
+        const oh = num(s, 15, 2, 0) orelse return null;
+        const om = num(s, if (s.len > 17 and s[17] == '\'') 18 else 17, 2, 0) orelse 0;
+        offset = (oh * 3600 + om * 60) * @as(i64, if (s[14] == '-') -1 else 1);
+    }
+    return der.unixTime(year, @intCast(month), @intCast(day), hour, minute, second) - offset;
+}
+
+// Output
+
+/// Human-readable report.
+pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
+    if (sigs.len == 0) {
+        try w.writeAll("No signature fields.\n");
+        return;
+    }
+    var signed: usize = 0;
+    var broken: usize = 0;
+    for (sigs, 0..) |s, i| {
+        if (i > 0) try w.writeByte('\n');
+        try w.print("Signature field: {s}", .{s.field});
+        if (s.page) |p| try w.print(" (page {d}{s})", .{ p + 1, if (s.visible) "" else ", invisible" });
+        try w.writeByte('\n');
+        if (!s.signed) {
+            try w.writeAll("  Signed:       no\n");
+            continue;
+        }
+        signed += 1;
+        if (s.broken()) broken += 1;
+        try w.print("  Signed:       {s}\n", .{if (s.document_timestamp) "yes (document time stamp)" else "yes"});
+        if (s.signer) |sg| {
+            const who = sg.common_name orelse sg.subject;
+            if (sg.organization) |o| try w.print("  Signer:       {s} ({s})\n", .{ who, o }) else try w.print("  Signer:       {s}\n", .{who});
+            try w.print("  Issuer:       {s}\n", .{sg.issuer});
+        }
+        if (s.signing_time) |t| try w.print("  Signing time: {s} ({s})\n", .{ try der.formatTime(a, t), s.signing_time_source orelse "?" });
+        if (s.timestamp) |ts| try w.print("  Time stamp:   {s} by {s}: {s}\n", .{ try der.formatTime(a, ts.time), ts.authority orelse "unknown authority", ts.check.message });
+        if (s.name) |n| try w.print("  Name:         {s}\n", .{n});
+        if (s.reason) |r| try w.print("  Reason:       {s}\n", .{r});
+        if (s.location) |l| try w.print("  Location:     {s}\n", .{l});
+        if (s.contact) |c| try w.print("  Contact:      {s}\n", .{c});
+        try w.print("  SubFilter:    {s}\n", .{s.sub_filter orelse "(none)"});
+        if (s.digest_algorithm != null or s.signature_algorithm != null) {
+            try w.print("  Algorithms:   {s}, {s}\n", .{ s.digest_algorithm orelse "?", s.signature_algorithm orelse "?" });
+        }
+        if (s.certification) |p| try w.print("  Certifies:    {s}\n", .{switch (p) {
+            1 => "no changes allowed",
+            3 => "form filling, signing and annotations allowed",
+            else => "form filling and signing allowed",
+        }});
+        try verdict(w, "Integrity", s.integrity);
+        try verdict(w, "Coverage", s.coverage.check);
+        if (s.coverage.later_changes.len > 0) try w.print("                later changes: {s}\n", .{try std.mem.join(a, "; ", s.coverage.later_changes)});
+        try verdict(w, "Certificate", s.certificate);
+        try verdict(w, "Trust", s.trust);
+    }
+    try w.print("\n{d} signature field(s), {d} signed, {d} broken\n", .{ sigs.len, signed, broken });
+}
+
+fn verdict(w: *Writer, label: []const u8, c: Check) !void {
+    try w.print("  {s}:", .{label});
+    try w.splatByteAll(' ', 13 - label.len);
+    try w.print("{s} - {s}\n", .{ @tagName(c.status), c.message });
+}
+
+/// The report as JSON: {"signatures": [...]}, with a "note" when one is
+/// given. Times are ISO 8601 (UTC), pages zero-based.
+pub fn writeJson(jw: *std.json.Stringify, a: Allocator, sigs: []const Signature, note: ?[]const u8) !void {
+    try jw.beginObject();
+    if (note) |n| {
+        try jw.objectField("note");
+        try jw.write(n);
+    }
+    try jw.objectField("signatures");
+    try jw.beginArray();
+    for (sigs) |s| {
+        try jw.beginObject();
+        try jw.objectField("field");
+        try jw.write(s.field);
+        try jw.objectField("page");
+        try jw.write(s.page);
+        try jw.objectField("visible");
+        try jw.write(s.visible);
+        try jw.objectField("signed");
+        try jw.write(s.signed);
+        if (s.signed) {
+            try jw.objectField("broken");
+            try jw.write(s.broken());
+            try jw.objectField("documentTimestamp");
+            try jw.write(s.document_timestamp);
+            try jw.objectField("filter");
+            try jw.write(s.filter);
+            try jw.objectField("subFilter");
+            try jw.write(s.sub_filter);
+            try jw.objectField("signer");
+            if (s.signer) |sg| {
+                try jw.beginObject();
+                try jw.objectField("commonName");
+                try jw.write(sg.common_name);
+                try jw.objectField("organization");
+                try jw.write(sg.organization);
+                try jw.objectField("subject");
+                try jw.write(sg.subject);
+                try jw.objectField("issuer");
+                try jw.write(sg.issuer);
+                try jw.objectField("serial");
+                try jw.write(sg.serial);
+                try jw.objectField("notBefore");
+                try jw.write(try isoTime(a, sg.not_before));
+                try jw.objectField("notAfter");
+                try jw.write(try isoTime(a, sg.not_after));
+                try jw.endObject();
+            } else try jw.write(null);
+            try jw.objectField("signingTime");
+            try jw.write(if (s.signing_time) |t| try isoTime(a, t) else null);
+            try jw.objectField("signingTimeSource");
+            try jw.write(s.signing_time_source);
+            try jw.objectField("timestamp");
+            if (s.timestamp) |ts| {
+                try jw.write(.{ .time = try isoTime(a, ts.time), .authority = ts.authority, .status = ts.check.status, .message = ts.check.message });
+            } else try jw.write(null);
+            inline for (.{ "name", "reason", "location", "contact" }) |k| {
+                try jw.objectField(k);
+                try jw.write(@field(s, k));
+            }
+            try jw.objectField("digestAlgorithm");
+            try jw.write(s.digest_algorithm);
+            try jw.objectField("signatureAlgorithm");
+            try jw.write(s.signature_algorithm);
+            try jw.objectField("certification");
+            try jw.write(s.certification);
+            try jw.objectField("integrity");
+            try jw.write(s.integrity);
+            try jw.objectField("coverage");
+            try jw.write(.{
+                .status = s.coverage.check.status,
+                .message = s.coverage.check.message,
+                .wholeFile = s.coverage.whole_file,
+                .signedBytes = s.coverage.signed_bytes,
+                .fileBytes = s.coverage.file_bytes,
+                .laterUpdates = s.coverage.later_updates,
+                .laterChanges = s.coverage.later_changes,
+            });
+            try jw.objectField("certificate");
+            try jw.write(s.certificate);
+            try jw.objectField("trust");
+            try jw.write(.{ .status = s.trust.status, .message = s.trust.message, .chain = s.chain });
+        }
+        try jw.endObject();
+    }
+    try jw.endArray();
+    try jw.endObject();
+}
+
+fn isoTime(a: Allocator, t: i64) ![]const u8 {
+    const s = try der.formatTime(a, t); // "YYYY-MM-DD HH:MM:SS UTC"
+    return std.fmt.allocPrint(a, "{s}T{s}Z", .{ s[0..10], s[11..19] });
+}
+
+test parsePdfDate {
+    const t = std.testing;
+    try t.expectEqual(@as(?i64, 1709208000), parsePdfDate("D:20240229120000Z"));
+    try t.expectEqual(@as(?i64, 1709208000), parsePdfDate("D:20240229140000+02'00'"));
+    try t.expectEqual(@as(?i64, 1709208000), parsePdfDate("D:20240229070000-05'00"));
+    try t.expectEqual(@as(?i64, 1704067200), parsePdfDate("D:2024"));
+    try t.expectEqual(@as(?i64, null), parsePdfDate("D:2024AB"));
+}
+
+/// Verify fixture `name` of tests/fixtures/sign (or `bytes_in`) with the
+/// test CA trusted.
+fn verifyFixture(a: Allocator, name: []const u8, password: []const u8, bytes_in: ?[]const u8) ![]Signature {
+    const t = std.testing;
+    const bytes = bytes_in orelse (@import("keys.zig").readFixture(a, name) orelse return error.SkipZigTest);
+    const doc = try Document.open(t.allocator, bytes, .{ .borrow = true, .password = password });
+    defer doc.deinit();
+    var failed: []const u8 = "";
+    var roots = Roots.load(t.allocator, t.io, false, &.{"tests/fixtures/sign/ca.pem"}, &failed) catch return error.SkipZigTest;
+    defer roots.deinit(t.allocator);
+    return verify(doc, a, bytes, roots.options());
+}
+
+test "verify signatures made by other implementations" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Expect = struct { field: []const u8, sub_filter: []const u8, signer: []const u8, coverage: Status = .ok, certificate: Status = .ok, trust: Status = .ok };
+    const cases = [_]struct { []const u8, []const Expect }{
+        .{ "openssl-sha1.pdf", &.{.{ .field = "Approval", .sub_filter = "adbe.pkcs7.sha1", .signer = "Ada Lovelace" }} },
+        .{ "pyhanko-rsa.pdf", &.{.{ .field = "Approval", .sub_filter = "adbe.pkcs7.detached", .signer = "Ada Lovelace" }} },
+        .{ "pyhanko-pades-ec.pdf", &.{.{ .field = "Hopper", .sub_filter = "ETSI.CAdES.detached", .signer = "Grace Hopper" }} },
+        .{ "pyhanko-two.pdf", &.{
+            .{ .field = "Approval", .sub_filter = "adbe.pkcs7.detached", .signer = "Ada Lovelace", .coverage = .warning },
+            .{ .field = "Second", .sub_filter = "ETSI.CAdES.detached", .signer = "Katherine Johnson" },
+        } },
+        .{ "pyhanko-modified.pdf", &.{.{ .field = "Approval", .sub_filter = "adbe.pkcs7.detached", .signer = "Ada Lovelace", .coverage = .warning }} },
+        .{ "pyhanko-self.pdf", &.{.{ .field = "Approval", .sub_filter = "adbe.pkcs7.detached", .signer = "Self Signer", .trust = .failed }} },
+        .{ "pyhanko-expired.pdf", &.{.{ .field = "Approval", .sub_filter = "adbe.pkcs7.detached", .signer = "Expired Signer", .certificate = .failed }} },
+        .{ "pyhanko-doctimestamp.pdf", &.{
+            .{ .field = "Approval", .sub_filter = "ETSI.CAdES.detached", .signer = "Grace Hopper", .coverage = .warning },
+            .{ .field = "", .sub_filter = "ETSI.RFC3161", .signer = "pdftools Test TSA" },
+        } },
+    };
+    for (cases) |case| {
+        const sigs = try verifyFixture(a, case[0], "", null);
+        var signed: usize = 0;
+        for (sigs) |s| {
+            if (!s.signed) continue;
+            errdefer std.debug.print("{s}: {s}\n", .{ case[0], s.field });
+            const e = case[1][signed];
+            signed += 1;
+            if (e.field.len > 0) try t.expectEqualStrings(e.field, s.field);
+            try t.expectEqualStrings(e.sub_filter, s.sub_filter.?);
+            try t.expectEqualStrings(e.signer, s.signer.?.common_name.?);
+            try t.expectEqual(Status.ok, s.integrity.status);
+            try t.expectEqual(e.coverage, s.coverage.check.status);
+            try t.expectEqual(e.certificate, s.certificate.status);
+            try t.expectEqual(e.trust, s.trust.status);
+            try t.expect(!s.broken());
+            try t.expect(s.signing_time != null);
+        }
+        try t.expectEqual(case[1].len, signed);
+    }
+
+    const two = try verifyFixture(a, "pyhanko-two.pdf", "", null);
+    try t.expectEqual(@as(?i64, 2), two[0].certification);
+    try t.expectEqual(@as(usize, 1), two[0].coverage.later_updates);
+    var saw_field = false;
+    for (two[0].coverage.later_changes) |c| saw_field = saw_field or std.mem.eql(u8, c, "1 signature field (Second)");
+    try t.expect(saw_field);
+
+    const ts = try verifyFixture(a, "pyhanko-pades-ec.pdf", "", null);
+    try t.expectEqual(Status.ok, ts[1].timestamp.?.check.status);
+    try t.expectEqualStrings("pdftools Test TSA", ts[1].timestamp.?.authority.?);
+
+    const enc = try verifyFixture(a, "pyhanko-encrypted.pdf", "secret", null);
+    try t.expectEqual(Status.ok, enc[0].integrity.status);
+    try t.expectEqualStrings("Encrypted document", enc[0].reason.?);
+
+    const unsigned = try verifyFixture(a, "unsigned.pdf", "", null);
+    try t.expectEqual(@as(usize, 1), unsigned.len);
+    try t.expect(!unsigned[0].signed and unsigned[0].visible and unsigned[0].page.? == 0);
+}
+
+test "tampering breaks the signature" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const orig = @import("keys.zig").readFixture(a, "pyhanko-rsa.pdf") orelse return error.SkipZigTest;
+    const contents = std.mem.indexOf(u8, orig, "/Contents <").? + "/Contents <".len;
+
+    // A changed byte in the signed range, then in the signature value.
+    for ([_]usize{ 300, contents + 1000 }) |pos| {
+        const bytes = try a.dupe(u8, orig);
+        bytes[pos] = if (bytes[pos] == '1') '2' else '1';
+        const sigs = try verifyFixture(a, "", "", bytes);
+        try t.expect(sigs[0].broken());
+        try t.expectEqual(Status.failed, sigs[0].integrity.status);
+        try t.expectEqualStrings("Ada Lovelace", sigs[0].signer.?.common_name.?);
+    }
+
+    // Bytes appended without an update, and a shifted byte range.
+    const appended = try std.mem.concat(a, u8, &.{ orig, "junk" });
+    const sa = try verifyFixture(a, "", "", appended);
+    try t.expect(!sa[0].broken());
+    try t.expectEqual(Status.warning, sa[0].coverage.check.status);
+    const shifted = try a.dupe(u8, orig);
+    const br = std.mem.indexOf(u8, shifted, "/ByteRange [0 ").? + "/ByteRange [0 ".len;
+    shifted[br] += 1;
+    const ss = try verifyFixture(a, "", "", shifted);
+    try t.expect(ss[0].broken());
+    try t.expectEqual(Status.failed, ss[0].coverage.check.status);
+}

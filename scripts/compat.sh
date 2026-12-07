@@ -51,7 +51,8 @@ same_render() {
 	echo "ok   $name ($n_ref pages)"
 }
 
-pdfs=("$fx/forms/form.pdf" "$fx/server/book10.pdf" "$fx/server/letter.pdf" "$fx/crypt/plain.pdf")
+pdfs=("$fx/forms/form.pdf" "$fx/server/book10.pdf" "$fx/server/letter.pdf" "$fx/crypt/plain.pdf"
+	"$fx/sign/unsigned.pdf" "$fx/sign/pyhanko-two.pdf")
 
 for f in "${pdfs[@]}"; do
 	for op in dump_data dump_data_utf8 dump_data_fields dump_data_fields_utf8 dump_data_annots; do

@@ -21,6 +21,7 @@ pub const der = @import("der.zig");
 pub const x509 = @import("x509.zig");
 pub const keys = @import("keys.zig");
 pub const cms = @import("cms.zig");
+pub const signature = @import("signature.zig");
 pub const text = @import("text.zig");
 pub const image = @import("image.zig");
 pub const meta = @import("meta.zig");
