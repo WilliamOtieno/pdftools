@@ -28,7 +28,7 @@ jobs:
           - windows-11-arm
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
@@ -40,20 +40,33 @@ jobs:
         shell: bash
         run: bash scripts/smoke.sh
 
-  format:
+  lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
-      - run: zig fmt --check src build.zig
+      - name: zig fmt
+        run: zig fmt --check src build.zig
+      - name: Shell scripts
+        run: shellcheck scripts/*.sh
+      - name: Python scripts
+        run: python3 -m py_compile scripts/*.py
+      - name: Workflows
+        run: |
+          v=1.7.12
+          f=actionlint_${v}_linux_amd64.tar.gz
+          curl -fsSLO "https://github.com/rhysd/actionlint/releases/download/v$v/$f"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $f" | sha256sum -c -
+          tar -xzf "$f" actionlint
+          ./actionlint
 
   compat:
     name: compare with pdftk
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
@@ -70,12 +83,16 @@ jobs:
     name: release binaries
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
       - uses: mlugg/setup-zig@v2
         with:
           version: ${{ env.ZIG_VERSION }}
       - run: zig build release
-      - uses: actions/upload-artifact@v4
+      - name: Release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/release-notes.sh
+      - uses: actions/upload-artifact@v7
         with:
           name: pdftools-${{ github.sha }}
           path: zig-out/release/
