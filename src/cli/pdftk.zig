@@ -467,7 +467,7 @@ pub fn formatPattern(alloc: std.mem.Allocator, pattern: []const u8, n: usize) ![
         j += 1;
     }
     var width: usize = 0;
-    while (j < pattern.len and std.ascii.isDigit(pattern[j])) : (j += 1) width = width * 10 + (pattern[j] - '0');
+    while (j < pattern.len and std.ascii.isDigit(pattern[j])) : (j += 1) width = @min(width * 10 + (pattern[j] - '0'), 1 << 12);
     if (j >= pattern.len or pattern[j] != 'd') return alloc.dupe(u8, pattern);
     var num_buf: [32]u8 = undefined;
     const digits = std.fmt.bufPrint(&num_buf, "{d}", .{n}) catch unreachable;
@@ -528,6 +528,8 @@ fn dumpAnnots(doc: *Document, a: std.mem.Allocator, w: *std.Io.Writer) !void {
 /// Java's Float.toString: shortest round-trip digits, at least one decimal,
 /// scientific notation ("1.0E7", "1.0E-4") outside [1e-3, 1e7).
 fn writeJavaFloat(w: *std.Io.Writer, v: f32) !void {
+    if (std.math.isNan(v)) return w.writeAll("NaN");
+    if (std.math.isInf(v)) return w.writeAll(if (v > 0) "Infinity" else "-Infinity");
     var buf: [64]u8 = undefined;
     const mag = @abs(v);
     if (mag != 0 and (mag < 1e-3 or mag >= 1e7)) {
@@ -545,10 +547,10 @@ fn writeJavaFloat(w: *std.Io.Writer, v: f32) !void {
 
 test writeJavaFloat {
     const cases = [_]struct { f32, []const u8 }{
-        .{ 150, "150.0" },            .{ 100.5, "100.5" },   .{ 50.123456, "50.123455" },
-        .{ 1e7, "1.0E7" },            .{ 0.0001, "1.0E-4" }, .{ 0.001, "0.001" },
-        .{ 123456.789, "123456.79" }, .{ -5, "-5.0" },       .{ 0, "0.0" },
-        .{ 1.5e-5, "1.5E-5" },
+        .{ 150, "150.0" },                  .{ 100.5, "100.5" },   .{ 50.123456, "50.123455" },
+        .{ 1e7, "1.0E7" },                  .{ 0.0001, "1.0E-4" }, .{ 0.001, "0.001" },
+        .{ 123456.789, "123456.79" },       .{ -5, "-5.0" },       .{ 0, "0.0" },
+        .{ std.math.inf(f32), "Infinity" }, .{ 1.5e-5, "1.5E-5" },
     };
     for (cases) |c| {
         var buf: [64]u8 = undefined;
@@ -566,4 +568,8 @@ test "formatPattern" {
     const t = try formatPattern(a, "page%d.pdf", 12);
     defer a.free(t);
     try std.testing.expectEqualStrings("page12.pdf", t);
+    // A huge width neither overflows nor allocates gigabytes.
+    const u = try formatPattern(a, "%99999999999999999999999d", 1);
+    defer a.free(u);
+    try std.testing.expectEqual(@as(usize, 1 << 12), u.len);
 }

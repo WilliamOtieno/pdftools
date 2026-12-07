@@ -190,8 +190,8 @@ pub fn runSplit(ctx: *Ctx, args: []const []const u8) anyerror!void {
             password = try a.value(ctx, f);
         } else if (common.eql(f, "--every") or common.eql(f, "-n")) {
             const v = try a.number(ctx, f);
-            if (v < 1) return ctx.fail("--every must be at least 1", .{});
-            every = @intFromFloat(v);
+            if (!(v >= 1)) return ctx.fail("--every must be at least 1", .{});
+            every = std.math.lossyCast(usize, v);
         } else if (common.eql(f, "--ranges")) {
             ranges = try a.value(ctx, f);
         } else return ctx.fail("split: unknown option {s}", .{f});
@@ -415,8 +415,8 @@ pub fn runAttach(ctx: *Ctx, args: []const []const u8) anyerror!void {
             password = try a.value(ctx, f);
         } else if (common.eql(f, "--page")) {
             const v = try a.number(ctx, f);
-            if (v < 1) return ctx.fail("--page is 1-based", .{});
-            page = @intFromFloat(v - 1);
+            if (!(v >= 1)) return ctx.fail("--page is 1-based", .{});
+            page = std.math.lossyCast(u32, v - 1);
         } else if (common.eql(f, "--description")) {
             description = try a.value(ctx, f);
         } else return ctx.fail("attach: unknown option {s}", .{f});
