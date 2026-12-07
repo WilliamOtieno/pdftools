@@ -92,3 +92,20 @@ test find {
     try std.testing.expect(find("/pdfjs/pdf.min.mjs") != null);
     try std.testing.expect(find("/nope") == null);
 }
+
+/// The PDF.js standard fonts, used by the renderer in place of fonts a PDF
+/// does not embed.
+pub fn renderFonts() @import("pdf").render.StdFonts {
+    const f = struct {
+        fn get(comptime name: []const u8) []const u8 {
+            return (find("/pdfjs/standard_fonts/" ++ name) orelse return "").data;
+        }
+    }.get;
+    return .{
+        .serif = .{ f("FoxitSerif.pfb"), f("FoxitSerifBold.pfb"), f("FoxitSerifItalic.pfb"), f("FoxitSerifBoldItalic.pfb") },
+        .fixed = .{ f("FoxitFixed.pfb"), f("FoxitFixedBold.pfb"), f("FoxitFixedItalic.pfb"), f("FoxitFixedBoldItalic.pfb") },
+        .sans = .{ f("LiberationSans-Regular.ttf"), f("LiberationSans-Bold.ttf"), f("LiberationSans-Italic.ttf"), f("LiberationSans-BoldItalic.ttf") },
+        .symbol = f("FoxitSymbol.pfb"),
+        .dingbats = f("FoxitDingbats.pfb"),
+    };
+}

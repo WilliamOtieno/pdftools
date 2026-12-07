@@ -1,0 +1,25 @@
+# Limits for scripts/render-compare.py: pdftools against Ghostscript and
+# pdftoppm at 100 dpi (mean absolute RGB difference on a 0-255 scale, and
+# the percentage of pixels with a channel difference over 64). They sit
+# above the measured values with room for other gs/poppler versions; the
+# references differ from each other by similar amounts (--refs-only).
+#
+# name          page  ref       max_mean  max_pct
+*               *     *         4         3
+# Non-embedded standard fonts: the references substitute URW or system
+# fonts, pdftools the PDF.js fonts (Liberation Sans, Foxit).
+text            1     *         7         5
+# Pattern tiles are snapped to whole pixels differently by every renderer.
+color           3     *         6         5
+# JPEG decoding, CMYK conversion and image resampling differ.
+images          *     *         5         4
+images          5     pdftoppm  8         8
+scan            *     *         5         4
+scan            1     pdftoppm  9         6
+report          *     *         5         4
+# JPX and JBIG2 are drawn as gray boxes.
+images          6     *         -         -
+# Knockout groups: gs implements them, pdftools and poppler don't.
+transparency    5     gs        12        9
+# pdftoppm ignores /UserUnit.
+pages           6     pdftoppm  skip      skip

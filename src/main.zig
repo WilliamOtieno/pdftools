@@ -12,6 +12,7 @@ const forms = @import("cli/forms.zig");
 const text = @import("cli/text.zig");
 const convert = @import("cli/convert.zig");
 const serve = @import("cli/serve.zig");
+const render = @import("cli/render.zig");
 const sign = @import("cli/sign.zig");
 
 const Ctx = common.Ctx;
@@ -38,10 +39,12 @@ pub const commands = [_]Command{
     .{ .name = "fill", .summary = "Fill form fields from FDF, XFDF or JSON", .usage = forms.fill_usage, .run = forms.runFill },
     .{ .name = "fdf", .summary = "Export form data as FDF or XFDF", .usage = forms.fdf_usage, .run = forms.runFdf },
     .{ .name = "flatten", .summary = "Flatten form fields into page content", .usage = forms.flatten_usage, .run = forms.runFlatten },
+    .{ .name = "xfa", .summary = "Export or import XFA form data as XML", .usage = forms.xfa_usage, .run = forms.runXfa },
     .{ .name = "signatures", .aliases = &.{"verify"}, .summary = "List and verify digital signatures", .usage = sign.signatures_usage, .run = sign.runSignatures },
     .{ .name = "sign", .summary = "Digitally sign a PDF (PAdES, incremental update)", .usage = sign.sign_usage, .run = sign.runSign },
     .{ .name = "text", .summary = "Extract text", .usage = text.usage, .run = text.run },
     .{ .name = "convert", .summary = "Convert images to PDF (ImageMagick-compatible)", .usage = convert.usage, .run = convert.run },
+    .{ .name = "render", .summary = "Render pages to PNG images", .usage = render.usage, .run = render.run },
     .{ .name = "jam", .aliases = &.{"pdfjam"}, .summary = "Scale/offset pages onto paper (pdfjam-compatible)", .usage = jam.usage, .run = jam.run },
     .{ .name = "pdftk", .summary = "Run with pdftk command-line syntax", .usage = pdftk.usage, .run = pdftk.run },
     .{ .name = "serve", .summary = "Start the web editor", .usage = serve.usage, .run = serve.run },
@@ -147,6 +150,8 @@ fn foreignSyntax(args: []const []const u8) Syntax {
     }
     if (args.len > 0 and std.ascii.startsWithIgnoreCase(args[args.len - 1], "pdf:")) return .convert;
     if (isImagePath(args[0])) return .convert;
+    // PDF to PNG: `in.pdf out.png`, `in.pdf[0] page.png`, `pdf:- out.png`.
+    if (render.wantsRaster(args)) return .convert;
     if (looksLikePdftkInput(args[0])) return .pdftk;
     return .none;
 }
@@ -201,6 +206,7 @@ fn printHelp(ctx: *Ctx) !void {
         \\  pdftools in.pdf cat 1-3 output out.pdf
         \\  pdftools --nup 2x1 --landscape in.pdf --outfile out.pdf
         \\  pdftools photo.png -alpha off out.pdf
+        \\  pdftools -density 150 in.pdf[0] page.png
         \\
     );
 }
@@ -219,6 +225,10 @@ test foreignSyntax {
     try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "-", "-alpha", "off", "pdf:-" })));
     try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "in.png", "out.pdf" })));
     try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "-", "out.pdf", "+matte" })));
+    try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "in.pdf", "out.png" })));
+    try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "in.pdf[0]", "page.png" })));
+    try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "pdf:-", "png:-" })));
+    try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "-density", "150", "in.pdf", "out-%d.png" })));
     try t.expectEqual(Syntax.none, foreignSyntax(@as(S, &.{"bogus"})));
 }
 
@@ -232,4 +242,5 @@ test {
     _ = @import("cli/forms.zig");
     _ = @import("cli/text.zig");
     _ = @import("cli/convert.zig");
+    _ = render;
 }
