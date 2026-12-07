@@ -15,6 +15,7 @@
 //!                                             reply adds `notes` and `select` {page, index}
 //!   POST   /api/docs/:id/undo | /redo
 //!   GET    /api/docs/:id/text?page=N          extracted text (all pages without `page`)
+//!   GET    /api/docs/:id/render?page=N&dpi=D  the page as PNG (`annots=0`, `gray=1`)
 //!   GET    /api/docs/:id/attachments/:i       embedded file bytes
 //!   POST   /api/blobs?name=                   upload a resource (image/PDF) for later ops
 //!
@@ -25,6 +26,7 @@ const pdf = @import("pdf");
 const server = @import("server.zig");
 const session = @import("session.zig");
 const annots = @import("annots.zig");
+const assets = @import("assets.zig");
 const Allocator = std.mem.Allocator;
 const Stringify = std.json.Stringify;
 const Exchange = server.Exchange;
@@ -91,6 +93,7 @@ pub fn handle(x: *Exchange) !void {
             return undoRedo(x, sess, eql(sub, "undo"));
         }
         if (eql(sub, "text")) return if (x.method == .GET) extractText(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "render")) return if (x.method == .GET) renderPage(x, sess) else methodNotAllowed(x);
     }
     if (n == 4 and eql(sub, "attachments")) {
         if (x.method != .GET) return methodNotAllowed(x);
@@ -583,6 +586,64 @@ fn extractText(x: *Exchange, sess: *Session) !void {
 
 fn textError(x: *Exchange, err: anyerror) !void {
     return x.sendError(.unprocessable_entity, @errorName(err), "text extraction failed");
+}
+
+const render_fonts = assets.renderFonts();
+
+/// GET /api/docs/:id/render?page=N&dpi=D&annots=0&gray=1: one page as PNG.
+fn renderPage(x: *Exchange, sess: *Session) !void {
+    const gpa = x.gpa();
+    const ps = x.queryParam("page") orelse "0";
+    const pi = std.fmt.parseInt(usize, ps, 10) catch return x.sendError(.bad_request, "BadPage", "page must be a zero-based page index");
+    var dpi: f64 = 72;
+    if (x.queryParam("dpi")) |d| {
+        dpi = std.fmt.parseFloat(f64, d) catch return x.sendError(.bad_request, "BadDpi", "dpi must be a number");
+    } else if (x.queryParam("scale")) |s| {
+        dpi = 72 * (std.fmt.parseFloat(f64, s) catch return x.sendError(.bad_request, "BadScale", "scale must be a number"));
+    }
+    if (!(dpi > 0) or dpi > 2400) return x.sendError(.bad_request, "BadDpi", "dpi must be between 0 and 2400");
+    const flag = struct {
+        fn on(v: ?[]const u8) bool {
+            const s = v orelse return false;
+            return eql(s, "1") or eql(s, "true") or eql(s, "yes");
+        }
+    }.on;
+    const annots_off = if (x.queryParam("annots")) |v| eql(v, "0") or eql(v, "false") or eql(v, "no") else false;
+
+    // Render from a private copy so the session stays available and the
+    // shared parsed document doesn't grow with decoded streams.
+    var ver_buf: [16]u8 = undefined;
+    sess.mutex.lockUncancelable(x.io());
+    const bytes = x.arena.dupe(u8, sess.bytes) catch |err| {
+        sess.mutex.unlock(x.io());
+        return err;
+    };
+    const ver = std.fmt.bufPrint(&ver_buf, "{d}", .{sess.version}) catch "0";
+    sess.mutex.unlock(x.io());
+
+    const doc = pdf.Document.open(gpa, bytes, .{ .borrow = true }) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
+    defer doc.deinit();
+    const count = doc.pageCount() catch 0;
+    if (pi >= count) return x.sendError(.bad_request, "PageOutOfRange", "page index out of range");
+    var r = pdf.render.Renderer.init(gpa, doc, .{
+        .scale = dpi / 72,
+        .annotations = !annots_off,
+        .std_fonts = &render_fonts,
+        .max_pixels = 50_000_000,
+    });
+    defer r.deinit();
+    var bm = r.renderPage(pi) catch |err| switch (err) {
+        error.PageTooLarge => return x.sendError(.unprocessable_entity, "PageTooLarge", "the page is too large to render at this resolution (limit 50 megapixels)"),
+        error.OutOfMemory => return err,
+        else => return x.sendError(.unprocessable_entity, @errorName(err), "the page could not be rendered"),
+    };
+    defer bm.deinit(gpa);
+    const png = try pdf.render.encodePng(gpa, &bm, .{ .dpi = dpi, .gray = flag(x.queryParam("gray")) });
+    defer gpa.free(png);
+    try x.send(.ok, "image/png", png, &.{
+        .{ .name = "cache-control", .value = "no-store" },
+        .{ .name = "x-pdf-version", .value = ver },
+    });
 }
 
 fn getAttachment(x: *Exchange, sess: *Session, index: usize) !void {
