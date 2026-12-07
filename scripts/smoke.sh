@@ -84,6 +84,14 @@ expect "convert stdin" 1 "$(pages "$out/sig.pdf")"
 "$bin" "$fx/images/jpeg/gs_rgb.jpg" "$out/photo.pdf"
 expect "convert image" 1 "$(pages "$out/photo.pdf")"
 
+# Rendering: PNG signature and IHDR size (US Letter at 50 dpi is 425x550).
+png_head() { od -An -tx1 -N24 "$1" | tr -d ' \r\n'; }
+letter50=89504e470d0a1a0a0000000d49484452000001a900000226
+"$bin" render "$fx/render/vector.pdf" --pages 2 --dpi 50 -o "$out/render.png"
+expect "render" "$letter50" "$(png_head "$out/render.png")"
+"$bin" -density 50 "$fx/render/vector.pdf[0]" "$out/convert-render.png"
+expect "convert pdf to png" "$letter50" "$(png_head "$out/convert-render.png")"
+
 # pdfjam command lines
 "$bin" --paper letterpaper --scale 0.3 --offset '1cm 2cm' "$out/sig.pdf" --outfile "$out/scaled.pdf"
 expect "pdfjam scale" "Page 1: 612.00 x 792.00 pt" "$("$bin" info "$out/scaled.pdf" | tr -d '\r' | grep '^Page 1:')"
@@ -114,5 +122,7 @@ id=$(curl -sf --data-binary "@$book" "$url/api/docs?name=book.pdf" | sed -n 's/.
 curl -sf -H 'Content-Type: application/json' -d '{"op":"delete","pages":[0,1]}' "$url/api/docs/$id/ops" > /dev/null
 curl -sf "$url/api/docs/$id/pdf" -o "$out/served.pdf"
 expect "serve edit" 8 "$(pages "$out/served.pdf")"
+curl -sf "$url/api/docs/$id/render?page=0&dpi=50" -o "$out/served.png"
+expect "serve render" 89504e470d0a1a0a "$(od -An -tx1 -N8 "$out/served.png" | tr -d ' \r\n')"
 
 echo "all smoke tests passed"
