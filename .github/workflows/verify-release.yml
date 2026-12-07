@@ -91,7 +91,9 @@ jobs:
           arch: ${{ matrix.arch }}
           copyback: false
           envs: SITE_URL
-          prepare: env ASSUME_ALWAYS_YES=yes pkg install -y bash curl
+          # Without PKG_RWHICH_DATABASE=no, pkg update recompresses the file list of
+          # every FreeBSD package: over a minute, and over ten under emulation.
+          prepare: env ASSUME_ALWAYS_YES=yes PKG_RWHICH_DATABASE=no pkg install -y bash curl
           run: |
             set -e
             freebsd-version
