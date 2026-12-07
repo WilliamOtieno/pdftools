@@ -207,7 +207,7 @@ fn openDoc(x: *Exchange) !void {
         return x.sendError(status, @errorName(err), msg);
     };
     defer store.release(sess);
-    server.logLine("opened '{s}' as {s} ({d} bytes)", .{ baseName(name), sess.idSlice(), body.len });
+    server.logLine("opened '{s}' as {s} ({d} bytes)", .{ server.logSafe(x.arena, baseName(name)), sess.idSlice(), body.len });
     return sendInfo(x, sess, .created, .{});
 }
 

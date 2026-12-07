@@ -224,7 +224,7 @@ pub const Server = struct {
             const dt = t0.untilNow(io, .awake);
             const us: u64 = @intCast(@max(0, @divTrunc(dt.toNanoseconds(), 1000)));
             logLine("{s} {s} {d} {d}.{d}ms {d}B", .{
-                @tagName(x.method), target, @backingInt(x.status), us / 1000, (us % 1000) / 100, x.sent_bytes,
+                @tagName(x.method), logSafe(arena, redactQuery(arena, target)), @backingInt(x.status), us / 1000, (us % 1000) / 100, x.sent_bytes,
             });
         }
     }
@@ -565,6 +565,50 @@ const ConnReader = struct {
     }
 };
 
+/// `s` for the log, with control characters escaped (also the C1 controls
+/// of UTF-8): names and paths from requests may not send escape sequences
+/// to the terminal.
+pub fn logSafe(a: Allocator, s: []const u8) []const u8 {
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f or c == 0xc2) break;
+    } else return s;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) : (i += 1) {
+        const c = s[i];
+        const c1 = c == 0xc2 and i + 1 < s.len and s[i + 1] >= 0x80 and s[i + 1] <= 0x9f;
+        if (c < 0x20 or c == 0x7f) {
+            out.print(a, "\\x{x:0>2}", .{c}) catch return "(unprintable)";
+        } else if (c1) {
+            out.print(a, "\\xc2\\x{x:0>2}", .{s[i + 1]}) catch return "(unprintable)";
+            i += 1;
+        } else {
+            out.append(a, c) catch return "(unprintable)";
+        }
+    }
+    return out.items;
+}
+
+/// `target` with the value of a `password` query parameter hidden.
+fn redactQuery(a: Allocator, target: []const u8) []const u8 {
+    const q = std.mem.indexOfScalar(u8, target, '?') orelse return target;
+    if (std.mem.indexOf(u8, target[q..], "password") == null and std.mem.indexOf(u8, target[q..], "%") == null) return target;
+    var out: std.ArrayList(u8) = .empty;
+    out.appendSlice(a, target[0 .. q + 1]) catch return target[0..q];
+    var it = std.mem.splitScalar(u8, target[q + 1 ..], '&');
+    var first = true;
+    while (it.next()) |kv| {
+        if (!first) out.append(a, '&') catch return target[0..q];
+        first = false;
+        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse kv.len;
+        const key = percentDecode(a, kv[0..eq], true) catch return target[0..q];
+        const shown = if (std.mem.eql(u8, key, "password") and eq < kv.len) "***" else kv[@min(eq + 1, kv.len)..];
+        out.appendSlice(a, kv[0..@min(eq + 1, kv.len)]) catch return target[0..q];
+        out.appendSlice(a, shown) catch return target[0..q];
+    }
+    return out.items;
+}
+
 pub fn logLine(comptime fmt: []const u8, args: anytype) void {
     std.debug.print("[serve] " ++ fmt ++ "\n", args);
 }
@@ -634,6 +678,17 @@ test refusal {
     try t.expect(refusal(.{ .method = .POST, .path = "/api/docs", .origin = "http://localhost:8080" }, none) != null);
     try t.expect(refusal(.{ .method = .GET, .path = "/api/docs/x/pdf", .host = host, .fetch_site = "cross-site" }, none) != null);
     try t.expect(refusal(.{ .method = .GET, .path = "/api/docs", .host = host, .duplicate = true }, none) != null);
+}
+
+test logSafe {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("plain é.pdf", logSafe(a, "plain é.pdf"));
+    try std.testing.expectEqualStrings("\\x1b[31mred\\x0a\\xc2\\x9b", logSafe(a, "\x1b[31mred\n\xc2\x9b"));
+    try std.testing.expectEqualStrings("/api/docs?name=a.pdf&password=***", redactQuery(a, "/api/docs?name=a.pdf&password=secret"));
+    try std.testing.expectEqualStrings("/api/docs?pass%77ord=***&x", redactQuery(a, "/api/docs?pass%77ord=secret&x"));
+    try std.testing.expectEqualStrings("/api/docs/x/text?page=1", redactQuery(a, "/api/docs/x/text?page=1"));
 }
 
 test "ConnReader gives up on a silent client" {
