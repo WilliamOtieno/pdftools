@@ -320,7 +320,9 @@ fn lzwDecodeLimited(alloc: Allocator, data: []const u8, early_change: bool, limi
         var emit_code = code;
         var extra: ?u8 = null;
         if (code >= next_code) {
-            // KwKwK case: code not yet in the table.
+            // KwKwK case: the code about to be added. Codes beyond it are
+            // corrupt: their table entries have not been written.
+            if (code > next_code) break;
             const p = prev orelse break;
             emit_code = p;
             extra = firstByte(&table, p);
@@ -488,6 +490,23 @@ test "lzw decode" {
     const dec = try lzwDecode(a, &enc, true);
     defer a.free(dec);
     try std.testing.expectEqualStrings("-----A---B", dec);
+}
+
+test "lzw codes past the next table entry end the data" {
+    const a = std.testing.allocator;
+    // 9-bit codes 65 ('A'), 300 (not defined yet), 259, 257 (end of data).
+    const enc = [_]u8{ 0x20, 0xCB, 0x20, 0x70, 0x10 };
+    const dec = try lzwDecode(a, &enc, true);
+    defer a.free(dec);
+    try std.testing.expectEqualStrings("A", dec);
+    // Random data never reaches table entries that were not written.
+    var prng = std.Random.DefaultPrng.init(1);
+    var buf: [512]u8 = undefined;
+    for (0..2000) |_| {
+        prng.random().bytes(&buf);
+        const out = lzwDecode(a, &buf, prng.random().boolean()) catch continue;
+        a.free(out);
+    }
 }
 
 test "nested flate bombs are cut off" {
