@@ -72,7 +72,9 @@ pub const sign_usage =
     \\         [--name NAME] [--reason TEXT] [--location TEXT] [--contact TEXT] [--password PW]
     \\  adds a PAdES signature (ETSI.CAdES.detached, SHA-256) in an incremental update; the
     \\  original bytes and earlier signatures stay intact. Output defaults to stdout.
-    \\  --field    an empty signature field to sign, or the name of a new field (default SignatureN)
+    \\  --field    an empty signature field to sign, or the name of a new field; without it the
+    \\             document's only empty signature field is signed (several: name one), and a
+    \\             new field (SignatureN) is made when it has none or --page/--rect is given
     \\  --page N   page of a new field (default 1)
     \\  --rect     makes the new field visible: x, y, width and height from the page's bottom-left
     \\             corner, in points (or with a unit: 2cm, 1in); without it the field is invisible
@@ -82,7 +84,8 @@ pub const sign_usage =
     \\             --chain adds more certificates
     \\  --key      unencrypted PEM private key: RSA 2048-4096 bits (PKCS #1 or #8) or
     \\             EC P-256/P-384 (SEC1 or PKCS #8)
-    \\  encrypted input is signed with its encryption kept (--password: user or owner password)
+    \\  encrypted input is signed with its encryption kept (--password: user or owner password);
+    \\  a document certified with no changes allowed (DocMDP P=1) is refused
 ;
 
 pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
@@ -131,7 +134,7 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{sign_usage});
     const cert_file = cert_path orelse return ctx.fail("--cert is required\n{s}", .{sign_usage});
     const key_file = key_path orelse return ctx.fail("--key is required\n{s}", .{sign_usage});
-    opts.page = page orelse 0;
+    opts.page = page;
 
     // Certificates: the first of --cert signs, the rest are the chain.
     var certs: std.ArrayList([]const u8) = .empty;
@@ -167,32 +170,26 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     const bytes = try ctx.readInput(path);
     const doc = try ctx.openPdfBytes(bytes, path, password);
     defer doc.deinit();
-    // An empty field the user may have meant to sign, named after signing.
-    var empty_field: ?[]const u8 = null;
-    if (opts.field == null and opts.rect == null) {
-        const fields = pdf.signature.collectFields(doc, ctx.arena) catch &.{};
-        for (fields) |f| if (!f.dict.contains("V")) {
-            empty_field = f.name;
-            break;
-        };
-    }
     const signed = pdf.sign.sign(doc, ctx.gpa, ctx.io, opts) catch |err| return switch (err) {
         error.InvalidCertificate => ctx.fail("the signer's certificate cannot be parsed", .{}),
         error.KeyDoesNotMatchCertificate => ctx.fail("the private key does not belong to the certificate in '{s}'", .{cert_file}),
         error.FieldAlreadySigned => ctx.fail("field '{s}' is already signed", .{opts.field.?}),
         error.NotASignatureField => ctx.fail("'{s}' is a form field that is not a signature field", .{opts.field.?}),
-        error.FieldExists => ctx.fail("signature field '{s}' exists already; leave out --rect to sign it in place", .{opts.field.?}),
+        error.FieldExists => ctx.fail("signature field '{s}' exists already; leave out --page and --rect to sign it in place", .{opts.field.?}),
+        error.SeveralEmptyFields => blk: {
+            const names = pdf.sign.emptyFields(doc, ctx.arena) catch &.{};
+            break :blk ctx.fail("'{s}' has several empty signature fields ({s}); choose one with --field NAME, or make a new one with --page or --rect", .{ path, try std.mem.join(ctx.arena, ", ", names) });
+        },
+        error.CertifiedNoChanges => ctx.fail("'{s}' is certified with no changes allowed (DocMDP P=1); another signature would invalidate the certification", .{path}),
         error.InvalidFieldName => ctx.fail("invalid field name (it may not be empty or contain a period)", .{}),
         error.DuplicateFieldName => ctx.fail("a field named '{s}' exists already", .{opts.field.?}),
         error.InvalidRect => ctx.fail("--rect is too small (at least 2 x 2 points)", .{}),
-        error.PageOutOfRange => ctx.fail("page {d} does not exist", .{opts.page + 1}),
+        error.PageOutOfRange => ctx.fail("page {d} does not exist", .{(opts.page orelse 0) + 1}),
         error.DamagedDocument => ctx.fail("'{s}' is damaged (its cross-reference table had to be rebuilt), so it cannot be updated incrementally; rewrite it first with 'pdftools compress' and sign the result", .{path}),
         error.UnsupportedImageFormat, error.InvalidImage, error.ImageTooLarge => ctx.fail("cannot use the --image file: {s}", .{@errorName(err)}),
         else => ctx.fail("cannot sign: {s}", .{@errorName(err)}),
     };
     defer ctx.gpa.free(signed.bytes);
-    if (empty_field) |n| ctx.warn("signed a new invisible field, {s}; '{s}' is an empty signature field (use --field to sign it)", .{ signed.field, n });
-    if (signed.breaks_certification) ctx.warn("the document is certified with no changes allowed; this signature invalidates the certification", .{});
     try ctx.writeOutput(output, signed.bytes);
 }
 

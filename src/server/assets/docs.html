@@ -313,8 +313,11 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
           ECDSA, and the signing time in <code>/M</code>. It is appended as an incremental update, so the
           original bytes, and any signature already in the file, stay valid; an xref stream is written when
           the file's newest cross-reference section is one, a classic table otherwise.</p>
-        <p><code>--field</code> names an empty signature field to sign, or a new field to create (by default
-          <code>Signature1</code>, <code>Signature2</code>, …). A new field is invisible unless <code>--rect</code>
+        <p><code>--field</code> names an empty signature field to sign, or a new field to create. Without it,
+          the document's only empty signature field is signed; when it has several, pdftools lists them and
+          asks for <code>--field</code>. A new field (<code>Signature1</code>, <code>Signature2</code>, …) is made
+          when there is no empty field or when <code>--page</code> or <code>--rect</code> is given. A new field
+          is invisible unless <code>--rect</code>
           places it: x, y, width and height from the bottom-left corner of the page's unrotated MediaBox, in
           points or with a unit (<code>'2cm 2cm 6cm 2cm'</code>), on page <code>--page</code> (default 1). A
           visible field shows "Digitally signed by", the signer's name (<code>--name</code>, by default the
@@ -327,7 +330,9 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
           first: <code>openssl pkcs12 -in id.p12 -nodes -out id.pem</code> gives one file to pass to both
           <code>--cert</code> and <code>--key</code>. Encrypted PDFs are signed with their encryption kept
           (<code>--password</code> is the user or owner password). Files whose cross-reference data is damaged
-          cannot be updated incrementally: rewrite them first, e.g. with <code>pdftools compress</code>.</p>
+          cannot be updated incrementally: rewrite them first, e.g. with <code>pdftools compress</code>. As in
+          Acrobat, a document certified with no changes allowed (DocMDP <code>/P 1</code>) is not signed; one
+          that allows form filling and signing (<code>/P 2</code> or <code>3</code>) is.</p>
       </section>
 
       <section id="editor">

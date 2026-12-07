@@ -32,10 +32,12 @@ pub const Options = struct {
     key: *const keys.PrivateKey,
     /// Unix seconds, for /M and the visible appearance.
     time: i64,
-    /// An empty signature field to sign, or the name of a new field.
+    /// An empty signature field to sign, or the name of a new field. When
+    /// null, and `page` and `rect` are too, the document's only empty
+    /// signature field is signed; a new field is made when it has none.
     field: ?[]const u8 = null,
-    /// Zero-based page of a new field.
-    page: usize = 0,
+    /// Zero-based page of a new field (the first page when null).
+    page: ?usize = null,
     /// [x, y, width, height] of a new visible field (default user space
     /// of the page); null makes the new field invisible.
     rect: ?[4]f64 = null,
@@ -56,6 +58,12 @@ pub const Error = error{
     NotASignatureField,
     /// --page/--rect given for a field that exists.
     FieldExists,
+    /// No field was named and the document has several empty signature
+    /// fields (see `emptyFields`).
+    SeveralEmptyFields,
+    /// A certification signature allows no changes (DocMDP P=1); another
+    /// signature would invalidate it.
+    CertifiedNoChanges,
     InvalidFieldName,
     DuplicateFieldName,
     InvalidRect,
@@ -71,13 +79,20 @@ pub const Signed = struct {
     bytes: []u8,
     /// Full name of the signed field.
     field: []const u8,
-    /// The document was certified with no changes allowed (DocMDP P=1):
-    /// this signature invalidates the certification.
-    breaks_certification: bool = false,
 };
 
+/// Full names of the unsigned signature fields of `doc`.
+pub fn emptyFields(doc: *Document, a: Allocator) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    for (try signature.collectFields(doc, a)) |f| {
+        if (!f.dict.contains("V")) try out.append(a, f.name);
+    }
+    return out.items;
+}
+
 /// Sign `doc` (opened from the file it holds) and return the file with the
-/// signature appended. `doc` is modified.
+/// signature appended. `doc` is modified, except on the errors that refuse
+/// the request.
 pub fn sign(doc: *Document, gpa: Allocator, io: std.Io, opts: Options) !Signed {
     const a = doc.allocator();
     const cert = x509.Certificate.parse(opts.cert) catch return error.InvalidCertificate;
@@ -86,19 +101,30 @@ pub fn sign(doc: *Document, gpa: Allocator, io: std.Io, opts: Options) !Signed {
 
     var result: Signed = .{ .bytes = &.{}, .field = "" };
     const existing = try signature.collectFields(doc, a);
+    // As Acrobat does, a document certified with no changes allowed is not
+    // signed again.
     for (existing) |f| if (try doc.getDict(f.dict, "V")) |v| {
-        if ((try signature.docMdp(doc, v)) == 1) result.breaks_certification = true;
+        if ((try signature.docMdp(doc, v)) == 1) return error.CertifiedNoChanges;
     };
 
-    // The field and its widget.
+    // The field: the one named, else the only empty one, else a new one.
     var field: *Dict = undefined;
     var widget: ?*Dict = null;
-    const target = if (opts.field) |n| for (existing) |f| {
-        if (std.mem.eql(u8, f.name, n)) break f;
-    } else null else null;
+    var target: ?signature.Field = null;
+    if (opts.field) |n| {
+        for (existing) |f| if (std.mem.eql(u8, f.name, n)) {
+            target = f;
+            break;
+        };
+    } else if (opts.page == null and opts.rect == null) {
+        for (existing) |f| if (!f.dict.contains("V")) {
+            if (target != null) return error.SeveralEmptyFields;
+            target = f;
+        };
+    }
     if (target) |f| {
         if (f.dict.contains("V")) return error.FieldAlreadySigned;
-        if (opts.rect != null) return error.FieldExists;
+        if (opts.rect != null or opts.page != null) return error.FieldExists;
         field = f.dict;
         result.field = f.name;
         if (f.widgets.len > 0) widget = (try doc.resolveDict(.{ .ref = f.widgets[0] }));
@@ -106,12 +132,13 @@ pub fn sign(doc: *Document, gpa: Allocator, io: std.Io, opts: Options) !Signed {
         if (opts.field) |n| if (try nameTaken(doc, n)) return error.NotASignatureField;
         const name = opts.field orelse try formedit.defaultName(doc, "Signature");
         if (name.len == 0 or std.mem.indexOfScalar(u8, name, '.') != null or !std.unicode.utf8ValidateSlice(name)) return error.InvalidFieldName;
-        if (opts.page >= try doc.pageCount()) return error.PageOutOfRange;
+        const page = opts.page orelse 0;
+        if (page >= try doc.pageCount()) return error.PageOutOfRange;
         if (opts.rect) |r| {
             if (!(r[2] >= 2 and r[3] >= 2)) return error.InvalidRect;
             const placed = formedit.addField(doc, .{
                 .type = .signature,
-                .page = opts.page,
+                .page = page,
                 .rect = .{ r[0], r[1], r[0] + r[2], r[1] + r[3] },
                 .props = .{ .name = name },
             }) catch |err| return switch (err) {
@@ -124,7 +151,7 @@ pub fn sign(doc: *Document, gpa: Allocator, io: std.Io, opts: Options) !Signed {
             field = (try doc.resolveDict(annots.items[placed.index])).?;
             result.field = placed.name;
         } else {
-            field = try invisibleField(doc, name, opts.page);
+            field = try invisibleField(doc, name, page);
             result.field = name;
         }
         widget = field;
@@ -430,11 +457,12 @@ test "sign fields and verify the signatures" {
     try t.expect(r2.sigs[1].visible);
     try t.expectEqualStrings("ECDSA P-256", r2.sigs[1].signature_algorithm.?);
 
-    // A new invisible field on a document with an xref stream, P-384.
+    // A new invisible field (--page given) on a document with an xref
+    // stream, P-384.
     const doc = try Document.open(t.allocator, unsigned, .{});
     const packed_bytes = try writer.saveToBytes(doc, a, .{ .object_streams = true });
     doc.deinit();
-    const r3 = try signAndVerify(a, packed_bytes, "", "signer-p384.key", "signer-p384.pem", .{ .cert = "", .key = undefined, .time = 0 });
+    const r3 = try signAndVerify(a, packed_bytes, "", "signer-p384.key", "signer-p384.pem", .{ .cert = "", .key = undefined, .time = 0, .page = 0 });
     try t.expectEqual(@as(usize, 2), r3.sigs.len);
     try expectGood(r3.sigs[1], "Signature1", true);
     try t.expect(!r3.sigs[1].visible);
@@ -451,7 +479,84 @@ test "sign fields and verify the signatures" {
     const d3 = try Document.open(t.allocator, unsigned, .{ .borrow = true });
     defer d3.deinit();
     try t.expectError(error.FieldExists, sign(d3, t.allocator, t.io, .{ .cert = rsa_cert, .key = &key, .time = 0, .field = "Approval", .rect = .{ 0, 0, 10, 10 } }));
+    try t.expectError(error.FieldExists, sign(d3, t.allocator, t.io, .{ .cert = rsa_cert, .key = &key, .time = 0, .field = "Approval", .page = 0 }));
     try t.expectError(error.InvalidFieldName, sign(d2, t.allocator, t.io, .{ .cert = rsa_cert, .key = &key, .time = 0, .field = "a.b" }));
+}
+
+test "choose the field when none is named" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const unsigned = try fixture(a, "unsigned.pdf");
+    const none: Options = .{ .cert = "", .key = undefined, .time = 0 };
+
+    // The only empty field is signed.
+    const r1 = try signAndVerify(a, unsigned, "", "signer-rsa.key", "signer-rsa.pem", none);
+    try t.expectEqual(@as(usize, 1), r1.sigs.len);
+    try expectGood(r1.sigs[0], "Approval", true);
+
+    // No empty field left: a new invisible one.
+    const r2 = try signAndVerify(a, r1.bytes, "", "signer-ec.key", "signer-ec.pem", none);
+    try t.expectEqual(@as(usize, 2), r2.sigs.len);
+    try expectGood(r2.sigs[1], "Signature1", true);
+    try t.expect(!r2.sigs[1].visible);
+
+    // Several empty fields: refused, naming them.
+    const doc = try Document.open(t.allocator, unsigned, .{});
+    _ = try formedit.addField(doc, .{ .type = .signature, .page = 0, .rect = .{ 300, 50, 500, 110 }, .props = .{ .name = "Other" } });
+    const two = try writer.saveToBytes(doc, a, .{});
+    doc.deinit();
+    const key = try keys.parse(a, try fixture(a, "signer-rsa.key"));
+    const cert = (try der.pemBlocks(a, try fixture(a, "signer-rsa.pem")))[0].der;
+    const d2 = try Document.open(t.allocator, two, .{ .borrow = true });
+    defer d2.deinit();
+    try t.expectError(error.SeveralEmptyFields, sign(d2, t.allocator, t.io, .{ .cert = cert, .key = &key, .time = 0 }));
+    const empty = try emptyFields(d2, a);
+    try t.expectEqual(@as(usize, 2), empty.len);
+    try t.expectEqualStrings("Approval", empty[0]);
+    try t.expectEqualStrings("Other", empty[1]);
+    // A new field when --page or --rect asks for one.
+    const r3 = try signAndVerify(a, two, "", "signer-rsa.key", "signer-rsa.pem", .{ .cert = "", .key = undefined, .time = 0, .rect = .{ 72, 72, 100, 40 } });
+    try t.expectEqual(@as(usize, 3), r3.sigs.len);
+    try expectGood(r3.sigs[2], "Signature1", true);
+}
+
+test "a document certified with no changes allowed is not signed" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const unsigned = try fixture(a, "unsigned.pdf");
+    const key = try keys.parse(a, try fixture(a, "signer-rsa.key"));
+    const cert = (try der.pemBlocks(a, try fixture(a, "signer-rsa.pem")))[0].der;
+    for ([_]i64{ 1, 2, 3 }) |p| {
+        // A certification signature value on the Approval field (only its
+        // structure matters here).
+        const doc = try Document.open(t.allocator, unsigned, .{ .borrow = true });
+        defer doc.deinit();
+        const da = doc.allocator();
+        const params = try Dict.create(da);
+        try params.put(da, "Type", .{ .name = "TransformParams" });
+        try params.put(da, "P", Object.int(p));
+        const ref = try Dict.create(da);
+        try ref.put(da, "TransformMethod", .{ .name = "DocMDP" });
+        try ref.put(da, "TransformParams", .{ .dict = params });
+        const v = try Dict.create(da);
+        try v.put(da, "Type", .{ .name = "Sig" });
+        try v.put(da, "Reference", try Object.newArray(da, &.{.{ .dict = ref }}));
+        const fields = try signature.collectFields(doc, a);
+        try fields[0].dict.put(da, "V", .{ .ref = try doc.add(.{ .dict = v }) });
+
+        const res = sign(doc, t.allocator, t.io, .{ .cert = cert, .key = &key, .time = 0 });
+        if (p == 1) {
+            try t.expectError(error.CertifiedNoChanges, res);
+        } else {
+            const signed = try res;
+            t.allocator.free(signed.bytes);
+            try t.expectEqualStrings("Signature1", signed.field);
+        }
+    }
 }
 
 test "sign encrypted documents" {
