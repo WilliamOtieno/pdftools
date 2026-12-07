@@ -21,6 +21,7 @@ pub const text = @import("text.zig");
 pub const image = @import("image.zig");
 pub const meta = @import("meta.zig");
 pub const attach = @import("attach.zig");
+pub const render = @import("render/render.zig");
 
 pub const Object = object.Object;
 pub const Ref = object.Ref;
