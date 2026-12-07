@@ -78,6 +78,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             ctx.warn("cannot open '{s}': {s}", .{ path, @errorName(err) });
             continue;
         };
+        defer srv.store.release(s);
         try ctx.stderr.print("loaded {s} (id {s})\n", .{ path, s.idSlice() });
     }
 

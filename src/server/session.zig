@@ -18,6 +18,9 @@ const Io = std.Io;
 pub const max_undo = 20;
 /// Upper bound for the bytes kept in undo + redo snapshots of one session.
 pub const max_history_bytes: usize = 768 * 1024 * 1024;
+/// Open documents at once (each may take up to `max_history_bytes` besides
+/// its current bytes).
+pub const max_docs = 256;
 /// Uploaded resources (images, PDFs to insert/stamp) kept for later ops.
 pub const max_blobs = 32;
 pub const max_blob_bytes: usize = 512 * 1024 * 1024;
@@ -202,11 +205,13 @@ pub const Store = struct {
         return std.fmt.bytesToHex(raw, .lower);
     }
 
-    pub const OpenError = error{ IncorrectPassword, UnsupportedEncryption, NotAPdf, InvalidPdf, OutOfMemory };
+    pub const OpenError = error{ IncorrectPassword, UnsupportedEncryption, NotAPdf, InvalidPdf, OutOfMemory, TooManyDocuments };
 
     /// Validate `bytes` as a PDF and register a new session. Always takes
     /// ownership of `bytes` (gpa), also on error. Encrypted input is decrypted
     /// with `password` and stored unencrypted (the browser never needs it).
+    /// The caller holds a reference to the new session: `release` it (another
+    /// request may close the document as soon as it is listed).
     pub fn open(st: *Store, name: []const u8, bytes: []u8, password: []const u8) OpenError!*Session {
         const gpa = st.gpa;
         var owned = bytes;
@@ -244,10 +249,12 @@ pub const Store = struct {
         errdefer gpa.destroy(s);
         const name_copy = try gpa.dupe(u8, if (name.len == 0) "document.pdf" else name);
         errdefer gpa.free(name_copy);
-        s.* = .{ .id = st.newId(), .name = name_copy, .bytes = owned, .refs = 1, .opened_signatures = opened_signatures };
+        // The store's reference and the caller's.
+        s.* = .{ .id = st.newId(), .name = name_copy, .bytes = owned, .refs = 2, .opened_signatures = opened_signatures };
 
         st.mutex.lockUncancelable(st.io);
         defer st.mutex.unlock(st.io);
+        if (st.sessions.items.len >= max_docs) return error.TooManyDocuments;
         try st.sessions.append(gpa, s);
         return s;
     }
@@ -349,6 +356,7 @@ test "session undo/redo bookkeeping" {
 
     const bytes = try pdf.document.buildTestPdf(gpa, 2);
     const s = try st.open("t.pdf", bytes, "");
+    defer st.release(s);
     try std.testing.expectEqual(@as(u32, 1), s.version);
     try s.commit(gpa, try gpa.dupe(u8, "v2"), "edit");
     try std.testing.expectEqualStrings("v2", s.bytes);
@@ -360,4 +368,18 @@ test "session undo/redo bookkeeping" {
     try std.testing.expectEqual(@as(u32, 4), s.version);
     for (0..max_undo + 5) |_| try s.commit(gpa, try gpa.dupe(u8, "x"), "e");
     try std.testing.expectEqual(@as(usize, max_undo), s.undo.items.len);
+}
+
+test "open documents are limited" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var st: Store = .init(gpa, threaded.io());
+    defer st.deinit();
+
+    for (0..max_docs) |_| st.release(try st.open("t.pdf", try pdf.document.buildTestPdf(gpa, 1), ""));
+    try std.testing.expectError(error.TooManyDocuments, st.open("t.pdf", try pdf.document.buildTestPdf(gpa, 1), ""));
+    const id = st.sessions.items[0].id;
+    try std.testing.expect(st.remove(&id));
+    st.release(try st.open("t.pdf", try pdf.document.buildTestPdf(gpa, 1), ""));
 }
