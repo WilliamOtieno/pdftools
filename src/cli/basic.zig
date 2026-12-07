@@ -452,8 +452,7 @@ pub fn runUnpack(ctx: *Ctx, args: []const []const u8) anyerror!void {
     const atts = try pdf.attach.list(doc, ctx.arena);
     for (atts) |att| {
         // Never let an embedded name escape the target directory.
-        const name = std.fs.path.basename(att.name);
-        if (name.len == 0 or common.eql(name, ".") or common.eql(name, "..")) continue;
+        const name = (try pdf.attach.safeFileName(ctx.arena, att.name)) orelse continue;
         if (list_only) {
             try ctx.stdout.print("{s}\t{d} bytes", .{ name, att.data.len });
             if (att.page) |p| try ctx.stdout.print("\tpage {d}", .{p + 1});
@@ -462,7 +461,7 @@ pub fn runUnpack(ctx: *Ctx, args: []const []const u8) anyerror!void {
             continue;
         }
         const path = try std.fs.path.join(ctx.arena, &.{ dir, name });
-        try ctx.writeOutput(path, att.data);
+        try ctx.writeExtracted(path, att.data);
         try ctx.stdout.print("{s}\n", .{path});
     }
     if (atts.len == 0) ctx.warn("no attachments found", .{});

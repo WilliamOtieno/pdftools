@@ -390,8 +390,9 @@ fn execute(ctx: *Ctx, cmd: *Command) !void {
         const dir = cmd.output orelse ".";
         const atts = try pdf.attach.list(first, ctx.arena);
         for (atts) |att| {
-            const path = try std.fs.path.join(ctx.arena, &.{ dir, att.name });
-            try ctx.writeOutput(path, att.data);
+            const name = (try pdf.attach.safeFileName(ctx.arena, att.name)) orelse continue;
+            const path = try std.fs.path.join(ctx.arena, &.{ dir, name });
+            try ctx.writeExtracted(path, att.data);
             if (cmd.verbose) try ctx.stdout.print("unpacked {s}\n", .{path});
         }
         return;

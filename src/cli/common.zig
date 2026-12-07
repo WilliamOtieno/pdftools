@@ -43,6 +43,21 @@ pub const Ctx = struct {
         };
     }
 
+    /// Write a file named by the input document (an attachment): an
+    /// existing file is replaced, but a symlink planted at `path` is
+    /// replaced too rather than written through.
+    pub fn writeExtracted(ctx: *Ctx, path: []const u8, bytes: []const u8) !void {
+        const cwd = Io.Dir.cwd();
+        const opts: Io.Dir.WriteFileOptions = .{ .sub_path = path, .data = bytes, .flags = .{ .exclusive = true } };
+        cwd.writeFile(ctx.io, opts) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                cwd.deleteFile(ctx.io, path) catch |e| return ctx.fail("cannot replace '{s}': {s}", .{ path, @errorName(e) });
+                cwd.writeFile(ctx.io, opts) catch |e| return ctx.fail("cannot write '{s}': {s}", .{ path, @errorName(e) });
+            },
+            else => return ctx.fail("cannot write '{s}': {s}", .{ path, @errorName(err) }),
+        };
+    }
+
     pub fn openPdf(ctx: *Ctx, path: []const u8, password: ?[]const u8) !*pdf.Document {
         const bytes = try ctx.readInput(path);
         return ctx.openPdfBytes(bytes, path, password);
