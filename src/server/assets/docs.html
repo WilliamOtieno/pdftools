@@ -38,6 +38,7 @@
           </ul>
         </li>
         <li><a href="#formdata">Form data</a></li>
+        <li><a href="#text">Text extraction</a></li>
         <li><a href="#signatures">Digital signatures</a></li>
         <li><a href="#editor">Editor</a>
           <ul>
@@ -265,6 +266,33 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
         </table>
         <p>A list of entries is accepted too: <code>[{"name": "person.first", "value": "Ann"},
           {"name": "langs", "values": ["English", "fr"]}]</code>.</p>
+      </section>
+
+      <section id="text">
+        <h2>Text extraction</h2>
+        <p><code>pdftools text</code> and <code>GET /api/docs/:id/text</code> write the text of each page as
+          UTF-8, like pdftotext: lines from top to bottom, vertical text as columns from right to left, pages
+          separated by form feeds. The Unicode value of each glyph comes from the first of these that knows it:</p>
+        <table class="ref">
+          <thead><tr><th>Font</th><th>Source</th></tr></thead>
+          <tbody>
+            <tr><td>any</td><td>the font's ToUnicode CMap</td></tr>
+            <tr><td>simple fonts</td><td>the encoding (base encoding, <code>/Differences</code>, the font program's
+              built-in encoding) and glyph names; a symbolic TrueType font without an encoding, through its own
+              cmap table</td></tr>
+            <tr><td>Chinese, Japanese and Korean fonts of the Adobe-GB1, Adobe-CNS1, Adobe-Japan1 and Adobe-Korea1
+              collections, named by <code>/CIDSystemInfo</code>, the embedded CFF font or the encoding</td>
+              <td>the encoding CMap gives the CID: Identity-H/V, or a predefined CMap of ISO 32000-1 table 118 such
+              as <code>90ms-RKSJ-H</code>, <code>GBK-EUC-H</code>, <code>ETen-B5-H</code>, <code>KSCms-UHC-H</code>
+              or the Unicode <code>UniJIS-UTF16-V</code>; Adobe's table gives the CID's Unicode. Vertical forms
+              come out as Unicode vertical presentation forms (<code>︑</code> for <code>、</code>), as pdftotext
+              writes them</td></tr>
+            <tr><td>other embedded TrueType CIDFonts (Identity-H/V)</td><td>the glyph, through
+              <code>/CIDToGIDMap</code>, and the font's own cmap table</td></tr>
+          </tbody>
+        </table>
+        <p>The CJK tables are compiled in (about 110 KB, from Adobe's BSD-licensed cmap-resources and
+          mapping-resources-pdf) and are decompressed only when a document uses them.</p>
       </section>
 
       <section id="signatures">

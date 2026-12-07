@@ -55,6 +55,14 @@ expect "encrypt/decrypt" 10 "$(pages "$out/dec.pdf")"
 grep -q 'Contents' "$out/p1.txt" || fail "text: page 1 has no 'Contents'"
 echo "ok   text"
 
+# CJK fonts without ToUnicode: predefined CMaps, vertical forms, TrueType cmaps.
+# Compared in the shell: the package tests' containers may lack cmp and diff.
+for f in cid-h cid-v truetype cff-ros; do
+	[ "$("$bin" text "$fx/cjk/$f.pdf" | tr -d '\r')" = "$(tr -d '\r' < "$fx/cjk/$f.txt")" ] ||
+		fail "text: $f.pdf does not give $f.txt"
+done
+echo "ok   text (CJK)"
+
 expect fields 14 "$("$bin" fields "$form" | grep -c '^FieldName:')"
 
 printf '{"name": "Ada Lovelace", "agree": true}' > "$out/data.json"

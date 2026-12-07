@@ -92,7 +92,6 @@ The server has no authentication and listens on `127.0.0.1`; use
 - Signature checks don't include revocation (CRL, OCSP), and signing adds no
   trusted time-stamp.
 - XFA form data is dropped on fill, as `pdftk drop_xfa` does.
-- Text extraction from CJK fonts without a ToUnicode map covers ASCII only.
 
 ## Building
 
