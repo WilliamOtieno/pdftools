@@ -18,6 +18,27 @@ pub const LengthResolver = struct {
     resolveFn: *const fn (ctx: *anyopaque, r: Ref) ?i64,
 };
 
+/// Where the next "endstream" is, remembered across parsers of the same
+/// data: streams with a wrong /Length are found by scanning for it, and
+/// rescanning to the end of a file for each of many such streams took
+/// quadratic time.
+pub const EndstreamCache = struct {
+    /// The first "endstream" at or after `from` is at `at` (null: none).
+    from: usize = std.math.maxInt(usize),
+    at: ?usize = null,
+
+    pub fn find(c: *EndstreamCache, data: []const u8, start: usize) ?usize {
+        if (start >= c.from and (c.at == null or start <= c.at.?)) return c.at;
+        const r = if (start < c.from)
+            // Only the part before the remembered range is new.
+            std.mem.indexOfPos(u8, data[0..@min(data.len, c.from +| "endstream".len - 1)], start, "endstream") orelse c.at
+        else
+            std.mem.indexOfPos(u8, data, start, "endstream");
+        c.* = .{ .from = start, .at = r };
+        return r;
+    }
+};
+
 pub const IndirectObject = struct {
     ref: Ref,
     object: Object,
@@ -29,6 +50,7 @@ pub const Parser = struct {
     lex: Lexer,
     alloc: Allocator,
     length_resolver: ?LengthResolver = null,
+    endstream_cache: ?*EndstreamCache = null,
 
     pub fn init(alloc: Allocator, data: []const u8) Parser {
         return .{ .lex = Lexer.init(alloc, data), .alloc = alloc };
@@ -213,18 +235,32 @@ pub const Parser = struct {
             }
         }
 
-        // /Length is missing or wrong: scan for endstream.
-        if (std.mem.indexOfPos(u8, data, start, "endstream")) |idx| {
+        // /Length is missing or wrong: scan for endstream, within this object.
+        const limit = @max(start, @min(data.len, p.lex.object_end));
+        const found = if (p.endstream_cache) |c| c.find(data, start) else std.mem.indexOfPos(u8, data, start, "endstream");
+        if (found) |idx| if (idx < limit) {
             var end = idx;
             if (end > start and data[end - 1] == '\n') end -= 1;
             if (end > start and data[end - 1] == '\r') end -= 1;
             p.lex.pos = idx + "endstream".len;
             return data[start..end];
-        }
-        p.lex.pos = data.len;
-        return data[start..];
+        };
+        p.lex.pos = limit;
+        return data[start..limit];
     }
 };
+
+test "endstream cache" {
+    const data = "a endstream b c endstream d";
+    var c: EndstreamCache = .{};
+    try std.testing.expectEqual(@as(?usize, 16), c.find(data, 14));
+    try std.testing.expectEqual(@as(?usize, 16), c.find(data, 15));
+    try std.testing.expectEqual(@as(?usize, 2), c.find(data, 0));
+    try std.testing.expectEqual(@as(?usize, 16), c.find(data, 3));
+    try std.testing.expectEqual(@as(?usize, null), c.find(data, 17));
+    try std.testing.expectEqual(@as(?usize, null), c.find(data, 20));
+    try std.testing.expectEqual(@as(?usize, 16), c.find(data, 12));
+}
 
 test "parse indirect objects" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
