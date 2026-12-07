@@ -100,7 +100,9 @@ def fetch(cache):
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
             for m in tf.getmembers():
                 if m.isfile() and m.name.startswith(root + "/"):
-                    files[m.name[len(root) + 1:]] = tf.extractfile(m).read()
+                    f = tf.extractfile(m)
+                    assert f is not None
+                    files[m.name[len(root) + 1:]] = f.read()
         out[name] = files
     return out
 
@@ -126,7 +128,7 @@ def tokens(data):
 
 class CMap:
     def __init__(self):
-        self.parent = None
+        self.parent: str | None = None
         self.wmode = 0
         self.codespace = []  # (len, lo, hi)
         self.cids = {}  # (len, code) -> cid
@@ -173,9 +175,9 @@ def parse_cmap(data):
     while i < len(toks):
         t = toks[i]
         if t == ("kw", "usecmap"):
-            m.parent = toks[i - 1][1]
+            m.parent = str(toks[i - 1][1])
         elif t == ("name", "WMode") and toks[i + 1][0] == "int":
-            m.wmode = toks[i + 1][1]
+            m.wmode = int(toks[i + 1][1])
         elif t == ("kw", "begincodespacerange"):
             for lo, hi in block(2):
                 m.codespace.append((len(lo[1]) // 2, int(lo[1], 16), int(hi[1], 16)))
@@ -239,7 +241,7 @@ def cid_to_unicode(ucs2, utf32_h):
         cps = [c for c in cps if not is_variation_selector(c)]
         if cps and cps != [0xFFFD]:
             table[cid] = cps
-    for (n, code), cid in utf32_h.cids.items():
+    for (_, code), cid in utf32_h.cids.items():
         if is_vertical_form(code) and cid != 0:
             table[cid] = [code]
     return table

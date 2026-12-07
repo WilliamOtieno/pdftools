@@ -141,8 +141,8 @@ class Collection:
         for cid, cps in sorted(self.cid2uni.items()):
             if len(cps) == 1:
                 self.inverse.setdefault(cps[0], []).append(cid)
-        self.utf32 = {"H": {code: cid for (n, code), cid in utf32_h.cids.items()}}
-        self.utf32["V"] = {**self.utf32["H"], **{code: cid for (n, code), cid in utf32_v.cids.items()}}
+        self.utf32 = {"H": {code: cid for (_, code), cid in utf32_h.cids.items()}}
+        self.utf32["V"] = {**self.utf32["H"], **{code: cid for (_, code), cid in utf32_v.cids.items()}}
         self.cmaps = {}
 
     def full(self, name):
