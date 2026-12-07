@@ -136,6 +136,9 @@ jobs:
           mkdir -p $PREFIX/etc/apt/keyrings $PREFIX/etc/apt/sources.list.d
           curl -fsSL -o $PREFIX/etc/apt/keyrings/pdftools.gpg $SITE_URL/pdftools.gpg
           echo "deb [signed-by=$PREFIX/etc/apt/keyrings/pdftools.gpg] $SITE_URL/termux stable main" > $PREFIX/etc/apt/sources.list.d/pdftools.list
+          # pkg picks a random Termux mirror, and one in the middle of a sync
+          # fails the install: use the main repository only.
+          ln -sf $PREFIX/etc/termux/mirrors/default $PREFIX/etc/termux/chosen_mirrors
           pkg install -y pdftools
           test "$(pdftools version)" = "pdftools $VERSION"
           cp -R /src "$HOME/src"
