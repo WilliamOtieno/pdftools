@@ -43,6 +43,7 @@ options.
 | `stamp`, `background` | Put a PDF page or image on top of or behind pages |
 | `fields`, `fill`, `fdf`, `flatten` | Form fields, filled from FDF, XFDF or JSON |
 | `encrypt`, `decrypt` | AES-256, AES-128 and RC4 passwords |
+| `sign`, `signatures` | Digital signatures (PAdES): sign, and verify existing ones |
 | `attach`, `unpack` | File attachments |
 | `compress`, `uncompress` | Compressed or decoded streams |
 | `text` | Text extraction |
@@ -88,8 +89,8 @@ The server has no authentication and listens on `127.0.0.1`; use
 ## Limitations
 
 - PDFs cannot be rendered to images.
-- Digital signatures are not created or verified; signature fields can be
-  added but not signed.
+- Signature checks don't include revocation (CRL, OCSP), and signing adds no
+  trusted time-stamp.
 - XFA form data is dropped on fill, as `pdftk drop_xfa` does.
 
 ## Building

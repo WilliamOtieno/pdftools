@@ -231,6 +231,47 @@ pub const Document = struct {
         return value;
     }
 
+    /// Object `num` parsed afresh from the file, ignoring the cached value
+    /// (which edits may have changed in place). Null for objects the file
+    /// does not define. Used to find what an incremental update must write.
+    pub fn originalObject(doc: *Document, num: u32) Error!Object {
+        if (num == 0 or num >= doc.slots.items.len) return .null;
+        return switch (doc.slots.items[num].entry) {
+            .free => .null,
+            .offset => |off| doc.loadAtOffset(num, off) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => .null,
+            },
+            .compressed => |c| doc.loadCompressed(num, c.stream, c.index) catch |err| switch (err) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => .null,
+            },
+        };
+    }
+
+    /// Whether the file defines object `num` (as opposed to an object
+    /// added since opening, or a free entry).
+    pub fn inFile(doc: *const Document, num: u32) bool {
+        return num < doc.slots.items.len and doc.slots.items[num].entry != .free;
+    }
+
+    /// Generation number of object `num` in the file (0 for new objects).
+    pub fn generation(doc: *const Document, num: u32) u16 {
+        if (!doc.inFile(num)) return 0;
+        return doc.slots.items[num].gen;
+    }
+
+    /// The cached value of object `num`, if it was loaded or added.
+    pub fn loaded(doc: *const Document, num: u32) ?Object {
+        if (num >= doc.slots.items.len) return null;
+        return doc.slots.items[num].value;
+    }
+
+    /// Offset of the newest cross-reference section ("startxref").
+    pub fn startXref(doc: *Document) ?u64 {
+        return doc.findStartXref();
+    }
+
     fn lengthResolver(doc: *Document) parser_mod.LengthResolver {
         return .{ .ctx = doc, .resolveFn = resolveLengthCb };
     }

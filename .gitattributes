@@ -9,3 +9,4 @@
 *.ttf binary
 *.bcmap binary
 *.bin binary
+*.p12 binary
