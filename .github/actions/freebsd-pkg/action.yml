@@ -13,7 +13,7 @@ runs:
           liblua5.2-dev liblzo2-dev libattr1-dev libacl1-dev > /dev/null
 
     - id: cache
-      uses: actions/cache@v6
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.local/freebsd-pkg
         key: freebsd-pkg-2.9.4-${{ runner.os }}-${{ runner.arch }}-${{ env.ImageOS }}

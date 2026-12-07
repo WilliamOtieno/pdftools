@@ -36,7 +36,7 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install from the apt repository
         run: |
           curl -fsSL "$SITE_URL/pdftools.gpg" | sudo tee /usr/share/keyrings/pdftools.gpg > /dev/null
@@ -56,7 +56,7 @@ jobs:
     container: fedora:latest
     steps:
       - run: dnf install -y -q git-core
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install from the dnf repository
         run: |
           curl -fsSL -o /etc/yum.repos.d/pdftools.repo "$SITE_URL/pdftools.repo"
@@ -75,7 +75,7 @@ jobs:
           - { release: '15', arch: aarch64 }
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: check
         run: |
           if curl -fsS -o /dev/null "$SITE_URL/pdftools.conf"; then
@@ -85,7 +85,7 @@ jobs:
           fi
       - if: steps.check.outputs.published
         name: Install from the pkg repository
-        uses: vmactions/freebsd-vm@v1
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: ${{ matrix.release }}
           arch: ${{ matrix.arch }}
@@ -114,7 +114,7 @@ jobs:
           - { os: ubuntu-24.04-arm, arch: aarch64 }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: check
         run: |
           if curl -fsS -o /dev/null "$SITE_URL/termux/dists/stable/InRelease"; then
@@ -162,7 +162,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Download and check the archive
         run: |
           name=pdftools-${{ needs.latest.outputs.version }}-${{ matrix.platform }}
@@ -183,7 +183,7 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_ENV_HINTS: 1
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: check
         run: |
           if gh api repos/WilliamOtieno/homebrew-tap/contents/Formula/pdftools.rb --silent 2> /dev/null; then
@@ -201,7 +201,7 @@ jobs:
     needs: latest
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: check
         shell: bash
         run: |
@@ -229,7 +229,7 @@ jobs:
     container: archlinux:latest
     steps:
       - run: pacman -Syu --noconfirm --needed base-devel git > /dev/null
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: check
         run: |
           if grep -q '"resultcount":1' <<< "$(curl -fsS 'https://aur.archlinux.org/rpc/v5/info?arg[]=pdftools-bin')"; then
@@ -252,7 +252,7 @@ jobs:
     needs: latest
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - id: check
         shell: pwsh
         run: |
