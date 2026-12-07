@@ -13,6 +13,8 @@ book=$fx/server/book10.pdf
 letter=$fx/server/letter.pdf
 form=$fx/forms/form.pdf
 sign=$fx/sign
+# Fixture keys are stored as "TESTING KEY" PEM blocks (tests/fixtures/sign/make.sh).
+testkey() { sed 's/TESTING KEY-----/PRIVATE KEY-----/' "$sign/$1" > "$out/$1" && echo "$out/$1"; }
 out=zig-out/smoke
 rm -rf "$out"
 mkdir -p "$out"
@@ -82,9 +84,9 @@ echo "ok   signatures tampered"
 
 # Without --field the only empty field (Approval) is signed; --page makes a new one.
 "$bin" sign "$sign/unsigned.pdf" --cert "$sign/signer-ec.pem" --chain "$sign/intermediate.pem" \
-	--key "$sign/signer-ec.key" --reason Smoke -o "$out/signed1.pdf"
+	--key "$(testkey signer-ec.key)" --reason Smoke -o "$out/signed1.pdf"
 "$bin" sign "$out/signed1.pdf" --rect '300 50 200 60' --page 1 --cert "$sign/signer-rsa.pem" \
-	--key "$sign/signer-rsa.key" --name 'Smoke Test' -o "$out/signed2.pdf"
+	--key "$(testkey signer-rsa.key)" --name 'Smoke Test' -o "$out/signed2.pdf"
 "$bin" signatures "$out/signed2.pdf" --trust "$sign/ca.pem" | tr -d '\r' > "$out/signed.txt"
 expect sign "2 signature field(s), 2 signed, 0 broken" "$(tail -n 1 "$out/signed.txt")"
 expect "sign integrity" 2 "$(grep -c '^  Integrity: *ok' "$out/signed.txt")"

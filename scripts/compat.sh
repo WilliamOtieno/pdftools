@@ -100,10 +100,12 @@ done
 # Signed files: pdftk reads them as before, Ghostscript renders them, and
 # openssl verifies each CMS signature over its byte ranges.
 sign=$fx/sign
+# Fixture keys are stored as "TESTING KEY" PEM blocks (tests/fixtures/sign/make.sh).
+testkey() { sed 's/TESTING KEY-----/PRIVATE KEY-----/' "$sign/$1" > "$out/$1" && echo "$out/$1"; }
 "$bin" sign "$sign/unsigned.pdf" --field Approval --cert "$sign/signer-rsa.pem" --chain "$sign/ca.pem" \
-	--key "$sign/signer-rsa.key" --reason Compatibility -o "$out/signed1.pdf"
+	--key "$(testkey signer-rsa.key)" --reason Compatibility -o "$out/signed1.pdf"
 "$bin" sign "$out/signed1.pdf" --field Visible --rect '300 50 200 60' --cert "$sign/signer-ec.pem" \
-	--chain "$sign/intermediate.pem" --chain "$sign/ca.pem" --key "$sign/signer-ec.key" -o "$out/signed.pdf"
+	--chain "$sign/intermediate.pem" --chain "$sign/ca.pem" --key "$(testkey signer-ec.key)" -o "$out/signed.pdf"
 for op in dump_data dump_data_fields dump_data_annots; do
 	if diff <("$bin" "$out/signed.pdf" "$op") <(pdftk "$out/signed.pdf" "$op") > /dev/null; then
 		echo "ok   $op signed.pdf"
