@@ -12,8 +12,12 @@ pub const usage =
     \\Start the web editor and preload the given files. It binds to
     \\localhost by default; every edit is done by pdftools itself, the
     \\browser only renders pages (PDF.js). The documentation is at /docs.
+    \\There is no login: with --host 0.0.0.0, everyone who can reach the
+    \\port can open, edit and download the documents.
     \\
     \\  --host ADDR       address to bind (default 127.0.0.1; 0.0.0.0 for all)
+    \\  --allow-host NAME also accept requests for this host name (repeatable);
+    \\                    localhost and IP addresses are always accepted
     \\  --port N, -p N    port (default 8080; 0 picks a free port)
     \\  --open            open the editor in the default browser
     \\  --password PW     password for the preloaded encrypted files
@@ -26,12 +30,18 @@ pub const usage =
 
 pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var opts: server.Options = .{};
+    var allow_hosts: std.ArrayList([]const u8) = .empty;
     var open_browser = false;
     var password: []const u8 = "";
     var a = common.Args.init(args);
     while (try a.nextFlag(ctx.arena)) |flag| {
         if (eql(flag, "--host")) {
             opts.host = try a.value(ctx, flag);
+        } else if (eql(flag, "--allow-host")) {
+            const name = try a.value(ctx, flag);
+            if (name.len == 0 or std.mem.indexOfAny(u8, name, ":/[] ") != null)
+                return ctx.fail("serve: --allow-host takes a host name without a port, such as 'mybox.local'", .{});
+            try allow_hosts.append(ctx.arena, name);
         } else if (eql(flag, "--port") or eql(flag, "-p")) {
             const v = try a.value(ctx, flag);
             opts.port = std.fmt.parseInt(u16, v, 10) catch return ctx.fail("serve: invalid port '{s}'", .{v});
@@ -55,6 +65,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
         }
     }
 
+    opts.allow_hosts = allow_hosts.items;
     var srv: server.Server = .init(ctx.gpa, ctx.io, opts);
     defer srv.deinit();
 

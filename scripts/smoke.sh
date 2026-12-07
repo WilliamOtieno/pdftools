@@ -148,4 +148,18 @@ id=$(curl -sf --data-binary "@$sign/pyhanko-rsa.pdf" "$url/api/docs?name=signed.
 grep -q '"integrity":{"status":"ok"' <<< "$(curl -sf "$url/api/docs/$id/signatures")" || fail "serve: signatures"
 echo "ok   serve signatures"
 
+# Requests for other host names (DNS rebinding) and from other sites (CSRF)
+# are refused; the editor's own requests, which browsers mark as same-origin,
+# pass.
+status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+same=(-H "Origin: $url" -H 'Sec-Fetch-Site: same-origin')
+expect "serve foreign Host" 403 "$(status -H 'Host: rebind.example:80' "$url/api/docs")"
+expect "serve cross-site read" 403 "$(status -H 'Sec-Fetch-Site: cross-site' "$url/api/docs")"
+expect "serve foreign Origin" 403 "$(status -H 'Origin: http://evil.example' -H 'Content-Type: text/plain' -d x "$url/api/docs/$id/undo")"
+expect "serve cross-site form" 403 "$(status -H 'Sec-Fetch-Site: cross-site' -d a=b "$url/api/blobs")"
+expect "serve other local origin" 403 "$(status -H 'Origin: http://localhost:1' -X DELETE "$url/api/docs/$id")"
+expect "serve same-origin open" 201 "$(status "${same[@]}" -H 'Content-Type: application/pdf' --data-binary "@$letter" "$url/api/docs?name=ui.pdf")"
+expect "serve same-origin edit" 200 "$(status "${same[@]}" -H 'Content-Type: application/json' -d '{"op":"rotate","pages":[0]}' "$url/api/docs/$id/ops")"
+expect "serve same-origin close" 200 "$(status "${same[@]}" -X DELETE "$url/api/docs/$id")"
+
 echo "all smoke tests passed"

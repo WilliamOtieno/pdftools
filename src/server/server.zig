@@ -4,6 +4,12 @@
 //! the default `std.Io.Threaded`) per connection, HTTP/1.1 keep-alive, request
 //! bodies up to `max_body` bytes. Static assets (the web UI and PDF.js) are
 //! embedded in the binary; `/api/...` is the JSON API (api.zig).
+//!
+//! There is no authentication, so every request is checked before it is
+//! served (`refusal`): the Host header must name this machine (DNS
+//! rebinding), state-changing requests must come from the editor's own origin
+//! (cross-site request forgery), and other sites may not call the API at all.
+//! No CORS headers are sent.
 
 const std = @import("std");
 const Io = std.Io;
@@ -26,6 +32,9 @@ pub const Options = struct {
     /// Development: serve the UI files from this directory (src/server/assets)
     /// instead of the copies embedded in the binary.
     assets_dir: ?[]const u8 = null,
+    /// Host names accepted in the Host header besides localhost and IP
+    /// addresses (`--allow-host`), for a name of this machine on the network.
+    allow_hosts: []const []const u8 = &.{},
 };
 
 pub const Server = struct {
@@ -36,7 +45,6 @@ pub const Server = struct {
     listener: ?Io.net.Server = null,
     /// Bound address (with the actual port when 0 was requested).
     address: Io.net.IpAddress = undefined,
-    loopback: bool = true,
 
     pub fn init(gpa: Allocator, io: Io, opts: Options) Server {
         return .{ .gpa = gpa, .io = io, .opts = opts, .store = .init(gpa, io) };
@@ -53,10 +61,6 @@ pub const Server = struct {
         const l = try addr.listen(s.io, .{ .reuse_address = true });
         s.address = l.socket.address;
         s.listener = l;
-        s.loopback = switch (s.address) {
-            .ip4 => |a4| a4.bytes[0] == 127,
-            .ip6 => |a6| Io.net.Ip6Address.isLoopBack(a6),
-        };
     }
 
     pub fn port(s: *const Server) u16 {
@@ -142,8 +146,11 @@ pub const Server = struct {
             .content_type = if (req.head.content_type) |ct| try arena.dupe(u8, ct) else null,
         };
 
-        if (s.loopback and !s.hostAllowed(req)) {
-            try x.sendError(.forbidden, "Forbidden", "host not allowed (DNS rebinding protection)");
+        if (refusal(requestFacts(req, x.path), s.opts.allow_hosts)) |why| {
+            // Skip a small body to keep the connection; close it rather
+            // than read a large one.
+            x.keep_alive = req.head.transfer_encoding == .none and (req.head.content_length orelse 0) <= 64 * 1024;
+            try x.sendError(.forbidden, "Forbidden", why);
         } else if (std.mem.startsWith(u8, x.path, "/api/")) {
             api.handle(&x) catch |err| switch (err) {
                 error.WriteFailed, error.ReadFailed => return err,
@@ -169,22 +176,6 @@ pub const Server = struct {
                 @tagName(x.method), target, @backingInt(x.status), us / 1000, (us % 1000) / 100, x.sent_bytes,
             });
         }
-    }
-
-    fn hostAllowed(s: *Server, req: *http.Server.Request) bool {
-        var it = req.iterateHeaders();
-        while (it.next()) |h| {
-            if (!std.ascii.eqlIgnoreCase(h.name, "host")) continue;
-            const host = h.value;
-            const name = if (std.mem.startsWith(u8, host, "[")) blk: {
-                const end = std.mem.indexOfScalar(u8, host, ']') orelse return false;
-                break :blk host[1..end];
-            } else if (std.mem.lastIndexOfScalar(u8, host, ':')) |c| host[0..c] else host;
-            _ = s;
-            return std.ascii.eqlIgnoreCase(name, "localhost") or std.mem.eql(u8, name, "127.0.0.1") or
-                std.mem.eql(u8, name, "::1") or std.ascii.endsWithIgnoreCase(name, ".localhost");
-        }
-        return true; // HTTP/1.0 clients without Host
     }
 
     fn serveStatic(s: *Server, x: *Exchange) !void {
@@ -342,6 +333,109 @@ pub fn percentDecode(a: Allocator, s: []const u8, plus_is_space: bool) ![]u8 {
     return out[0..n];
 }
 
+/// What `refusal` looks at in a request.
+pub const RequestFacts = struct {
+    method: http.Method,
+    path: []const u8,
+    host: ?[]const u8 = null,
+    origin: ?[]const u8 = null,
+    /// Sec-Fetch-Site.
+    fetch_site: ?[]const u8 = null,
+    /// One of these headers came more than once.
+    duplicate: bool = false,
+};
+
+fn requestFacts(req: *const http.Server.Request, path: []const u8) RequestFacts {
+    var f: RequestFacts = .{ .method = req.head.method, .path = path };
+    var it = req.iterateHeaders();
+    while (it.next()) |h| {
+        const slot = if (std.ascii.eqlIgnoreCase(h.name, "host"))
+            &f.host
+        else if (std.ascii.eqlIgnoreCase(h.name, "origin"))
+            &f.origin
+        else if (std.ascii.eqlIgnoreCase(h.name, "sec-fetch-site"))
+            &f.fetch_site
+        else
+            continue;
+        if (slot.* != null) f.duplicate = true;
+        slot.* = h.value;
+    }
+    return f;
+}
+
+/// Why a request must be refused, or null to serve it.
+///
+/// - The Host header must name this machine (`hostAllowed`): a web page that
+///   rebinds its own domain name to this address sends that name.
+/// - Other sites may not use the API, and requests that change state (all
+///   but GET and HEAD) must come from the editor's own origin. Browsers send
+///   Sec-Fetch-Site and Origin with such requests; a request with neither
+///   comes from a program such as curl, not from a web page.
+pub fn refusal(f: RequestFacts, allow_hosts: []const []const u8) ?[]const u8 {
+    if (f.duplicate) return "duplicate Host, Origin or Sec-Fetch-Site header";
+    if (f.host) |h| if (!hostAllowed(h, allow_hosts))
+        return "host not allowed (DNS rebinding protection; see serve --allow-host)";
+    const safe = f.method == .GET or f.method == .HEAD;
+    if (f.fetch_site) |site| {
+        const own = std.ascii.eqlIgnoreCase(site, "same-origin") or std.ascii.eqlIgnoreCase(site, "none");
+        if (!own and (!safe or std.mem.startsWith(u8, f.path, "/api/"))) return "cross-site request refused";
+    }
+    if (!safe) if (f.origin) |origin| if (!sameOrigin(origin, f.host)) return "cross-origin request refused";
+    return null;
+}
+
+/// Whether `origin` ("http://localhost:8080") is the origin the request was
+/// sent to, according to its Host header.
+fn sameOrigin(origin: []const u8, host: ?[]const u8) bool {
+    const h = host orelse return false;
+    // "null" (sandboxed frames, file: pages) and other schemes never match.
+    const rest = if (std.ascii.startsWithIgnoreCase(origin, "http://"))
+        origin["http://".len..]
+    else if (std.ascii.startsWithIgnoreCase(origin, "https://"))
+        origin["https://".len..]
+    else
+        return false;
+    return std.ascii.eqlIgnoreCase(rest, h);
+}
+
+/// Whether a Host header value names this server: an IP address, localhost
+/// or a name under .localhost, or one of `allow_hosts`. DNS rebinding needs
+/// a host name that the attacker controls, so other names are refused; an IP
+/// address cannot be rebound. The port is not compared: it differs behind
+/// forwarded ports (ssh -L, containers) and plays no part in rebinding.
+pub fn hostAllowed(host: []const u8, allow_hosts: []const []const u8) bool {
+    if (host.len == 0) return false;
+    if (host[0] == '[') {
+        const end = std.mem.indexOfScalar(u8, host, ']') orelse return false;
+        if (!validPort(host[end + 1 ..])) return false;
+        const ip = host[1..end];
+        // Zone ids ("%25eth0") need a system lookup; browsers do not send them.
+        if (std.mem.indexOfScalar(u8, ip, '%') != null) return false;
+        _ = Io.net.Ip6Address.parse(ip, 0) catch return false;
+        return true;
+    }
+    const colon = std.mem.lastIndexOfScalar(u8, host, ':');
+    if (!validPort(if (colon) |c| host[c..] else "")) return false;
+    var name = host[0 .. colon orelse host.len];
+    if (Io.net.Ip4Address.parse(name, 0)) |_| return true else |_| {}
+    if (std.mem.endsWith(u8, name, ".")) name = name[0 .. name.len - 1]; // "localhost."
+    if (name.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(name, "localhost") or std.ascii.endsWithIgnoreCase(name, ".localhost")) return true;
+    for (allow_hosts) |a| {
+        const want = if (std.mem.endsWith(u8, a, ".")) a[0 .. a.len - 1] else a;
+        if (std.ascii.eqlIgnoreCase(name, want)) return true;
+    }
+    return false;
+}
+
+/// "", or ":" and at most five digits.
+fn validPort(s: []const u8) bool {
+    if (s.len == 0) return true;
+    if (s[0] != ':' or s.len > 6) return false;
+    for (s[1..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}
+
 pub fn logLine(comptime fmt: []const u8, args: anytype) void {
     std.debug.print("[serve] " ++ fmt ++ "\n", args);
 }
@@ -351,6 +445,66 @@ test "percentDecode" {
     defer arena.deinit();
     const r = try percentDecode(arena.allocator(), "a%20b+c%2", true);
     try std.testing.expectEqualStrings("a b c%2", r);
+}
+
+test hostAllowed {
+    const t = std.testing;
+    const none: []const []const u8 = &.{};
+    for ([_][]const u8{
+        "localhost:8080",   "LocalHost",      "localhost.:8080", "app.localhost:8080",
+        "127.0.0.1:8080",   "127.0.0.1",      "[::1]:8080",      "[::1]",
+        "192.168.1.20:443", "[fe80::1]:8080", "0.0.0.0:8080",    "localhost:",
+    }) |h| {
+        t.expect(hostAllowed(h, none)) catch |err| {
+            std.debug.print("refused: {s}\n", .{h});
+            return err;
+        };
+    }
+    for ([_][]const u8{
+        "evil.example:8080", "127.0.0.1.nip.io:8080", "localhost.evil.example", "evil-localhost",
+        "",                  "[::1",                  "[::1]x",                 "[fe80::1%25en0]:8080",
+        "::1",               "localhost:80x",         "localhost:8080:1",       "pdf.lan:8080",
+        "127.1:8080",        "localhost:1234567",     ":8080",                  "[evil.example]:8080",
+    }) |h| {
+        t.expect(!hostAllowed(h, none)) catch |err| {
+            std.debug.print("allowed: {s}\n", .{h});
+            return err;
+        };
+    }
+    try t.expect(hostAllowed("PDF.lan:8080", &.{"pdf.lan"}));
+    try t.expect(hostAllowed("pdf.lan.", &.{"pdf.lan"}));
+    try t.expect(!hostAllowed("x.pdf.lan", &.{"pdf.lan"}));
+}
+
+test refusal {
+    const t = std.testing;
+    const none: []const []const u8 = &.{};
+    const host = "localhost:8080";
+    // What the editor sends.
+    try t.expectEqual(null, refusal(.{ .method = .GET, .path = "/", .host = host, .fetch_site = "none" }, none));
+    try t.expectEqual(null, refusal(.{ .method = .GET, .path = "/api/docs", .host = host, .fetch_site = "same-origin" }, none));
+    try t.expectEqual(null, refusal(.{ .method = .POST, .path = "/api/docs", .host = host, .origin = "http://localhost:8080", .fetch_site = "same-origin" }, none));
+    try t.expectEqual(null, refusal(.{ .method = .DELETE, .path = "/api/docs/x", .host = "[::1]:8080", .origin = "http://[::1]:8080" }, none));
+    // Behind a TLS proxy (with --allow-host).
+    try t.expectEqual(null, refusal(.{ .method = .POST, .path = "/api/docs", .host = "pdf.lan", .origin = "https://pdf.lan" }, &.{"pdf.lan"}));
+    // Programs without Origin and Sec-Fetch-Site (curl), HTTP/1.0 without Host.
+    try t.expectEqual(null, refusal(.{ .method = .POST, .path = "/api/docs", .host = host }, none));
+    try t.expectEqual(null, refusal(.{ .method = .GET, .path = "/api/docs" }, none));
+    // A link from another site to the editor.
+    try t.expectEqual(null, refusal(.{ .method = .GET, .path = "/", .host = host, .fetch_site = "cross-site" }, none));
+
+    // DNS rebinding.
+    try t.expect(refusal(.{ .method = .GET, .path = "/api/docs", .host = "evil.example:8080", .fetch_site = "same-origin" }, none) != null);
+    // Cross-site requests: forms, fetch(no-cors), other local servers.
+    try t.expect(refusal(.{ .method = .POST, .path = "/api/docs", .host = host, .origin = "http://evil.example", .fetch_site = "cross-site" }, none) != null);
+    try t.expect(refusal(.{ .method = .POST, .path = "/api/docs", .host = host, .origin = "http://evil.example" }, none) != null);
+    try t.expect(refusal(.{ .method = .POST, .path = "/api/blobs", .host = host, .origin = "null" }, none) != null);
+    try t.expect(refusal(.{ .method = .POST, .path = "/api/docs", .host = host, .origin = "http://localhost:3000", .fetch_site = "same-site" }, none) != null);
+    try t.expect(refusal(.{ .method = .POST, .path = "/api/docs", .host = host, .fetch_site = "cross-site" }, none) != null);
+    try t.expect(refusal(.{ .method = .POST, .path = "/x", .host = host, .fetch_site = "same-site" }, none) != null);
+    try t.expect(refusal(.{ .method = .POST, .path = "/api/docs", .origin = "http://localhost:8080" }, none) != null);
+    try t.expect(refusal(.{ .method = .GET, .path = "/api/docs/x/pdf", .host = host, .fetch_site = "cross-site" }, none) != null);
+    try t.expect(refusal(.{ .method = .GET, .path = "/api/docs", .host = host, .duplicate = true }, none) != null);
 }
 
 test {
