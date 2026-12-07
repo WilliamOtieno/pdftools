@@ -337,7 +337,11 @@ fn walk(doc: *Document, a: Allocator, arr: *Array, prefix: []const u8, out: *std
             const part = try forms.decodeText(a, raw);
             name = if (prefix.len > 0) try std.mem.concat(a, u8, &.{ prefix, ".", part }) else part;
         }
-        const kids = try doc.getArray(d, "Kids");
+        var kids = try doc.getArray(d, "Kids");
+        // A Kids array shared with an earlier node adds nothing new.
+        if (kids) |ks| if ((try visited.getOrPut(a, @intFromPtr(ks))).found_existing) {
+            kids = null;
+        };
         var child_fields = false;
         if (kids) |ks| for (ks.items) |k| {
             if (try doc.resolveDict(k)) |kd| child_fields = child_fields or kd.contains("T");

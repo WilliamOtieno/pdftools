@@ -794,7 +794,12 @@ fn walkTree(m: *Model, kids: *const Array, prefix: []const u8, visited: *std.Aut
             name = if (prefix.len > 0) try std.mem.concat(m.a, u8, &.{ prefix, ".", part }) else part;
             has_t = true;
         };
-        const sub = try doc.getArray(d, "Kids");
+        var sub = try doc.getArray(d, "Kids");
+        // A Kids array shared with an earlier node adds nothing new; shared
+        // by thousands of fields it was scanned and copied for each.
+        if (sub) |sk| if ((try visited.getOrPut(m.a, @intFromPtr(sk))).found_existing) {
+            sub = null;
+        };
         var child_fields = false;
         if (sub) |sk| for (sk.items) |k| {
             if ((try doc.resolve(k)).asDict()) |kd| {
@@ -2750,6 +2755,22 @@ fn buildFormFixture(gpa: Allocator) ![]u8 {
 fn parseObj(a: Allocator, src: []const u8) !Object {
     var p = @import("parser.zig").Parser.init(a, src);
     return p.parseObject();
+}
+
+test "fields sharing one Kids array" {
+    const gpa = std.testing.allocator;
+    // Thousands of fields sharing a large Kids array took gigabytes.
+    const pdf = "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [10 0 R 11 0 R 12 0 R] >> >> endobj\n" ++
+        "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Annots [8 0 R 9 0 R] >> endobj\n" ++
+        "7 0 obj [8 0 R 9 0 R] endobj\n8 0 obj << /Subtype /Widget /Rect [0 0 9 9] >> endobj\n9 0 obj << /Subtype /Widget /Rect [0 0 9 9] >> endobj\n" ++
+        "10 0 obj << /FT /Tx /T (a) /Kids 7 0 R >> endobj\n11 0 obj << /FT /Tx /T (b) /Kids 7 0 R >> endobj\n" ++
+        "12 0 obj << /FT /Tx /T (c) /Kids 7 0 R >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n";
+    const doc = try Document.open(gpa, pdf, .{});
+    defer doc.deinit();
+    const fields = try listFields(doc, gpa);
+    try std.testing.expectEqual(@as(usize, 3), fields.len);
+    try std.testing.expectEqual(@as(usize, 2), fields[0].widgets.len);
+    try std.testing.expectEqual(@as(usize, 0), fields[1].widgets.len);
 }
 
 test "dump, fill and flatten an in-memory form" {
