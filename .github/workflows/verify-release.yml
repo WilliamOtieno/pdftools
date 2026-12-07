@@ -3,6 +3,10 @@ name: Verify release
 # Installs the latest release the way the README says, from the published
 # repositories and archives. Package managers whose publishing is not set
 # up yet are skipped with a notice.
+#
+# The published keys must be the signing key below, and SHA256SUMS must be
+# signed with it. KEY_FINGERPRINT and FREEBSD_KEY_SHA256 (of pdftools.pub)
+# change only when the key does.
 
 on:
   workflow_run:
@@ -15,6 +19,8 @@ permissions:
 
 env:
   SITE_URL: https://williamotieno.github.io/pdftools
+  KEY_FINGERPRINT: 64311D117FE2C61573EC63672149B3772ED07FFF
+  FREEBSD_KEY_SHA256: 0879f0bccef7b45805dd42bbb1f8f8413168adf01174ef53270eb3da028b446c
 
 jobs:
   latest:
@@ -27,6 +33,8 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
+      sums: ${{ steps.sums.outputs.sha256 }}
+      signed: ${{ steps.sums.outputs.signed }}
     steps:
       - id: tag
         env:
@@ -35,6 +43,33 @@ jobs:
           tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+      - name: Check the published keys
+        run: |
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          for f in pdftools.asc pdftools.gpg pdftools.pub; do curl -fsSL -o "$f" "$SITE_URL/$f"; done
+          for f in pdftools.asc pdftools.gpg; do
+            keys=$(gpg --batch --show-keys --with-colons "$f" | awk -F: '$1 == "pub" { n++; getline; print $10 } END { if (n != 1) print "more than one key" }')
+            [ "$keys" = "$KEY_FINGERPRINT" ] || { echo "::error::$f has $keys, not $KEY_FINGERPRINT"; exit 1; }
+          done
+          echo "$FREEBSD_KEY_SHA256  pdftools.pub" | sha256sum -c -
+          gpg --batch --quiet --import pdftools.asc
+      - id: sums
+        name: Check the signature of SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --pattern SHA256SUMS.asc
+          if [ -f SHA256SUMS.asc ]; then
+            signer=$(gpg --batch --status-fd 1 --verify SHA256SUMS.asc SHA256SUMS 2> /dev/null | awk '$2 == "VALIDSIG" { print $NF }')
+            [ "$signer" = "$KEY_FINGERPRINT" ] || { echo "::error::SHA256SUMS is not signed with $KEY_FINGERPRINT"; exit 1; }
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::$TAG has no SHA256SUMS.asc: it was released before SHA256SUMS was signed"
+          fi
+          echo "sha256=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
   apt:
     needs: latest
@@ -52,6 +87,7 @@ jobs:
           VERSION: ${{ needs.latest.outputs.version }}
         run: |
           curl -fsSL "$SITE_URL/pdftools.gpg" | sudo tee /usr/share/keyrings/pdftools.gpg > /dev/null
+          grep -qx "fpr:::::::::$KEY_FINGERPRINT:" <<< "$(gpg --batch --show-keys --with-colons /usr/share/keyrings/pdftools.gpg)"
           echo "deb [signed-by=/usr/share/keyrings/pdftools.gpg] $SITE_URL/deb stable main" | sudo tee /etc/apt/sources.list.d/pdftools.list
           sudo apt-get update
           sudo apt-get install -y pdftools
@@ -110,7 +146,7 @@ jobs:
           release: ${{ matrix.release }}
           arch: ${{ matrix.arch }}
           copyback: false
-          envs: SITE_URL VERSION
+          envs: SITE_URL VERSION FREEBSD_KEY_SHA256
           # Without PKG_RWHICH_DATABASE=no, pkg update recompresses the file list of
           # every FreeBSD package: over a minute, and over ten under emulation.
           prepare: env ASSUME_ALWAYS_YES=yes PKG_RWHICH_DATABASE=no pkg install -y bash curl
@@ -119,6 +155,7 @@ jobs:
             freebsd-version
             mkdir -p /usr/local/etc/pkg/keys /usr/local/etc/pkg/repos
             fetch -o /usr/local/etc/pkg/keys/pdftools.pub "$SITE_URL/pdftools.pub"
+            test "$(sha256 -q /usr/local/etc/pkg/keys/pdftools.pub)" = "$FREEBSD_KEY_SHA256"
             fetch -o /usr/local/etc/pkg/repos/pdftools.conf "$SITE_URL/pdftools.conf"
             pkg install -y pdftools
             test "$(pdftools version)" = "pdftools $VERSION"
@@ -182,6 +219,9 @@ jobs:
           - { os: windows-latest, platform: windows-x86_64, ext: zip }
           - { os: windows-11-arm, platform: windows-aarch64, ext: zip }
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      attestations: read
     defaults:
       run:
         shell: bash
@@ -194,12 +234,19 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.latest.outputs.tag }}
           VERSION: ${{ needs.latest.outputs.version }}
+          SUMS_SHA256: ${{ needs.latest.outputs.sums }}
+          SIGNED: ${{ needs.latest.outputs.signed }}
           PLATFORM: ${{ matrix.platform }}
           EXT: ${{ matrix.ext }}
         run: |
           name=pdftools-$VERSION-$PLATFORM
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name.$EXT" --pattern SHA256SUMS
+          echo "$SUMS_SHA256  SHA256SUMS" | sha256sum -c -
           grep " $name.$EXT\$" SHA256SUMS | sha256sum -c -
+          if [ "$SIGNED" = true ]; then
+            gh attestation verify "$name.$EXT" --repo "$GITHUB_REPOSITORY" --source-ref "refs/tags/$TAG" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --deny-self-hosted-runners
+          fi
           if [ "$EXT" = zip ]; then unzip -q "$name.zip"; else tar -xzf "$name.tar.gz"; fi
           echo "BIN=$PWD/$name/pdftools" >> "$GITHUB_ENV"
       - run: bash scripts/smoke.sh "$BIN"
