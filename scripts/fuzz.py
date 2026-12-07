@@ -51,6 +51,8 @@ COMMANDS = [
     ["rotate", "{in}", "90", "-o", "{out}/r.pdf"],
     ["flatten", "{in}", "-o", "{out}/fl.pdf"],
     ["unpack", "{in}", "-d", "{out}/u"],
+    ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "20"],
+    ["xfa", "export", "{in}", "--xdp"],
 ]
 
 # Fixed inputs ({form}, {plain}, ...) are paths under the fixtures directory.
