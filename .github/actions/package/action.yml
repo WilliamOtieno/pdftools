@@ -25,7 +25,7 @@ runs:
         v=2.49.0
         f=nfpm_${v}_Linux_x86_64.tar.gz
         curl -fsSLO "https://github.com/goreleaser/nfpm/releases/download/v$v/$f"
-        curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v$v/checksums.txt" | grep " $f\$" | sha256sum -c -
+        echo "2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7  $f" | sha256sum -c -
         sudo tar -xzf "$f" -C /usr/local/bin nfpm
         rm "$f"
         nfpm --version | grep -m1 GitVersion

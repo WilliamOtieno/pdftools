@@ -213,9 +213,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release download v0.118.3 --repo termux/termux-app --pattern '*github-debug_x86_64.apk' --pattern '*github-debug_sha256sums'
-          sha256sum -c --ignore-missing termux-app_*_sha256sums
-          mv termux-app_*_x86_64.apk termux.apk
+          gh release download v0.118.3 --repo termux/termux-app --pattern '*github-debug_x86_64.apk' --output termux.apk
+          echo "3550e61f4d9eb49b712fd1bd9519dc37085a4d8eb597c57a340f0a64859b7144  termux.apk" | sha256sum -c -
       - name: Enable KVM
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
@@ -331,7 +330,7 @@ jobs:
       - name: Install Scoop
         shell: pwsh
         run: |
-          Invoke-Expression "& {$(Invoke-RestMethod get.scoop.sh)} -RunAsAdmin"
+          Invoke-Expression "& {$(Invoke-RestMethod https://get.scoop.sh)} -RunAsAdmin"
           Add-Content $env:GITHUB_PATH "$env:USERPROFILE\scoop\shims"
       - name: Install pdftools
         shell: pwsh

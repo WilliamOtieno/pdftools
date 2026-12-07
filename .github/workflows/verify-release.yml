@@ -255,7 +255,7 @@ jobs:
       - if: steps.check.outputs.published
         shell: pwsh
         run: |
-          Invoke-Expression "& {$(Invoke-RestMethod get.scoop.sh)} -RunAsAdmin"
+          Invoke-Expression "& {$(Invoke-RestMethod https://get.scoop.sh)} -RunAsAdmin"
           $env:PATH = "$env:USERPROFILE\scoop\shims;$env:PATH"
           scoop bucket add williamotieno https://github.com/WilliamOtieno/scoop-bucket
           scoop install pdftools
