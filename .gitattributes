@@ -8,3 +8,4 @@
 *.pfb binary
 *.ttf binary
 *.bcmap binary
+*.bin binary
