@@ -89,6 +89,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends dpkg-dev createrepo-c > /dev/null
+      - uses: ./.github/actions/freebsd-pkg
       - name: Import the signing key
         env:
           KEY: ${{ secrets.PACKAGE_SIGNING_KEY }}
@@ -104,7 +105,8 @@ jobs:
         run: |
           gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --exclude-drafts --json tagName --jq '.[].tagName' |
             while read -r tag; do
-              gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --pattern '*.rpm' --dir "packages/$tag"
+              gh release download "$tag" --repo "$GITHUB_REPOSITORY" --pattern '*.deb' --pattern '*.rpm' \
+                --pattern '*-freebsd-*.tar.gz' --dir "packages/$tag"
             done
       - run: bash scripts/repo.sh site "$SITE_URL" packages/*
       - uses: actions/upload-pages-artifact@v5

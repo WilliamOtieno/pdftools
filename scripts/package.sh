@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Packages the binaries of `zig build release` into dist/: a .tar.gz (Linux,
-# macOS) or .zip (Windows) per platform, .deb and .rpm packages for Linux,
-# and SHA256SUMS. Needs nfpm, zip and tar.
+# macOS, FreeBSD) or .zip (Windows) per platform, .deb and .rpm packages for
+# Linux, .deb packages for Termux on Android, and SHA256SUMS. Needs nfpm, zip
+# and tar.
 #
 #   scripts/package.sh
 #
@@ -15,7 +16,7 @@ version=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",.*/\1/p' build.zig.zon)
 release=zig-out/release
 dist=dist
 stage=$dist/stage
-targets=(linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64 windows-x86_64 windows-aarch64)
+targets=(linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64 windows-x86_64 windows-aarch64 freebsd-x86_64 freebsd-aarch64)
 
 for t in "${targets[@]}"; do
 	exe=pdftools
@@ -62,18 +63,26 @@ for t in "${targets[@]}"; do
 	fi
 done
 
+nfpm_config() { # arch deb-arch prefix binary: prints the path of an nfpm config
+	# nfpm expands variables in only some fields, so fill them all in here.
+	sed -e "s|\${VERSION}|$version|g" -e "s|\${ARCH}|$1|g" -e "s|\${DEB_ARCH}|$2|g" \
+		-e "s|\${PREFIX}|$3|g" -e "s|\${BINARY}|$4|g" -e "s|\${STAGE}|$stage|g" \
+		-e "s|\${RPM_SIGNING_KEY}|${RPM_SIGNING_KEY:-}|g" packaging/nfpm.yaml > "$stage/nfpm-$2.yaml"
+	echo "$stage/nfpm-$2.yaml"
+}
 for t in linux-x86_64 linux-aarch64; do
 	case $t in
 		linux-x86_64) arch=amd64 ;;
 		linux-aarch64) arch=arm64 ;;
 	esac
-	# nfpm expands variables in only some fields, so fill them all in here.
-	sed -e "s|\${VERSION}|$version|g" -e "s|\${ARCH}|$arch|g" \
-		-e "s|\${BINARY}|$release/$t/pdftools|g" -e "s|\${STAGE}|$stage|g" \
-		-e "s|\${RPM_SIGNING_KEY}|${RPM_SIGNING_KEY:-}|g" packaging/nfpm.yaml > "$stage/nfpm-$arch.yaml"
+	config=$(nfpm_config "$arch" "$arch" /usr "$release/$t/pdftools")
 	for packager in deb rpm; do
-		nfpm package --config "$stage/nfpm-$arch.yaml" --packager "$packager" --target "$dist/" > /dev/null
+		nfpm package --config "$config" --packager "$packager" --target "$dist/" > /dev/null
 	done
+	# Termux runs the same static binary under its own prefix. Its package
+	# architectures are aarch64 and x86_64.
+	config=$(nfpm_config "$arch" "${t#linux-}" /data/data/com.termux/files/usr "$release/$t/pdftools")
+	nfpm package --config "$config" --packager deb --target "$dist/pdftools-$version-termux-${t#linux-}.deb" > /dev/null
 done
 
 rm -rf "$stage"

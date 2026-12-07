@@ -1,5 +1,7 @@
 # .deb and .rpm packages. scripts/package.sh fills in VERSION, ARCH (amd64
-# or arm64), BINARY, STAGE and RPM_SIGNING_KEY (empty: unsigned .rpm).
+# or arm64), DEB_ARCH (the same, or aarch64 or x86_64 for Termux), PREFIX
+# (/usr, or Termux's /data/data/com.termux/files/usr), BINARY, STAGE and
+# RPM_SIGNING_KEY (empty: unsigned .rpm).
 name: pdftools
 version: ${VERSION}
 release: 1
@@ -20,30 +22,33 @@ description: |-
 
 contents:
   - src: ${BINARY}
-    dst: /usr/bin/pdftools
+    dst: ${PREFIX}/bin/pdftools
     file_info:
       mode: 0755
   - src: ${STAGE}/copyright
-    dst: /usr/share/doc/pdftools/copyright
+    dst: ${PREFIX}/share/doc/pdftools/copyright
     file_info:
       mode: 0644
     packager: deb
   - src: LICENSE
-    dst: /usr/share/licenses/pdftools/LICENSE
+    dst: ${PREFIX}/share/licenses/pdftools/LICENSE
     type: license
     file_info:
       mode: 0644
     packager: rpm
   - src: ${STAGE}/THIRD_PARTY_LICENSES
-    dst: /usr/share/licenses/pdftools/THIRD_PARTY_LICENSES
+    dst: ${PREFIX}/share/licenses/pdftools/THIRD_PARTY_LICENSES
     type: license
     file_info:
       mode: 0644
     packager: rpm
   - src: README.md
-    dst: /usr/share/doc/pdftools/README.md
+    dst: ${PREFIX}/share/doc/pdftools/README.md
     file_info:
       mode: 0644
+
+deb:
+  arch: ${DEB_ARCH}
 
 rpm:
   summary: PDF toolkit that replaces pdftk, pdfjam and ImageMagick convert

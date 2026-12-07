@@ -17,6 +17,8 @@ is all that needs to be installed.
 | macOS, Linux (Homebrew) | `brew install williamotieno/tap/pdftools` |
 | Debian, Ubuntu | apt repository, below |
 | Fedora, RHEL | dnf repository, below |
+| FreeBSD | pkg repository, below |
+| Android (Termux) | apt repository for Termux's pkg, below |
 | Windows (Scoop) | `scoop bucket add williamotieno https://github.com/WilliamOtieno/scoop-bucket` then `scoop install pdftools` |
 
 Debian and Ubuntu (amd64, arm64):
@@ -34,8 +36,27 @@ sudo curl -fsSL -o /etc/yum.repos.d/pdftools.repo https://williamotieno.github.i
 sudo dnf install pdftools
 ```
 
+FreeBSD 14 and 15 (amd64, aarch64), as root:
+
+```sh
+mkdir -p /usr/local/etc/pkg/keys /usr/local/etc/pkg/repos
+fetch -o /usr/local/etc/pkg/keys/pdftools.pub https://williamotieno.github.io/pdftools/pdftools.pub
+fetch -o /usr/local/etc/pkg/repos/pdftools.conf https://williamotieno.github.io/pdftools/pdftools.conf
+pkg install pdftools
+```
+
+Termux on Android 11 or later (aarch64, x86_64):
+
+```sh
+mkdir -p $PREFIX/etc/apt/keyrings
+curl -fsSL -o $PREFIX/etc/apt/keyrings/pdftools.gpg https://williamotieno.github.io/pdftools/pdftools.gpg
+echo "deb [signed-by=$PREFIX/etc/apt/keyrings/pdftools.gpg] https://williamotieno.github.io/pdftools/termux stable main" > $PREFIX/etc/apt/sources.list.d/pdftools.list
+pkg install pdftools
+```
+
 The repositories and packages are signed with the key
-`6431 1D11 7FE2 C615 73EC  6367 2149 B377 2ED0 7FFF`.
+`6431 1D11 7FE2 C615 73EC  6367 2149 B377 2ED0 7FFF`; the FreeBSD
+repositories with its RSA key, `pdftools.pub`.
 Static binaries for every platform are on the
 [releases page](https://github.com/WilliamOtieno/pdftools/releases).
 

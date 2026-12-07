@@ -85,23 +85,29 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
 
 fn openBrowser(ctx: *Ctx, url: []const u8) void {
     const builtin = @import("builtin");
-    const argv: []const []const u8 = switch (builtin.os.tag) {
-        .macos => &.{ "open", url },
+    // Each command is tried in turn while the previous one is not installed.
+    const commands: []const []const []const u8 = switch (builtin.os.tag) {
+        .macos => &.{&.{ "open", url }},
         // `start` is a cmd built-in whose first quoted argument is the window
         // title; the empty argument is passed on as "".
-        .windows => &.{ "cmd", "/c", "start", "", url },
-        else => &.{ "xdg-open", url },
+        .windows => &.{&.{ "cmd", "/c", "start", "", url }},
+        // Termux on Android has termux-open-url instead of xdg-open.
+        else => &.{ &.{ "xdg-open", url }, &.{ "termux-open-url", url } },
     };
-    var child = std.process.spawn(ctx.io, .{
-        .argv = argv,
-        .stdin = .ignore,
-        .stdout = .ignore,
-        .stderr = .ignore,
-    }) catch |err| {
-        ctx.warn("cannot open a browser: {s}", .{@errorName(err)});
+    for (commands, 1..) |argv, n| {
+        var child = std.process.spawn(ctx.io, .{
+            .argv = argv,
+            .stdin = .ignore,
+            .stdout = .ignore,
+            .stderr = .ignore,
+        }) catch |err| {
+            if (err == error.FileNotFound and n < commands.len) continue;
+            ctx.warn("cannot open a browser: {s}", .{@errorName(err)});
+            return;
+        };
+        _ = child.wait(ctx.io) catch {};
         return;
-    };
-    _ = child.wait(ctx.io) catch {};
+    }
 }
 
 test {

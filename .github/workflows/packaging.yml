@@ -1,8 +1,9 @@
 name: Packaging
 
 # Builds every package with a throwaway signing key, then installs it the
-# way users will (apt, dnf, makepkg, brew, scoop, winget) and runs the smoke
-# tests against the installed binary. Archives are served from 127.0.0.1.
+# way users will (apt, dnf, FreeBSD pkg, Termux pkg, makepkg, brew, scoop,
+# winget) and runs the smoke tests against the installed binary. Archives
+# are served from 127.0.0.1.
 
 on:
   push:
@@ -43,6 +44,7 @@ jobs:
         run: |
           bash scripts/manifests.sh
           bash scripts/manifests.sh "$BASE_URL" dist/manifests-test
+      - uses: ./.github/actions/freebsd-pkg
       - name: Repository site
         run: SIGNING_KEY=${{ steps.package.outputs.fingerprint }} bash scripts/repo.sh site file:///site
       - uses: actions/upload-artifact@v7
@@ -107,6 +109,106 @@ jobs:
           test -x /usr/bin/pdftools
           pdftools version
       - run: bash scripts/smoke.sh /usr/bin/pdftools
+
+  freebsd:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { release: '14', arch: x86_64 }
+          - { release: '15', arch: x86_64 }
+          - { release: '15', arch: aarch64 }
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: site
+          path: site
+      - name: Install from the pkg repository
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: ${{ matrix.release }}
+          arch: ${{ matrix.arch }}
+          copyback: false
+          prepare: env ASSUME_ALWAYS_YES=yes pkg install -y bash curl
+          run: |
+            set -e
+            freebsd-version
+            cp -R site /site
+            mkdir -p /usr/local/etc/pkg/keys /usr/local/etc/pkg/repos
+            cp /site/pdftools.pub /usr/local/etc/pkg/keys/pdftools.pub
+            cp /site/pdftools.conf /usr/local/etc/pkg/repos/pdftools.conf
+            pkg install -y pdftools
+            pkg info pdftools
+            pdftools version
+            bash scripts/smoke.sh /usr/local/bin/pdftools
+
+  termux:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: site
+          path: site
+      - name: Install with pkg in a Termux container
+        run: |
+          docker run --rm --privileged -v "$PWD:/src:ro" termux/termux-docker:${{ matrix.arch }} bash -c '
+            set -euo pipefail
+            PREFIX=${PREFIX:-/data/data/com.termux/files/usr}
+            mkdir -p "$PREFIX/etc/apt/keyrings"
+            cp /src/site/pdftools.gpg "$PREFIX/etc/apt/keyrings/pdftools.gpg"
+            echo "deb [signed-by=$PREFIX/etc/apt/keyrings/pdftools.gpg] file:/src/site/termux stable main" > "$PREFIX/etc/apt/sources.list.d/pdftools.list"
+            pkg install -y pdftools
+            dpkg -s pdftools | grep -E "^(Version|Architecture):"
+            pdftools version
+            cp -R /src "$HOME/src"
+            cd "$HOME/src"
+            bash scripts/smoke.sh "$PREFIX/bin/pdftools"
+          '
+
+  android:
+    # The Termux app itself, under Android's seccomp filter for apps.
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [30, 35]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist
+      - name: Download Termux
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download v0.118.3 --repo termux/termux-app --pattern '*github-debug_x86_64.apk' --pattern '*github-debug_sha256sums'
+          sha256sum -c --ignore-missing termux-app_*_sha256sums
+          mv termux-app_*_x86_64.apk termux.apk
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          target: google_apis
+          arch: x86_64
+          disable-animations: true
+          script: bash scripts/android-termux.sh termux.apk dist/pdftools-${{ needs.build.outputs.version }}-termux-x86_64.deb
 
   aur:
     needs: build

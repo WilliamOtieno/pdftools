@@ -64,6 +64,79 @@ jobs:
           test "$(pdftools version)" = "pdftools ${{ needs.latest.outputs.version }}"
       - run: bash scripts/smoke.sh /usr/bin/pdftools
 
+  freebsd:
+    needs: latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { release: '14', arch: x86_64 }
+          - { release: '15', arch: x86_64 }
+          - { release: '15', arch: aarch64 }
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - id: check
+        run: |
+          if curl -fsS -o /dev/null "$SITE_URL/pdftools.conf"; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::the FreeBSD repositories are not published yet"
+          fi
+      - if: steps.check.outputs.published
+        name: Install from the pkg repository
+        uses: vmactions/freebsd-vm@v1
+        with:
+          release: ${{ matrix.release }}
+          arch: ${{ matrix.arch }}
+          copyback: false
+          envs: SITE_URL
+          prepare: env ASSUME_ALWAYS_YES=yes pkg install -y bash curl
+          run: |
+            set -e
+            freebsd-version
+            mkdir -p /usr/local/etc/pkg/keys /usr/local/etc/pkg/repos
+            fetch -o /usr/local/etc/pkg/keys/pdftools.pub "$SITE_URL/pdftools.pub"
+            fetch -o /usr/local/etc/pkg/repos/pdftools.conf "$SITE_URL/pdftools.conf"
+            pkg install -y pdftools
+            test "$(pdftools version)" = "pdftools ${{ needs.latest.outputs.version }}"
+            bash scripts/smoke.sh /usr/local/bin/pdftools
+
+  termux:
+    needs: latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: check
+        run: |
+          if curl -fsS -o /dev/null "$SITE_URL/termux/dists/stable/InRelease"; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::the Termux repository is not published yet"
+          fi
+      - if: steps.check.outputs.published
+        name: Install with pkg in a Termux container
+        run: |
+          docker run --rm --privileged -v "$PWD:/src:ro" -e SITE_URL -e VERSION="${{ needs.latest.outputs.version }}" \
+            termux/termux-docker:${{ matrix.arch }} bash -c '
+            set -euo pipefail
+            PREFIX=${PREFIX:-/data/data/com.termux/files/usr}
+            mkdir -p $PREFIX/etc/apt/keyrings
+            curl -fsSL -o $PREFIX/etc/apt/keyrings/pdftools.gpg $SITE_URL/pdftools.gpg
+            echo "deb [signed-by=$PREFIX/etc/apt/keyrings/pdftools.gpg] $SITE_URL/termux stable main" > $PREFIX/etc/apt/sources.list.d/pdftools.list
+            pkg install -y pdftools
+            test "$(pdftools version)" = "pdftools $VERSION"
+            cp -R /src "$HOME/src"
+            cd "$HOME/src"
+            bash scripts/smoke.sh "$PREFIX/bin/pdftools"
+          '
+
   archives:
     needs: latest
     strategy:

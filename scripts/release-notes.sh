@@ -21,6 +21,7 @@ echo '| | |'
 echo '|---|---|'
 echo '| Homebrew (macOS, Linux) | `brew install williamotieno/tap/pdftools` |'
 echo "| Debian, Ubuntu, Fedora, RHEL | signed apt and dnf repositories: $site |"
+echo "| FreeBSD, Termux on Android | signed pkg and Termux repositories: $site |"
 if on_aur; then
   echo '| Arch Linux (AUR) | `yay -S pdftools-bin` |'
 fi

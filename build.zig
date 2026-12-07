@@ -48,6 +48,7 @@ pub fn build(b: *std.Build) void {
     // `zig build release`: optimized binaries for every supported platform
     // in zig-out/release/.
     const release_step = b.step("release", "Build release binaries for all platforms");
+    const freebsd_min: std.Target.Query.OsVersion = .{ .semver = .{ .major = 14, .minor = 0, .patch = 0 } };
     const release_targets = [_]struct { name: []const u8, query: std.Target.Query }{
         .{ .name = "linux-x86_64", .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl } },
         .{ .name = "linux-aarch64", .query = .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .musl } },
@@ -55,6 +56,9 @@ pub fn build(b: *std.Build) void {
         .{ .name = "macos-aarch64", .query = .{ .cpu_arch = .aarch64, .os_tag = .macos } },
         .{ .name = "windows-x86_64", .query = .{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu } },
         .{ .name = "windows-aarch64", .query = .{ .cpu_arch = .aarch64, .os_tag = .windows, .abi = .gnu } },
+        // FreeBSD binaries link the system libc; built for 14.0 they run on 14 and 15.
+        .{ .name = "freebsd-x86_64", .query = .{ .cpu_arch = .x86_64, .os_tag = .freebsd, .os_version_min = freebsd_min } },
+        .{ .name = "freebsd-aarch64", .query = .{ .cpu_arch = .aarch64, .os_tag = .freebsd, .os_version_min = freebsd_min } },
     };
     for (release_targets) |rt| {
         const rel_target = b.resolveTargetQuery(rt.query);
