@@ -106,7 +106,7 @@ Requires [Zig 0.17.1](https://ziglang.org/download/).
 
 ```sh
 zig build test                     # unit tests
-zig build -Doptimize=ReleaseFast   # zig-out/bin/pdftools
+zig build -Doptimize=ReleaseSafe   # zig-out/bin/pdftools
 zig build release                  # binaries for every platform in zig-out/release/
 bash scripts/smoke.sh              # end-to-end checks of zig-out/bin/pdftools
 ```
