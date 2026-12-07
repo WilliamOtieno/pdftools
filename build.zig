@@ -46,7 +46,9 @@ pub fn build(b: *std.Build) void {
     run_cmd.addPassthruArgs();
 
     // `zig build release`: optimized binaries for every supported platform
-    // in zig-out/release/.
+    // in zig-out/release/. ReleaseSafe keeps the runtime safety checks: a
+    // bug reached by a hostile file stops the program instead of corrupting
+    // memory, for about 10-25% more time than ReleaseFast.
     const release_step = b.step("release", "Build release binaries for all platforms");
     const freebsd_min: std.Target.Query.OsVersion = .{ .semver = .{ .major = 14, .minor = 0, .patch = 0 } };
     const release_targets = [_]struct { name: []const u8, query: std.Target.Query }{
@@ -65,14 +67,14 @@ pub fn build(b: *std.Build) void {
         const rel_pdf = b.createModule(.{
             .root_source_file = b.path("src/pdf/root.zig"),
             .target = rel_target,
-            .optimize = .ReleaseFast,
+            .optimize = .ReleaseSafe,
         });
         const rel_exe = b.addExecutable(.{
             .name = "pdftools",
             .root_module = b.createModule(.{
                 .root_source_file = b.path("src/main.zig"),
                 .target = rel_target,
-                .optimize = .ReleaseFast,
+                .optimize = .ReleaseSafe,
                 .strip = true,
                 .imports = &.{
                     .{ .name = "pdf", .module = rel_pdf },
