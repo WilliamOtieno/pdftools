@@ -1,12 +1,20 @@
 name: Release
 
-# Push a tag vX.Y.Z matching build.zig.zon. Publishing to the Homebrew tap,
-# Scoop bucket, AUR and winget is skipped with a warning while its secret
-# (TAP_TOKEN, AUR_SSH_KEY, WINGET_TOKEN) is not set.
+# Push a tag vX.Y.Z matching build.zig.zon, on a commit in master.
+# Publishing to the Homebrew tap, Scoop bucket, AUR and winget is skipped
+# with a warning while its secret (TAP_TOKEN, AUR_SSH_KEY, WINGET_TOKEN) is
+# not set.
+#
+# The build uses no caches, which other workflows' runs could have filled,
+# and SHA256SUMS is signed and attested.
 
 on:
   push:
     tags: ['v*']
+
+# Jobs that publish ask for more.
+permissions:
+  contents: read
 
 concurrency:
   group: release
@@ -21,20 +29,35 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     outputs:
       version: ${{ steps.package.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: mlugg/setup-zig@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
+          use-cache: false
       - name: Check the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           v=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",.*/\1/p' build.zig.zon)
           if [ "$GITHUB_REF_NAME" != "v$v" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match version $v in build.zig.zon"
             exit 1
           fi
+          # identical or behind: the tagged commit is in master's history.
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/master...$GITHUB_SHA" --jq .status)
+          case $status in
+            identical | behind) ;;
+            *) echo "::error::tag $GITHUB_REF_NAME is not on master ($status)"; exit 1 ;;
+          esac
       - run: zig build test
       - id: package
         uses: ./.github/actions/package
@@ -42,7 +65,11 @@ jobs:
           signing-key: ${{ secrets.PACKAGE_SIGNING_KEY }}
       - run: bash scripts/manifests.sh
       - run: bash scripts/smoke.sh zig-out/release/linux-x86_64/pdftools
-      - uses: actions/upload-artifact@v7
+      - name: Attest the build provenance of the release files
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist
@@ -55,8 +82,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist
@@ -66,7 +95,7 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           bash scripts/release-notes.sh "$SITE_URL" > notes.txt
-          files=(dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/SHA256SUMS)
+          files=(dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/SHA256SUMS dist/SHA256SUMS.asc)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
           else
@@ -84,12 +113,16 @@ jobs:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install tools
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends dpkg-dev createrepo-c > /dev/null
       - uses: ./.github/actions/freebsd-pkg
+        with:
+          use-cache: false
       - name: Import the signing key
         env:
           KEY: ${{ secrets.PACKAGE_SIGNING_KEY }}
@@ -109,25 +142,27 @@ jobs:
                 --pattern '*-freebsd-*.tar.gz' --dir "packages/$tag"
             done
       - run: bash scripts/repo.sh site "$SITE_URL" packages/*
-      - uses: actions/upload-pages-artifact@v5
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site
       - id: deploy
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   taps:
     needs: [build, github]
     runs-on: ubuntu-latest
     env:
-      TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
+      HAS_TAP_TOKEN: ${{ secrets.TAP_TOKEN != '' }}
       VERSION: ${{ needs.build.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist
       - name: Update the Homebrew tap and the Scoop bucket
-        if: env.TAP_TOKEN != ''
+        if: env.HAS_TAP_TOKEN == 'true'
+        env:
+          TAP_TOKEN: ${{ secrets.TAP_TOKEN }}
         run: |
           publish() { # repository, file, path in the repository
             git clone -q "https://x-access-token:$TAP_TOKEN@github.com/WilliamOtieno/$1.git" "$1"
@@ -141,53 +176,62 @@ jobs:
           }
           publish homebrew-tap dist/manifests/homebrew/pdftools.rb Formula/pdftools.rb
           publish scoop-bucket dist/manifests/scoop/pdftools.json bucket/pdftools.json
-      - if: env.TAP_TOKEN == ''
+      - if: env.HAS_TAP_TOKEN != 'true'
         run: echo "::warning::TAP_TOKEN is not set; the Homebrew tap and Scoop bucket were not updated"
 
   aur:
     needs: [build, github]
     runs-on: ubuntu-latest
     env:
-      AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
+      HAS_AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY != '' }}
       VERSION: ${{ needs.build.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist
       - name: Push pdftools-bin to the AUR
-        if: env.AUR_SSH_KEY != ''
+        if: env.HAS_AUR_SSH_KEY == 'true'
+        env:
+          AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY }}
         run: |
-          install -m 700 -d ~/.ssh
+          umask 077
+          mkdir -p ~/.ssh
           printf '%s\n' "$AUR_SSH_KEY" > ~/.ssh/aur
-          chmod 600 ~/.ssh/aur
-          ssh-keyscan -t ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2> /dev/null
-          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o IdentitiesOnly=yes"
+          # The host key the AUR publishes, SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4
+          echo 'aur.archlinux.org ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEuBKrPzbawxA/k2g6NcyV5jmqwJ2s+zpgZGZ7tpLIcN' >> ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
           git clone -q ssh://aur@aur.archlinux.org/pdftools-bin.git aur
           cp dist/manifests/aur/PKGBUILD dist/manifests/aur/.SRCINFO aur/
           git -C aur add PKGBUILD .SRCINFO
           git -C aur -c user.name="$GIT_NAME" -c user.email="$GIT_EMAIL" commit -q -m "Update to $VERSION"
           git -C aur push -q origin HEAD:master
-      - if: env.AUR_SSH_KEY == ''
+      - if: env.HAS_AUR_SSH_KEY != 'true'
         run: echo "::warning::AUR_SSH_KEY is not set; the AUR package was not updated"
 
   winget:
     needs: [build, github]
     runs-on: windows-latest
     env:
-      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+      HAS_WINGET_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
       VERSION: ${{ needs.build.outputs.version }}
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist
       - name: Open a pull request on winget-pkgs
-        if: env.WINGET_TOKEN != ''
+        if: env.HAS_WINGET_TOKEN == 'true'
         shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: |
-          Invoke-WebRequest https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
+          Invoke-WebRequest https://github.com/microsoft/winget-create/releases/download/v1.28.1.0/wingetcreate.exe -OutFile wingetcreate.exe
+          if ((Get-FileHash wingetcreate.exe -Algorithm SHA256).Hash -ne '63D980BA79E97042395BD6EB5992C2DB9E01E9E7A8A22958A95C288F27310413') {
+            Write-Error 'wingetcreate.exe does not match its SHA-256'
+            exit 1
+          }
           .\wingetcreate.exe submit --token $env:WINGET_TOKEN --prtitle "New version: WilliamOtieno.pdftools version $env:VERSION" dist/manifests/winget
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - if: env.WINGET_TOKEN == ''
+      - if: env.HAS_WINGET_TOKEN != 'true'
         run: echo "::warning::WINGET_TOKEN is not set; no winget-pkgs pull request was opened"

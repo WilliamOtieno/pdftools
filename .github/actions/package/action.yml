@@ -1,9 +1,9 @@
 name: Package
-description: Build the release binaries and package them into dist/ (Ubuntu x86_64 runner, Zig set up)
+description: Build the release binaries and package them into dist/, with a signed SHA256SUMS (Ubuntu x86_64 runner, Zig set up)
 
 inputs:
   signing-key:
-    description: Armored private GPG key; signs the .rpm packages and is imported into GNUPGHOME for scripts/repo.sh
+    description: Armored private GPG key; signs the .rpm packages and SHA256SUMS, and is imported into GNUPGHOME for scripts/repo.sh
     required: true
 
 outputs:
@@ -25,7 +25,7 @@ runs:
         v=2.49.0
         f=nfpm_${v}_Linux_x86_64.tar.gz
         curl -fsSLO "https://github.com/goreleaser/nfpm/releases/download/v$v/$f"
-        curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v$v/checksums.txt" | grep " $f\$" | sha256sum -c -
+        echo "2afaa5ffb5e3493402e31e7c67a5a1fb42133e3f66fc315ca0051934125561c7  $f" | sha256sum -c -
         sudo tar -xzf "$f" -C /usr/local/bin nfpm
         rm "$f"
         nfpm --version | grep -m1 GitVersion
@@ -56,4 +56,9 @@ runs:
 
     - name: Package
       shell: bash
-      run: RPM_SIGNING_KEY=$RUNNER_TEMP/signing-key.asc bash scripts/package.sh
+      env:
+        FINGERPRINT: ${{ steps.key.outputs.fingerprint }}
+      run: |
+        RPM_SIGNING_KEY=$RUNNER_TEMP/signing-key.asc bash scripts/package.sh
+        gpg --batch --yes --digest-algo SHA512 --local-user "$FINGERPRINT" --armor --detach-sign -o dist/SHA256SUMS.asc dist/SHA256SUMS
+        gpg --batch --verify dist/SHA256SUMS.asc dist/SHA256SUMS

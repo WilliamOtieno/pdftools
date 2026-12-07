@@ -3,6 +3,10 @@ name: Verify release
 # Installs the latest release the way the README says, from the published
 # repositories and archives. Package managers whose publishing is not set
 # up yet are skipped with a notice.
+#
+# The published keys must be the signing key below, and SHA256SUMS must be
+# signed with it. KEY_FINGERPRINT and FREEBSD_KEY_SHA256 (of pdftools.pub)
+# change only when the key does.
 
 on:
   workflow_run:
@@ -10,23 +14,62 @@ on:
     types: [completed]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   SITE_URL: https://williamotieno.github.io/pdftools
-  GH_TOKEN: ${{ github.token }}
+  KEY_FINGERPRINT: 64311D117FE2C61573EC63672149B3772ED07FFF
+  FREEBSD_KEY_SHA256: 0879f0bccef7b45805dd42bbb1f8f8413168adf01174ef53270eb3da028b446c
 
 jobs:
   latest:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    # Only after a successful release: a run of a workflow named Release
+    # started by a tag pushed to this repository.
+    if: >-
+      github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
+      sums: ${{ steps.sums.outputs.sha256 }}
+      signed: ${{ steps.sums.outputs.signed }}
     steps:
       - id: tag
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
+      - name: Check the published keys
+        run: |
+          GNUPGHOME=$(mktemp -d)
+          export GNUPGHOME
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          for f in pdftools.asc pdftools.gpg pdftools.pub; do curl -fsSL -o "$f" "$SITE_URL/$f"; done
+          for f in pdftools.asc pdftools.gpg; do
+            keys=$(gpg --batch --show-keys --with-colons "$f" | awk -F: '$1 == "pub" { n++; getline; print $10 } END { if (n != 1) print "more than one key" }')
+            [ "$keys" = "$KEY_FINGERPRINT" ] || { echo "::error::$f has $keys, not $KEY_FINGERPRINT"; exit 1; }
+          done
+          echo "$FREEBSD_KEY_SHA256  pdftools.pub" | sha256sum -c -
+          gpg --batch --quiet --import pdftools.asc
+      - id: sums
+        name: Check the signature of SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern SHA256SUMS --pattern SHA256SUMS.asc
+          if [ -f SHA256SUMS.asc ]; then
+            signer=$(gpg --batch --status-fd 1 --verify SHA256SUMS.asc SHA256SUMS 2> /dev/null | awk '$2 == "VALIDSIG" { print $NF }')
+            [ "$signer" = "$KEY_FINGERPRINT" ] || { echo "::error::SHA256SUMS is not signed with $KEY_FINGERPRINT"; exit 1; }
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::$TAG has no SHA256SUMS.asc: it was released before SHA256SUMS was signed"
+          fi
+          echo "sha256=$(sha256sum SHA256SUMS | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
   apt:
     needs: latest
@@ -36,14 +79,19 @@ jobs:
         os: [ubuntu-latest, ubuntu-24.04-arm]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install from the apt repository
+        env:
+          VERSION: ${{ needs.latest.outputs.version }}
         run: |
           curl -fsSL "$SITE_URL/pdftools.gpg" | sudo tee /usr/share/keyrings/pdftools.gpg > /dev/null
+          grep -qx "fpr:::::::::$KEY_FINGERPRINT:" <<< "$(gpg --batch --show-keys --with-colons /usr/share/keyrings/pdftools.gpg)"
           echo "deb [signed-by=/usr/share/keyrings/pdftools.gpg] $SITE_URL/deb stable main" | sudo tee /etc/apt/sources.list.d/pdftools.list
           sudo apt-get update
           sudo apt-get install -y pdftools
-          test "$(pdftools version)" = "pdftools ${{ needs.latest.outputs.version }}"
+          test "$(pdftools version)" = "pdftools $VERSION"
       - run: bash scripts/smoke.sh /usr/bin/pdftools
 
   dnf:
@@ -56,12 +104,16 @@ jobs:
     container: fedora:latest
     steps:
       - run: dnf install -y -q git-core
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install from the dnf repository
+        env:
+          VERSION: ${{ needs.latest.outputs.version }}
         run: |
           curl -fsSL -o /etc/yum.repos.d/pdftools.repo "$SITE_URL/pdftools.repo"
           dnf install -y pdftools
-          test "$(pdftools version)" = "pdftools ${{ needs.latest.outputs.version }}"
+          test "$(pdftools version)" = "pdftools $VERSION"
       - run: bash scripts/smoke.sh /usr/bin/pdftools
 
   freebsd:
@@ -75,7 +127,9 @@ jobs:
           - { release: '15', arch: aarch64 }
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: check
         run: |
           if curl -fsS -o /dev/null "$SITE_URL/pdftools.conf"; then
@@ -85,12 +139,14 @@ jobs:
           fi
       - if: steps.check.outputs.published
         name: Install from the pkg repository
-        uses: vmactions/freebsd-vm@v1
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        env:
+          VERSION: ${{ needs.latest.outputs.version }}
         with:
           release: ${{ matrix.release }}
           arch: ${{ matrix.arch }}
           copyback: false
-          envs: SITE_URL
+          envs: SITE_URL VERSION FREEBSD_KEY_SHA256
           # Without PKG_RWHICH_DATABASE=no, pkg update recompresses the file list of
           # every FreeBSD package: over a minute, and over ten under emulation.
           prepare: env ASSUME_ALWAYS_YES=yes PKG_RWHICH_DATABASE=no pkg install -y bash curl
@@ -99,9 +155,10 @@ jobs:
             freebsd-version
             mkdir -p /usr/local/etc/pkg/keys /usr/local/etc/pkg/repos
             fetch -o /usr/local/etc/pkg/keys/pdftools.pub "$SITE_URL/pdftools.pub"
+            test "$(sha256 -q /usr/local/etc/pkg/keys/pdftools.pub)" = "$FREEBSD_KEY_SHA256"
             fetch -o /usr/local/etc/pkg/repos/pdftools.conf "$SITE_URL/pdftools.conf"
             pkg install -y pdftools
-            test "$(pdftools version)" = "pdftools ${{ needs.latest.outputs.version }}"
+            test "$(pdftools version)" = "pdftools $VERSION"
             bash scripts/smoke.sh /usr/local/bin/pdftools
 
   termux:
@@ -114,7 +171,9 @@ jobs:
           - { os: ubuntu-24.04-arm, arch: aarch64 }
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: check
         run: |
           if curl -fsS -o /dev/null "$SITE_URL/termux/dists/stable/InRelease"; then
@@ -126,10 +185,12 @@ jobs:
         name: Install with pkg in a Termux container
         # The container's entrypoint switches to Termux's user without the
         # environment, so the values go into the script itself.
+        env:
+          VERSION: ${{ needs.latest.outputs.version }}
         run: |
           {
-            echo "SITE_URL=$SITE_URL"
-            echo "VERSION=${{ needs.latest.outputs.version }}"
+            printf 'SITE_URL=%q\n' "$SITE_URL"
+            printf 'VERSION=%q\n' "$VERSION"
             cat <<'EOF'
           set -euo pipefail
           PREFIX=${PREFIX:-/data/data/com.termux/files/usr}
@@ -161,17 +222,35 @@ jobs:
           - { os: windows-latest, platform: windows-x86_64, ext: zip }
           - { os: windows-11-arm, platform: windows-aarch64, ext: zip }
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+      attestations: read
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Download and check the archive
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.latest.outputs.tag }}
+          VERSION: ${{ needs.latest.outputs.version }}
+          SUMS_SHA256: ${{ needs.latest.outputs.sums }}
+          SIGNED: ${{ needs.latest.outputs.signed }}
+          PLATFORM: ${{ matrix.platform }}
+          EXT: ${{ matrix.ext }}
         run: |
-          name=pdftools-${{ needs.latest.outputs.version }}-${{ matrix.platform }}
-          gh release download "${{ needs.latest.outputs.tag }}" --repo "$GITHUB_REPOSITORY" --pattern "$name.${{ matrix.ext }}" --pattern SHA256SUMS
-          grep " $name.${{ matrix.ext }}\$" SHA256SUMS | sha256sum -c -
-          if [ "${{ matrix.ext }}" = zip ]; then unzip -q "$name.zip"; else tar -xzf "$name.tar.gz"; fi
+          name=pdftools-$VERSION-$PLATFORM
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name.$EXT" --pattern SHA256SUMS
+          echo "$SUMS_SHA256  SHA256SUMS" | sha256sum -c -
+          grep " $name.$EXT\$" SHA256SUMS | sha256sum -c -
+          if [ "$SIGNED" = true ]; then
+            gh attestation verify "$name.$EXT" --repo "$GITHUB_REPOSITORY" --source-ref "refs/tags/$TAG" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --deny-self-hosted-runners
+          fi
+          if [ "$EXT" = zip ]; then unzip -q "$name.zip"; else tar -xzf "$name.tar.gz"; fi
           echo "BIN=$PWD/$name/pdftools" >> "$GITHUB_ENV"
       - run: bash scripts/smoke.sh "$BIN"
 
@@ -186,8 +265,12 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_ENV_HINTS: 1
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if gh api repos/WilliamOtieno/homebrew-tap/contents/Formula/pdftools.rb --silent 2> /dev/null; then
             echo "published=true" >> "$GITHUB_OUTPUT"
@@ -195,18 +278,24 @@ jobs:
             echo "::notice::the Homebrew tap has no pdftools formula yet"
           fi
       - if: steps.check.outputs.published
+        env:
+          VERSION: ${{ needs.latest.outputs.version }}
         run: |
           brew install williamotieno/tap/pdftools
-          test "$(brew list --versions pdftools)" = "pdftools ${{ needs.latest.outputs.version }}"
+          test "$(brew list --versions pdftools)" = "pdftools $VERSION"
           bash scripts/smoke.sh "$(brew --prefix)/bin/pdftools"
 
   scoop:
     needs: latest
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: check
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           if gh api repos/WilliamOtieno/scoop-bucket/contents/bucket/pdftools.json --silent 2> /dev/null; then
             echo "published=true" >> "$GITHUB_OUTPUT"
@@ -216,7 +305,7 @@ jobs:
       - if: steps.check.outputs.published
         shell: pwsh
         run: |
-          Invoke-Expression "& {$(Invoke-RestMethod get.scoop.sh)} -RunAsAdmin"
+          Invoke-Expression "& {$(Invoke-RestMethod https://get.scoop.sh)} -RunAsAdmin"
           $env:PATH = "$env:USERPROFILE\scoop\shims;$env:PATH"
           scoop bucket add williamotieno https://github.com/WilliamOtieno/scoop-bucket
           scoop install pdftools
@@ -232,7 +321,9 @@ jobs:
     container: archlinux:latest
     steps:
       - run: pacman -Syu --noconfirm --needed base-devel git > /dev/null
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: check
         run: |
           if grep -q '"resultcount":1' <<< "$(curl -fsS 'https://aur.archlinux.org/rpc/v5/info?arg[]=pdftools-bin')"; then
@@ -241,13 +332,15 @@ jobs:
             echo "::notice::pdftools-bin is not on the AUR yet"
           fi
       - if: steps.check.outputs.published
+        env:
+          VERSION: ${{ needs.latest.outputs.version }}
         run: |
           useradd -m builder
           sudo -u builder git clone -q https://aur.archlinux.org/pdftools-bin.git /home/builder/pdftools-bin
           cd /home/builder/pdftools-bin
           sudo -u builder makepkg --noconfirm
           pacman -U --noconfirm pdftools-bin-*.pkg.tar.zst
-          test "$(pdftools version)" = "pdftools ${{ needs.latest.outputs.version }}"
+          test "$(pdftools version)" = "pdftools $VERSION"
       - if: steps.check.outputs.published
         run: bash scripts/smoke.sh /usr/bin/pdftools
 
@@ -255,7 +348,9 @@ jobs:
     needs: latest
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - id: check
         shell: pwsh
         run: |
