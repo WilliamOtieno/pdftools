@@ -371,6 +371,13 @@ const DumpCtx = struct {
     gpa: Allocator,
     w: *Writer,
     utf8: bool,
+    /// Work done so far (see `dump_budget`).
+    spent: usize = 0,
+
+    /// Cap on kid visits (weighted by their allocations) plus field-name
+    /// bytes built: a hierarchy that lists the same kids many times at every
+    /// level would otherwise take exponential time and memory.
+    const dump_budget: usize = 64 << 20;
 
     /// Escape text for output: pdftk writes UTF-8 as-is in utf8 mode, else
     /// XML 1.0 escapes with numeric entities for everything >= U+007F.
@@ -506,6 +513,8 @@ const DumpCtx = struct {
         const prev = try acc.clone(c.a);
         var ret = false;
         for (kids.items) |item| {
+            c.spent += 256;
+            if (c.spent > dump_budget) return ret;
             const kid = switch (try c.doc.resolve(item)) {
                 .dict => |d| d,
                 else => continue,
@@ -526,6 +535,8 @@ const DumpCtx = struct {
             if (kid.get("T") != null) {
                 if (try c.doc.getObj(kid, "T")) |tv| if (tv.asString()) |t| {
                     const part = try c.pdfString(t);
+                    c.spent += acc.tt.len + part.len;
+                    if (c.spent > dump_budget) return ret;
                     acc.tt = if (acc.tt.len > 0) try std.mem.concat(c.a, u8, &.{ acc.tt, ".", part }) else part;
                 };
             }
@@ -1110,7 +1121,15 @@ const TreeNode = struct {
     fn set(root: *TreeNode, a: Allocator, full: []const u8, value: fdf.Node.Value) !void {
         var parts: std.ArrayList([]const u8) = .empty;
         var tok = std.mem.tokenizeScalar(u8, full, '.');
-        while (tok.next()) |p| try parts.append(a, p);
+        while (tok.next()) |p| {
+            // The FDF writers recurse per level: past 64 levels, keep the
+            // rest of a (hostile) name as one part.
+            if (parts.items.len == 63) {
+                try parts.append(a, full[tok.index - p.len ..]);
+                break;
+            }
+            try parts.append(a, p);
+        }
         if (parts.items.len == 0) return;
         var cur = root;
         for (parts.items, 0..) |p, i| {
