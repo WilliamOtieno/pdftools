@@ -427,6 +427,9 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
         <p>Request bodies are limited by <code>serve --max-upload</code> (200 MB by default; larger bodies get
           413). Errors are JSON: <code>{"error": "message", "code": "ErrorName", "status": 422}</code>. Requests
           from other sites or for other host names get 403 (see <a href="#security">Getting started</a>).</p>
+        <p>Limits: up to 512 connections at once (more get 503); a request's headers must arrive within
+          30 seconds, and an idle connection is closed then; a client may not pause for more than 60 seconds
+          while it sends a body (these two timeouts do not apply on Windows yet).</p>
 
         <h3 id="api-ops">Edit operations</h3>
         <p><code>POST /api/docs/:id/ops</code> takes one op object or a batch:</p>

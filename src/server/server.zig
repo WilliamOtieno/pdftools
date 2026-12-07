@@ -13,6 +13,7 @@
 //! Content-Security-Policy (`security_headers`).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const http = std.http;
@@ -23,6 +24,15 @@ pub const api = @import("api.zig");
 pub const annots = @import("annots.zig");
 
 pub const default_max_body: usize = 200 * 1024 * 1024;
+/// Connections served at once; further ones get 503 until some close.
+/// Browsers open at most six per server.
+pub const max_connections = 512;
+/// A request head must arrive within this time after the connection opened
+/// or the previous response was sent: idle keep-alive connections and
+/// clients that send their headers slowly are closed then.
+pub const head_timeout: Io.Duration = .fromSeconds(30);
+/// The longest a client may stay silent while it sends a request body.
+pub const body_timeout: Io.Duration = .fromSeconds(60);
 
 pub const Options = struct {
     host: []const u8 = "127.0.0.1",
@@ -36,6 +46,8 @@ pub const Options = struct {
     /// Host names accepted in the Host header besides localhost and IP
     /// addresses (`--allow-host`), for a name of this machine on the network.
     allow_hosts: []const []const u8 = &.{},
+    head_timeout: Io.Duration = head_timeout,
+    body_timeout: Io.Duration = body_timeout,
 };
 
 /// Sent with every response. The policy allows the editor's own files only:
@@ -62,6 +74,8 @@ pub const Server = struct {
     listener: ?Io.net.Server = null,
     /// Bound address (with the actual port when 0 was requested).
     address: Io.net.IpAddress = undefined,
+    /// Connections being served.
+    active: std.atomic.Value(u32) = .init(0),
 
     pub fn init(gpa: Allocator, io: Io, opts: Options) Server {
         return .{ .gpa = gpa, .io = io, .opts = opts, .store = .init(gpa, io) };
@@ -110,22 +124,41 @@ pub const Server = struct {
                 },
                 else => return err,
             };
+            if (s.active.load(.monotonic) >= max_connections) {
+                refuse(s.io, stream);
+                continue;
+            }
+            _ = s.active.fetchAdd(1, .monotonic);
             group.concurrent(s.io, handleConnection, .{ s, stream }) catch {
-                // No thread available: serve inline rather than drop the client.
+                // No thread available: serve inline rather than drop the
+                // client (the read timeouts bound how long this takes).
                 handleConnection(s, stream);
             };
         }
     }
 
+    /// Turn a connection away when `max_connections` are being served.
+    fn refuse(io: Io, stream: Io.net.Stream) void {
+        defer stream.close(io);
+        var buf: [256]u8 = undefined;
+        var sw = stream.writer(io, &buf);
+        sw.interface.writeAll("HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\nconnection: close\r\ncontent-length: 0\r\n\r\n") catch return;
+        sw.interface.flush() catch {};
+    }
+
     fn handleConnection(s: *Server, stream: Io.net.Stream) void {
         const io = s.io;
+        defer _ = s.active.fetchSub(1, .monotonic);
         defer stream.close(io);
         var recv_buf: [32 * 1024]u8 = undefined;
         var send_buf: [64 * 1024]u8 = undefined;
-        var sr = stream.reader(io, &recv_buf);
+        var sr: ConnReader = .init(io, stream, &recv_buf);
         var sw = stream.writer(io, &send_buf);
         var hs: http.Server = .init(&sr.interface, &sw.interface);
         while (hs.reader.state == .ready) {
+            // The whole head within `head_timeout`, then the body (if any)
+            // without long pauses.
+            sr.limit = .{ .deadline = .fromNow(io, .{ .raw = s.opts.head_timeout, .clock = .awake }) };
             var req = hs.receiveHead() catch |err| switch (err) {
                 error.HttpConnectionClosing => return,
                 error.HttpHeadersOversize => {
@@ -135,6 +168,7 @@ pub const Server = struct {
                 },
                 else => return,
             };
+            sr.limit = .{ .idle = s.opts.body_timeout };
             s.handleRequest(&req) catch |err| {
                 if (err != error.WriteFailed and err != error.ReadFailed)
                     logLine("connection error: {s}", .{@errorName(err)});
@@ -455,6 +489,82 @@ fn validPort(s: []const u8) bool {
     return true;
 }
 
+/// Socket reader whose reads give up after a while (`limit`), so that idle
+/// or slow clients cannot hold a connection thread forever. On Windows the
+/// standard library has no socket timeouts yet: reads wait as long as the
+/// client keeps the connection open.
+const ConnReader = struct {
+    io: Io,
+    stream: Io.net.Stream,
+    interface: Io.Reader,
+    limit: Limit = .{ .idle = body_timeout },
+    err: ?anyerror = null,
+
+    const Limit = union(enum) {
+        /// Reads fail from this time on.
+        deadline: Io.Clock.Timestamp,
+        /// Each read may wait this long.
+        idle: Io.Duration,
+    };
+
+    fn init(io: Io, stream: Io.net.Stream, buffer: []u8) ConnReader {
+        return .{
+            .io = io,
+            .stream = stream,
+            .interface = .{
+                .vtable = &.{ .stream = streamImpl, .readVec = readVec },
+                .buffer = buffer,
+                .seek = 0,
+                .end = 0,
+            },
+        };
+    }
+
+    fn streamImpl(io_r: *Io.Reader, io_w: *Io.Writer, limit: Io.Limit) Io.Reader.StreamError!usize {
+        const dest = limit.slice(try io_w.writableSliceGreedy(1));
+        var data: [1][]u8 = .{dest};
+        const n = try readVec(io_r, &data);
+        io_w.advance(n);
+        return n;
+    }
+
+    fn readVec(io_r: *Io.Reader, data: [][]u8) Io.Reader.Error!usize {
+        const r: *ConnReader = @alignCast(@fieldParentPtr("interface", io_r));
+        var iovecs: [8][]u8 = undefined;
+        const dest_n, const data_size = try io_r.writableVector(&iovecs, data);
+        const n = r.read(iovecs[0..dest_n]) catch |err| {
+            r.err = err;
+            return error.ReadFailed;
+        };
+        if (n == 0) return error.EndOfStream;
+        if (n > data_size) {
+            io_r.end += n - data_size;
+            return data_size;
+        }
+        return n;
+    }
+
+    fn read(r: *ConnReader, dest: [][]u8) !usize {
+        if (builtin.os.tag == .windows) return r.stream.read(r.io, dest);
+        const deadline = switch (r.limit) {
+            .deadline => |d| d,
+            .idle => |d| Io.Clock.Timestamp.fromNow(r.io, .{ .raw = d, .clock = .awake }),
+        };
+        var storage: [1]Io.Operation.Storage = undefined;
+        var batch: Io.Batch = .init(&storage);
+        batch.addAt(0, .{ .net_read = .{ .socket_handle = r.stream.socket.handle, .data = dest } });
+        batch.awaitConcurrent(r.io, .{ .deadline = deadline }) catch |err| {
+            batch.cancel(r.io);
+            return switch (err) {
+                error.ConcurrencyUnavailable => r.stream.read(r.io, dest),
+                else => |e| e,
+            };
+        };
+        const result = try batch.next().?.result.net_read;
+        return result.data_len;
+    }
+};
+
 pub fn logLine(comptime fmt: []const u8, args: anytype) void {
     std.debug.print("[serve] " ++ fmt ++ "\n", args);
 }
@@ -524,6 +634,34 @@ test refusal {
     try t.expect(refusal(.{ .method = .POST, .path = "/api/docs", .origin = "http://localhost:8080" }, none) != null);
     try t.expect(refusal(.{ .method = .GET, .path = "/api/docs/x/pdf", .host = host, .fetch_site = "cross-site" }, none) != null);
     try t.expect(refusal(.{ .method = .GET, .path = "/api/docs", .host = host, .duplicate = true }, none) != null);
+}
+
+test "ConnReader gives up on a silent client" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    defer client.close(io);
+    const conn = try listener.accept(io);
+    defer conn.close(io);
+
+    var buf: [64]u8 = undefined;
+    var r: ConnReader = .init(io, conn, &buf);
+    r.limit = .{ .idle = .fromMilliseconds(50) };
+    try std.testing.expectError(error.ReadFailed, r.interface.fill(1));
+    try std.testing.expectEqual(@as(anyerror, error.Timeout), r.err.?);
+
+    var wbuf: [16]u8 = undefined;
+    var w = client.writer(io, &wbuf);
+    try w.interface.writeAll("hi");
+    try w.interface.flush();
+    r.limit = .{ .deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake }) };
+    try r.interface.fill(2);
+    try std.testing.expectEqualStrings("hi", r.interface.buffered());
 }
 
 test {
