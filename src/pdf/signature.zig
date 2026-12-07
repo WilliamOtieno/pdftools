@@ -173,7 +173,9 @@ pub fn verify(doc: *Document, a: Allocator, file: []const u8, opts: Options) ![]
         const annots = (try doc.getArray(pd, "Annots")) orelse continue;
         for (annots.items) |e| if (e == .ref) try pages.put(a, e.ref.num, i);
     }
-    var ctx: Ctx = .{ .doc = doc, .a = a, .file = file, .opts = opts };
+    var ctx: Ctx = .{ .doc = doc, .a = a, .file = file, .opts = opts, .contents_left = file.len + (1 << 20) };
+    // Fields sharing a signature dictionary share its verdict.
+    var checked: std.AutoHashMapUnmanaged(*const Dict, usize) = .empty;
     for (fields) |f| {
         var s: Signature = .{ .field = try a.dupe(u8, f.name) };
         for (f.widgets) |wr| {
@@ -186,6 +188,21 @@ pub fn verify(doc: *Document, a: Allocator, file: []const u8, opts: Options) ![]
         }
         if (try doc.getDict(f.dict, "V")) |v| {
             s.signed = true;
+            const gop = try checked.getOrPut(a, v);
+            if (gop.found_existing) {
+                var same = out.items[gop.value_ptr.*];
+                same.field = s.field;
+                same.page = s.page;
+                same.visible = s.visible;
+                try out.append(a, same);
+                continue;
+            }
+            gop.value_ptr.* = out.items.len;
+            if (checked.count() > max_signatures) {
+                s.integrity = .{ .status = .unknown, .message = "not checked: the document has too many signatures" };
+                try out.append(a, s);
+                continue;
+            }
             ctx.check(&s, v) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
@@ -232,7 +249,12 @@ fn walk(doc: *Document, a: Allocator, arr: *const Array, prefix: []const u8, ft_
             name = if (prefix.len > 0) try std.mem.concat(a, u8, &.{ prefix, ".", part }) else part;
         }
         const ft = (try doc.getName(d, "FT")) orelse ft_in;
-        const kids = try doc.getArray(d, "Kids");
+        var kids = try doc.getArray(d, "Kids");
+        // A Kids array shared with an earlier field adds nothing new (and
+        // shared by thousands, it was scanned and copied for each).
+        if (kids) |ks| if ((try seen.getOrPut(a, @intFromPtr(ks))).found_existing) {
+            kids = null;
+        };
         var child_fields = false;
         if (kids) |ks| for (ks.items) |k| {
             if (try doc.resolveDict(k)) |kd| child_fields = child_fields or kd.contains("T");
@@ -257,12 +279,20 @@ fn isVisible(doc: *Document, w: *const Dict) !bool {
     return f & (2 | 32) == 0; // Hidden, NoView
 }
 
+/// Signatures checked in one document; each costs a pass over the file
+/// and a few public-key operations.
+const max_signatures = 100;
+
 const Ctx = struct {
     doc: *Document,
     a: Allocator,
     file: []const u8,
     opts: Options,
     sections: ?[]const Section = null,
+    /// What is left of the /Contents bytes to check. Genuine signatures
+    /// hold distinct strings of the file; dictionaries sharing one large
+    /// string would multiply the work.
+    contents_left: usize,
 
     fn check(c: *Ctx, s: *Signature, v: *Dict) !void {
         const doc = c.doc;
@@ -281,6 +311,11 @@ const Ctx = struct {
             s.integrity = .{ .status = .failed, .message = "the signature dictionary has no /Contents" };
             return;
         };
+        if (contents.len > c.contents_left) {
+            s.integrity = .{ .status = .unknown, .message = "not checked: the signatures' /Contents add up to more than the file holds" };
+            return;
+        }
+        c.contents_left -= contents.len;
         const parts = try c.byteRange(s, v, contents);
 
         const sf = s.sub_filter orelse "";
@@ -424,9 +459,9 @@ const Ctx = struct {
         var problems: std.ArrayList([]const u8) = .empty;
         if (first_start != 0) try problems.append(a, "does not start at the beginning of the file");
         if (r.len == 4) {
-            const gap_start: usize = @intCast((try c.doc.resolve(r[1])).asInt().?);
+            const gap_start: usize = @intCast(first_start + (try c.doc.resolve(r[1])).asInt().?);
             const gap_end: usize = @intCast((try c.doc.resolve(r[2])).asInt().?);
-            if (!gapIsContents(a, file, gap_start, gap_end, contents)) {
+            if (!gapIsContents(file, gap_start, gap_end, contents)) {
                 return c.badRange(s, "the unsigned gap in /ByteRange is not this signature's /Contents");
             }
         } else {
@@ -591,13 +626,43 @@ fn dupe(a: Allocator, s: ?[]const u8) !?[]const u8 {
 }
 
 /// Whether the hex string between `start` and `end` in `file` holds
-/// exactly `contents`.
-fn gapIsContents(a: Allocator, file: []const u8, start: usize, end: usize, contents: []const u8) bool {
+/// exactly `contents`. Compared in place: the gap can be far larger than
+/// `contents`, and is checked once per signature.
+fn gapIsContents(file: []const u8, start: usize, end: usize, contents: []const u8) bool {
     if (end <= start + 1 or end > file.len or file[start] != '<' or file[end - 1] != '>') return false;
-    var lx = @import("lexer.zig").Lexer.init(a, file[start..end]);
-    const tok = lx.next() catch return false;
-    if (tok != .hex_string or lx.pos != end - start) return false;
-    return std.mem.eql(u8, tok.hex_string, contents);
+    const body = file[start + 1 .. end - 1];
+    if (body.len > 0 and body[0] == '<') return false; // a dictionary
+    var n: usize = 0;
+    var hi: ?u8 = null;
+    for (body) |ch| {
+        const v: u8 = switch (ch) {
+            '0'...'9' => ch - '0',
+            'a'...'f' => ch - 'a' + 10,
+            'A'...'F' => ch - 'A' + 10,
+            '>' => return false, // the string ends inside the gap
+            else => continue,
+        };
+        if (hi) |h| {
+            if (n == contents.len or contents[n] != (h << 4) | v) return false;
+            n += 1;
+            hi = null;
+        } else hi = v;
+    }
+    if (hi) |h| {
+        if (n == contents.len or contents[n] != h << 4) return false;
+        n += 1;
+    }
+    return n == contents.len;
+}
+
+test gapIsContents {
+    const file = "ab<0A1b 2>cd<<>><1>";
+    try std.testing.expect(gapIsContents(file, 2, 10, "\x0a\x1b\x20"));
+    try std.testing.expect(!gapIsContents(file, 2, 10, "\x0a\x1b"));
+    try std.testing.expect(!gapIsContents(file, 2, 10, "\x0a\x1b\x20\x00"));
+    try std.testing.expect(!gapIsContents(file, 12, 16, ""));
+    try std.testing.expect(gapIsContents(file, 16, 19, "\x10"));
+    try std.testing.expect(!gapIsContents(file, 2, 19, "\x0a\x1b\x20"));
 }
 
 /// The data ends with "%%EOF" and an optional end-of-line.
@@ -944,6 +1009,36 @@ test "xref sections numbered near the i64 limit" {
         try std.testing.expectEqual(@as(usize, 1), secs.len);
         try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, secs[0].nums);
     }
+}
+
+test "fields sharing signature dictionaries, /Contents and kids" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var b: std.ArrayList(u8) = .empty;
+    try b.appendSlice(a, "%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [10 0 R 11 0 R 12 0 R 13 0 R 14 0 R 15 0 R " ++
+        "20 0 R 21 0 R 22 0 R 23 0 R 24 0 R 25 0 R] >> >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n" ++
+        "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 9 9] /Annots [8 0 R] >> endobj\n" ++
+        "7 0 obj [8 0 R] endobj\n8 0 obj << /Subtype /Widget /Rect [0 0 9 9] >> endobj\n4 0 obj <");
+    try b.appendNTimes(a, '0', 600_000); // 300 KB of /Contents
+    try b.appendSlice(a, "> endobj\n5 0 obj << /Type /Sig /SubFilter /adbe.pkcs7.detached /Contents 4 0 R /ByteRange [0 1 2 3] >> endobj\n");
+    for (0..6) |i| try b.print(a, "{d} 0 obj << /FT /Sig /T (s{d}) /V 5 0 R /Kids 7 0 R >> endobj\n", .{ 10 + i, i });
+    for (0..6) |i| try b.print(a, "{d} 0 obj << /FT /Sig /T (d{d}) /V << /Type /Sig /SubFilter /adbe.pkcs7.detached /Contents 4 0 R /ByteRange [0 1 2 3] >> >> endobj\n", .{ 20 + i, i });
+    try b.appendSlice(a, "trailer << /Root 1 0 R >>\n%%EOF\n");
+    const doc = try Document.open(t.allocator, b.items, .{});
+    defer doc.deinit();
+    const sigs = try verify(doc, a, b.items, .{});
+    try t.expectEqual(@as(usize, 12), sigs.len);
+    // The shared widget belongs to the first field only.
+    try t.expectEqual(@as(?usize, 0), sigs[0].page);
+    try t.expectEqual(@as(?usize, null), sigs[1].page);
+    // Fields sharing a dictionary share its one check.
+    for (sigs[1..6]) |s| try t.expectEqualStrings(sigs[0].integrity.message, s.integrity.message);
+    try t.expect(!std.mem.startsWith(u8, sigs[6].integrity.message, "not checked"));
+    // Distinct dictionaries sharing one large /Contents are checked until
+    // a file's worth of /Contents is used up.
+    try t.expect(std.mem.startsWith(u8, sigs[11].integrity.message, "not checked"));
 }
 
 test parsePdfDate {

@@ -673,6 +673,8 @@ pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certi
     var depth: usize = 0;
     // Non-self-issued intermediates between the leaf and `cur`.
     var intermediates: u64 = 0;
+    const max_issuer_checks = 16;
+    var issuer_checks: usize = 0;
     while (depth < 12) : (depth += 1) {
         try chain.append(a, try formatName(a, cur.subject));
         if (depth > 0) {
@@ -708,7 +710,12 @@ pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certi
             return untrusted(a, chain.items, "root '{s}' is not trusted", .{try displayName(a, cur.subject)});
         }
         const next = for (pool) |*c| {
-            if (c != cur and !std.mem.eql(u8, c.der, cur.der) and cur.signedBy(c)) break c;
+            if (c == cur or std.mem.eql(u8, c.der, cur.der) or !std.mem.eql(u8, cur.issuer, c.subject)) continue;
+            // Every candidate costs a public-key operation; a signature
+            // carrying thousands of same-named decoys must not.
+            if (issuer_checks == max_issuer_checks) return untrusted(a, chain.items, "too many candidate issuer certificates", .{});
+            issuer_checks += 1;
+            if (cur.signedBy(c)) break c;
         } else return untrusted(a, chain.items, "issuer '{s}' not found among the signature's certificates or the trusted roots", .{try displayName(a, cur.issuer)});
         cur = next;
     }
@@ -871,6 +878,20 @@ test "issuers must be CA certificates within their path length" {
     try t.expect(std.mem.indexOf(u8, too_deep.message, "allows 0") != null);
     // The sub-CA itself is within the limit.
     try t.expect((try evaluateTrust(a, &certs[4], &.{certs[3]}, &roots, at)).trusted);
+
+    // Same-named decoys with other keys: each costs a signature check, so
+    // only so many are tried.
+    var pool: [17]Certificate = undefined;
+    const key_end = @intFromPtr(certs[3].spki.ptr) - @intFromPtr(certs[3].der.ptr) + certs[3].spki.len;
+    for (&pool, 0..) |*c, k| {
+        const copy = try a.dupe(u8, certs[3].der);
+        copy[key_end - 1 - k] ^= 1;
+        c.* = try Certificate.parse(copy);
+    }
+    pool[16] = certs[3];
+    try t.expect((try evaluateTrust(a, &certs[4], pool[1..], &roots, at)).trusted);
+    const decoys = try evaluateTrust(a, &certs[4], &pool, &roots, at);
+    try t.expectEqualStrings("too many candidate issuer certificates", decoys.message);
 
     // Version numbers beyond v3 are rejected, not overflowed.
     const copy = try a.dupe(u8, certs[0].der);
