@@ -19,6 +19,8 @@ command lines unchanged, so it can replace all three.
 
 Archives for every platform are on the
 [releases page](https://github.com/WilliamOtieno/pdftools/releases).
+The package repositories, and `SHA256SUMS.asc` in the releases, are signed
+with the key `64311D117FE2C61573EC63672149B3772ED07FFF`.
 
 ## Usage
 
