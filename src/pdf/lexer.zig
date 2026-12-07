@@ -66,8 +66,24 @@ pub const Lexer = struct {
     }
 
     pub fn next(l: *Lexer) Error!Token {
-        l.skipWhitespace();
-        if (l.pos >= l.data.len) return .eof;
+        // Stray ')' and '>' are skipped: loop rather than recurse, so a long
+        // run of them cannot overflow the stack.
+        while (true) {
+            l.skipWhitespace();
+            if (l.pos >= l.data.len) return .eof;
+            switch (l.data[l.pos]) {
+                '>' => if (l.pos + 1 >= l.data.len or l.data[l.pos + 1] != '>') {
+                    l.pos += 1;
+                    continue;
+                },
+                ')' => {
+                    l.pos += 1;
+                    continue;
+                },
+                else => {},
+            }
+            break;
+        }
         const c = l.data[l.pos];
         switch (c) {
             '[' => {
@@ -94,19 +110,10 @@ pub const Lexer = struct {
                 return .{ .hex_string = try l.readHexString() };
             },
             '>' => {
-                if (l.pos + 1 < l.data.len and l.data[l.pos + 1] == '>') {
-                    l.pos += 2;
-                    return .dict_end;
-                }
-                // Stray '>' — skip it and keep going.
-                l.pos += 1;
-                return l.next();
+                l.pos += 2;
+                return .dict_end;
             },
             '(' => return .{ .string = try l.readLiteralString() },
-            ')' => {
-                l.pos += 1;
-                return l.next();
-            },
             '/' => return .{ .name = try l.readName() },
             '0'...'9', '+', '-', '.' => return l.readNumberOrKeyword(),
             else => {
@@ -301,5 +308,18 @@ test "lexer tokens" {
     try std.testing.expect((try l.next()) == .array_begin);
     try std.testing.expect((try l.next()).isKeyword("true"));
     try std.testing.expect((try l.next()) == .array_end);
+    try std.testing.expect((try l.next()) == .eof);
+}
+
+test "long runs of stray delimiters do not recurse" {
+    const gpa = std.testing.allocator;
+    const data = try gpa.alloc(u8, 2_000_001);
+    defer gpa.free(data);
+    for (data, 0..) |*b, i| b.* = if (i % 2 == 0) ')' else '>';
+    data[data.len - 1] = 'x';
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var l = Lexer.init(arena.allocator(), data);
+    try std.testing.expect((try l.next()).isKeyword("x"));
     try std.testing.expect((try l.next()) == .eof);
 }
