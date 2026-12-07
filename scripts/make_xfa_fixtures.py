@@ -53,7 +53,7 @@ CONFIG = """<config xmlns="http://www.xfa.org/schema/xci/3.1/">
 
 
 def text_field(name, x, y, w, caption, extra="", ui="<textEdit><border><edge stroke=\"lowered\"/></border><margin/></textEdit>", reserve="25mm"):
-    return f"""<field name="{name}" x="{x}" y="{y}" w="{w}" h="9mm">
+    return f"""<field name="{name}" x="{x}" y="{y}" w="{w}" h="8mm">
    <ui>
       {ui}
    </ui>
@@ -224,7 +224,7 @@ DYNAMIC_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3
       <text>English</text>
       <text>Swahili</text>
       <text>French</text>
-   </items>''').replace('h="9mm"', 'h="20mm"')}
+   </items>''').replace('h="8mm"', 'h="20mm"')}
 </subform>
 <subform name="Items" layout="tb" w="8in">
 <subform name="Item" layout="lr-tb" w="8in">
@@ -362,14 +362,14 @@ def hybrid():
     labels = []
 
     def text(parent, name, x, y, w, caption, reserve=25, value=None, ff=0, tu=None):
-        r = rect(x + reserve, y, w - reserve, 9)
+        r = rect(x + reserve, y, w - reserve, 8)
         extra = "/DA (/Helv 10 Tf 0 g) /Ff %d" % ff
         if tu:
             extra += " /TU %s" % pstr(tu)
         if value is not None:
             extra += " /V %s" % pstr(value)
         widget(parent, name, r, "Tx", extra, text_ap(r, value or ""))
-        labels.append((rect(x, y, reserve, 9), caption))
+        labels.append((rect(x, y, reserve, 8), caption))
 
     text(page1, "Name[0]", 10, 20, 120, "Name", value="Jane Doe", tu="Full name")
     address = node("Address[0]", page1)
@@ -397,9 +397,9 @@ def hybrid():
         page1["num"], " ".join("%d 0 R" % k for k in kids)))
     page1["kids"].append(color)
 
-    r = rect(35, 82, 65, 9)
+    r = rect(35, 82, 65, 8)
     widget(page1, "Country[0]", r, "Ch", "/DA (/Helv 10 Tf 0 g) /Ff 131072 /Opt [[(KE) (Kenya)] [(UG) (Uganda)] [(TZ) (Tanzania)]]", text_ap(r))
-    labels.append((rect(10, 82, 25, 9), "Country"))
+    labels.append((rect(10, 82, 25, 8), "Country"))
     text(page1, "BirthDate[0]", 10, 94, 90, "Date of birth")
     text(page1, "Notes[0]", 10, 106, 120, "Office notes")
     text(page1, "Email[0]", 10, 118, 120, "Email")

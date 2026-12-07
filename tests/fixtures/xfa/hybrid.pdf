@@ -22,59 +22,59 @@ endobj
 << /T (Page1[0]) /Parent 6 0 R /Kids [9 0 R 10 0 R 20 0 R 21 0 R 32 0 R 34 0 R 36 0 R 38 0 R] >>
 endobj
 8 0 obj
-<< /Type /XObject /Subtype /Form /BBox [0 0 269.29 25.51] /Resources << /Font << /Helv 4 0 R >> >> /Length 104 >>
+<< /Type /XObject /Subtype /Form /BBox [0 0 269.29 22.68] /Resources << /Font << /Helv 4 0 R >> >> /Length 103 >>
 stream
-0.5 0.5 0.5 RG 0.5 0.5 268.29 24.51 re s
+0.5 0.5 0.5 RG 0.5 0.5 268.29 21.68 re s
 /Tx BMC
-q BT /Helv 10 Tf 0 g 2 9.255 Td (Jane Doe) Tj ET Q
+q BT /Helv 10 Tf 0 g 2 7.84 Td (Jane Doe) Tj ET Q
 EMC
 
 endstream
 endobj
 9 0 obj
-<< /Type /Annot /Subtype /Widget /FT /Tx /T (Name[0]) /Parent 7 0 R /Rect [117.21 691.8 386.5 717.31] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /TU (Full name) /V (Jane Doe) /AP << /N 8 0 R >> >>
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (Name[0]) /Parent 7 0 R /Rect [117.21 694.63 386.5 717.31] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /TU (Full name) /V (Jane Doe) /AP << /N 8 0 R >> >>
 endobj
 10 0 obj
 << /T (Address[0]) /Parent 7 0 R /Kids [12 0 R 13 0 R] >>
 endobj
 11 0 obj
-<< /Type /XObject /Subtype /Form /BBox [0 0 269.29 25.51] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
+<< /Type /XObject /Subtype /Form /BBox [0 0 269.29 22.68] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
 stream
-0.5 0.5 0.5 RG 0.5 0.5 268.29 24.51 re s
+0.5 0.5 0.5 RG 0.5 0.5 268.29 21.68 re s
 /Tx BMC
 EMC
 
 endstream
 endobj
 12 0 obj
-<< /Type /Annot /Subtype /Widget /FT /Tx /T (Street[0]) /Parent 10 0 R /Rect [117.21 657.78 386.5 683.29] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 11 0 R >> >>
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (Street[0]) /Parent 10 0 R /Rect [117.21 660.61 386.5 683.29] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 11 0 R >> >>
 endobj
 13 0 obj
 << /T (#subform[0]) /Parent 10 0 R /Kids [15 0 R 17 0 R] >>
 endobj
 14 0 obj
-<< /Type /XObject /Subtype /Form /BBox [0 0 155.91 25.51] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
+<< /Type /XObject /Subtype /Form /BBox [0 0 155.91 22.68] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
 stream
-0.5 0.5 0.5 RG 0.5 0.5 154.91 24.51 re s
+0.5 0.5 0.5 RG 0.5 0.5 154.91 21.68 re s
 /Tx BMC
 EMC
 
 endstream
 endobj
 15 0 obj
-<< /Type /Annot /Subtype /Widget /FT /Tx /T (City[0]) /Parent 13 0 R /Rect [117.21 626.6 273.12 652.11] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 14 0 R >> >>
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (City[0]) /Parent 13 0 R /Rect [117.21 629.43 273.12 652.11] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 14 0 R >> >>
 endobj
 16 0 obj
-<< /Type /XObject /Subtype /Form /BBox [0 0 93.54 25.51] /Resources << /Font << /Helv 4 0 R >> >> /Length 52 >>
+<< /Type /XObject /Subtype /Form /BBox [0 0 93.54 22.68] /Resources << /Font << /Helv 4 0 R >> >> /Length 52 >>
 stream
-0.5 0.5 0.5 RG 0.5 0.5 92.54 24.51 re s
+0.5 0.5 0.5 RG 0.5 0.5 92.54 21.68 re s
 /Tx BMC
 EMC
 
 endstream
 endobj
 17 0 obj
-<< /Type /Annot /Subtype /Widget /FT /Tx /T (Zip[0]) /Parent 13 0 R /Rect [321.31 626.6 414.85 652.11] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 16 0 R >> >>
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (Zip[0]) /Parent 13 0 R /Rect [321.31 629.43 414.85 652.11] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 16 0 R >> >>
 endobj
 18 0 obj
 << /Type /XObject /Subtype /Form /BBox [0 0 11.34 11.34] /Resources << /Font << /ZaDb 5 0 R >> >> /Length 91 >>
@@ -152,69 +152,69 @@ endobj
 << /Type /Annot /Subtype /Widget /Parent 21 0 R /Rect [247.61 558.57 258.94 569.91] /F 4 /P 3 0 R /AS /Off /MK << /CA (l) >> /AP << /N << /blue 28 0 R /Off 29 0 R >> /D << /blue 28 0 R /Off 29 0 R >> >> >>
 endobj
 31 0 obj
-<< /Type /XObject /Subtype /Form /BBox [0 0 184.25 25.51] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
+<< /Type /XObject /Subtype /Form /BBox [0 0 184.25 22.68] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
 stream
-0.5 0.5 0.5 RG 0.5 0.5 183.25 24.51 re s
+0.5 0.5 0.5 RG 0.5 0.5 183.25 21.68 re s
 /Tx BMC
 EMC
 
 endstream
 endobj
 32 0 obj
-<< /Type /Annot /Subtype /Widget /FT /Ch /T (Country[0]) /Parent 7 0 R /Rect [117.21 516.05 301.46 541.56] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 131072 /Opt [[(KE) (Kenya)] [(UG) (Uganda)] [(TZ) (Tanzania)]] /AP << /N 31 0 R >> >>
+<< /Type /Annot /Subtype /Widget /FT /Ch /T (Country[0]) /Parent 7 0 R /Rect [117.21 518.88 301.46 541.56] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 131072 /Opt [[(KE) (Kenya)] [(UG) (Uganda)] [(TZ) (Tanzania)]] /AP << /N 31 0 R >> >>
 endobj
 33 0 obj
-<< /Type /XObject /Subtype /Form /BBox [0 0 184.25 25.51] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
+<< /Type /XObject /Subtype /Form /BBox [0 0 184.25 22.67] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
 stream
-0.5 0.5 0.5 RG 0.5 0.5 183.25 24.51 re s
+0.5 0.5 0.5 RG 0.5 0.5 183.25 21.67 re s
 /Tx BMC
 EMC
 
 endstream
 endobj
 34 0 obj
-<< /Type /Annot /Subtype /Widget /FT /Tx /T (BirthDate[0]) /Parent 7 0 R /Rect [117.21 482.03 301.46 507.54] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 33 0 R >> >>
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (BirthDate[0]) /Parent 7 0 R /Rect [117.21 484.87 301.46 507.54] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 33 0 R >> >>
 endobj
 35 0 obj
-<< /Type /XObject /Subtype /Form /BBox [0 0 269.29 25.51] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
+<< /Type /XObject /Subtype /Form /BBox [0 0 269.29 22.68] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
 stream
-0.5 0.5 0.5 RG 0.5 0.5 268.29 24.51 re s
+0.5 0.5 0.5 RG 0.5 0.5 268.29 21.68 re s
 /Tx BMC
 EMC
 
 endstream
 endobj
 36 0 obj
-<< /Type /Annot /Subtype /Widget /FT /Tx /T (Notes[0]) /Parent 7 0 R /Rect [117.21 448.02 386.5 473.53] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 35 0 R >> >>
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (Notes[0]) /Parent 7 0 R /Rect [117.21 450.85 386.5 473.53] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 35 0 R >> >>
 endobj
 37 0 obj
-<< /Type /XObject /Subtype /Form /BBox [0 0 269.29 25.51] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
+<< /Type /XObject /Subtype /Form /BBox [0 0 269.29 22.68] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
 stream
-0.5 0.5 0.5 RG 0.5 0.5 268.29 24.51 re s
+0.5 0.5 0.5 RG 0.5 0.5 268.29 21.68 re s
 /Tx BMC
 EMC
 
 endstream
 endobj
 38 0 obj
-<< /Type /Annot /Subtype /Widget /FT /Tx /T (Email[0]) /Parent 7 0 R /Rect [117.21 414.0 386.5 439.51] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 37 0 R >> >>
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (Email[0]) /Parent 7 0 R /Rect [117.21 416.83 386.5 439.51] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 37 0 R >> >>
 endobj
 39 0 obj
-<<  /Length 673 >>
+<<  /Length 679 >>
 stream
 BT /Helv 14 Tf 0 g 46.35 739.48 Td (Membership application) Tj ET
-BT /Helv 10 Tf 0 g 46.35 699.8 Td (Name) Tj ET
-BT /Helv 10 Tf 0 g 46.35 665.78 Td (Street) Tj ET
-BT /Helv 10 Tf 0 g 46.35 634.6 Td (City) Tj ET
-BT /Helv 10 Tf 0 g 287.29 634.6 Td (ZIP) Tj ET
+BT /Helv 10 Tf 0 g 46.35 702.63 Td (Name) Tj ET
+BT /Helv 10 Tf 0 g 46.35 668.61 Td (Street) Tj ET
+BT /Helv 10 Tf 0 g 46.35 637.43 Td (City) Tj ET
+BT /Helv 10 Tf 0 g 287.29 637.43 Td (ZIP) Tj ET
 BT /Helv 10 Tf 0 g 63.35 594.91 Td (I agree to the terms) Tj ET
 BT /Helv 10 Tf 0 g 66.19 560.9 Td (Red) Tj ET
 BT /Helv 10 Tf 0 g 165.4 560.9 Td (Green) Tj ET
 BT /Helv 10 Tf 0 g 264.61 560.9 Td (Blue) Tj ET
-BT /Helv 10 Tf 0 g 46.35 524.05 Td (Country) Tj ET
-BT /Helv 10 Tf 0 g 46.35 490.03 Td (Date of birth) Tj ET
-BT /Helv 10 Tf 0 g 46.35 456.02 Td (Office notes) Tj ET
-BT /Helv 10 Tf 0 g 46.35 422 Td (Email) Tj ET
+BT /Helv 10 Tf 0 g 46.35 526.88 Td (Country) Tj ET
+BT /Helv 10 Tf 0 g 46.35 492.87 Td (Date of birth) Tj ET
+BT /Helv 10 Tf 0 g 46.35 458.85 Td (Office notes) Tj ET
+BT /Helv 10 Tf 0 g 46.35 424.83 Td (Email) Tj ET
 
 endstream
 endobj
@@ -268,7 +268,7 @@ stream
    </value>
    <font typeface="Helvetica" size="14pt" weight="bold"/>
 </draw>
-<field name="Name" x="10mm" y="20mm" w="120mm" h="9mm">
+<field name="Name" x="10mm" y="20mm" w="120mm" h="8mm">
    <ui>
       <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
    </ui>
@@ -286,7 +286,7 @@ stream
    </assist>
 </field>
 <subform name="Address" x="10mm" y="32mm" w="180mm" h="22mm">
-<field name="Street" x="0mm" y="0mm" w="120mm" h="9mm">
+<field name="Street" x="0mm" y="0mm" w="120mm" h="8mm">
    <ui>
       <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
    </ui>
@@ -301,7 +301,7 @@ stream
    </caption>
 </field>
 <subform x="0mm" y="11mm" w="180mm" h="11mm">
-<field name="City" x="0mm" y="0mm" w="80mm" h="9mm">
+<field name="City" x="0mm" y="0mm" w="80mm" h="8mm">
    <ui>
       <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
    </ui>
@@ -315,7 +315,7 @@ stream
       </value>
    </caption>
 </field>
-<field name="Zip" x="85mm" y="0mm" w="45mm" h="9mm">
+<field name="Zip" x="85mm" y="0mm" w="45mm" h="8mm">
    <ui>
       <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
    </ui>
@@ -425,7 +425,7 @@ stream
       <edge presence="hidden"/>
    </border>
 </exclGroup>
-<field name="Country" x="10mm" y="82mm" w="90mm" h="9mm">
+<field name="Country" x="10mm" y="82mm" w="90mm" h="8mm">
    <ui>
       <choiceList><border><edge stroke="lowered"/></border><margin/></choiceList>
    </ui>
@@ -449,7 +449,7 @@ stream
       <text>TZ</text>
    </items>
 </field>
-<field name="BirthDate" x="10mm" y="94mm" w="90mm" h="9mm">
+<field name="BirthDate" x="10mm" y="94mm" w="90mm" h="8mm">
    <ui>
       <dateTimeEdit><border><edge stroke="lowered"/></border><margin/></dateTimeEdit>
    </ui>
@@ -466,7 +466,7 @@ stream
       <date/>
    </value>
 </field>
-<field name="Notes" x="10mm" y="106mm" w="120mm" h="9mm">
+<field name="Notes" x="10mm" y="106mm" w="120mm" h="8mm">
    <ui>
       <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
    </ui>
@@ -481,7 +481,7 @@ stream
    </caption>
    <bind match="none"/>
 </field>
-<field name="Email" x="10mm" y="118mm" w="120mm" h="9mm">
+<field name="Email" x="10mm" y="118mm" w="120mm" h="8mm">
    <ui>
       <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
    </ui>
@@ -535,46 +535,46 @@ xref
 0000000554 00000 n 
 0000000603 00000 n 
 0000000715 00000 n 
-0000000966 00000 n 
+0000000965 00000 n 
 0000001177 00000 n 
 0000001251 00000 n 
 0000001451 00000 n 
 0000001638 00000 n 
 0000001714 00000 n 
 0000001914 00000 n 
-0000002099 00000 n 
-0000002297 00000 n 
-0000002481 00000 n 
-0000002718 00000 n 
-0000002863 00000 n 
-0000003134 00000 n 
-0000003261 00000 n 
-0000003495 00000 n 
-0000003640 00000 n 
-0000003858 00000 n 
-0000004092 00000 n 
-0000004237 00000 n 
-0000004461 00000 n 
-0000004698 00000 n 
-0000004843 00000 n 
-0000005065 00000 n 
-0000005265 00000 n 
-0000005514 00000 n 
-0000005714 00000 n 
-0000005904 00000 n 
-0000006104 00000 n 
-0000006289 00000 n 
-0000006489 00000 n 
-0000006673 00000 n 
-0000007399 00000 n 
-0000007575 00000 n 
-0000007972 00000 n 
-0000015080 00000 n 
-0000015325 00000 n 
-0000015387 00000 n 
-0000015588 00000 n 
+0000002100 00000 n 
+0000002298 00000 n 
+0000002483 00000 n 
+0000002720 00000 n 
+0000002865 00000 n 
+0000003136 00000 n 
+0000003263 00000 n 
+0000003497 00000 n 
+0000003642 00000 n 
+0000003860 00000 n 
+0000004094 00000 n 
+0000004239 00000 n 
+0000004463 00000 n 
+0000004700 00000 n 
+0000004845 00000 n 
+0000005067 00000 n 
+0000005267 00000 n 
+0000005516 00000 n 
+0000005716 00000 n 
+0000005906 00000 n 
+0000006106 00000 n 
+0000006291 00000 n 
+0000006491 00000 n 
+0000006676 00000 n 
+0000007408 00000 n 
+0000007584 00000 n 
+0000007981 00000 n 
+0000015089 00000 n 
+0000015334 00000 n 
+0000015396 00000 n 
+0000015597 00000 n 
 trailer
 << /Size 47 /Root 1 0 R /Info 46 0 R >>
 startxref
-15677
+15686
 %%EOF

@@ -56,7 +56,7 @@ stream
    </pageArea>
 </pageSet>
 <subform name="Applicant" layout="tb" w="8in">
-<field name="FullName" x="0mm" y="0mm" w="120mm" h="9mm">
+<field name="FullName" x="0mm" y="0mm" w="120mm" h="8mm">
    <ui>
       <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
    </ui>
@@ -70,7 +70,7 @@ stream
       </value>
    </caption>
 </field>
-<field name="Age" x="0mm" y="0mm" w="60mm" h="9mm">
+<field name="Age" x="0mm" y="0mm" w="60mm" h="8mm">
    <ui>
       <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
    </ui>
@@ -176,7 +176,7 @@ stream
 <subform name="Items" layout="tb" w="8in">
 <subform name="Item" layout="lr-tb" w="8in">
    <occur min="1" max="-1" initial="2"/>
-<field name="Description" x="0mm" y="0mm" w="120mm" h="9mm">
+<field name="Description" x="0mm" y="0mm" w="120mm" h="8mm">
    <ui>
       <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
    </ui>
@@ -190,7 +190,7 @@ stream
       </value>
    </caption>
 </field>
-<field name="Quantity" x="0mm" y="0mm" w="50mm" h="9mm">
+<field name="Quantity" x="0mm" y="0mm" w="50mm" h="8mm">
    <ui>
       <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
    </ui>
