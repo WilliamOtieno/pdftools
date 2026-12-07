@@ -168,7 +168,7 @@ pub const CMap = struct {
         const n = @min(r.base.len, tmp.len);
         @memcpy(tmp[0..n], r.base[0..n]);
         // Increment the last UTF-16 unit (carrying into the previous byte).
-        const last = (@as(u32, tmp[n - 2]) << 8 | tmp[n - 1]) + off;
+        const last = (@as(u32, tmp[n - 2]) << 8 | tmp[n - 1]) +% off;
         tmp[n - 2] = @truncate(last >> 8);
         tmp[n - 1] = @truncate(last);
         return utf16ToUtf8(tmp[0..n], buf);
@@ -177,7 +177,7 @@ pub const CMap = struct {
     fn cid(m: *const CMap, code: u32, len: u8) ?u32 {
         if (m.cid_chars.get(key(code, len))) |c| return c;
         for (m.cid_ranges.items) |r| {
-            if (r.len == len and code >= r.lo and code <= r.hi) return r.cid + (code - r.lo);
+            if (r.len == len and code >= r.lo and code <= r.hi) return std.math.add(u32, r.cid, code - r.lo) catch null;
         }
         if (m.base) |b| return b.cid(code, len);
         return null;
@@ -221,7 +221,7 @@ fn tokenBytes(t: lexer.Token) ?[]const u8 {
 fn tokenInt(t: lexer.Token) ?i64 {
     return switch (t) {
         .integer => |v| v,
-        .real => |v| @intFromFloat(v),
+        .real => |v| (Object{ .real = @trunc(v) }).asInt(),
         else => null,
     };
 }
@@ -279,15 +279,16 @@ fn parseCMap(a: Allocator, data: []const u8, m: *CMap) !void {
                         const lo = tokenBytes(lx.next() catch break) orelse break;
                         const hi = tokenBytes(lx.next() catch break) orelse break;
                         const c = tokenInt(lx.next() catch break) orelse break;
-                        if (lo.len == 0 or lo.len > 4 or c < 0) continue;
-                        try m.cid_ranges.append(a, .{ .lo = beCode(lo), .hi = beCode(hi), .len = @intCast(lo.len), .cid = @intCast(c) });
+                        if (lo.len == 0 or lo.len > 4) continue;
+                        const first = std.math.cast(u32, c) orelse continue;
+                        try m.cid_ranges.append(a, .{ .lo = beCode(lo), .hi = beCode(hi), .len = @intCast(lo.len), .cid = first });
                     }
                 } else if (std.mem.eql(u8, kw, "begincidchar")) {
                     while (true) {
                         const src = tokenBytes(lx.next() catch break) orelse break;
                         const c = tokenInt(lx.next() catch break) orelse break;
-                        if (src.len == 0 or src.len > 4 or c < 0) continue;
-                        try m.cid_chars.put(a, CMap.key(beCode(src), @intCast(src.len)), @intCast(c));
+                        if (src.len == 0 or src.len > 4) continue;
+                        try m.cid_chars.put(a, CMap.key(beCode(src), @intCast(src.len)), std.math.cast(u32, c) orelse continue);
                     }
                 } else if (std.mem.eql(u8, kw, "usecmap")) {
                     if (prev == .name) usePredefined(a, prev.name, m) catch {};
@@ -962,7 +963,7 @@ const Extractor = struct {
         if (try doc.getArray(fd, "Widths")) |warr| {
             const first = (try doc.getInt(fd, "FirstChar")) orelse 0;
             for (warr.items, 0..) |item, k| {
-                const code = first + @as(i64, @intCast(k));
+                const code = first +| @as(i64, @intCast(k));
                 if (code < 0 or code > 255) continue;
                 const wv = (try doc.resolve(item)).asNumber() orelse continue;
                 const c: usize = @intCast(code);
@@ -1009,10 +1010,10 @@ const Extractor = struct {
             var code: i64 = 0;
             for (d.items) |item| switch (try doc.resolve(item)) {
                 .integer => |v| code = v,
-                .real => |v| code = @intFromFloat(v),
+                .real => |v| code = (Object{ .real = @trunc(v) }).asInt() orelse -1,
                 .name => |n| {
                     if (code >= 0 and code <= 255) names[@intCast(code)] = n;
-                    code += 1;
+                    code +|= 1;
                 },
                 else => {},
             };
@@ -1080,17 +1081,16 @@ const Extractor = struct {
             if (second.asArray()) |list| {
                 for (list.items, 0..) |wv, k| {
                     const w = (try doc.resolve(wv)).asNumber() orelse continue;
-                    const cid: i64 = first + @as(i64, @intCast(k));
-                    if (cid < 0) continue;
-                    try f.cid_widths.put(a, @intCast(cid), @floatCast(w / 1000));
+                    const cid = std.math.cast(u32, first +| @as(i64, @intCast(k))) orelse continue;
+                    try f.cid_widths.put(a, cid, @floatCast(w / 1000));
                 }
                 i += 2;
             } else {
                 const last = second.asInt() orelse break;
                 if (i + 2 >= items.len) break;
                 const w = (try doc.resolve(items[i + 2])).asNumber() orelse 0;
-                if (first >= 0 and last >= first) {
-                    try f.cid_width_ranges.append(a, .{ .lo = @intCast(first), .hi = @intCast(last), .w = @floatCast(w / 1000) });
+                if (first >= 0 and last >= first and first <= std.math.maxInt(u32)) {
+                    try f.cid_width_ranges.append(a, .{ .lo = @intCast(first), .hi = @intCast(@min(last, std.math.maxInt(u32))), .w = @floatCast(w / 1000) });
                 }
                 i += 3;
             }
@@ -1113,17 +1113,17 @@ const Extractor = struct {
             if (second.asArray()) |list| {
                 var k: usize = 0;
                 while (k < list.items.len) : (k += 3) {
-                    const cid = first + @as(i64, @intCast(k / 3));
+                    const cid = std.math.cast(u32, first +| @as(i64, @intCast(k / 3))) orelse continue;
                     const w = (try doc.resolve(list.items[k])).asNumber() orelse continue;
-                    if (cid >= 0) try f.cid_vadvances.put(a, @intCast(cid), @floatCast(@abs(w) / 1000));
+                    try f.cid_vadvances.put(a, cid, @floatCast(@abs(w) / 1000));
                 }
                 i += 2;
             } else {
                 const last = second.asInt() orelse break;
                 if (i + 2 >= items.len) break;
                 const w = (try doc.resolve(items[i + 2])).asNumber() orelse 1000;
-                if (first >= 0 and last >= first) {
-                    try f.cid_vadvance_ranges.append(a, .{ .lo = @intCast(first), .hi = @intCast(last), .w = @floatCast(@abs(w) / 1000) });
+                if (first >= 0 and last >= first and first <= std.math.maxInt(u32)) {
+                    try f.cid_vadvance_ranges.append(a, .{ .lo = @intCast(first), .hi = @intCast(@min(last, std.math.maxInt(u32))), .w = @floatCast(@abs(w) / 1000) });
                 }
                 i += 5;
             }

@@ -2021,7 +2021,7 @@ fn writeListContent(a: Allocator, w: *Writer, b: Box, lay: ListLayout) !usize {
         offset_x *= 2;
     }
     const leading = (font.bbox[3] - font.bbox[1]) * size / 1000.0;
-    const max_fit: i64 = @as(i64, @intFromFloat(@trunc(h / leading))) + 1;
+    const max_fit: i64 = @as(i64, javaInt(h / leading)) + 1;
     var last: i64 = @as(i64, @intCast(top_choice)) + @divTrunc(max_fit, 2) + 1;
     var first: i64 = last - max_fit;
     if (first < 0) {
