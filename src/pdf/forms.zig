@@ -25,19 +25,23 @@ const Stream = obj.Stream;
 
 pub const fdf = @import("fdf.zig");
 pub const std14 = @import("std14.zig");
+const xfa = @import("xfa.zig");
 
 pub const FieldValue = fdf.FieldValue;
 
 pub const FillOptions = struct {
     /// Set /NeedAppearances true instead of relying only on generated appearances.
     need_appearances: bool = false,
-    /// Flatten the form after filling.
+    /// Flatten the form after filling (which removes an XFA form too).
     flatten: bool = false,
-    /// Remove an XFA form (if any) once values were set: only the AcroForm
-    /// is updated, so a stale XFA would win in viewers that prefer it.
-    /// Off by default like pdftk (whose `drop_xfa` keyword sets it);
-    /// `pdftools fill` turns it on unless --keep-xfa is given.
+    /// Remove an XFA form (if any) once values were set, as pdftk's
+    /// `drop_xfa` keyword and `pdftools fill --drop-xfa` do.
     drop_xfa: bool = false,
+    /// Also write the values into the data of an XFA form, so viewers that
+    /// show the XFA agree with the AcroForm. Names that match no AcroForm
+    /// field fill XFA fields by SOM name (the only fields of an XFA-only
+    /// form). Ignored with `drop_xfa` or `flatten`.
+    update_xfa: bool = true,
 };
 
 pub const FillReport = struct {
@@ -49,6 +53,10 @@ pub const FillReport = struct {
     skipped: []const []const u8 = &.{},
     /// An XFA form was removed.
     xfa_dropped: bool = false,
+    /// The XFA form data was rewritten.
+    xfa_updated: bool = false,
+    /// The XFA form data could not be updated (it is left as it was).
+    xfa_error: ?anyerror = null,
 };
 
 pub const Kind = enum {
@@ -621,6 +629,34 @@ pub fn dumpDataFields(doc: *Document, gpa: Allocator, w: *Writer, utf8: bool) !v
     const fields = (try doc.getArray(af, "Fields")) orelse return;
     var acc: DumpField = .{};
     _ = try c.walk(fields, &acc, 0);
+}
+
+/// Write `fields` (e.g. those of an XFA-only form, see xfa.listFields) in
+/// the `dump_data_fields` layout. Buttons list their on-states and Off,
+/// choices their export values (and display texts where they differ).
+pub fn writeDumpFields(gpa: Allocator, w: *Writer, fields: []const Field, utf8: bool) !void {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var c: DumpCtx = .{ .doc = undefined, .a = arena.allocator(), .gpa = gpa, .w = w, .utf8 = utf8 };
+    for (fields) |f| {
+        try w.print("---\nFieldType: {s}\nFieldName: {s}\n", .{ f.type_name, try c.esc(f.name) });
+        if (f.alt_name) |t| try w.print("FieldNameAlt: {s}\n", .{try c.esc(t)});
+        try w.print("FieldFlags: {d}\n", .{f.flags});
+        for (f.values) |v| try w.print("FieldValue: {s}\n", .{try c.esc(v)});
+        if (f.default_value) |d| try w.print("FieldValueDefault: {s}\n", .{try c.esc(d)});
+        try w.print("FieldJustification: {s}\n", .{switch (f.justification) {
+            .left => "Left",
+            .center => "Center",
+            .right => "Right",
+        }});
+        if (f.max_len) |n| try w.print("FieldMaxLength: {d}\n", .{n});
+        for (f.states) |s| try w.print("FieldStateOption: {s}\n", .{try c.esc(s)});
+        if (f.kind == .checkbox or f.kind == .radio) try w.writeAll("FieldStateOption: Off\n");
+        for (f.options) |o| {
+            try w.print("FieldStateOption: {s}\n", .{try c.esc(o.export_value)});
+            if (!std.mem.eql(u8, o.display, o.export_value)) try w.print("FieldStateOptionDisplay: {s}\n", .{try c.esc(o.display)});
+        }
+    }
 }
 
 // Field model: widgets found on pages, grouped by fully qualified name
@@ -2155,13 +2191,13 @@ fn generateWidgetAppearance(c: *ApCtx, it: *const Item, wi: WidgetInfo, content:
 
 // Filling
 
-fn isTruthy(v: []const u8) bool {
+pub fn isTruthy(v: []const u8) bool {
     const words = [_][]const u8{ "yes", "on", "true", "1", "x", "checked", "y", "t" };
     for (words) |wd| if (std.ascii.eqlIgnoreCase(v, wd)) return true;
     return false;
 }
 
-fn isFalsy(v: []const u8) bool {
+pub fn isFalsy(v: []const u8) bool {
     const words = [_][]const u8{ "off", "no", "false", "0", "", "n", "f", "unchecked" };
     for (words) |wd| if (std.ascii.eqlIgnoreCase(v, wd)) return true;
     return false;
@@ -2338,9 +2374,11 @@ pub fn setValues(doc: *Document, gpa: Allocator, values: []const FieldValue, opt
     var report: FillReport = .{};
     var unknown: std.ArrayList([]const u8) = .empty;
     var skipped: std.ArrayList([]const u8) = .empty;
+    const with_xfa = opts.update_xfa and !opts.drop_xfa and !opts.flatten and try xfa.hasXfa(doc);
+    var xfa_entries: std.ArrayList(xfa.Entry) = .empty;
     for (values) |fv| {
         const it = model.by_name.get(fv.name) orelse {
-            try unknown.append(a, fv.name);
+            if (with_xfa) try xfa_entries.append(a, .{ .value = fv }) else try unknown.append(a, fv.name);
             continue;
         };
         const kind = try model.kind(it);
@@ -2354,6 +2392,19 @@ pub fn setValues(doc: *Document, gpa: Allocator, values: []const FieldValue, opt
             },
         }
         report.filled += 1;
+        if (with_xfa) try xfa_entries.append(a, .{ .value = fv, .acroform = true });
+    }
+    if (xfa_entries.items.len > 0) {
+        if (xfa.fill(doc, gpa, xfa_entries.items)) |res| {
+            report.filled += res.xfa_only;
+            report.xfa_updated = res.written > 0;
+            try unknown.appendSlice(a, res.unknown);
+            try skipped.appendSlice(a, res.skipped);
+        } else |err| {
+            if (err == error.OutOfMemory) return error.OutOfMemory;
+            report.xfa_error = err;
+            for (xfa_entries.items) |e| if (!e.acroform) try unknown.append(a, e.value.name);
+        }
     }
     report.unknown = try unknown.toOwnedSlice(a);
     report.skipped = try skipped.toOwnedSlice(a);

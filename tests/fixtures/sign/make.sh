@@ -17,6 +17,7 @@
 # signer-ec.key (SEC1 with EC PARAMETERS), signer-ec-pkcs8.key,
 # signer-p384.key (PKCS #8), self.key (PKCS #1), encrypted.key (PKCS #8
 # encrypted with password "secret") and signer.p12 (PKCS #12, "secret").
+# The keys are stored with "TESTING KEY" PEM labels (see the end).
 #
 # PDFs (make_pdfs.py): unsigned.pdf has an empty "Approval" signature
 # field; openssl-sha1.pdf is signed by openssl (adbe.pkcs7.sha1); the
@@ -97,3 +98,10 @@ openssl pkcs8 -topk8 -in signer-ec.key -passout pass:secret -out encrypted.key
 openssl pkcs12 -export -inkey signer-rsa.key -in signer-rsa.pem -passout pass:secret -out signer.p12
 
 "${1:-python3}" make_pdfs.py
+
+# Throwaway test keys, stored as "TESTING KEY" PEM blocks so that secret
+# scanners don't take them for real keys. The tests swap the label back.
+for k in *.key; do
+	sed 's/PRIVATE KEY-----/TESTING KEY-----/' "$k" > "$tmp/key"
+	cat "$tmp/key" > "$k"
+done

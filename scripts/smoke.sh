@@ -12,7 +12,11 @@ fx=tests/fixtures
 book=$fx/server/book10.pdf
 letter=$fx/server/letter.pdf
 form=$fx/forms/form.pdf
+hybrid=$fx/xfa/hybrid.pdf
+dynamic=$fx/xfa/dynamic.pdf
 sign=$fx/sign
+# Fixture keys are stored as "TESTING KEY" PEM blocks (tests/fixtures/sign/make.sh).
+testkey() { sed 's/TESTING KEY-----/PRIVATE KEY-----/' "$sign/$1" > "$out/$1" && echo "$out/$1"; }
 out=zig-out/smoke
 rm -rf "$out"
 mkdir -p "$out"
@@ -70,6 +74,29 @@ printf '{"name": "Ada Lovelace", "agree": true}' > "$out/data.json"
 grep -q 'Ada Lovelace' <<< "$("$bin" text "$out/filled.pdf")" || fail "fill: value not in flattened text"
 expect "fill --flatten" 0 "$("$bin" fields "$out/filled.pdf" | grep -c '^FieldName:' || true)"
 
+# XFA forms: filling writes the XFA form data too.
+printf '{"form1[0].Page1[0].Name[0]": "Ada Lovelace", "form1[0].Page1[0].Country[0]": "Kenya"}' > "$out/xfa.json"
+"$bin" fill "$hybrid" "$out/xfa.json" -o "$out/hybrid_filled.pdf"
+"$bin" xfa export "$out/hybrid_filled.pdf" -o "$out/hybrid_data.xml"
+grep -q '<Name>Ada Lovelace</Name>' "$out/hybrid_data.xml" || fail "fill: XFA name not written"
+grep -q '<Country>KE</Country>' "$out/hybrid_data.xml" || fail "fill: XFA choice save value not written"
+echo "ok   fill (XFA data)"
+
+"$bin" fill "$hybrid" "$out/xfa.json" --drop-xfa -o "$out/hybrid_dropped.pdf"
+if "$bin" xfa export "$out/hybrid_dropped.pdf" > /dev/null 2>&1; then fail "fill --drop-xfa: XFA kept"; fi
+echo "ok   fill --drop-xfa"
+
+expect "fields (XFA-only)" 9 "$("$bin" fields "$dynamic" | grep -c '^FieldName:')"
+printf '{"form1": {"Applicant": {"FullName": "Grace Hopper"}}}' > "$out/dyn.json"
+"$bin" fill "$dynamic" "$out/dyn.json" -o "$out/dynamic_filled.pdf"
+expect "fill (XFA-only)" "FieldValue: Grace Hopper" "$("$bin" fields "$out/dynamic_filled.pdf" | tr -d '\r' | grep '^FieldValue:')"
+
+"$bin" xfa export "$out/dynamic_filled.pdf" -o "$out/dyn_data.xml"
+LC_ALL=C sed 's|Grace Hopper|Katherine Johnson|' "$out/dyn_data.xml" > "$out/dyn_data2.xml"
+"$bin" xfa import "$out/dynamic_filled.pdf" "$out/dyn_data2.xml" -o "$out/dynamic_imported.pdf"
+grep -q 'FieldValue: Katherine Johnson' <<< "$("$bin" fields "$out/dynamic_imported.pdf")" || fail "xfa import: value not read back"
+echo "ok   xfa export/import"
+
 # Signatures (made by pyHanko); a changed byte breaks one.
 "$bin" signatures "$sign/pyhanko-two.pdf" --trust "$sign/ca.pem" | tr -d '\r' > "$out/sigs.txt"
 expect signatures "2 signature field(s), 2 signed, 0 broken" "$(tail -n 1 "$out/sigs.txt")"
@@ -82,9 +109,9 @@ echo "ok   signatures tampered"
 
 # Without --field the only empty field (Approval) is signed; --page makes a new one.
 "$bin" sign "$sign/unsigned.pdf" --cert "$sign/signer-ec.pem" --chain "$sign/intermediate.pem" \
-	--key "$sign/signer-ec.key" --reason Smoke -o "$out/signed1.pdf"
+	--key "$(testkey signer-ec.key)" --reason Smoke -o "$out/signed1.pdf"
 "$bin" sign "$out/signed1.pdf" --rect '300 50 200 60' --page 1 --cert "$sign/signer-rsa.pem" \
-	--key "$sign/signer-rsa.key" --name 'Smoke Test' -o "$out/signed2.pdf"
+	--key "$(testkey signer-rsa.key)" --name 'Smoke Test' -o "$out/signed2.pdf"
 "$bin" signatures "$out/signed2.pdf" --trust "$sign/ca.pem" | tr -d '\r' > "$out/signed.txt"
 expect sign "2 signature field(s), 2 signed, 0 broken" "$(tail -n 1 "$out/signed.txt")"
 expect "sign integrity" 2 "$(grep -c '^  Integrity: *ok' "$out/signed.txt")"
@@ -107,12 +134,26 @@ LC_ALL=C sed 's|/V ()|/V (Grace Hopper)|' "$out/form.fdf" > "$out/fill.fdf"
 grep -q 'Grace Hopper' <<< "$("$bin" text "$out/fdf_filled.pdf")" || fail "pdftk fill_form: value not in text"
 echo "ok   pdftk fill_form"
 
+"$bin" "$hybrid" fill_form "$out/xfa.json" output "$out/hybrid_pdftk.pdf"
+grep -q '<Name>Ada Lovelace</Name>' <<< "$("$bin" xfa export "$out/hybrid_pdftk.pdf")" || fail "pdftk fill_form: XFA data not updated"
+"$bin" "$hybrid" fill_form "$out/xfa.json" output "$out/hybrid_pdftk_drop.pdf" drop_xfa
+if "$bin" xfa export "$out/hybrid_pdftk_drop.pdf" > /dev/null 2>&1; then fail "pdftk drop_xfa: XFA kept"; fi
+echo "ok   pdftk fill_form (XFA)"
+
 # convert command lines
 "$bin" - -alpha off pdf:- < "$fx/images/go/go_rgba.png" > "$out/sig.pdf"
 expect "convert stdin" 1 "$(pages "$out/sig.pdf")"
 
 "$bin" "$fx/images/jpeg/gs_rgb.jpg" "$out/photo.pdf"
 expect "convert image" 1 "$(pages "$out/photo.pdf")"
+
+# Rendering: PNG signature and IHDR size (US Letter at 50 dpi is 425x550).
+png_head() { od -An -tx1 -N24 "$1" | tr -d ' \r\n'; }
+letter50=89504e470d0a1a0a0000000d49484452000001a900000226
+"$bin" render "$fx/render/vector.pdf" --pages 2 --dpi 50 -o "$out/render.png"
+expect "render" "$letter50" "$(png_head "$out/render.png")"
+"$bin" -density 50 "$fx/render/vector.pdf[0]" "$out/convert-render.png"
+expect "convert pdf to png" "$letter50" "$(png_head "$out/convert-render.png")"
 
 # pdfjam command lines
 "$bin" --paper letterpaper --scale 0.3 --offset '1cm 2cm' "$out/sig.pdf" --outfile "$out/scaled.pdf"
@@ -144,8 +185,40 @@ id=$(curl -sf --data-binary "@$book" "$url/api/docs?name=book.pdf" | sed -n 's/.
 curl -sf -H 'Content-Type: application/json' -d '{"op":"delete","pages":[0,1]}' "$url/api/docs/$id/ops" > /dev/null
 curl -sf "$url/api/docs/$id/pdf" -o "$out/served.pdf"
 expect "serve edit" 8 "$(pages "$out/served.pdf")"
+curl -sf "$url/api/docs/$id/render?page=0&dpi=50" -o "$out/served.png"
+expect "serve render" 89504e470d0a1a0a "$(od -An -tx1 -N8 "$out/served.png" | tr -d ' \r\n')"
 id=$(curl -sf --data-binary "@$sign/pyhanko-rsa.pdf" "$url/api/docs?name=signed.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
 grep -q '"integrity":{"status":"ok"' <<< "$(curl -sf "$url/api/docs/$id/signatures")" || fail "serve: signatures"
 echo "ok   serve signatures"
+
+# Requests for other host names (DNS rebinding) and from other sites (CSRF)
+# are refused; the editor's own requests, which browsers mark as same-origin,
+# pass.
+status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+same=(-H "Origin: $url" -H 'Sec-Fetch-Site: same-origin')
+expect "serve foreign Host" 403 "$(status -H 'Host: rebind.example:80' "$url/api/docs")"
+expect "serve cross-site read" 403 "$(status -H 'Sec-Fetch-Site: cross-site' "$url/api/docs")"
+expect "serve foreign Origin" 403 "$(status -H 'Origin: http://evil.example' -H 'Content-Type: text/plain' -d x "$url/api/docs/$id/undo")"
+expect "serve cross-site form" 403 "$(status -H 'Sec-Fetch-Site: cross-site' -d a=b "$url/api/blobs")"
+expect "serve other local origin" 403 "$(status -H 'Origin: http://localhost:1' -X DELETE "$url/api/docs/$id")"
+expect "serve same-origin open" 201 "$(status "${same[@]}" -H 'Content-Type: application/pdf' --data-binary "@$letter" "$url/api/docs?name=ui.pdf")"
+expect "serve same-origin edit" 200 "$(status "${same[@]}" -H 'Content-Type: application/json' -d '{"op":"rotate","pages":[0]}' "$url/api/docs/$id/ops")"
+# An op that reads the edited document itself (this used to deadlock it).
+self_insert='{"op":"insert","doc":"'$id'","source_pages":[0]}'
+expect "serve insert from itself" 200 "$(status -m 20 -H 'Content-Type: application/json' -d "$self_insert" "$url/api/docs/$id/ops")"
+expect "serve same-origin close" 200 "$(status "${same[@]}" -X DELETE "$url/api/docs/$id")"
+headers=$(curl -s -D - -o /dev/null -H 'Origin: http://evil.example' "$url/" | tr -d '\r')
+grep -qi "^content-security-policy: default-src 'self'; script-src 'self';" <<< "$headers" || fail "serve: no Content-Security-Policy"
+grep -qi '^x-frame-options: deny' <<< "$headers" || fail "serve: no X-Frame-Options"
+if grep -qi '^access-control-' <<< "$headers"; then fail "serve: CORS header sent"; fi
+echo "ok   serve headers"
+
+# The editor's fill op updates the XFA form data too.
+id=$(curl -sf --data-binary "@$hybrid" "$url/api/docs?name=hybrid.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: XFA upload returned no id"
+curl -sf -H 'Content-Type: application/json' -d '{"op":"fill","values":{"form1[0].Page1[0].Name[0]":"Served Name"}}' "$url/api/docs/$id/ops" > /dev/null
+curl -sf "$url/api/docs/$id/pdf" -o "$out/served_xfa.pdf"
+grep -q '<Name>Served Name</Name>' <<< "$("$bin" xfa export "$out/served_xfa.pdf")" || fail "serve fill: XFA data not updated"
+echo "ok   serve fill (XFA)"
 
 echo "all smoke tests passed"

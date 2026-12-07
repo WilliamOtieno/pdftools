@@ -1,0 +1,12 @@
+# The workflows pin actions to commits; Dependabot proposes the updates.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directories:
+      - /
+      - /.github/actions/*
+    schedule:
+      interval: weekly
+    groups:
+      actions:
+        patterns: ['*']

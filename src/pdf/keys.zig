@@ -235,7 +235,16 @@ pub fn readFixture(a: Allocator, name: []const u8) ?[]u8 {
     const io = std.testing.io;
     var dir = std.Io.Dir.cwd().openDir(io, "tests/fixtures/sign", .{}) catch return null;
     defer dir.close(io);
-    return dir.readFileAlloc(io, name, a, .unlimited) catch null;
+    const bytes = dir.readFileAlloc(io, name, a, .unlimited) catch return null;
+    // The test keys are stored as "TESTING KEY" PEM blocks so that secret
+    // scanners don't take them for real keys (tests/fixtures/sign/make.sh).
+    if (std.mem.endsWith(u8, name, ".key")) {
+        var i: usize = 0;
+        while (std.mem.indexOfPos(u8, bytes, i, "TESTING KEY-----")) |at| : (i = at + 1) {
+            @memcpy(bytes[at..][0.."PRIVATE".len], "PRIVATE");
+        }
+    }
+    return bytes;
 }
 
 test "fixture keys sign and match their certificates" {

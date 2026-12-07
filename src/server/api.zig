@@ -15,6 +15,7 @@
 //!                                             reply adds `notes` and `select` {page, index}
 //!   POST   /api/docs/:id/undo | /redo
 //!   GET    /api/docs/:id/text?page=N          extracted text (all pages without `page`)
+//!   GET    /api/docs/:id/render?page=N&dpi=D  the page as PNG (`annots=0`, `gray=1`)
 //!   GET    /api/docs/:id/signatures           signature fields and verification verdicts
 //!   GET    /api/docs/:id/attachments/:i       embedded file bytes
 //!   POST   /api/blobs?name=                   upload a resource (image/PDF) for later ops
@@ -26,6 +27,7 @@ const pdf = @import("pdf");
 const server = @import("server.zig");
 const session = @import("session.zig");
 const annots = @import("annots.zig");
+const assets = @import("assets.zig");
 const Allocator = std.mem.Allocator;
 const Stringify = std.json.Stringify;
 const Exchange = server.Exchange;
@@ -92,6 +94,7 @@ pub fn handle(x: *Exchange) !void {
             return undoRedo(x, sess, eql(sub, "undo"));
         }
         if (eql(sub, "text")) return if (x.method == .GET) extractText(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "render")) return if (x.method == .GET) renderPage(x, sess) else methodNotAllowed(x);
         if (eql(sub, "signatures")) return if (x.method == .GET) signatures(x, sess) else methodNotAllowed(x);
     }
     if (n == 4 and eql(sub, "attachments")) {
@@ -189,26 +192,26 @@ fn openDoc(x: *Exchange) !void {
         gpa.free(body);
         return x.sendError(.bad_request, "EmptyBody", "send the PDF file as the request body");
     }
-    const sess = x.server.store.open(baseName(name), body, password) catch |err| {
+    const store = &x.server.store;
+    const sess = store.open(baseName(name), body, password) catch |err| {
         const msg = switch (err) {
             error.IncorrectPassword => "the PDF is encrypted: wrong or missing password",
             error.UnsupportedEncryption => "the PDF uses an unsupported encryption method",
             error.NotAPdf => "not a PDF file",
             error.InvalidPdf => "the PDF is damaged beyond repair",
             error.OutOfMemory => "out of memory",
+            error.TooManyDocuments => "too many open documents: close some first",
         };
         const status: Status = switch (err) {
             error.IncorrectPassword => .unauthorized,
-            error.OutOfMemory => .service_unavailable,
+            error.OutOfMemory, error.TooManyDocuments => .service_unavailable,
             else => .unprocessable_entity,
         };
         return x.sendError(status, @errorName(err), msg);
     };
-    server.logLine("opened '{s}' as {s} ({d} bytes)", .{ sess.name, sess.idSlice(), sess.bytes.len });
-    const store = &x.server.store;
-    const s = store.acquire(&sess.id) orelse return x.sendError(.gone, "Gone", "document was closed");
-    defer store.release(s);
-    return sendInfo(x, s, .created, .{});
+    defer store.release(sess);
+    server.logLine("opened '{s}' as {s} ({d} bytes)", .{ server.logSafe(x.arena, baseName(name)), sess.idSlice(), body.len });
+    return sendInfo(x, sess, .created, .{});
 }
 
 fn baseName(path: []const u8) []const u8 {
@@ -602,6 +605,64 @@ fn textError(x: *Exchange, err: anyerror) !void {
     return x.sendError(.unprocessable_entity, @errorName(err), "text extraction failed");
 }
 
+const render_fonts = assets.renderFonts();
+
+/// GET /api/docs/:id/render?page=N&dpi=D&annots=0&gray=1: one page as PNG.
+fn renderPage(x: *Exchange, sess: *Session) !void {
+    const gpa = x.gpa();
+    const ps = x.queryParam("page") orelse "0";
+    const pi = std.fmt.parseInt(usize, ps, 10) catch return x.sendError(.bad_request, "BadPage", "page must be a zero-based page index");
+    var dpi: f64 = 72;
+    if (x.queryParam("dpi")) |d| {
+        dpi = std.fmt.parseFloat(f64, d) catch return x.sendError(.bad_request, "BadDpi", "dpi must be a number");
+    } else if (x.queryParam("scale")) |s| {
+        dpi = 72 * (std.fmt.parseFloat(f64, s) catch return x.sendError(.bad_request, "BadScale", "scale must be a number"));
+    }
+    if (!(dpi > 0) or dpi > 2400) return x.sendError(.bad_request, "BadDpi", "dpi must be between 0 and 2400");
+    const flag = struct {
+        fn on(v: ?[]const u8) bool {
+            const s = v orelse return false;
+            return eql(s, "1") or eql(s, "true") or eql(s, "yes");
+        }
+    }.on;
+    const annots_off = if (x.queryParam("annots")) |v| eql(v, "0") or eql(v, "false") or eql(v, "no") else false;
+
+    // Render from a private copy so the session stays available and the
+    // shared parsed document doesn't grow with decoded streams.
+    var ver_buf: [16]u8 = undefined;
+    sess.mutex.lockUncancelable(x.io());
+    const bytes = x.arena.dupe(u8, sess.bytes) catch |err| {
+        sess.mutex.unlock(x.io());
+        return err;
+    };
+    const ver = std.fmt.bufPrint(&ver_buf, "{d}", .{sess.version}) catch "0";
+    sess.mutex.unlock(x.io());
+
+    const doc = pdf.Document.open(gpa, bytes, .{ .borrow = true }) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
+    defer doc.deinit();
+    const count = doc.pageCount() catch 0;
+    if (pi >= count) return x.sendError(.bad_request, "PageOutOfRange", "page index out of range");
+    var r = pdf.render.Renderer.init(gpa, doc, .{
+        .scale = dpi / 72,
+        .annotations = !annots_off,
+        .std_fonts = &render_fonts,
+        .max_pixels = 50_000_000,
+    });
+    defer r.deinit();
+    var bm = r.renderPage(pi) catch |err| switch (err) {
+        error.PageTooLarge => return x.sendError(.unprocessable_entity, "PageTooLarge", "the page is too large to render at this resolution (limit 50 megapixels)"),
+        error.OutOfMemory => return err,
+        else => return x.sendError(.unprocessable_entity, @errorName(err), "the page could not be rendered"),
+    };
+    defer bm.deinit(gpa);
+    const png = try pdf.render.encodePng(gpa, &bm, .{ .dpi = dpi, .gray = flag(x.queryParam("gray")) });
+    defer gpa.free(png);
+    try x.send(.ok, "image/png", png, &.{
+        .{ .name = "cache-control", .value = "no-store" },
+        .{ .name = "x-pdf-version", .value = ver },
+    });
+}
+
 fn getAttachment(x: *Exchange, sess: *Session, index: usize) !void {
     var data: []const u8 = undefined;
     var name: []const u8 = undefined;
@@ -707,6 +768,11 @@ const OpError = error{ BadRequest, NotImplemented };
 const ApplyCtx = struct {
     x: *Exchange,
     doc: *pdf.Document,
+    /// The edited session (locked).
+    sess: *Session,
+    /// Bytes of the other documents named by `doc` fields, copied before
+    /// `sess` was locked.
+    docs: std.StringHashMapUnmanaged([]const u8) = .empty,
     sources: std.ArrayList(*pdf.Document) = .empty,
     notes: std.ArrayList([]const u8) = .empty,
     select: ?annots.Location = null,
@@ -752,12 +818,8 @@ const ApplyCtx = struct {
             return out;
         }
         if (op.doc) |id| {
-            const store = &x.server.store;
-            const other = store.acquire(id) orelse return c.fail("unknown document '{s}'", .{id});
-            defer store.release(other);
-            other.mutex.lockUncancelable(x.io());
-            defer other.mutex.unlock(x.io());
-            return try x.arena.dupe(u8, other.bytes);
+            if (eql(id, &c.sess.id)) return try x.arena.dupe(u8, c.sess.bytes);
+            return c.docs.get(id) orelse c.fail("unknown document '{s}'", .{id});
         }
         return c.fail("{s}: missing 'blob', 'data' or 'doc'", .{what});
     }
@@ -839,6 +901,19 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
     if (ops.items.len == 0) return x.sendError(.bad_request, "NoOps", "no operations given");
     const expected: ?i64 = if (root.object.get("version")) |v| (if (v == .integer) v.integer else null) else null;
 
+    // Copy the other documents that ops read from before locking this one:
+    // holding two document locks at once could deadlock.
+    var docs: std.StringHashMapUnmanaged([]const u8) = .empty;
+    for (ops.items) |op| if (op.doc) |id| {
+        if (eql(id, &sess.id) or docs.contains(id)) continue;
+        const store = &x.server.store;
+        const other = store.acquire(id) orelse continue; // `ApplyCtx.input` reports it
+        defer store.release(other);
+        other.mutex.lockUncancelable(x.io());
+        defer other.mutex.unlock(x.io());
+        try docs.put(arena, id, try arena.dupe(u8, other.bytes));
+    };
+
     var outcome: Outcome = .{};
     {
         sess.mutex.lockUncancelable(x.io());
@@ -851,7 +926,7 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
         const doc = pdf.Document.open(gpa, sess.bytes, .{ .borrow = true }) catch |err|
             return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
         defer doc.deinit();
-        var c: ApplyCtx = .{ .x = x, .doc = doc };
+        var c: ApplyCtx = .{ .x = x, .doc = doc, .sess = sess, .docs = docs };
         defer c.deinit();
 
         for (ops.items, 0..) |op, i| {
@@ -998,6 +1073,11 @@ fn applyOne(c: *ApplyCtx, op: OpReq) !void {
     } else if (eql(name, "fill")) {
         const values = try fieldValues(c, op.values orelse return c.fail("missing 'values'", .{}));
         const report = try pdf.forms.setValues(doc, gpa, values, .{ .need_appearances = op.need_appearances, .flatten = op.flatten });
+        if (report.xfa_error) |err| {
+            // An XFA-only form has nothing else to fill.
+            if (pdf.xfa.isXfaOnly(doc) catch false) return c.fail("{s}", .{pdf.xfa.describe(err)});
+            c.note("the XFA form data was not updated: {s}", .{pdf.xfa.describe(err)});
+        }
         c.note("filled {d} field(s)", .{report.filled});
         if (report.unknown.len > 0) c.note("unknown fields: {d}", .{report.unknown.len});
     } else if (eql(name, "flatten")) {
@@ -1209,4 +1289,12 @@ test "writePlain skips document internals" {
     const items = [_]T{.{ .name = "f", .rect = .{ 1, 2, 3, 4 }, .kids = &.{"k"} }};
     try writePlain(&jw, @as([]const T, &items), 0);
     try std.testing.expectEqualStrings("[{\"name\":\"f\",\"rect\":[1,2,3,4],\"kids\":[\"k\"],\"kind\":\"b\"}]", aw.written());
+}
+
+test contentDisposition {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const v = try contentDisposition(arena.allocator(), "attachment", "a\"b\r\nX-Evil: 1;\xc3\xa9.pdf");
+    try std.testing.expectEqualStrings("attachment; filename=\"a_b__X-Evil: 1;__.pdf\"; " ++
+        "filename*=UTF-8''a%22b%0D%0AX-Evil%3A%201%3B%C3%A9.pdf", v);
 }

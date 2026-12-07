@@ -16,6 +16,8 @@ pub const importer = @import("importer.zig");
 pub const pagespec = @import("pagespec.zig");
 pub const ops = @import("ops.zig");
 pub const forms = @import("forms.zig");
+pub const xml = @import("xml.zig");
+pub const xfa = @import("xfa.zig");
 pub const formedit = @import("formedit.zig");
 pub const der = @import("der.zig");
 pub const x509 = @import("x509.zig");
@@ -29,6 +31,7 @@ pub const sfnt = @import("sfnt.zig");
 pub const image = @import("image.zig");
 pub const meta = @import("meta.zig");
 pub const attach = @import("attach.zig");
+pub const render = @import("render/render.zig");
 
 pub const Object = object.Object;
 pub const Ref = object.Ref;

@@ -1,23 +1,35 @@
-//! CLI: form commands (fields, fill, fdf, flatten).
+//! CLI: form commands (fields, fill, fdf, flatten, xfa).
 const std = @import("std");
 const pdf = @import("pdf");
 const common = @import("common.zig");
 const Ctx = common.Ctx;
 const Args = common.Args;
 const forms = pdf.forms;
+const xfa = pdf.xfa;
 
 pub const fields_usage =
     \\usage: pdftools fields <in.pdf> [--utf8] [--json] [--password PW]
     \\  default output is pdftk's dump_data_fields format (--utf8: dump_data_fields_utf8)
+    \\  an XFA-only form lists its XFA fields, named by SOM path (form1[0].Page1[0].Name[0])
 ;
 pub const fill_usage =
     \\usage: pdftools fill <in.pdf> <data.fdf|data.xfdf|data.json|-> [-o out.pdf] [--flatten]
-    \\         [--need-appearances] [--keep-xfa] [--password PW]
+    \\         [--need-appearances] [--drop-xfa] [--password PW]
     \\  data format is detected from content; JSON: {"name": "text" | true | false | ["a","b"]}
+    \\  XFA forms: the values also go into the XFA form data; XFA-only fields are named as
+    \\  'pdftools fields' lists them ([0] may be left out); --drop-xfa removes the XFA instead
     \\  output defaults to stdout
 ;
 pub const fdf_usage = "usage: pdftools fdf <in.pdf> [-o out.fdf] [--xfdf] [--password PW]";
 pub const flatten_usage = "usage: pdftools flatten <in.pdf> [-o out.pdf] [--password PW]";
+pub const xfa_usage =
+    \\usage: pdftools xfa export <in.pdf> [-o data.xml] [--xdp] [--password PW]
+    \\       pdftools xfa import <in.pdf> <data.xml|-> [-o out.pdf] [--password PW]
+    \\  export writes the XFA form data (the datasets packet); --xdp writes all packets as XDP
+    \\  import replaces the form data with a datasets packet, an XDP file or a data record
+    \\  (as Acrobat exports it), and sets the AcroForm fields of a hybrid form to match
+    \\  output defaults to stdout
+;
 
 pub fn runFields(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
@@ -36,7 +48,10 @@ pub fn runFields(ctx: *Ctx, args: []const []const u8) anyerror!void {
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{fields_usage});
     const doc = try ctx.openPdf(a.positional.items[0], password);
     defer doc.deinit();
-    if (json) {
+    if (xfa.isXfaOnly(doc) catch false) {
+        const fields = xfa.listFields(doc, ctx.gpa) catch |err| return ctx.fail("fields: {s}", .{xfa.describe(err)});
+        if (json) try forms.writeFieldsJson(ctx.stdout, fields) else try forms.writeDumpFields(ctx.gpa, ctx.stdout, fields, utf8);
+    } else if (json) {
         const fields = forms.listFields(doc, ctx.gpa) catch |err| return ctx.fail("cannot read form fields: {s}", .{@errorName(err)});
         try forms.writeFieldsJson(ctx.stdout, fields);
     } else {
@@ -45,11 +60,18 @@ pub fn runFields(ctx: *Ctx, args: []const []const u8) anyerror!void {
     try ctx.stdout.flush();
 }
 
+/// Refuse to flatten an XFA-only form: its pages exist only in the XFA
+/// template, so flattening would leave just the placeholder page.
+fn checkFlattenable(ctx: *Ctx, doc: *pdf.Document, cmd: []const u8) !void {
+    if (xfa.isXfaOnly(doc) catch false)
+        return ctx.fail("{s}: cannot flatten an XFA-only form (its pages exist only in the XFA template)", .{cmd});
+}
+
 pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
     var password: ?[]const u8 = null;
     var output: []const u8 = "-";
-    var opts: forms.FillOptions = .{ .drop_xfa = true };
+    var opts: forms.FillOptions = .{};
     while (try a.nextFlag(ctx.arena)) |f| {
         if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
@@ -57,8 +79,10 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
             opts.flatten = true;
         } else if (common.eql(f, "--need-appearances")) {
             opts.need_appearances = true;
+        } else if (common.eql(f, "--drop-xfa")) {
+            opts.drop_xfa = true;
         } else if (common.eql(f, "--keep-xfa")) {
-            opts.drop_xfa = false;
+            // The XFA is kept (and filled) by default; accepted for older scripts.
         } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
             password = try a.value(ctx, f);
         } else return ctx.fail("fill: unknown option {s}", .{f});
@@ -70,11 +94,17 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
     const data = try ctx.readInput(data_path);
     const doc = try ctx.openPdf(in_path, password);
     defer doc.deinit();
+    if (opts.flatten) try checkFlattenable(ctx, doc, "fill");
     const report = forms.fillForm(doc, ctx.gpa, data, opts) catch |err| switch (err) {
         error.UnknownFormat => return ctx.fail("fill: '{s}' is not FDF, XFDF or JSON form data", .{data_path}),
         error.InvalidFdf, error.InvalidXfdf, error.InvalidJson => return ctx.fail("fill: cannot parse '{s}': {s}", .{ data_path, @errorName(err) }),
         else => return ctx.fail("fill: {s}", .{@errorName(err)}),
     };
+    if (report.xfa_error) |err| {
+        // An XFA-only form has nothing else to fill.
+        if (xfa.isXfaOnly(doc) catch false) return ctx.fail("fill: {s}", .{xfa.describe(err)});
+        ctx.warn("the XFA form data was not updated ({s}); XFA viewers show the old values", .{xfa.describe(err)});
+    }
     if (report.unknown.len > 0) {
         ctx.stderr.print("{s}: warning: {d} name(s) match no form field:", .{ ctx.prog, report.unknown.len }) catch {};
         for (report.unknown[0..@min(report.unknown.len, 10)]) |n| ctx.stderr.print(" '{s}'", .{n}) catch {};
@@ -122,6 +152,48 @@ pub fn runFlatten(ctx: *Ctx, args: []const []const u8) anyerror!void {
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{flatten_usage});
     const doc = try ctx.openPdf(a.positional.items[0], password);
     defer doc.deinit();
+    try checkFlattenable(ctx, doc, "flatten");
     forms.flatten(doc, ctx.gpa) catch |err| return ctx.fail("flatten: {s}", .{@errorName(err)});
     try ctx.savePdf(doc, output, .{});
+}
+
+pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
+    var a = Args.init(args);
+    var password: ?[]const u8 = null;
+    var output: []const u8 = "-";
+    var whole = false;
+    while (try a.nextFlag(ctx.arena)) |f| {
+        if (common.eql(f, "-o") or common.eql(f, "--output")) {
+            output = try a.value(ctx, f);
+        } else if (common.eql(f, "--xdp")) {
+            whole = true;
+        } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
+            password = try a.value(ctx, f);
+        } else return ctx.fail("xfa: unknown option {s}", .{f});
+    }
+    const pos = a.positional.items;
+    if (pos.len == 2 and common.eql(pos[0], "export")) {
+        const doc = try ctx.openPdf(pos[1], password);
+        defer doc.deinit();
+        const bytes = xfa.exportXml(doc, ctx.gpa, whole) catch |err| return switch (err) {
+            error.NoXfa => ctx.fail("xfa: '{s}' has no XFA form", .{pos[1]}),
+            else => ctx.fail("xfa: {s}", .{xfa.describe(err)}),
+        };
+        defer ctx.gpa.free(bytes);
+        return ctx.writeOutput(output, bytes);
+    }
+    if (pos.len == 3 and common.eql(pos[0], "import") and !whole) {
+        if (common.eql(pos[1], "-") and common.eql(pos[2], "-")) return ctx.fail("xfa: the PDF and the data cannot both come from stdin", .{});
+        const data = try ctx.readInput(pos[2]);
+        const doc = try ctx.openPdf(pos[1], password);
+        defer doc.deinit();
+        _ = xfa.importXml(doc, ctx.gpa, data) catch |err| return switch (err) {
+            error.NoXfa => ctx.fail("xfa: '{s}' has no XFA form", .{pos[1]}),
+            error.InvalidXfa => ctx.fail("xfa: '{s}' is not XFA form data, or the form's XFA is damaged", .{pos[2]}),
+            error.TooComplex, error.TooDeep => ctx.fail("xfa: the form or the data is nested too deeply or too large", .{}),
+            else => ctx.fail("xfa: {s}", .{xfa.describe(err)}),
+        };
+        return ctx.savePdf(doc, output, .{});
+    }
+    return ctx.fail("{s}", .{xfa_usage});
 }

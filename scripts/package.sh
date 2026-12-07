@@ -37,7 +37,8 @@ pdfjs=src/server/assets/pdfjs
 			*/pdfjs/LICENSE) title="PDF.js (Mozilla Foundation), Apache License 2.0" ;;
 			*FOXIT) title="Foxit fonts from PDFium, BSD-style license" ;;
 			*/cjk/LICENSE) title="CJK tables from Adobe's cmap-resources and mapping-resources-pdf, BSD 3-Clause License" ;;
-			*) title="Liberation fonts, SIL Open Font License 1.1" ;;
+			*LIBERATION) title="Liberation fonts 1.07, GNU General Public License v2 with font exceptions" ;;
+			*) title=$f ;;
 		esac
 		printf '\n\n==== %s ====\n\n' "$title"
 		cat "$f"

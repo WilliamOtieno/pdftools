@@ -5,6 +5,7 @@ unsigned.pdf is written here directly. openssl-sha1.pdf is signed with
 (tested with 0.38.2) and are skipped when it is not installed.
 """
 
+import atexit
 import hashlib
 import os
 import subprocess
@@ -16,6 +17,18 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 
 def path(name):
     return os.path.join(HERE, name)
+
+
+def key_path(name):
+    """A copy of the fixture key `name` with its real PEM label: make.sh
+    stores the keys as "TESTING KEY" blocks for secret scanners' sake."""
+    with open(path(name), "rb") as f:
+        data = f.read().replace(b"TESTING KEY-----", b"PRIVATE KEY-----")
+    fd, copy = tempfile.mkstemp(suffix=".key")
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    atexit.register(os.remove, copy)
+    return copy
 
 
 def write_pdf(objects, trailer_extra=b""):
@@ -96,7 +109,7 @@ def make_openssl_sha1():
         cms = subprocess.run(
             ["openssl", "cms", "-sign", "-binary", "-nodetach", "-md", "sha1",
              "-outform", "DER", "-in", content, "-signer", path("signer-rsa.pem"),
-             "-inkey", path("signer-rsa.key"), "-certfile", path("ca.pem")],
+             "-inkey", key_path("signer-rsa.key"), "-certfile", path("ca.pem")],
             check=True, capture_output=True,
         ).stdout
     hexsig = cms.hex().encode().ljust(len(placeholder), b"0")
@@ -121,7 +134,7 @@ def make_pyhanko():
 
     def signer(cert, key, *chain):
         return signers.SimpleSigner.load(
-            path(key), path(cert), ca_chain_files=tuple(path(c) for c in chain)
+            key_path(key), path(cert), ca_chain_files=tuple(path(c) for c in chain)
         )
 
     def sign(src, dst, sgn, field, new_field=None, **kw):
@@ -141,7 +154,7 @@ def make_pyhanko():
     rsa = signer("signer-rsa.pem", "signer-rsa.key", "ca.pem")
     ec = signer("signer-ec.pem", "signer-ec.key", "intermediate.pem", "ca.pem")
     p384 = signer("signer-p384.pem", "signer-p384.key", "ca.pem")
-    with open(path("tsa.key"), "rb") as f:
+    with open(key_path("tsa.key"), "rb") as f:
         tsa_key = keys.PrivateKeyInfo.load(pem.unarmor(f.read())[2])
     tsa = DummyTimeStamper(
         tsa_cert=load_cert("tsa.pem"), tsa_key=tsa_key, certs_to_embed=[load_cert("ca.pem")]

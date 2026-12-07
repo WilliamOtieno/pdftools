@@ -1,0 +1,277 @@
+//! End-to-end rendering tests on small hand-written PDFs.
+const std = @import("std");
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const Document = @import("../document.zig").Document;
+const interp = @import("interp.zig");
+const canvas = @import("canvas.zig");
+
+const Page = struct {
+    media: []const u8 = "[0 0 100 100]",
+    content: []const u8,
+    resources: []const u8 = "<<>>",
+    extra: []const u8 = "",
+};
+
+/// A one-page PDF. Objects 5, 6, ... are `objs`.
+fn makePdf(gpa: Allocator, page: Page, objs: []const []const u8) !*Document {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "%PDF-1.7\n");
+    var offsets: std.ArrayList(usize) = .empty;
+    defer offsets.deinit(gpa);
+    const page_obj = try std.fmt.allocPrint(gpa, "<</Type/Page/Parent 2 0 R/MediaBox{s}/Contents 4 0 R/Resources {s}{s}>>", .{ page.media, page.resources, page.extra });
+    defer gpa.free(page_obj);
+    const content_obj = try std.fmt.allocPrint(gpa, "<</Length {d}>>\nstream\n{s}\nendstream", .{ page.content.len + 1, page.content });
+    defer gpa.free(content_obj);
+    const base = [_][]const u8{ "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>", page_obj, content_obj };
+    var n: usize = 1;
+    for (base) |o| {
+        try offsets.append(gpa, buf.items.len);
+        try buf.print(gpa, "{d} 0 obj\n{s}\nendobj\n", .{ n, o });
+        n += 1;
+    }
+    for (objs) |o| {
+        try offsets.append(gpa, buf.items.len);
+        // "/Length L" stands for the length of the stream data.
+        if (std.mem.indexOf(u8, o, "/Length L>>\nstream\n")) |at| {
+            const data_start = at + "/Length L>>\nstream\n".len;
+            const data_end = std.mem.lastIndexOf(u8, o, "\nendstream").?;
+            try buf.print(gpa, "{d} 0 obj\n{s}/Length {d}{s}\nendobj\n", .{ n, o[0..at], data_end - data_start, o[at + "/Length L".len ..] });
+        } else {
+            try buf.print(gpa, "{d} 0 obj\n{s}\nendobj\n", .{ n, o });
+        }
+        n += 1;
+    }
+    const xref = buf.items.len;
+    try buf.print(gpa, "xref\n0 {d}\n0000000000 65535 f \n", .{n});
+    for (offsets.items) |o| try buf.print(gpa, "{d:0>10} 00000 n \n", .{o});
+    try buf.print(gpa, "trailer\n<</Size {d}/Root 1 0 R>>\nstartxref\n{d}\n%%EOF\n", .{ n, xref });
+    return Document.open(gpa, buf.items, .{});
+}
+
+const Rendered = struct {
+    bm: canvas.Bitmap,
+    warnings: usize,
+
+    fn px(r: *const Rendered, x: usize, y: usize) [3]u8 {
+        const p = r.bm.data[(y * r.bm.width() + x) * 4 ..][0..3];
+        return p.*;
+    }
+
+    fn deinit(r: *Rendered) void {
+        r.bm.deinit(testing.allocator);
+    }
+};
+
+fn renderPdf(page: Page, objs: []const []const u8, opts: interp.Options) !Rendered {
+    const gpa = testing.allocator;
+    const doc = try makePdf(gpa, page, objs);
+    defer doc.deinit();
+    var r = interp.Renderer.init(gpa, doc, opts);
+    defer r.deinit();
+    const bm = try r.renderPage(0);
+    return .{ .bm = bm, .warnings = r.warnings.items.len };
+}
+
+fn expectColor(want: [3]u8, got: [3]u8, tol: u8) !void {
+    for (0..3) |k| {
+        const d = @as(i32, want[k]) - @as(i32, got[k]);
+        if (@abs(d) > tol) {
+            std.debug.print("expected {any}, got {any}\n", .{ want, got });
+            return error.TestExpectedEqual;
+        }
+    }
+}
+
+const white = [3]u8{ 255, 255, 255 };
+const black = [3]u8{ 0, 0, 0 };
+const red = [3]u8{ 255, 0, 0 };
+const blue = [3]u8{ 0, 0, 255 };
+
+test "fill, page geometry and y flip" {
+    var r = try renderPdf(.{ .content = "1 0 0 rg 10 10 50 30 re f" }, &.{}, .{});
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 100), r.bm.width());
+    try testing.expectEqual(@as(usize, 100), r.bm.height());
+    try expectColor(red, r.px(30, 75), 0); // y = 100 - 25
+    try expectColor(white, r.px(30, 30), 0);
+    try expectColor(white, r.px(5, 95), 0);
+}
+
+test "scale, rotation and crop box" {
+    var r = try renderPdf(.{ .media = "[0 0 200 100]", .content = "0 0 1 rg 0 0 20 20 re f", .extra = "/Rotate 90/CropBox[0 0 100 100]" }, &.{}, .{ .scale = 2 });
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 200), r.bm.width());
+    try testing.expectEqual(@as(usize, 200), r.bm.height());
+    // Rotated 90 degrees clockwise: the bottom-left corner of the page
+    // ends up at the top left.
+    try expectColor(blue, r.px(10, 10), 0);
+    try expectColor(white, r.px(10, 190), 0);
+    try expectColor(white, r.px(190, 10), 0);
+}
+
+test "clipping and graphics state" {
+    var r = try renderPdf(.{ .content = "q 0 0 20 20 re W n 0 0 1 rg 0 0 100 100 re f Q 1 0 0 rg 80 80 10 10 re f" }, &.{}, .{});
+    defer r.deinit();
+    try expectColor(blue, r.px(10, 90), 0);
+    try expectColor(white, r.px(50, 50), 0);
+    try expectColor(red, r.px(85, 15), 0);
+}
+
+test "non-rectangular clip and even-odd fill" {
+    var r = try renderPdf(.{ .content = "0 g 10 10 80 80 re 30 30 40 40 re f*" }, &.{}, .{});
+    defer r.deinit();
+    try expectColor(black, r.px(20, 50), 0);
+    try expectColor(white, r.px(50, 50), 0);
+}
+
+test "stroke width and anti-aliasing" {
+    // A 2-unit vertical line centred on x = 50.5: columns 49.5..51.5.
+    var r = try renderPdf(.{ .content = "2 w 0 G 50.5 10 m 50.5 90 l S" }, &.{}, .{});
+    defer r.deinit();
+    try expectColor(black, r.px(50, 50), 0);
+    try expectColor(.{ 128, 128, 128 }, r.px(49, 50), 2);
+    try expectColor(.{ 128, 128, 128 }, r.px(51, 50), 2);
+    try expectColor(white, r.px(53, 50), 0);
+}
+
+test "constant alpha and blend mode" {
+    var r = try renderPdf(.{
+        .content = "0 0 1 rg 0 0 50 100 re f /A gs 1 0 0 rg 0 0 100 100 re f",
+        .resources = "<</ExtGState<</A<</ca 0.5/BM/Multiply>>>>>>",
+    }, &.{}, .{});
+    defer r.deinit();
+    // Multiply red over blue = black, half alpha -> (0, 0, 128).
+    try expectColor(.{ 0, 0, 128 }, r.px(25, 50), 1);
+    // Over white: (255, 128, 128).
+    try expectColor(.{ 255, 128, 128 }, r.px(75, 50), 1);
+}
+
+test "inline image, nearest-neighbour upscaling" {
+    var r = try renderPdf(.{ .content = "q 100 0 0 100 0 0 cm BI /W 2 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00\x00\x00\xff EI Q" }, &.{}, .{});
+    defer r.deinit();
+    try expectColor(red, r.px(10, 50), 0);
+    try expectColor(blue, r.px(90, 50), 0);
+}
+
+test "image XObject with decode array, gray 1-bit and stencil mask" {
+    var r = try renderPdf(.{
+        .content = "q 100 0 0 50 0 50 cm /Im1 Do Q q 0 1 0 rg 100 0 0 50 0 0 cm /Im2 Do Q",
+        .resources = "<</XObject<</Im1 5 0 R/Im2 6 0 R>>>>",
+    }, &.{
+        // 2x1 gray 1-bit: 10 -> white, black; Decode [1 0] inverts.
+        "<</Type/XObject/Subtype/Image/Width 2/Height 1/ColorSpace/DeviceGray/BitsPerComponent 1/Decode[1 0]/Length L>>\nstream\n\x80\nendstream",
+        // Stencil 2x1: sample 0 paints (left half).
+        "<</Type/XObject/Subtype/Image/Width 2/Height 1/ImageMask true/Length L>>\nstream\n\x40\nendstream",
+    }, .{});
+    defer r.deinit();
+    try expectColor(black, r.px(10, 25), 0);
+    try expectColor(white, r.px(90, 25), 0);
+    try expectColor(.{ 0, 255, 0 }, r.px(10, 75), 0);
+    try expectColor(white, r.px(90, 75), 0);
+}
+
+test "axial shading" {
+    var r = try renderPdf(.{
+        .content = "/S sh",
+        .resources = "<</Shading<</S 5 0 R>>>>",
+    }, &.{"<</ShadingType 2/ColorSpace/DeviceGray/Coords[0 0 100 0]/Function<</FunctionType 2/Domain[0 1]/C0[0]/C1[1]/N 1>>>>"}, .{});
+    defer r.deinit();
+    try expectColor(.{ 128, 128, 128 }, r.px(50, 50), 3);
+    try expectColor(.{ 5, 5, 5 }, r.px(1, 50), 5);
+    try expectColor(.{ 250, 250, 250 }, r.px(98, 50), 5);
+}
+
+test "form XObject with matrix and bbox" {
+    var r = try renderPdf(.{
+        .content = "/F Do",
+        .resources = "<</XObject<</F 5 0 R>>>>",
+    }, &.{"<</Type/XObject/Subtype/Form/BBox[0 0 10 10]/Matrix[2 0 0 2 10 10]/Length L>>\nstream\n1 0 0 rg 0 0 50 50 re f\nendstream"}, .{});
+    defer r.deinit();
+    // BBox clips the 50x50 square to 10x10 form units = 20x20 at (10,10).
+    try expectColor(red, r.px(20, 80), 0);
+    try expectColor(white, r.px(40, 80), 0);
+    try expectColor(white, r.px(20, 60), 0);
+}
+
+test "type 3 font text" {
+    var r = try renderPdf(.{
+        .content = "BT /F1 20 Tf 10 10 Td (ab) Tj ET",
+        .resources = "<</Font<</F1 5 0 R>>>>",
+    }, &.{
+        "<</Type/Font/Subtype/Type3/FontBBox[0 0 1000 1000]/FontMatrix[0.001 0 0 0.001 0 0]/CharProcs<</sq 6 0 R>>/Encoding<</Type/Encoding/Differences[97/sq/sq]>>/FirstChar 97/LastChar 98/Widths[1500 1500]>>",
+        "<</Length L>>\nstream\n1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f\nendstream",
+    }, .{});
+    defer r.deinit();
+    // First glyph: 20x20 at (10, 10); advance 1.5 em = 30 -> second at x 40.
+    try expectColor(black, r.px(20, 80), 0);
+    try expectColor(white, r.px(35, 80), 0);
+    try expectColor(black, r.px(50, 80), 0);
+}
+
+test "optional content hidden when off" {
+    var r = try renderPdf(.{
+        .content = "/OC /oc1 BDC 1 0 0 rg 0 0 50 50 re f EMC 0 0 1 rg 50 50 50 50 re f",
+        .resources = "<</Properties<</oc1 5 0 R>>>>",
+    }, &.{"<</Type/OCG/Name(Layer)>>"}, .{});
+    defer r.deinit();
+    // Not listed in /OCProperties: visible.
+    try expectColor(red, r.px(25, 75), 0);
+    try expectColor(blue, r.px(75, 25), 0);
+}
+
+test "annotation appearance and hidden flag" {
+    const objs = [_][]const u8{
+        "<</Type/Annot/Subtype/Square/Rect[10 10 30 30]/AP<</N 6 0 R>>>>",
+        "<</Type/XObject/Subtype/Form/BBox[0 0 1 1]/Length L>>\nstream\n0 0 1 rg 0 0 1 1 re f\nendstream",
+        "<</Type/Annot/Subtype/Square/F 2/Rect[60 60 90 90]/AP<</N 6 0 R>>>>",
+    };
+    var r = try renderPdf(.{ .content = "", .extra = "/Annots[5 0 R 7 0 R]" }, &objs, .{});
+    defer r.deinit();
+    try expectColor(blue, r.px(20, 80), 0);
+    try expectColor(white, r.px(75, 25), 0);
+    var r2 = try renderPdf(.{ .content = "", .extra = "/Annots[5 0 R 7 0 R]" }, &objs, .{ .annotations = false });
+    defer r2.deinit();
+    try expectColor(white, r2.px(20, 80), 0);
+}
+
+test "tiling pattern" {
+    var r = try renderPdf(.{
+        .content = "/Pattern cs /P scn 0 0 100 100 re f",
+        .resources = "<</Pattern<</P 5 0 R>>>>",
+    }, &.{"<</PatternType 1/PaintType 1/TilingType 1/BBox[0 0 20 20]/XStep 20/YStep 20/Resources<<>>/Length L>>\nstream\n1 0 0 rg 0 0 10 10 re f\nendstream"}, .{});
+    defer r.deinit();
+    // Red squares at the bottom-left of each 20x20 cell.
+    try expectColor(red, r.px(5, 95), 0);
+    try expectColor(white, r.px(15, 95), 0);
+    try expectColor(red, r.px(25, 95), 0);
+    try expectColor(red, r.px(45, 55), 0);
+    try expectColor(white, r.px(45, 45), 0);
+}
+
+test "soft mask from luminosity group" {
+    var r = try renderPdf(.{
+        .content = "/M gs 1 0 0 rg 0 0 100 100 re f",
+        .resources = "<</ExtGState<</M<</SMask<</S/Luminosity/G 5 0 R>>>>>>>>",
+    }, &.{"<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/CS/DeviceGray>>/Length L>>\nstream\n1 g 0 0 50 100 re f\nendstream"}, .{});
+    defer r.deinit();
+    try expectColor(red, r.px(25, 50), 0);
+    try expectColor(white, r.px(75, 50), 0);
+}
+
+test "broken content does not crash" {
+    const junk = "q q 1 0 0 cm ] >> /X Do BT /Nope 12 Tf (abc) Tj ET 0 0 m 1e308 1e308 l S Q Q Q 3 0 obj BI /W 99999 /H 1 ID x EI f* W n";
+    var r = try renderPdf(.{ .content = junk }, &.{}, .{});
+    defer r.deinit();
+    try expectColor(white, r.px(50, 50), 0);
+}
+
+test "page too large" {
+    const gpa = testing.allocator;
+    const doc = try makePdf(gpa, .{ .media = "[0 0 14400 14400]", .content = "" }, &.{});
+    defer doc.deinit();
+    var r = interp.Renderer.init(gpa, doc, .{ .scale = 10 });
+    defer r.deinit();
+    try testing.expectError(error.PageTooLarge, r.renderPage(0));
+}

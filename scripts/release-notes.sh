@@ -30,4 +30,10 @@ if in_winget; then
   echo '| winget (Windows) | `winget install WilliamOtieno.pdftools` |'
 fi
 echo
-echo 'Or download an archive below. SHA256SUMS has their checksums.'
+echo 'Or download an archive below. SHA256SUMS has their checksums, and SHA256SUMS.asc is its'
+echo "signature with the repositories' signing key ($site/pdftools.asc)."
+echo "This checks that a file was built by this repository's workflows:"
+echo
+echo '```sh'
+echo 'gh attestation verify FILE --repo WilliamOtieno/pdftools'
+echo '```'
