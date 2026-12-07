@@ -37,6 +37,7 @@ pub const commands = [_]Command{
     .{ .name = "fill", .summary = "Fill form fields from FDF, XFDF or JSON", .usage = forms.fill_usage, .run = forms.runFill },
     .{ .name = "fdf", .summary = "Export form data as FDF or XFDF", .usage = forms.fdf_usage, .run = forms.runFdf },
     .{ .name = "flatten", .summary = "Flatten form fields into page content", .usage = forms.flatten_usage, .run = forms.runFlatten },
+    .{ .name = "xfa", .summary = "Export or import XFA form data as XML", .usage = forms.xfa_usage, .run = forms.runXfa },
     .{ .name = "text", .summary = "Extract text", .usage = text.usage, .run = text.run },
     .{ .name = "convert", .summary = "Convert images to PDF (ImageMagick-compatible)", .usage = convert.usage, .run = convert.run },
     .{ .name = "jam", .aliases = &.{"pdfjam"}, .summary = "Scale/offset pages onto paper (pdfjam-compatible)", .usage = jam.usage, .run = jam.run },
