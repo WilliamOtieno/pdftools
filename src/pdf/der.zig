@@ -68,11 +68,18 @@ pub const Element = struct {
     /// Value of an OCTET STRING. Constructed (BER) octet strings are
     /// joined into `a` memory.
     pub fn octets(e: Element, a: Allocator) (Error || Allocator.Error)![]const u8 {
+        return e.octetsDepth(a, 0);
+    }
+
+    fn octetsDepth(e: Element, a: Allocator, depth: usize) (Error || Allocator.Error)![]const u8 {
         if (e.tag == tag.octet_string) return e.body;
         if (e.tag != tag.octet_string | 0x20) return error.InvalidDer;
+        // Segments nest a level or two in practice; deeper nesting only
+        // serves to overflow the stack.
+        if (depth >= 8) return error.InvalidDer;
         var out: std.ArrayList(u8) = .empty;
         var r = e.reader();
-        while (!r.atEnd()) try out.appendSlice(a, try (try r.next()).octets(a));
+        while (!r.atEnd()) try out.appendSlice(a, try (try r.next()).octetsDepth(a, depth + 1));
         return out.items;
     }
 
@@ -430,6 +437,24 @@ test "read DER and BER" {
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena.deinit();
     try t.expectEqualStrings("xy", try os.octets(arena.allocator()));
+    // Deeply nested constructed OCTET STRINGs (definite lengths) are
+    // rejected instead of recursing once per level.
+    const levels = 100_000;
+    var deep: std.ArrayList(u8) = .empty;
+    defer deep.deinit(t.allocator);
+    var len: usize = 3;
+    try deep.appendSlice(t.allocator, &.{ 'z', 0x01, 0x04 }); // OCTET STRING "z", reversed
+    for (0..levels) |_| {
+        // Prepend 0x24 with a long-form length (built back to front).
+        var hdr: [6]u8 = .{ 0x24, 0x84, 0, 0, 0, 0 };
+        std.mem.writeInt(u32, hdr[2..6], @intCast(len), .big);
+        std.mem.reverse(u8, &hdr);
+        try deep.appendSlice(t.allocator, &hdr);
+        len += 6;
+    }
+    std.mem.reverse(u8, deep.items);
+    const d = try parse(deep.items);
+    try t.expectError(error.InvalidDer, d.octets(arena.allocator()));
 }
 
 test "encode and object identifiers" {

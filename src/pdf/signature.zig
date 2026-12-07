@@ -706,7 +706,7 @@ fn readSection(doc: *Document, a: Allocator, off: usize, nums: *std.ArrayList(u3
                         _ = try p.lex.next();
                         const ty = try p.lex.next();
                         if (o != .integer or ty != .keyword) return null;
-                        if (ty.keyword[0] == 'n' and start + k <= std.math.maxInt(u32)) try nums.append(a, @intCast(start + k));
+                        if (ty.keyword[0] == 'n' and start +| k <= std.math.maxInt(u32)) try nums.append(a, @intCast(start + k));
                     }
                 },
                 else => return null,
@@ -742,7 +742,7 @@ fn readSection(doc: *Document, a: Allocator, off: usize, nums: *std.ArrayList(u3
                 for (data[pos .. pos + w[0]]) |b| typ = (typ << 8) | b;
             }
             pos += row;
-            const num = index.items[pair] + k;
+            const num = index.items[pair] +| k;
             if (typ != 0 and num >= 0 and num <= std.math.maxInt(u32)) try nums.append(a, @intCast(num));
         }
     }
@@ -925,6 +925,25 @@ pub fn writeJson(jw: *std.json.Stringify, a: Allocator, sigs: []const Signature,
 fn isoTime(a: Allocator, t: i64) ![]const u8 {
     const s = try der.formatTime(a, t); // "YYYY-MM-DD HH:MM:SS UTC"
     return std.fmt.allocPrint(a, "{s}T{s}Z", .{ s[0..10], s[11..19] });
+}
+
+test "xref sections numbered near the i64 limit" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const head = "%PDF-1.5\n1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n2 0 obj << /Type /Pages /Kids [] /Count 0 >> endobj\n";
+    const stream = head ++
+        "3 0 obj << /Type /XRef /W [1 1 1] /Index [9223372036854775807 2 0 3] /Size 3 /Root 1 0 R /Length 15 >>\nstream\n" ++
+        "\x01\x00\x00\x01\x00\x00\x00\x00\x00\x01\x09\x00\x01\x3a\x00\nendstream endobj\nstartxref\n110\n%%EOF\n";
+    const table = head ++ "xref\n9223372036854775807 2\n0000000009 00000 n \n0000000009 00000 n \n0 3\n" ++
+        "0000000000 65535 f \n0000000009 00000 n \n0000000058 00000 n \ntrailer << /Size 3 /Root 1 0 R >>\nstartxref\n110\n%%EOF\n";
+    for ([_][]const u8{ stream, table }) |bytes| {
+        const doc = try Document.open(gpa, bytes, .{});
+        defer doc.deinit();
+        const secs = try xrefSections(doc, arena.allocator());
+        try std.testing.expectEqual(@as(usize, 1), secs.len);
+        try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, secs[0].nums);
+    }
 }
 
 test parsePdfDate {
