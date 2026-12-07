@@ -60,6 +60,8 @@ jobs:
         run: shellcheck scripts/*.sh
       - name: Python scripts
         run: python3 -m py_compile scripts/*.py
+      - name: Vendored PDF.js
+        run: bash scripts/pdfjs.sh
       - name: Workflows
         run: |
           v=1.7.12
