@@ -42,6 +42,8 @@
             <li><a href="#xfa">XFA forms</a></li>
           </ul>
         </li>
+        <li><a href="#text">Text extraction</a></li>
+        <li><a href="#signatures">Digital signatures</a></li>
         <li><a href="#editor">Editor</a>
           <ul>
             <li><a href="#editor-tools">Tools</a></li>
@@ -296,6 +298,101 @@ pdftools xfa import in.pdf data.xml -o out.pdf</pre>
           with an error; filling a hybrid form then still fills its AcroForm fields.</p>
       </section>
 
+      <section id="text">
+        <h2>Text extraction</h2>
+        <p><code>pdftools text</code> and <code>GET /api/docs/:id/text</code> write the text of each page as
+          UTF-8, like pdftotext: lines from top to bottom, vertical text as columns from right to left, pages
+          separated by form feeds. The Unicode value of each glyph comes from the first of these that knows it:</p>
+        <table class="ref">
+          <thead><tr><th>Font</th><th>Source</th></tr></thead>
+          <tbody>
+            <tr><td>any</td><td>the font's ToUnicode CMap</td></tr>
+            <tr><td>simple fonts</td><td>the encoding (base encoding, <code>/Differences</code>, the font program's
+              built-in encoding) and glyph names; a symbolic TrueType font without an encoding, through its own
+              cmap table</td></tr>
+            <tr><td>Chinese, Japanese and Korean fonts of the Adobe-GB1, Adobe-CNS1, Adobe-Japan1 and Adobe-Korea1
+              collections, named by <code>/CIDSystemInfo</code>, the embedded CFF font or the encoding</td>
+              <td>the encoding CMap gives the CID: Identity-H/V, or a predefined CMap of ISO 32000-1 table 118 such
+              as <code>90ms-RKSJ-H</code>, <code>GBK-EUC-H</code>, <code>ETen-B5-H</code>, <code>KSCms-UHC-H</code>
+              or the Unicode <code>UniJIS-UTF16-V</code>; Adobe's table gives the CID's Unicode. Vertical forms
+              come out as Unicode vertical presentation forms (<code>︑</code> for <code>、</code>), as pdftotext
+              writes them</td></tr>
+            <tr><td>other embedded TrueType CIDFonts (Identity-H/V)</td><td>the glyph, through
+              <code>/CIDToGIDMap</code>, and the font's own cmap table</td></tr>
+          </tbody>
+        </table>
+        <p>The CJK tables are compiled in (about 110 KB, from Adobe's BSD-licensed cmap-resources and
+          mapping-resources-pdf) and are decompressed only when a document uses them.</p>
+      </section>
+
+      <section id="signatures">
+        <h2>Digital signatures</h2>
+        <p><code>pdftools signatures</code> lists every signature field and checks each signature.</p>
+<pre>pdftools signatures in.pdf [--json] [--trust roots.pem]... [--no-system-trust] [--password PW]</pre>
+<pre>Signature field: Approval (page 1)
+  Signed:       yes
+  Signer:       Ada Lovelace (Example Ltd)
+  Issuer:       O=Example Ltd, CN=Example CA
+  Signing time: 2026-03-02 14:05:11 UTC (signingTime attribute)
+  Reason:       Approved
+  SubFilter:    ETSI.CAdES.detached
+  Algorithms:   SHA-256, RSA 2048-bit PKCS#1 v1.5
+  Integrity:    ok - the document digest matches and the signature verifies
+  Coverage:     warning - the signature covers its revision (10522 of 18361 bytes); 1 incremental update(s) follow
+                later changes: 1 page; 1 annotation
+  Certificate:  ok - valid at the signing time (2025-01-01 00:00:00 UTC to 2027-12-31 23:59:59 UTC)
+  Trust:        failed - root 'Example CA' is not trusted</pre>
+        <table class="ref">
+          <thead><tr><th>Verdict</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr><td>Integrity</td><td>the bytes in <code>/ByteRange</code> hash to the signed digest and the signature over the signed attributes verifies with the signer's certificate</td></tr>
+            <tr><td>Coverage</td><td>whether the signature covers the whole file; otherwise how many incremental updates were added after it and what kinds of objects they changed (pages, annotations, form fields, further signatures). For a certification signature that allows no changes, later updates are a warning</td></tr>
+            <tr><td>Certificate</td><td>the signer's certificate was valid at the signing time: the time of a verified signature time stamp, else the signed <code>signingTime</code> attribute, else <code>/M</code>, which the signer can set freely</td></tr>
+            <tr><td>Trust</td><td>the certificate chains, through the certificates in the signature, to a root in the system's certificate store or a <code>--trust</code> file. Revocation (CRL, OCSP) is not checked</td></tr>
+          </tbody>
+        </table>
+        <p>Each verdict is <code>ok</code>, <code>warning</code>, <code>failed</code> or <code>unknown</code>, so a
+          self-signed signature reads "integrity ok, trust failed". The exit status is 1 when a signature is
+          broken (integrity or the byte range failed). Supported formats (<code>/SubFilter</code>) are
+          <code>adbe.pkcs7.detached</code>, <code>ETSI.CAdES.detached</code>, <code>adbe.pkcs7.sha1</code> and
+          document time stamps (<code>ETSI.RFC3161</code>), with RSA (PKCS#1 v1.5 and PSS) and ECDSA (P-256,
+          P-384) signatures and SHA-1 or SHA-2 digests; others are listed with integrity
+          <code>unknown</code>. Encrypted files need <code>--password</code> unless their user password is
+          empty. <code>--json</code> prints the report as <code>{"signatures": [...]}</code> with zero-based
+          pages and ISO 8601 times; <code>GET /api/docs/:id/signatures</code> returns the same for a document
+          open in the editor. Editing a document rewrites the file, so its signatures no longer verify.</p>
+        <h3 id="signing">Signing</h3>
+<pre>pdftools sign in.pdf --cert cert.pem --key key.pem -o signed.pdf [--chain ca.pem]...
+              [--field NAME] [--page N] [--rect 'x y w h'] [--image sig.png]
+              [--name NAME] [--reason TEXT] [--location TEXT] [--contact TEXT] [--password PW]</pre>
+        <p><code>pdftools sign</code> adds a PAdES baseline-B signature: a detached CMS signature
+          (<code>ETSI.CAdES.detached</code>) over SHA-256 with the <code>contentType</code>,
+          <code>messageDigest</code> and <code>signingCertificateV2</code> signed attributes, RSA PKCS#1 v1.5 or
+          ECDSA, and the signing time in <code>/M</code>. It is appended as an incremental update, so the
+          original bytes, and any signature already in the file, stay valid; an xref stream is written when
+          the file's newest cross-reference section is one, a classic table otherwise.</p>
+        <p><code>--field</code> names an empty signature field to sign, or a new field to create. Without it,
+          the document's only empty signature field is signed; when it has several, pdftools lists them and
+          asks for <code>--field</code>. A new field (<code>Signature1</code>, <code>Signature2</code>, …) is made
+          when there is no empty field or when <code>--page</code> or <code>--rect</code> is given. A new field
+          is invisible unless <code>--rect</code>
+          places it: x, y, width and height from the bottom-left corner of the page's unrotated MediaBox, in
+          points or with a unit (<code>'2cm 2cm 6cm 2cm'</code>), on page <code>--page</code> (default 1). A
+          visible field shows "Digitally signed by", the signer's name (<code>--name</code>, by default the
+          certificate's common name), the date, the reason and the location, or the <code>--image</code> (PNG or
+          JPEG) scaled to fit.</p>
+        <p><code>--cert</code> holds the signer's certificate, optionally followed by its chain (PEM or DER);
+          <code>--chain</code> adds certificates, typically intermediates, so that verifiers can build the
+          chain. <code>--key</code> is an unencrypted PEM private key: RSA of 2048 to 4096 bits (PKCS#1 or
+          PKCS#8) or EC P-256 or P-384 (SEC1 or PKCS#8). For an encrypted key or a PKCS#12 file, convert it
+          first: <code>openssl pkcs12 -in id.p12 -nodes -out id.pem</code> gives one file to pass to both
+          <code>--cert</code> and <code>--key</code>. Encrypted PDFs are signed with their encryption kept
+          (<code>--password</code> is the user or owner password). Files whose cross-reference data is damaged
+          cannot be updated incrementally: rewrite them first, e.g. with <code>pdftools compress</code>. As in
+          Acrobat, a document certified with no changes allowed (DocMDP <code>/P 1</code>) is not signed; one
+          that allows form filling and signing (<code>/P 2</code> or <code>3</code>) is.</p>
+      </section>
+
       <section id="editor">
         <h2>Editor</h2>
         <p>Open PDFs with the toolbar, <kbd>Ctrl</kbd>+<kbd>O</kbd> or by dropping them on the window. Every
@@ -339,6 +436,7 @@ pdftools xfa import in.pdf data.xml -o out.pdf</pre>
             <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below</td></tr>
             <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code></td></tr>
             <tr><td><code>GET /api/docs/:id/text?page=N</code></td><td><code>{page, text}</code>, or <code>{pages: [...]}</code> without <code>page</code></td></tr>
+            <tr><td><code>GET /api/docs/:id/signatures</code></td><td>signature fields and their verification, as <code>pdftools signatures --json</code> prints it (<a href="#signatures">Digital signatures</a>); trust is checked against the system's root certificates</td></tr>
             <tr><td><code>GET /api/docs/:id/attachments/:i</code></td><td>the bytes of an embedded file</td></tr>
             <tr><td><code>POST /api/blobs?name=</code></td><td>upload an image or PDF for later ops; replies <code>{id, size, name}</code> (the 32 most recent uploads are kept)</td></tr>
             <tr><td><code>GET /docs</code></td><td>this page</td></tr>

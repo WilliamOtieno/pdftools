@@ -27,14 +27,16 @@ done
 rm -rf "$dist"
 mkdir -p "$stage"
 
-# The binary embeds PDF.js and its standard fonts; their licenses ship with it.
+# The binary embeds PDF.js, its standard fonts and tables derived from Adobe's
+# CJK CMaps; their licenses ship with it.
 pdfjs=src/server/assets/pdfjs
 {
 	echo "pdftools includes the following third-party code."
-	for f in "$pdfjs/LICENSE" "$pdfjs/standard_fonts/LICENSE_FOXIT" "$pdfjs/standard_fonts/LICENSE_LIBERATION"; do
+	for f in "$pdfjs/LICENSE" "$pdfjs/standard_fonts/LICENSE_FOXIT" "$pdfjs/standard_fonts/LICENSE_LIBERATION" src/pdf/cjk/LICENSE; do
 		case $f in
 			*/pdfjs/LICENSE) title="PDF.js (Mozilla Foundation), Apache License 2.0" ;;
 			*FOXIT) title="Foxit fonts from PDFium, BSD-style license" ;;
+			*/cjk/LICENSE) title="CJK tables from Adobe's cmap-resources and mapping-resources-pdf, BSD 3-Clause License" ;;
 			*) title="Liberation fonts, SIL Open Font License 1.1" ;;
 		esac
 		printf '\n\n==== %s ====\n\n' "$title"

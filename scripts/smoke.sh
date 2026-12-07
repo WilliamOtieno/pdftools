@@ -14,6 +14,7 @@ letter=$fx/server/letter.pdf
 form=$fx/forms/form.pdf
 hybrid=$fx/xfa/hybrid.pdf
 dynamic=$fx/xfa/dynamic.pdf
+sign=$fx/sign
 out=zig-out/smoke
 rm -rf "$out"
 mkdir -p "$out"
@@ -56,6 +57,14 @@ expect "encrypt/decrypt" 10 "$(pages "$out/dec.pdf")"
 grep -q 'Contents' "$out/p1.txt" || fail "text: page 1 has no 'Contents'"
 echo "ok   text"
 
+# CJK fonts without ToUnicode: predefined CMaps, vertical forms, TrueType cmaps.
+# Compared in the shell: the package tests' containers may lack cmp and diff.
+for f in cid-h cid-v truetype cff-ros; do
+	[ "$("$bin" text "$fx/cjk/$f.pdf" | tr -d '\r')" = "$(tr -d '\r' < "$fx/cjk/$f.txt")" ] ||
+		fail "text: $f.pdf does not give $f.txt"
+done
+echo "ok   text (CJK)"
+
 expect fields 14 "$("$bin" fields "$form" | grep -c '^FieldName:')"
 
 printf '{"name": "Ada Lovelace", "agree": true}' > "$out/data.json"
@@ -85,6 +94,27 @@ LC_ALL=C sed 's|Grace Hopper|Katherine Johnson|' "$out/dyn_data.xml" > "$out/dyn
 "$bin" xfa import "$out/dynamic_filled.pdf" "$out/dyn_data2.xml" -o "$out/dynamic_imported.pdf"
 grep -q 'FieldValue: Katherine Johnson' <<< "$("$bin" fields "$out/dynamic_imported.pdf")" || fail "xfa import: value not read back"
 echo "ok   xfa export/import"
+
+# Signatures (made by pyHanko); a changed byte breaks one.
+"$bin" signatures "$sign/pyhanko-two.pdf" --trust "$sign/ca.pem" | tr -d '\r' > "$out/sigs.txt"
+expect signatures "2 signature field(s), 2 signed, 0 broken" "$(tail -n 1 "$out/sigs.txt")"
+expect "signatures trust" 2 "$(grep -c '^  Trust: *ok' "$out/sigs.txt")"
+cp "$sign/pyhanko-rsa.pdf" "$out/tampered.pdf"
+printf 'X' | dd of="$out/tampered.pdf" bs=1 seek=300 conv=notrunc 2> /dev/null
+if "$bin" signatures "$out/tampered.pdf" > "$out/tampered.txt" 2>&1; then fail "signatures: tampered file passed"; fi
+grep -q '^  Integrity: *failed' <<< "$(tr -d '\r' < "$out/tampered.txt")" || fail "signatures: tampering not reported"
+echo "ok   signatures tampered"
+
+# Without --field the only empty field (Approval) is signed; --page makes a new one.
+"$bin" sign "$sign/unsigned.pdf" --cert "$sign/signer-ec.pem" --chain "$sign/intermediate.pem" \
+	--key "$sign/signer-ec.key" --reason Smoke -o "$out/signed1.pdf"
+"$bin" sign "$out/signed1.pdf" --rect '300 50 200 60' --page 1 --cert "$sign/signer-rsa.pem" \
+	--key "$sign/signer-rsa.key" --name 'Smoke Test' -o "$out/signed2.pdf"
+"$bin" signatures "$out/signed2.pdf" --trust "$sign/ca.pem" | tr -d '\r' > "$out/signed.txt"
+expect sign "2 signature field(s), 2 signed, 0 broken" "$(tail -n 1 "$out/signed.txt")"
+expect "sign integrity" 2 "$(grep -c '^  Integrity: *ok' "$out/signed.txt")"
+expect "sign earlier signature" 1 "$(grep -c '^  Coverage: *warning.*1 incremental update' "$out/signed.txt")"
+expect "sign the empty field" "Signature field: Approval (page 1)" "$(head -n 1 "$out/signed.txt")"
 
 # pdftk command lines
 "$bin" "$book" cat 1-3 output "$out/cat.pdf"
@@ -145,6 +175,9 @@ id=$(curl -sf --data-binary "@$book" "$url/api/docs?name=book.pdf" | sed -n 's/.
 curl -sf -H 'Content-Type: application/json' -d '{"op":"delete","pages":[0,1]}' "$url/api/docs/$id/ops" > /dev/null
 curl -sf "$url/api/docs/$id/pdf" -o "$out/served.pdf"
 expect "serve edit" 8 "$(pages "$out/served.pdf")"
+id=$(curl -sf --data-binary "@$sign/pyhanko-rsa.pdf" "$url/api/docs?name=signed.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+grep -q '"integrity":{"status":"ok"' <<< "$(curl -sf "$url/api/docs/$id/signatures")" || fail "serve: signatures"
+echo "ok   serve signatures"
 
 # The editor's fill op updates the XFA form data too.
 id=$(curl -sf --data-binary "@$hybrid" "$url/api/docs?name=hybrid.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')

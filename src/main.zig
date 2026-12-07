@@ -12,6 +12,7 @@ const forms = @import("cli/forms.zig");
 const text = @import("cli/text.zig");
 const convert = @import("cli/convert.zig");
 const serve = @import("cli/serve.zig");
+const sign = @import("cli/sign.zig");
 
 const Ctx = common.Ctx;
 const Command = common.Command;
@@ -38,6 +39,8 @@ pub const commands = [_]Command{
     .{ .name = "fdf", .summary = "Export form data as FDF or XFDF", .usage = forms.fdf_usage, .run = forms.runFdf },
     .{ .name = "flatten", .summary = "Flatten form fields into page content", .usage = forms.flatten_usage, .run = forms.runFlatten },
     .{ .name = "xfa", .summary = "Export or import XFA form data as XML", .usage = forms.xfa_usage, .run = forms.runXfa },
+    .{ .name = "signatures", .aliases = &.{"verify"}, .summary = "List and verify digital signatures", .usage = sign.signatures_usage, .run = sign.runSignatures },
+    .{ .name = "sign", .summary = "Digitally sign a PDF (PAdES, incremental update)", .usage = sign.sign_usage, .run = sign.runSign },
     .{ .name = "text", .summary = "Extract text", .usage = text.usage, .run = text.run },
     .{ .name = "convert", .summary = "Convert images to PDF (ImageMagick-compatible)", .usage = convert.usage, .run = convert.run },
     .{ .name = "jam", .aliases = &.{"pdfjam"}, .summary = "Scale/offset pages onto paper (pdfjam-compatible)", .usage = jam.usage, .run = jam.run },
@@ -226,6 +229,7 @@ test {
     _ = pdftk;
     _ = jam;
     _ = serve;
+    _ = sign;
     _ = @import("cli/forms.zig");
     _ = @import("cli/text.zig");
     _ = @import("cli/convert.zig");
