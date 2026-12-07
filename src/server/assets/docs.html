@@ -37,7 +37,11 @@
             <li><a href="#ranges">Page ranges</a></li>
           </ul>
         </li>
-        <li><a href="#formdata">Form data</a></li>
+        <li><a href="#formdata">Form data</a>
+          <ul>
+            <li><a href="#xfa">XFA forms</a></li>
+          </ul>
+        </li>
         <li><a href="#editor">Editor</a>
           <ul>
             <li><a href="#editor-tools">Tools</a></li>
@@ -209,11 +213,11 @@ pdftools in.png out.pdf</pre>
         <h2>Form data</h2>
         <p><code>pdftools fill</code>, pdftk's <code>fill_form</code> and the editor's <code>fill</code> op read
           FDF, XFDF and JSON; the format is detected from the content.</p>
-<pre>pdftools fill in.pdf data.json -o out.pdf [--flatten] [--need-appearances] [--keep-xfa] [--password PW]</pre>
+<pre>pdftools fill in.pdf data.json -o out.pdf [--flatten] [--need-appearances] [--drop-xfa] [--password PW]</pre>
         <p>Without <code>-o</code> the PDF goes to standard output. Names that match no field are reported on
-          standard error. An XFA form is removed after filling unless <code>--keep-xfa</code> is given, so
-          viewers do not show stale XFA data. <code>pdftools fdf in.pdf [--xfdf]</code> exports the current
-          values.</p>
+          standard error. The values also go into the data of an XFA form (see <a href="#xfa">XFA forms</a>);
+          <code>--drop-xfa</code> removes the XFA instead. <code>pdftools fdf in.pdf [--xfdf]</code> exports the
+          current values.</p>
         <p>Field names are fully qualified (<code>person.name.first</code>). For check boxes and radio buttons
           the value is the on-state name (often <code>Yes</code>), or <code>Off</code>. Unlike pdftk, a check box
           also accepts <code>Yes</code>, <code>On</code>, <code>true</code> and <code>1</code> whatever its
@@ -264,6 +268,30 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
         </table>
         <p>A list of entries is accepted too: <code>[{"name": "person.first", "value": "Ann"},
           {"name": "langs", "values": ["English", "fr"]}]</code>.</p>
+        <h3 id="xfa">XFA forms</h3>
+        <p>Forms made with Adobe LiveCycle or AEM Designer carry an XFA form: a template and its data, stored
+          next to (or instead of) the AcroForm fields. Filling keeps the XFA and writes each value into its
+          data (the <code>datasets</code> packet), matching fields to data the way XFA data binding does, so
+          viewers that show the XFA, such as Adobe Reader, show the new values. Check boxes and radio groups
+          store their on/off values, and choice lists store their save values. The other XFA packets are
+          kept as they are. This applies to <code>pdftools fill</code>, pdftk's <code>fill_form</code>
+          (unless <code>drop_xfa</code> is given) and the editor. <code>--flatten</code>, and pdftk's
+          <code>flatten</code>, remove the XFA as before.</p>
+        <p>A hybrid (static) form also has AcroForm fields, named by the XFA path:
+          <code>form1[0].Page1[0].Name[0]</code>. An XFA-only (dynamic) form has none; its pages exist only in
+          the XFA template, so the PDF shows a "Please wait" page in viewers without XFA support.
+          <code>pdftools fields</code> lists the XFA fields of such a form under the same kind of names, and
+          <code>pdftools fill</code> fills them from FDF, XFDF or JSON; <code>[0]</code> may be left out
+          (<code>form1.Page1.Name</code>). Flattening an XFA-only form is refused.</p>
+<pre>pdftools xfa export in.pdf [-o data.xml] [--xdp]
+pdftools xfa import in.pdf data.xml -o out.pdf</pre>
+        <p><code>xfa export</code> writes the form data (the <code>datasets</code> packet), or with
+          <code>--xdp</code> the whole XFA form as one XDP document. <code>xfa import</code> replaces the form
+          data with a <code>datasets</code> packet, an XDP file or a bare data record (the XML Adobe Reader
+          exports), and sets the AcroForm fields of a hybrid form to match.</p>
+        <p>Not handled: scripts and calculations (they run in XFA viewers when the form opens), template
+          prototypes, and values bound to XML attributes. pdftk-syntax reports such as
+          <code>dump_data_fields</code> list only AcroForm fields, as pdftk does.</p>
       </section>
 
       <section id="editor">
