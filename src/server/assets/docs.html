@@ -303,6 +303,31 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
           empty. <code>--json</code> prints the report as <code>{"signatures": [...]}</code> with zero-based
           pages and ISO 8601 times; <code>GET /api/docs/:id/signatures</code> returns the same for a document
           open in the editor. Editing a document rewrites the file, so its signatures no longer verify.</p>
+        <h3 id="signing">Signing</h3>
+<pre>pdftools sign in.pdf --cert cert.pem --key key.pem -o signed.pdf [--chain ca.pem]...
+              [--field NAME] [--page N] [--rect 'x y w h'] [--image sig.png]
+              [--name NAME] [--reason TEXT] [--location TEXT] [--contact TEXT] [--password PW]</pre>
+        <p><code>pdftools sign</code> adds a PAdES baseline-B signature: a detached CMS signature
+          (<code>ETSI.CAdES.detached</code>) over SHA-256 with the <code>contentType</code>,
+          <code>messageDigest</code> and <code>signingCertificateV2</code> signed attributes, RSA PKCS#1 v1.5 or
+          ECDSA, and the signing time in <code>/M</code>. It is appended as an incremental update, so the
+          original bytes, and any signature already in the file, stay valid; an xref stream is written when
+          the file's newest cross-reference section is one, a classic table otherwise.</p>
+        <p><code>--field</code> names an empty signature field to sign, or a new field to create (by default
+          <code>Signature1</code>, <code>Signature2</code>, …). A new field is invisible unless <code>--rect</code>
+          places it: x, y, width and height from the bottom-left corner of the page's unrotated MediaBox, in
+          points or with a unit (<code>'2cm 2cm 6cm 2cm'</code>), on page <code>--page</code> (default 1). A
+          visible field shows "Digitally signed by", the signer's name (<code>--name</code>, by default the
+          certificate's common name), the date, the reason and the location, or the <code>--image</code> (PNG or
+          JPEG) scaled to fit.</p>
+        <p><code>--cert</code> holds the signer's certificate, optionally followed by its chain (PEM or DER);
+          <code>--chain</code> adds certificates, typically intermediates, so that verifiers can build the
+          chain. <code>--key</code> is an unencrypted PEM private key: RSA of 2048 to 4096 bits (PKCS#1 or
+          PKCS#8) or EC P-256 or P-384 (SEC1 or PKCS#8). For an encrypted key or a PKCS#12 file, convert it
+          first: <code>openssl pkcs12 -in id.p12 -nodes -out id.pem</code> gives one file to pass to both
+          <code>--cert</code> and <code>--key</code>. Encrypted PDFs are signed with their encryption kept
+          (<code>--password</code> is the user or owner password). Files whose cross-reference data is damaged
+          cannot be updated incrementally: rewrite them first, e.g. with <code>pdftools compress</code>.</p>
       </section>
 
       <section id="editor">

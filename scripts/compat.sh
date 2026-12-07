@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Compares pdftools with pdftk-java: report output must be identical, and
 # documents produced by both must render to identical pixels (Ghostscript).
-# Needs pdftk and gs on PATH.
+# Needs pdftk and gs on PATH, and openssl and python3 for the signature
+# checks.
 #
 #   scripts/compat.sh [path/to/pdftools]
 set -euo pipefail
@@ -94,6 +95,41 @@ for method in encrypt_40bit encrypt_128bit encrypt_aes128 encrypt_aes256; do
 		n=$(pdftk "$out/$method.pdf" input_pw usr dump_data | sed -n 's/^NumberOfPages: //p')
 	fi
 	if [ "$n" = 10 ]; then echo "ok   $method"; else fail "$method: page count '$n'"; fi
+done
+
+# Signed files: pdftk reads them as before, Ghostscript renders them, and
+# openssl verifies each CMS signature over its byte ranges.
+sign=$fx/sign
+"$bin" sign "$sign/unsigned.pdf" --field Approval --cert "$sign/signer-rsa.pem" --chain "$sign/ca.pem" \
+	--key "$sign/signer-rsa.key" --reason Compatibility -o "$out/signed1.pdf"
+"$bin" sign "$out/signed1.pdf" --field Visible --rect '300 50 200 60' --cert "$sign/signer-ec.pem" \
+	--chain "$sign/intermediate.pem" --chain "$sign/ca.pem" --key "$sign/signer-ec.key" -o "$out/signed.pdf"
+for op in dump_data dump_data_fields dump_data_annots; do
+	if diff <("$bin" "$out/signed.pdf" "$op") <(pdftk "$out/signed.pdf" "$op") > /dev/null; then
+		echo "ok   $op signed.pdf"
+	else
+		fail "$op signed.pdf"
+	fi
+done
+render "$out/signed.pdf" "$out/signed.ppm"
+if [ -s "$out/signed.ppm" ]; then echo "ok   gs renders signed.pdf"; else fail "gs: signed.pdf rendered nothing"; fi
+for i in 0 1; do
+	python3 - "$out/signed.pdf" "$i" "$out/sig$i" << 'PY'
+import re
+import sys
+
+data = open(sys.argv[1], "rb").read()
+found = re.findall(rb"/ByteRange\s*\[\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)", data)
+a, b, c, d = (int(x) for x in found[int(sys.argv[2])])
+open(sys.argv[3] + ".bin", "wb").write(data[a:a + b] + data[c:c + d])
+open(sys.argv[3] + ".p7s", "wb").write(bytes.fromhex(data[a + b + 1:c - 1].decode()))
+PY
+	if openssl cms -verify -binary -inform DER -in "$out/sig$i.p7s" -content "$out/sig$i.bin" \
+		-CAfile "$sign/ca.pem" -purpose any -out /dev/null 2> "$out/sig$i.log"; then
+		echo "ok   openssl verifies signature $((i + 1))"
+	else
+		fail "openssl cms -verify, signature $((i + 1)): $(cat "$out/sig$i.log")"
+	fi
 done
 
 if [ "$failures" -gt 0 ]; then

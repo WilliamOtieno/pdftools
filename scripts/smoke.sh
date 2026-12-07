@@ -72,6 +72,15 @@ if "$bin" signatures "$out/tampered.pdf" > "$out/tampered.txt" 2>&1; then fail "
 grep -q '^  Integrity: *failed' <<< "$(tr -d '\r' < "$out/tampered.txt")" || fail "signatures: tampering not reported"
 echo "ok   signatures tampered"
 
+"$bin" sign "$sign/unsigned.pdf" --field Approval --cert "$sign/signer-ec.pem" --chain "$sign/intermediate.pem" \
+	--key "$sign/signer-ec.key" --reason Smoke -o "$out/signed1.pdf"
+"$bin" sign "$out/signed1.pdf" --rect '300 50 200 60' --page 1 --cert "$sign/signer-rsa.pem" \
+	--key "$sign/signer-rsa.key" --name 'Smoke Test' -o "$out/signed2.pdf"
+"$bin" signatures "$out/signed2.pdf" --trust "$sign/ca.pem" | tr -d '\r' > "$out/signed.txt"
+expect sign "2 signature field(s), 2 signed, 0 broken" "$(tail -n 1 "$out/signed.txt")"
+expect "sign integrity" 2 "$(grep -c '^  Integrity: *ok' "$out/signed.txt")"
+expect "sign earlier signature" 1 "$(grep -c '^  Coverage: *warning.*1 incremental update' "$out/signed.txt")"
+
 # pdftk command lines
 "$bin" "$book" cat 1-3 output "$out/cat.pdf"
 expect "pdftk cat" 3 "$(pages "$out/cat.pdf")"

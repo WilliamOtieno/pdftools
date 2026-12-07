@@ -208,10 +208,10 @@ pub fn anySigned(doc: *Document) !bool {
     return false;
 }
 
-const Field = struct { name: []const u8, dict: *Dict, widgets: []const Ref };
+pub const Field = struct { name: []const u8, dict: *Dict, widgets: []const Ref };
 
 /// Terminal signature fields of the AcroForm, in tree order.
-fn collectFields(doc: *Document, a: Allocator) ![]Field {
+pub fn collectFields(doc: *Document, a: Allocator) ![]Field {
     var out: std.ArrayList(Field) = .empty;
     const cat = try doc.catalog();
     const af = (try doc.getDict(cat, "AcroForm")) orelse return out.items;
@@ -607,7 +607,7 @@ fn endsRevision(data: []const u8) bool {
 }
 
 /// DocMDP /P of a certification signature.
-fn docMdp(doc: *Document, v: *const Dict) !?i64 {
+pub fn docMdp(doc: *Document, v: *const Dict) !?i64 {
     const refs = (try doc.getArray(v, "Reference")) orelse return null;
     for (refs.items) |r| {
         const rd = (try doc.resolveDict(r)) orelse continue;
