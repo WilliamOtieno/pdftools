@@ -38,6 +38,7 @@ pub const commands = [_]Command{
     .{ .name = "fill", .summary = "Fill form fields from FDF, XFDF or JSON", .usage = forms.fill_usage, .run = forms.runFill },
     .{ .name = "fdf", .summary = "Export form data as FDF or XFDF", .usage = forms.fdf_usage, .run = forms.runFdf },
     .{ .name = "flatten", .summary = "Flatten form fields into page content", .usage = forms.flatten_usage, .run = forms.runFlatten },
+    .{ .name = "xfa", .summary = "Export or import XFA form data as XML", .usage = forms.xfa_usage, .run = forms.runXfa },
     .{ .name = "signatures", .aliases = &.{"verify"}, .summary = "List and verify digital signatures", .usage = sign.signatures_usage, .run = sign.runSignatures },
     .{ .name = "sign", .summary = "Digitally sign a PDF (PAdES, incremental update)", .usage = sign.sign_usage, .run = sign.runSign },
     .{ .name = "text", .summary = "Extract text", .usage = text.usage, .run = text.run },

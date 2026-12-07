@@ -53,6 +53,7 @@ same_render() {
 }
 
 pdfs=("$fx/forms/form.pdf" "$fx/server/book10.pdf" "$fx/server/letter.pdf" "$fx/crypt/plain.pdf"
+	"$fx/xfa/hybrid.pdf" "$fx/xfa/dynamic.pdf"
 	"$fx/sign/unsigned.pdf" "$fx/sign/pyhanko-two.pdf")
 
 for f in "${pdfs[@]}"; do
@@ -84,6 +85,15 @@ same_render multistamp "$book" multistamp "$letter" output OUT
 LC_ALL=C sed 's|/V ()|/V (Grace\\rHopper)|' "$out/form.fdf" > "$out/fill.fdf"
 same_render fill "$form" fill_form "$out/fill.fdf" output OUT
 same_render fill_flatten "$form" fill_form "$out/fill.fdf" output OUT flatten
+
+# A hybrid XFA form: pdftools also writes the XFA form data (which pdftk
+# leaves stale); the AcroForm side must still match.
+hybrid=$fx/xfa/hybrid.pdf
+"$bin" "$hybrid" generate_fdf output "$out/hybrid.fdf"
+LC_ALL=C sed -e 's|/V ()|/V (Ada Lovelace)|' -e 's|/V /Off|/V /1|' "$out/hybrid.fdf" > "$out/fill_xfa.fdf"
+same_render fill_xfa "$hybrid" fill_form "$out/fill_xfa.fdf" output OUT
+same_render fill_xfa_flatten "$hybrid" fill_form "$out/fill_xfa.fdf" output OUT flatten
+same_render fill_xfa_drop "$hybrid" fill_form "$out/fill_xfa.fdf" output OUT drop_xfa
 
 # pdftk must open what we encrypt.
 for method in encrypt_40bit encrypt_128bit encrypt_aes128 encrypt_aes256; do

@@ -42,6 +42,7 @@ options.
 | `merge`, `split`, `pages`, `rotate` | Combine, split, select, reorder and rotate pages |
 | `stamp`, `background` | Put a PDF page or image on top of or behind pages |
 | `fields`, `fill`, `fdf`, `flatten` | Form fields, filled from FDF, XFDF or JSON |
+| `xfa` | XFA form data as XML; `fill` fills XFA forms too |
 | `encrypt`, `decrypt` | AES-256, AES-128 and RC4 passwords |
 | `sign`, `signatures` | Digital signatures (PAdES): sign, and verify existing ones |
 | `attach`, `unpack` | File attachments |
@@ -91,7 +92,7 @@ The server has no authentication and listens on `127.0.0.1`; use
 - PDFs cannot be rendered to images.
 - Signature checks don't include revocation (CRL, OCSP), and signing adds no
   trusted time-stamp.
-- XFA form data is dropped on fill, as `pdftk drop_xfa` does.
+- XFA forms are filled without running their scripts or calculations.
 
 ## Building
 
