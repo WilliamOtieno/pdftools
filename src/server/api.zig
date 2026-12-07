@@ -1210,3 +1210,11 @@ test "writePlain skips document internals" {
     try writePlain(&jw, @as([]const T, &items), 0);
     try std.testing.expectEqualStrings("[{\"name\":\"f\",\"rect\":[1,2,3,4],\"kids\":[\"k\"],\"kind\":\"b\"}]", aw.written());
 }
+
+test contentDisposition {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const v = try contentDisposition(arena.allocator(), "attachment", "a\"b\r\nX-Evil: 1;\xc3\xa9.pdf");
+    try std.testing.expectEqualStrings("attachment; filename=\"a_b__X-Evil: 1;__.pdf\"; " ++
+        "filename*=UTF-8''a%22b%0D%0AX-Evil%3A%201%3B%C3%A9.pdf", v);
+}

@@ -4,11 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>pdftools documentation</title>
-  <script>
-    // Theme before first paint; js/theme.js switches it later.
-    try { var theme = localStorage.getItem('pdftools.theme'); } catch (e) {}
-    document.documentElement.dataset.theme = theme === 'dark' || theme === 'light' ? theme : matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-  </script>
+  <script src="/js/theme-boot.js"></script>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="/app.css">
   <link rel="stylesheet" href="/docs.css">
@@ -95,6 +91,8 @@ zig-out/bin/pdftools serve --port 0 --open      # pick a free port, open a brows
             <code>DELETE</code>) must come from the editor's own page: browsers mark requests with
             <code>Origin</code> and <code>Sec-Fetch-Site</code>, and the server refuses the ones from elsewhere.
             Programs such as curl send neither header and are not affected.</li>
+          <li>No CORS headers are sent, and the pages carry a strict Content-Security-Policy: scripts only from
+            the server, no inline script, no framing by other sites.</li>
         </ul>
         <h3><code>serve</code> options</h3>
         <pre id="serve-usage" class="loading">Loading…</pre>

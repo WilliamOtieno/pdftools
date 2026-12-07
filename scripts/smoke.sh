@@ -161,5 +161,10 @@ expect "serve other local origin" 403 "$(status -H 'Origin: http://localhost:1' 
 expect "serve same-origin open" 201 "$(status "${same[@]}" -H 'Content-Type: application/pdf' --data-binary "@$letter" "$url/api/docs?name=ui.pdf")"
 expect "serve same-origin edit" 200 "$(status "${same[@]}" -H 'Content-Type: application/json' -d '{"op":"rotate","pages":[0]}' "$url/api/docs/$id/ops")"
 expect "serve same-origin close" 200 "$(status "${same[@]}" -X DELETE "$url/api/docs/$id")"
+headers=$(curl -s -D - -o /dev/null -H 'Origin: http://evil.example' "$url/" | tr -d '\r')
+grep -qi "^content-security-policy: default-src 'self'; script-src 'self';" <<< "$headers" || fail "serve: no Content-Security-Policy"
+grep -qi '^x-frame-options: deny' <<< "$headers" || fail "serve: no X-Frame-Options"
+if grep -qi '^access-control-' <<< "$headers"; then fail "serve: CORS header sent"; fi
+echo "ok   serve headers"
 
 echo "all smoke tests passed"

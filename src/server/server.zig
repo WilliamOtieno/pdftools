@@ -9,7 +9,8 @@
 //! served (`refusal`): the Host header must name this machine (DNS
 //! rebinding), state-changing requests must come from the editor's own origin
 //! (cross-site request forgery), and other sites may not call the API at all.
-//! No CORS headers are sent.
+//! No CORS headers are sent, and every response carries a strict
+//! Content-Security-Policy (`security_headers`).
 
 const std = @import("std");
 const Io = std.Io;
@@ -35,6 +36,22 @@ pub const Options = struct {
     /// Host names accepted in the Host header besides localhost and IP
     /// addresses (`--allow-host`), for a name of this machine on the network.
     allow_hosts: []const []const u8 = &.{},
+};
+
+/// Sent with every response. The policy allows the editor's own files only:
+/// no inline script and no eval (PDF.js runs with `isEvalSupported: false`);
+/// images may also be data: and blob: URLs (signature previews), fonts data:
+/// URLs (PDF.js). Pages may not be framed by other sites, and other sites may
+/// not embed the responses.
+pub const security_headers = [_]http.Header{
+    .{ .name = "x-content-type-options", .value = "nosniff" },
+    .{ .name = "content-security-policy", .value = "default-src 'self'; script-src 'self'; style-src 'self'; " ++
+        "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; worker-src 'self'; " ++
+        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'" },
+    .{ .name = "x-frame-options", .value = "DENY" },
+    .{ .name = "referrer-policy", .value = "no-referrer" },
+    .{ .name = "cross-origin-opener-policy", .value = "same-origin" },
+    .{ .name = "cross-origin-resource-policy", .value = "same-origin" },
 };
 
 pub const Server = struct {
@@ -221,12 +238,14 @@ pub const Exchange = struct {
     }
 
     pub fn send(x: *Exchange, status: http.Status, content_type: []const u8, body: []const u8, extra: []const http.Header) !void {
-        var headers: [12]http.Header = undefined;
+        var headers: [security_headers.len + 8]http.Header = undefined;
         var n: usize = 0;
         headers[n] = .{ .name = "content-type", .value = content_type };
         n += 1;
-        headers[n] = .{ .name = "x-content-type-options", .value = "nosniff" };
-        n += 1;
+        for (security_headers) |h| {
+            headers[n] = h;
+            n += 1;
+        }
         for (extra) |h| {
             if (n == headers.len) break;
             headers[n] = h;
