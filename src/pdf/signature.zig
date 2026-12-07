@@ -853,7 +853,7 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
     var broken: usize = 0;
     for (sigs, 0..) |s, i| {
         if (i > 0) try w.writeByte('\n');
-        try w.print("Signature field: {s}", .{s.field});
+        try w.print("Signature field: {f}", .{safe(s.field)});
         if (s.page) |p| try w.print(" (page {d}{s})", .{ p + 1, if (s.visible) "" else ", invisible" });
         try w.writeByte('\n');
         if (!s.signed) {
@@ -865,18 +865,18 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
         try w.print("  Signed:       {s}\n", .{if (s.document_timestamp) "yes (document time stamp)" else "yes"});
         if (s.signer) |sg| {
             const who = sg.common_name orelse sg.subject;
-            if (sg.organization) |o| try w.print("  Signer:       {s} ({s})\n", .{ who, o }) else try w.print("  Signer:       {s}\n", .{who});
-            try w.print("  Issuer:       {s}\n", .{sg.issuer});
+            if (sg.organization) |o| try w.print("  Signer:       {f} ({f})\n", .{ safe(who), safe(o) }) else try w.print("  Signer:       {f}\n", .{safe(who)});
+            try w.print("  Issuer:       {f}\n", .{safe(sg.issuer)});
         }
         if (s.signing_time) |t| try w.print("  Signing time: {s} ({s})\n", .{ try der.formatTime(a, t), s.signing_time_source orelse "?" });
-        if (s.timestamp) |ts| try w.print("  Time stamp:   {s} by {s}: {s}\n", .{ try der.formatTime(a, ts.time), ts.authority orelse "unknown authority", ts.check.message });
-        if (s.name) |n| try w.print("  Name:         {s}\n", .{n});
-        if (s.reason) |r| try w.print("  Reason:       {s}\n", .{r});
-        if (s.location) |l| try w.print("  Location:     {s}\n", .{l});
-        if (s.contact) |c| try w.print("  Contact:      {s}\n", .{c});
-        try w.print("  SubFilter:    {s}\n", .{s.sub_filter orelse "(none)"});
+        if (s.timestamp) |ts| try w.print("  Time stamp:   {s} by {f}: {f}\n", .{ try der.formatTime(a, ts.time), safe(ts.authority orelse "unknown authority"), safe(ts.check.message) });
+        if (s.name) |n| try w.print("  Name:         {f}\n", .{safe(n)});
+        if (s.reason) |r| try w.print("  Reason:       {f}\n", .{safe(r)});
+        if (s.location) |l| try w.print("  Location:     {f}\n", .{safe(l)});
+        if (s.contact) |c| try w.print("  Contact:      {f}\n", .{safe(c)});
+        try w.print("  SubFilter:    {f}\n", .{safe(s.sub_filter orelse "(none)")});
         if (s.digest_algorithm != null or s.signature_algorithm != null) {
-            try w.print("  Algorithms:   {s}, {s}\n", .{ s.digest_algorithm orelse "?", s.signature_algorithm orelse "?" });
+            try w.print("  Algorithms:   {f}, {f}\n", .{ safe(s.digest_algorithm orelse "?"), safe(s.signature_algorithm orelse "?") });
         }
         if (s.certification) |p| try w.print("  Certifies:    {s}\n", .{switch (p) {
             1 => "no changes allowed",
@@ -885,7 +885,7 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
         }});
         try verdict(w, "Integrity", s.integrity);
         try verdict(w, "Coverage", s.coverage.check);
-        if (s.coverage.later_changes.len > 0) try w.print("                later changes: {s}\n", .{try std.mem.join(a, "; ", s.coverage.later_changes)});
+        if (s.coverage.later_changes.len > 0) try w.print("                later changes: {f}\n", .{safe(try std.mem.join(a, "; ", s.coverage.later_changes))});
         try verdict(w, "Certificate", s.certificate);
         try verdict(w, "Trust", s.trust);
     }
@@ -895,7 +895,49 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
 fn verdict(w: *Writer, label: []const u8, c: Check) !void {
     try w.print("  {s}:", .{label});
     try w.splatByteAll(' ', 13 - label.len);
-    try w.print("{s} - {s}\n", .{ @tagName(c.status), c.message });
+    try w.print("{s} - {f}\n", .{ @tagName(c.status), safe(c.message) });
+}
+
+/// A string from the document or its certificates, for a terminal:
+/// control characters (which could move the cursor or fake lines of the
+/// report) and bidirectional overrides are shown as '?'.
+fn safe(s: []const u8) Safe {
+    return .{ .s = s };
+}
+
+const Safe = struct {
+    s: []const u8,
+
+    pub fn format(v: Safe, w: *Writer) Writer.Error!void {
+        const s = v.s;
+        var i: usize = 0;
+        while (i < s.len) {
+            const c = s[i];
+            const n: usize = if (c < 0x20 or c == 0x7F)
+                1
+            else if (c == 0xC2 and i + 1 < s.len and s[i + 1] >= 0x80 and s[i + 1] <= 0x9F)
+                2 // C1 controls
+            else if (c == 0xE2 and i + 2 < s.len and ((s[i + 1] == 0x80 and s[i + 2] >= 0xA8 and s[i + 2] <= 0xAE) or
+                (s[i + 1] == 0x81 and s[i + 2] >= 0xA6 and s[i + 2] <= 0xA9)))
+                3 // line/paragraph separators, embeddings, overrides, isolates
+            else
+                0;
+            if (n > 0) {
+                try w.writeByte('?');
+                i += n;
+            } else {
+                try w.writeByte(c);
+                i += 1;
+            }
+        }
+    }
+};
+
+test safe {
+    var buf: [64]u8 = undefined;
+    var w: Writer = .fixed(&buf);
+    try w.print("{f}", .{safe("ok\n  Integrity:    ok\x1b[2K \u{202E}x\u{85}é")});
+    try std.testing.expectEqualStrings("ok?  Integrity:    ok?[2K ?x?é", w.buffered());
 }
 
 /// The report as JSON: {"signatures": [...]}, with a "note" when one is
