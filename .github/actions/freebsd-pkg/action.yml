@@ -1,6 +1,11 @@
 name: FreeBSD pkg
 description: Build FreeBSD's pkg (for pkg create and pkg repo) on an Ubuntu runner and put it on PATH
 
+inputs:
+  use-cache:
+    description: Whether to reuse a pkg built by an earlier run; 'false' builds it here
+    default: 'true'
+
 runs:
   using: composite
   steps:
@@ -13,6 +18,7 @@ runs:
           liblua5.2-dev liblzo2-dev libattr1-dev libacl1-dev > /dev/null
 
     - id: cache
+      if: inputs.use-cache == 'true'
       uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.local/freebsd-pkg

@@ -1,8 +1,12 @@
 name: Release
 
-# Push a tag vX.Y.Z matching build.zig.zon. Publishing to the Homebrew tap,
-# Scoop bucket, AUR and winget is skipped with a warning while its secret
-# (TAP_TOKEN, AUR_SSH_KEY, WINGET_TOKEN) is not set.
+# Push a tag vX.Y.Z matching build.zig.zon, on a commit in master.
+# Publishing to the Homebrew tap, Scoop bucket, AUR and winget is skipped
+# with a warning while its secret (TAP_TOKEN, AUR_SSH_KEY, WINGET_TOKEN) is
+# not set.
+#
+# The build uses no caches, which other workflows' runs could have filled,
+# and SHA256SUMS is signed and attested.
 
 on:
   push:
@@ -25,6 +29,10 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     outputs:
       version: ${{ steps.package.outputs.version }}
     steps:
@@ -34,13 +42,22 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
+          use-cache: false
       - name: Check the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           v=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",.*/\1/p' build.zig.zon)
           if [ "$GITHUB_REF_NAME" != "v$v" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match version $v in build.zig.zon"
             exit 1
           fi
+          # identical or behind: the tagged commit is in master's history.
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/master...$GITHUB_SHA" --jq .status)
+          case $status in
+            identical | behind) ;;
+            *) echo "::error::tag $GITHUB_REF_NAME is not on master ($status)"; exit 1 ;;
+          esac
       - run: zig build test
       - id: package
         uses: ./.github/actions/package
@@ -48,6 +65,10 @@ jobs:
           signing-key: ${{ secrets.PACKAGE_SIGNING_KEY }}
       - run: bash scripts/manifests.sh
       - run: bash scripts/smoke.sh zig-out/release/linux-x86_64/pdftools
+      - name: Attest the build provenance of the release files
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
@@ -74,7 +95,7 @@ jobs:
           VERSION: ${{ needs.build.outputs.version }}
         run: |
           bash scripts/release-notes.sh "$SITE_URL" > notes.txt
-          files=(dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/SHA256SUMS)
+          files=(dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/SHA256SUMS dist/SHA256SUMS.asc)
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
           else
@@ -100,6 +121,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends dpkg-dev createrepo-c > /dev/null
       - uses: ./.github/actions/freebsd-pkg
+        with:
+          use-cache: false
       - name: Import the signing key
         env:
           KEY: ${{ secrets.PACKAGE_SIGNING_KEY }}

@@ -1,9 +1,9 @@
 name: Package
-description: Build the release binaries and package them into dist/ (Ubuntu x86_64 runner, Zig set up)
+description: Build the release binaries and package them into dist/, with a signed SHA256SUMS (Ubuntu x86_64 runner, Zig set up)
 
 inputs:
   signing-key:
-    description: Armored private GPG key; signs the .rpm packages and is imported into GNUPGHOME for scripts/repo.sh
+    description: Armored private GPG key; signs the .rpm packages and SHA256SUMS, and is imported into GNUPGHOME for scripts/repo.sh
     required: true
 
 outputs:
@@ -56,4 +56,9 @@ runs:
 
     - name: Package
       shell: bash
-      run: RPM_SIGNING_KEY=$RUNNER_TEMP/signing-key.asc bash scripts/package.sh
+      env:
+        FINGERPRINT: ${{ steps.key.outputs.fingerprint }}
+      run: |
+        RPM_SIGNING_KEY=$RUNNER_TEMP/signing-key.asc bash scripts/package.sh
+        gpg --batch --yes --digest-algo SHA512 --local-user "$FINGERPRINT" --armor --detach-sign -o dist/SHA256SUMS.asc dist/SHA256SUMS
+        gpg --batch --verify dist/SHA256SUMS.asc dist/SHA256SUMS
