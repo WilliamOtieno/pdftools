@@ -15,6 +15,13 @@ pub const usage =
     \\
     \\Extracts the text of each page as UTF-8, pages separated by form feeds.
     \\RANGES: comma-separated pdftk-style ranges, e.g. 1-3,7,9-end
+    \\
+    \\Fonts without a ToUnicode map are read through their encoding. Chinese,
+    \\Japanese and Korean fonts use built-in tables of the Adobe-GB1, -CNS1,
+    \\-Japan1 and -Korea1 collections and of the predefined CMaps (90ms-RKSJ-H,
+    \\GBK-EUC-H, UniJIS-UTF16-V, ...); vertical forms come out as Unicode
+    \\vertical presentation forms, like pdftotext. Embedded TrueType fonts
+    \\without an Adobe collection are read through their own cmap table.
 ;
 
 pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
