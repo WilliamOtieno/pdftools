@@ -43,10 +43,12 @@ options.
 | `stamp`, `background` | Put a PDF page or image on top of or behind pages |
 | `fields`, `fill`, `fdf`, `flatten` | Form fields, filled from FDF, XFDF or JSON |
 | `encrypt`, `decrypt` | AES-256, AES-128 and RC4 passwords |
+| `sign`, `signatures` | Digital signatures (PAdES): sign, and verify existing ones |
 | `attach`, `unpack` | File attachments |
 | `compress`, `uncompress` | Compressed or decoded streams |
 | `text` | Text extraction |
-| `convert` | PNG and JPEG images to PDF |
+| `render` | Pages to PNG images |
+| `convert` | PNG and JPEG images to PDF, and PDF pages to PNG |
 | `jam` | Scale and n-up pages (pdfjam) |
 | `serve` | The web editor |
 
@@ -60,11 +62,13 @@ pdftools in.pdf cat 1-3 output out.pdf                   # pdftk
 pdftools A=a.pdf B=b.pdf cat A1 B2-end output out.pdf    # pdftk handles
 pdftools --nup 2x1 --landscape in.pdf --outfile out.pdf  # pdfjam
 pdftools - -alpha off pdf:- < sig.png > sig.pdf          # convert
+pdftools -density 150 in.pdf page-%d.png                 # convert
 ```
 
 Most pdftk operations are supported, and on the test corpus the `dump_data`
 reports match pdftk-java byte for byte. Page placement agrees with pdfjam to
-within a few thousandths of a point. `convert` covers image to PDF only.
+within a few thousandths of a point. `convert` turns PNG and JPEG images into
+PDFs, and PDF pages into PNG images.
 
 ## Web editor
 
@@ -87,11 +91,11 @@ The server has no authentication and listens on `127.0.0.1`; use
 
 ## Limitations
 
-- PDFs cannot be rendered to images.
-- Digital signatures are not created or verified; signature fields can be
-  added but not signed.
+- Rendering draws JPEG 2000 and JBIG2 images as gray boxes, and has no ICC
+  colour management.
+- Signature checks don't include revocation (CRL, OCSP), and signing adds no
+  trusted time-stamp.
 - XFA form data is dropped on fill, as `pdftk drop_xfa` does.
-- Text extraction from CJK fonts without a ToUnicode map covers ASCII only.
 
 ## Building
 

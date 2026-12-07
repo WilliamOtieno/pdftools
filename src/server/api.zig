@@ -16,6 +16,7 @@
 //!   POST   /api/docs/:id/undo | /redo
 //!   GET    /api/docs/:id/text?page=N          extracted text (all pages without `page`)
 //!   GET    /api/docs/:id/render?page=N&dpi=D  the page as PNG (`annots=0`, `gray=1`)
+//!   GET    /api/docs/:id/signatures           signature fields and verification verdicts
 //!   GET    /api/docs/:id/attachments/:i       embedded file bytes
 //!   POST   /api/blobs?name=                   upload a resource (image/PDF) for later ops
 //!
@@ -94,6 +95,7 @@ pub fn handle(x: *Exchange) !void {
         }
         if (eql(sub, "text")) return if (x.method == .GET) extractText(x, sess) else methodNotAllowed(x);
         if (eql(sub, "render")) return if (x.method == .GET) renderPage(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "signatures")) return if (x.method == .GET) signatures(x, sess) else methodNotAllowed(x);
     }
     if (n == 4 and eql(sub, "attachments")) {
         if (x.method != .GET) return methodNotAllowed(x);
@@ -549,6 +551,21 @@ fn undoRedo(x: *Exchange, sess: *Session, undo: bool) !void {
 }
 
 // Text, attachments, blobs
+
+/// The `pdftools signatures --json` report of the current document. An
+/// encrypted file is reported as opened while no edit has been made (the
+/// session holds a decrypted rewrite).
+fn signatures(x: *Exchange, sess: *Session) !void {
+    const gpa = x.gpa();
+    sess.mutex.lockUncancelable(x.io());
+    defer sess.mutex.unlock(x.io());
+    if (sess.pristine) if (sess.opened_signatures) |j| return x.sendJson(.ok, j);
+    const doc = sess.doc(gpa) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
+    const json = x.server.store.signatureReport(x.arena, doc, sess.bytes, null) catch |err| {
+        return x.sendError(.internal_server_error, @errorName(err), "cannot read the signatures");
+    };
+    return x.sendJson(.ok, json);
+}
 
 fn extractText(x: *Exchange, sess: *Session) !void {
     const gpa = x.gpa();

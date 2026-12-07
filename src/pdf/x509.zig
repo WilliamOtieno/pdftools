@@ -1,0 +1,774 @@
+//! X.509 certificates for signature verification: a parser that is safe on
+//! untrusted input (std.crypto.Certificate.parse trusts its lengths), RSA
+//! (PKCS #1 v1.5 and PSS) and ECDSA (P-256, P-384) signature checks on
+//! precomputed digests, distinguished names as text, and chain building
+//! up to a set of trusted roots.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const der = @import("der.zig");
+const Element = der.Element;
+const Bundle = std.crypto.Certificate.Bundle;
+
+pub const Error = der.Error;
+
+pub const oids = struct {
+    pub const sha1 = der.oid("1.3.14.3.2.26");
+    pub const sha224 = der.oid("2.16.840.1.101.3.4.2.4");
+    pub const sha256 = der.oid("2.16.840.1.101.3.4.2.1");
+    pub const sha384 = der.oid("2.16.840.1.101.3.4.2.2");
+    pub const sha512 = der.oid("2.16.840.1.101.3.4.2.3");
+    pub const rsa_encryption = der.oid("1.2.840.113549.1.1.1");
+    pub const sha1_with_rsa = der.oid("1.2.840.113549.1.1.5");
+    pub const sha224_with_rsa = der.oid("1.2.840.113549.1.1.14");
+    pub const sha256_with_rsa = der.oid("1.2.840.113549.1.1.11");
+    pub const sha384_with_rsa = der.oid("1.2.840.113549.1.1.12");
+    pub const sha512_with_rsa = der.oid("1.2.840.113549.1.1.13");
+    pub const rsassa_pss = der.oid("1.2.840.113549.1.1.10");
+    pub const mgf1 = der.oid("1.2.840.113549.1.1.8");
+    pub const ec_public_key = der.oid("1.2.840.10045.2.1");
+    pub const ecdsa_with_sha1 = der.oid("1.2.840.10045.4.1");
+    pub const ecdsa_with_sha224 = der.oid("1.2.840.10045.4.3.1");
+    pub const ecdsa_with_sha256 = der.oid("1.2.840.10045.4.3.2");
+    pub const ecdsa_with_sha384 = der.oid("1.2.840.10045.4.3.3");
+    pub const ecdsa_with_sha512 = der.oid("1.2.840.10045.4.3.4");
+    pub const p256 = der.oid("1.2.840.10045.3.1.7");
+    pub const p384 = der.oid("1.3.132.0.34");
+    pub const p521 = der.oid("1.3.132.0.35");
+    pub const ed25519 = der.oid("1.3.101.112");
+    pub const common_name = der.oid("2.5.4.3");
+    pub const organization = der.oid("2.5.4.10");
+    pub const basic_constraints = der.oid("2.5.29.19");
+    pub const key_usage = der.oid("2.5.29.15");
+    pub const subject_key_id = der.oid("2.5.29.14");
+};
+
+// Digests
+
+pub const HashAlg = enum {
+    sha1,
+    sha224,
+    sha256,
+    sha384,
+    sha512,
+
+    pub const max_len = 64;
+
+    pub fn fromOid(body: []const u8) ?HashAlg {
+        inline for (@typeInfo(HashAlg).@"enum".field_names) |f| {
+            if (std.mem.eql(u8, body, @field(oids, f))) return @field(HashAlg, f);
+        }
+        return null;
+    }
+
+    pub fn oid(h: HashAlg) []const u8 {
+        return switch (h) {
+            inline else => |t| @field(oids, @tagName(t)),
+        };
+    }
+
+    pub fn len(h: HashAlg) usize {
+        return switch (h) {
+            .sha1 => 20,
+            .sha224 => 28,
+            .sha256 => 32,
+            .sha384 => 48,
+            .sha512 => 64,
+        };
+    }
+
+    pub fn name(h: HashAlg) []const u8 {
+        return switch (h) {
+            .sha1 => "SHA-1",
+            .sha224 => "SHA-224",
+            .sha256 => "SHA-256",
+            .sha384 => "SHA-384",
+            .sha512 => "SHA-512",
+        };
+    }
+
+    fn Impl(comptime h: HashAlg) type {
+        return switch (h) {
+            .sha1 => std.crypto.hash.Sha1,
+            .sha224 => std.crypto.hash.sha2.Sha224,
+            .sha256 => std.crypto.hash.sha2.Sha256,
+            .sha384 => std.crypto.hash.sha2.Sha384,
+            .sha512 => std.crypto.hash.sha2.Sha512,
+        };
+    }
+
+    /// Digest of the concatenation of `parts`, in `out`.
+    pub fn digest(h: HashAlg, parts: []const []const u8, out: *[max_len]u8) []u8 {
+        switch (h) {
+            inline else => |t| {
+                const H = Impl(t);
+                var st = H.init(.{});
+                for (parts) |p| st.update(p);
+                st.final(out[0..H.digest_length]);
+                return out[0..H.digest_length];
+            },
+        }
+    }
+};
+
+// Keys and signature schemes
+
+pub const Curve = enum {
+    p256,
+    p384,
+
+    pub fn name(c: Curve) []const u8 {
+        return switch (c) {
+            .p256 => "P-256",
+            .p384 => "P-384",
+        };
+    }
+    pub fn oid(c: Curve) []const u8 {
+        return switch (c) {
+            .p256 => oids.p256,
+            .p384 => oids.p384,
+        };
+    }
+    pub fn fromOid(body: []const u8) ?Curve {
+        if (std.mem.eql(u8, body, oids.p256)) return .p256;
+        if (std.mem.eql(u8, body, oids.p384)) return .p384;
+        return null;
+    }
+    pub fn scalarLen(c: Curve) usize {
+        return switch (c) {
+            .p256 => 32,
+            .p384 => 48,
+        };
+    }
+};
+
+pub const PublicKey = union(enum) {
+    rsa: struct { n: []const u8, e: []const u8 },
+    ec: struct { curve: Curve, point: []const u8 },
+    /// Algorithm OID (and curve OID for EC keys on other curves).
+    unsupported: []const u8,
+
+    /// "RSA 2048-bit", "ECDSA P-256".
+    pub fn describe(k: PublicKey, a: Allocator) Allocator.Error![]const u8 {
+        return switch (k) {
+            .rsa => |r| std.fmt.allocPrint(a, "RSA {d}-bit", .{bitLen(r.n)}),
+            .ec => |e| std.fmt.allocPrint(a, "ECDSA {s}", .{e.curve.name()}),
+            .unsupported => |o| std.fmt.allocPrint(a, "unsupported key type {s}", .{try der.formatOid(a, o)}),
+        };
+    }
+
+    pub fn eql(x: PublicKey, y: PublicKey) bool {
+        return switch (x) {
+            .rsa => |r| y == .rsa and std.mem.eql(u8, r.n, y.rsa.n) and std.mem.eql(u8, r.e, y.rsa.e),
+            .ec => |e| y == .ec and e.curve == y.ec.curve and std.mem.eql(u8, e.point, y.ec.point),
+            .unsupported => false,
+        };
+    }
+};
+
+fn bitLen(magnitude: []const u8) usize {
+    var m = magnitude;
+    while (m.len > 0 and m[0] == 0) m = m[1..];
+    if (m.len == 0) return 0;
+    return (m.len - 1) * 8 + (8 - @clz(m[0]));
+}
+
+/// Parse a SubjectPublicKeyInfo.
+pub fn parsePublicKey(spki: Element) Error!PublicKey {
+    if (spki.tag != der.tag.sequence) return error.InvalidDer;
+    var r = spki.reader();
+    const alg = try r.expect(der.tag.sequence);
+    const key = try (try r.expect(der.tag.bit_string)).bitString();
+    var ar = alg.reader();
+    const alg_oid = try ar.expect(der.tag.oid);
+    if (alg_oid.isOid(oids.rsa_encryption)) {
+        var kr = (try der.parse(key)).reader();
+        const n = try (try kr.expect(der.tag.integer)).unsignedInt();
+        const e = try (try kr.expect(der.tag.integer)).unsignedInt();
+        return .{ .rsa = .{ .n = n, .e = e } };
+    }
+    if (alg_oid.isOid(oids.ec_public_key)) {
+        const params = try ar.next();
+        if (params.tag == der.tag.oid) {
+            if (Curve.fromOid(params.body)) |c| return .{ .ec = .{ .curve = c, .point = key } };
+            return .{ .unsupported = params.body };
+        }
+        return .{ .unsupported = alg_oid.body };
+    }
+    return .{ .unsupported = alg_oid.body };
+}
+
+pub const Pss = struct { hash: HashAlg, mgf_hash: HashAlg, salt_len: usize };
+
+/// A signature algorithm. The hash is null when the algorithm identifier
+/// names only the key type (rsaEncryption, id-ecPublicKey), as CMS allows:
+/// the digest algorithm then applies.
+pub const Scheme = union(enum) {
+    rsa_pkcs1: ?HashAlg,
+    rsa_pss: Pss,
+    ecdsa: ?HashAlg,
+
+    pub fn hash(s: Scheme) ?HashAlg {
+        return switch (s) {
+            .rsa_pkcs1, .ecdsa => |h| h,
+            .rsa_pss => |p| p.hash,
+        };
+    }
+
+    pub fn describe(s: Scheme) []const u8 {
+        return switch (s) {
+            .rsa_pkcs1 => "PKCS#1 v1.5",
+            .rsa_pss => "PSS",
+            .ecdsa => "ECDSA",
+        };
+    }
+};
+
+/// The signature scheme of an AlgorithmIdentifier; null when unsupported.
+pub fn schemeFromAlgId(alg: Element) Error!?Scheme {
+    if (alg.tag != der.tag.sequence) return error.InvalidDer;
+    var r = alg.reader();
+    const o = try r.expect(der.tag.oid);
+    const table = [_]struct { []const u8, Scheme }{
+        .{ oids.rsa_encryption, .{ .rsa_pkcs1 = null } },
+        .{ oids.sha1_with_rsa, .{ .rsa_pkcs1 = .sha1 } },
+        .{ oids.sha224_with_rsa, .{ .rsa_pkcs1 = .sha224 } },
+        .{ oids.sha256_with_rsa, .{ .rsa_pkcs1 = .sha256 } },
+        .{ oids.sha384_with_rsa, .{ .rsa_pkcs1 = .sha384 } },
+        .{ oids.sha512_with_rsa, .{ .rsa_pkcs1 = .sha512 } },
+        .{ oids.ec_public_key, .{ .ecdsa = null } },
+        .{ oids.ecdsa_with_sha1, .{ .ecdsa = .sha1 } },
+        .{ oids.ecdsa_with_sha224, .{ .ecdsa = .sha224 } },
+        .{ oids.ecdsa_with_sha256, .{ .ecdsa = .sha256 } },
+        .{ oids.ecdsa_with_sha384, .{ .ecdsa = .sha384 } },
+        .{ oids.ecdsa_with_sha512, .{ .ecdsa = .sha512 } },
+    };
+    for (table) |t| if (std.mem.eql(u8, o.body, t[0])) return t[1];
+    if (!o.isOid(oids.rsassa_pss)) return null;
+
+    // RSASSA-PSS-params (RFC 4055): defaults SHA-1, MGF1-SHA-1, salt 20.
+    var pss: Pss = .{ .hash = .sha1, .mgf_hash = .sha1, .salt_len = 20 };
+    const params = (try r.optional(der.tag.sequence)) orelse return .{ .rsa_pss = pss };
+    var pr = params.reader();
+    if (try pr.optional(der.tag.context(0, true))) |h| {
+        var hr = (try h.child(der.tag.sequence)).reader();
+        pss.hash = HashAlg.fromOid((try hr.expect(der.tag.oid)).body) orelse return null;
+    }
+    if (try pr.optional(der.tag.context(1, true))) |m| {
+        var mr = (try m.child(der.tag.sequence)).reader();
+        if (!(try mr.expect(der.tag.oid)).isOid(oids.mgf1)) return null;
+        var hr = (try mr.expect(der.tag.sequence)).reader();
+        pss.mgf_hash = HashAlg.fromOid((try hr.expect(der.tag.oid)).body) orelse return null;
+    }
+    if (try pr.optional(der.tag.context(2, true))) |s| {
+        var sr = s.reader();
+        const n = try (try sr.expect(der.tag.integer)).smallInt();
+        if (n < 0 or n > 512) return error.InvalidDer;
+        pss.salt_len = @intCast(n);
+    }
+    return .{ .rsa_pss = pss };
+}
+
+pub const VerifyError = error{ BadSignature, UnsupportedAlgorithm, InvalidKey };
+
+/// Check `sig` over a message whose `hash` digest is `digest`.
+pub fn verifyDigest(key: PublicKey, scheme: Scheme, hash: HashAlg, digest: []const u8, sig: []const u8) VerifyError!void {
+    switch (scheme) {
+        .rsa_pkcs1, .rsa_pss => {
+            const rsa = switch (key) {
+                .rsa => |r| r,
+                else => return error.InvalidKey,
+            };
+            var em_buf: [512]u8 = undefined;
+            const em = try rsaPublic(rsa.n, rsa.e, sig, &em_buf);
+            if (scheme == .rsa_pkcs1) return pkcs1Check(em, hash, digest);
+            const p = scheme.rsa_pss;
+            if (p.hash != hash) return error.UnsupportedAlgorithm;
+            return pssCheck(em, bitLen(rsa.n) - 1, p, digest);
+        },
+        .ecdsa => {
+            const ec = switch (key) {
+                .ec => |e| e,
+                else => return error.InvalidKey,
+            };
+            return switch (ec.curve) {
+                .p256 => ecdsaVerify(EcdsaP256, ec.point, digest, sig),
+                .p384 => ecdsaVerify(EcdsaP384, ec.point, digest, sig),
+            };
+        },
+    }
+}
+
+pub const EcdsaP256 = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P256, std.crypto.hash.sha2.Sha256);
+pub const EcdsaP384 = std.crypto.sign.ecdsa.Ecdsa(std.crypto.ecc.P384, std.crypto.hash.sha2.Sha384);
+
+/// A digest as the `E.Hash`-sized input ECDSA expects: truncated to the
+/// order's length, or left-padded (FIPS 186-4 6.4), so any hash works with
+/// one instantiation per curve.
+pub fn ecdsaInput(comptime E: type, digest: []const u8) [E.Hash.digest_length]u8 {
+    var out: [E.Hash.digest_length]u8 = @splat(0);
+    if (digest.len >= out.len) {
+        @memcpy(&out, digest[0..out.len]);
+    } else {
+        @memcpy(out[out.len - digest.len ..], digest);
+    }
+    return out;
+}
+
+fn ecdsaVerify(comptime E: type, point: []const u8, digest: []const u8, sig_der: []const u8) VerifyError!void {
+    const pk = E.PublicKey.fromSec1(point) catch return error.InvalidKey;
+    const sig = E.Signature.fromDer(sig_der) catch return error.BadSignature;
+    sig.verifyPrehashed(ecdsaInput(E, digest), pk) catch return error.BadSignature;
+}
+
+const RsaModulus = std.crypto.ff.Modulus(4096);
+
+/// sig^e mod n as a big-endian string of the modulus length.
+fn rsaPublic(n_bytes: []const u8, e_bytes: []const u8, sig_in: []const u8, buf: *[512]u8) VerifyError![]const u8 {
+    if (n_bytes.len > 512) return error.UnsupportedAlgorithm;
+    if (n_bytes.len < 64 or e_bytes.len == 0 or e_bytes.len > 8) return error.InvalidKey;
+    const n = RsaModulus.fromBytes(n_bytes, .big) catch return error.InvalidKey;
+    const k = n_bytes.len;
+    // Some signers drop leading zero octets of the signature.
+    if (sig_in.len > k) return error.BadSignature;
+    var sig_buf: [512]u8 = @splat(0);
+    @memcpy(sig_buf[k - sig_in.len .. k], sig_in);
+    const s = RsaModulus.Fe.fromBytes(n, sig_buf[0..k], .big) catch return error.BadSignature;
+    const m = n.powWithEncodedPublicExponent(s, e_bytes, .big) catch return error.InvalidKey;
+    m.toBytes(buf[0..k], .big) catch return error.BadSignature;
+    return buf[0..k];
+}
+
+/// DER DigestInfo for PKCS #1 v1.5, with or without the NULL parameters.
+fn digestInfo(buf: []u8, hash: HashAlg, digest: []const u8, with_null: bool) []const u8 {
+    var fba = std.heap.FixedBufferAllocator.init(buf);
+    const a = fba.allocator();
+    const alg = der.encode(a, der.tag.sequence, &.{
+        der.encodeOid(a, hash.oid()) catch unreachable,
+        if (with_null) "\x05\x00" else "",
+    }) catch unreachable;
+    const os = der.encode(a, der.tag.octet_string, &.{digest}) catch unreachable;
+    return der.encode(a, der.tag.sequence, &.{ alg, os }) catch unreachable;
+}
+
+/// EMSA-PKCS1-v1_5 encoding of a digest into `em` (its whole length).
+pub fn pkcs1Encode(em: []u8, hash: HashAlg, digest: []const u8) error{MessageTooLong}!void {
+    var buf: [512]u8 = undefined;
+    const t = digestInfo(&buf, hash, digest, true);
+    if (em.len < t.len + 11) return error.MessageTooLong;
+    em[0] = 0;
+    em[1] = 1;
+    @memset(em[2 .. em.len - t.len - 1], 0xFF);
+    em[em.len - t.len - 1] = 0;
+    @memcpy(em[em.len - t.len ..], t);
+}
+
+fn pkcs1Check(em: []const u8, hash: HashAlg, digest: []const u8) VerifyError!void {
+    if (digest.len != hash.len()) return error.BadSignature;
+    var buf: [512]u8 = undefined;
+    var info_buf: [512]u8 = undefined;
+    for ([_]bool{ true, false }) |with_null| {
+        const t = digestInfo(&info_buf, hash, digest, with_null);
+        if (em.len < t.len + 11) return error.BadSignature;
+        const want = buf[0..em.len];
+        want[0] = 0;
+        want[1] = 1;
+        @memset(want[2 .. want.len - t.len - 1], 0xFF);
+        want[want.len - t.len - 1] = 0;
+        @memcpy(want[want.len - t.len ..], t);
+        if (std.mem.eql(u8, want, em)) return;
+    }
+    return error.BadSignature;
+}
+
+/// EMSA-PSS-VERIFY (RFC 8017 9.1.2).
+fn pssCheck(em_full: []const u8, em_bits: usize, p: Pss, m_hash: []const u8) VerifyError!void {
+    const h_len = p.hash.len();
+    if (m_hash.len != h_len) return error.BadSignature;
+    const em_len = (em_bits + 7) / 8;
+    if (em_full.len < em_len) return error.BadSignature;
+    for (em_full[0 .. em_full.len - em_len]) |b| if (b != 0) return error.BadSignature;
+    const em = em_full[em_full.len - em_len ..];
+    if (em_len < h_len + p.salt_len + 2 or em[em_len - 1] != 0xBC) return error.BadSignature;
+    const db_len = em_len - h_len - 1;
+    const masked = em[0..db_len];
+    const h = em[db_len .. db_len + h_len];
+    const zero_bits: u3 = @intCast(8 * em_len - em_bits);
+    const top_mask: u8 = @as(u8, 0xFF) >> zero_bits;
+    if (masked[0] & ~top_mask != 0) return error.BadSignature;
+
+    var db: [512]u8 = undefined;
+    var counter: u32 = 0;
+    var off: usize = 0;
+    while (off < db_len) : (counter += 1) {
+        var c: [4]u8 = undefined;
+        std.mem.writeInt(u32, &c, counter, .big);
+        var out: [HashAlg.max_len]u8 = undefined;
+        const blk = p.mgf_hash.digest(&.{ h, &c }, &out);
+        const n = @min(blk.len, db_len - off);
+        for (0..n) |i| db[off + i] = masked[off + i] ^ blk[i];
+        off += n;
+    }
+    db[0] &= top_mask;
+    const ps_len = db_len - p.salt_len - 1;
+    for (db[0..ps_len]) |b| if (b != 0) return error.BadSignature;
+    if (db[ps_len] != 1) return error.BadSignature;
+    const salt = db[db_len - p.salt_len .. db_len];
+    var out: [HashAlg.max_len]u8 = undefined;
+    const zeros: [8]u8 = @splat(0);
+    const h2 = p.hash.digest(&.{ &zeros, m_hash, salt }, &out);
+    if (!std.mem.eql(u8, h, h2)) return error.BadSignature;
+}
+
+// Certificates
+
+pub const Certificate = struct {
+    /// The whole certificate.
+    der: []const u8,
+    /// TBSCertificate, the signed part.
+    tbs: []const u8,
+    version: i64,
+    /// Serial number INTEGER contents.
+    serial: []const u8,
+    /// Names: the complete Name elements (tag and length included).
+    issuer: []const u8,
+    subject: []const u8,
+    not_before: i64,
+    not_after: i64,
+    /// SubjectPublicKeyInfo element.
+    spki: []const u8,
+    public_key: PublicKey,
+    sig_alg: Element,
+    signature: []const u8,
+    /// basicConstraints cA (null without the extension).
+    is_ca: ?bool = null,
+    /// keyUsage bits as in the BIT STRING, first octet in the high byte.
+    key_usage: ?u16 = null,
+    subject_key_id: ?[]const u8 = null,
+
+    pub const key_usage_digital_signature: u16 = 0x8000;
+    pub const key_usage_non_repudiation: u16 = 0x4000;
+    pub const key_usage_cert_sign: u16 = 0x0400;
+
+    pub fn parse(bytes: []const u8) Error!Certificate {
+        const cert = try der.parse(bytes);
+        if (cert.tag != der.tag.sequence) return error.InvalidDer;
+        var r = cert.reader();
+        const tbs = try r.expect(der.tag.sequence);
+        const sig_alg = try r.expect(der.tag.sequence);
+        const sig = try (try r.expect(der.tag.bit_string)).bitString();
+
+        var t = tbs.reader();
+        var version: i64 = 1;
+        if (try t.optional(der.tag.context(0, true))) |v| {
+            var vr = v.reader();
+            version = (try (try vr.expect(der.tag.integer)).smallInt()) + 1;
+        }
+        const serial = try t.expect(der.tag.integer);
+        _ = try t.expect(der.tag.sequence); // signature algorithm, repeated
+        const issuer = try t.expect(der.tag.sequence);
+        const validity = try t.expect(der.tag.sequence);
+        var vr = validity.reader();
+        const not_before = try der.parseTime(try vr.next());
+        const not_after = try der.parseTime(try vr.next());
+        const subject = try t.expect(der.tag.sequence);
+        const spki = try t.expect(der.tag.sequence);
+        var c: Certificate = .{
+            .der = cert.raw,
+            .tbs = tbs.raw,
+            .version = version,
+            .serial = serial.body,
+            .issuer = issuer.raw,
+            .subject = subject.raw,
+            .not_before = not_before,
+            .not_after = not_after,
+            .spki = spki.raw,
+            .public_key = try parsePublicKey(spki),
+            .sig_alg = sig_alg,
+            .signature = sig,
+        };
+        _ = try t.optional(der.tag.context(1, false));
+        _ = try t.optional(der.tag.context(2, false));
+        if (try t.optional(der.tag.context(3, true))) |wrapper| {
+            var er = (try wrapper.child(der.tag.sequence)).reader();
+            while (!er.atEnd()) try c.extension(try er.expect(der.tag.sequence));
+        }
+        return c;
+    }
+
+    fn extension(c: *Certificate, ext: Element) Error!void {
+        var r = ext.reader();
+        const id = try r.expect(der.tag.oid);
+        _ = try r.optional(der.tag.boolean);
+        const value = (try r.expect(der.tag.octet_string)).body;
+        if (id.isOid(oids.basic_constraints)) {
+            var br = (try der.parse(value)).reader();
+            c.is_ca = if (try br.optional(der.tag.boolean)) |b| (b.body.len == 1 and b.body[0] != 0) else false;
+        } else if (id.isOid(oids.key_usage)) {
+            const bs = try der.parse(value);
+            if (bs.tag != der.tag.bit_string or bs.body.len < 2) return error.InvalidDer;
+            var ku: u16 = @as(u16, bs.body[1]) << 8;
+            if (bs.body.len > 2) ku |= bs.body[2];
+            c.key_usage = ku;
+        } else if (id.isOid(oids.subject_key_id)) {
+            const os = try der.parse(value);
+            if (os.tag != der.tag.octet_string) return error.InvalidDer;
+            c.subject_key_id = os.body;
+        }
+    }
+
+    pub fn selfIssued(c: *const Certificate) bool {
+        return std.mem.eql(u8, c.issuer, c.subject);
+    }
+
+    pub fn validAt(c: *const Certificate, t: i64) bool {
+        return t >= c.not_before and t <= c.not_after;
+    }
+
+    /// Whether `issuer`'s key signed this certificate.
+    pub fn signedBy(c: *const Certificate, issuer: *const Certificate) bool {
+        if (!std.mem.eql(u8, c.issuer, issuer.subject)) return false;
+        return verifySigned(c.tbs, c.sig_alg, c.signature, issuer.public_key);
+    }
+};
+
+/// Verify a signature whose algorithm identifier names the hash.
+fn verifySigned(message: []const u8, alg: Element, sig: []const u8, key: PublicKey) bool {
+    const scheme = (schemeFromAlgId(alg) catch return false) orelse return false;
+    const hash = scheme.hash() orelse return false;
+    var out: [HashAlg.max_len]u8 = undefined;
+    const d = hash.digest(&.{message}, &out);
+    verifyDigest(key, scheme, hash, d, sig) catch return false;
+    return true;
+}
+
+/// The value of the first attribute `attr_oid` in a Name, as UTF-8.
+pub fn nameAttribute(a: Allocator, name: []const u8, attr_oid: []const u8) (Error || Allocator.Error)!?[]const u8 {
+    var r = (try der.parse(name)).reader();
+    while (!r.atEnd()) {
+        var rdn = (try r.expect(der.tag.set)).reader();
+        while (!rdn.atEnd()) {
+            var atv = (try rdn.expect(der.tag.sequence)).reader();
+            const t = try atv.expect(der.tag.oid);
+            const v = try atv.next();
+            if (std.mem.eql(u8, t.body, attr_oid)) return try stringValue(a, v);
+        }
+    }
+    return null;
+}
+
+const attribute_names = [_]struct { []const u8, []const u8 }{
+    .{ "CN", oids.common_name },
+    .{ "O", oids.organization },
+    .{ "OU", der.oid("2.5.4.11") },
+    .{ "C", der.oid("2.5.4.6") },
+    .{ "ST", der.oid("2.5.4.8") },
+    .{ "L", der.oid("2.5.4.7") },
+    .{ "serialNumber", der.oid("2.5.4.5") },
+    .{ "emailAddress", der.oid("1.2.840.113549.1.9.1") },
+    .{ "DC", der.oid("0.9.2342.19200300.100.1.25") },
+    .{ "GN", der.oid("2.5.4.42") },
+    .{ "SN", der.oid("2.5.4.4") },
+    .{ "title", der.oid("2.5.4.12") },
+    .{ "organizationIdentifier", der.oid("2.5.4.97") },
+};
+
+/// A Name as text, most significant RDN last ("CN=..., O=..., C=...").
+pub fn formatName(a: Allocator, name: []const u8) (Error || Allocator.Error)![]const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    var r = (try der.parse(name)).reader();
+    while (!r.atEnd()) {
+        var rdn = (try r.expect(der.tag.set)).reader();
+        while (!rdn.atEnd()) {
+            var atv = (try rdn.expect(der.tag.sequence)).reader();
+            const t = try atv.expect(der.tag.oid);
+            const v = try atv.next();
+            var key: []const u8 = try der.formatOid(a, t.body);
+            for (attribute_names) |an| if (std.mem.eql(u8, an[1], t.body)) {
+                key = an[0];
+            };
+            try parts.append(a, try std.fmt.allocPrint(a, "{s}={s}", .{ key, try stringValue(a, v) }));
+        }
+    }
+    std.mem.reverse([]const u8, parts.items);
+    return std.mem.join(a, ", ", parts.items);
+}
+
+/// A directory string as UTF-8. T61String is read as Latin-1.
+fn stringValue(a: Allocator, v: Element) Allocator.Error![]const u8 {
+    switch (v.tag) {
+        der.tag.utf8_string, der.tag.printable_string, der.tag.ia5_string => {
+            return if (std.unicode.utf8ValidateSlice(v.body)) v.body else latin1(a, v.body);
+        },
+        der.tag.bmp_string => {
+            var out: std.ArrayList(u8) = .empty;
+            var i: usize = 0;
+            while (i + 1 < v.body.len) : (i += 2) {
+                const cu = std.mem.readInt(u16, v.body[i..][0..2], .big);
+                var buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(if (std.unicode.isSurrogateCodepoint(cu)) 0xFFFD else cu, &buf) catch continue;
+                try out.appendSlice(a, buf[0..n]);
+            }
+            return out.items;
+        },
+        der.tag.universal_string => {
+            var out: std.ArrayList(u8) = .empty;
+            var i: usize = 0;
+            while (i + 3 < v.body.len) : (i += 4) {
+                const cp = std.mem.readInt(u32, v.body[i..][0..4], .big);
+                var buf: [4]u8 = undefined;
+                const n = std.unicode.utf8Encode(std.math.cast(u21, cp) orelse 0xFFFD, &buf) catch continue;
+                try out.appendSlice(a, buf[0..n]);
+            }
+            return out.items;
+        },
+        else => return latin1(a, v.body),
+    }
+}
+
+fn latin1(a: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (bytes) |b| {
+        var buf: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(if (b < 0x20) '?' else b, &buf) catch unreachable;
+        try out.appendSlice(a, buf[0..n]);
+    }
+    return out.items;
+}
+
+/// Common name, else organization, else the whole name.
+pub fn displayName(a: Allocator, name: []const u8) (Error || Allocator.Error)![]const u8 {
+    if (try nameAttribute(a, name, oids.common_name)) |cn| return cn;
+    if (try nameAttribute(a, name, oids.organization)) |o| return o;
+    return formatName(a, name);
+}
+
+/// The contents of a Name element (the key std's Bundle indexes roots by).
+fn nameBody(name: []const u8) []const u8 {
+    const e = der.parse(name) catch return name;
+    return e.body;
+}
+
+// Trust
+
+pub const Trust = struct {
+    trusted: bool,
+    /// Why the chain is (not) trusted.
+    message: []const u8,
+    /// Subjects from the signer up, as far as the chain could be built.
+    chain: []const []const u8,
+};
+
+/// Build a chain from `leaf` through `pool` (certificates that came with
+/// the signature) to a root in `roots`, checking every link's signature
+/// and that every certificate is valid at `at` (Unix seconds).
+pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certificate, roots: *const Bundle, at: i64) (Error || Allocator.Error)!Trust {
+    var chain: std.ArrayList([]const u8) = .empty;
+    var cur = leaf;
+    var depth: usize = 0;
+    while (depth < 12) : (depth += 1) {
+        try chain.append(a, try formatName(a, cur.subject));
+        if (depth > 0) {
+            if (!cur.validAt(at)) return untrusted(a, chain.items, "issuer certificate '{s}' was not valid at the signing time", .{try displayName(a, cur.subject)});
+            if (cur.version >= 3 and !(cur.is_ca orelse false)) return untrusted(a, chain.items, "issuer certificate '{s}' is not a CA certificate", .{try displayName(a, cur.subject)});
+        }
+        // The certificate itself is a trusted root (same name and key).
+        if (rootFor(roots, nameBody(cur.subject))) |root| {
+            if (std.mem.eql(u8, root.spki, cur.spki)) return .{ .trusted = true, .message = try std.fmt.allocPrint(a, "trusted root '{s}'", .{try displayName(a, root.subject)}), .chain = chain.items };
+        }
+        // Issued by a trusted root.
+        if (rootFor(roots, nameBody(cur.issuer))) |root| {
+            if (cur.signedBy(&root)) {
+                if (!root.validAt(at)) return untrusted(a, chain.items, "root certificate '{s}' was not valid at the signing time", .{try displayName(a, root.subject)});
+                try chain.append(a, try formatName(a, root.subject));
+                return .{ .trusted = true, .message = try std.fmt.allocPrint(a, "chain to trusted root '{s}'", .{try displayName(a, root.subject)}), .chain = chain.items };
+            }
+        }
+        if (cur.selfIssued()) {
+            if (depth == 0) return untrusted(a, chain.items, "self-signed certificate, not a trusted root", .{});
+            return untrusted(a, chain.items, "root '{s}' is not trusted", .{try displayName(a, cur.subject)});
+        }
+        const next = for (pool) |*c| {
+            if (c != cur and !std.mem.eql(u8, c.der, cur.der) and cur.signedBy(c)) break c;
+        } else return untrusted(a, chain.items, "issuer '{s}' not found among the signature's certificates or the trusted roots", .{try displayName(a, cur.issuer)});
+        cur = next;
+    }
+    return untrusted(a, chain.items, "certificate chain too long", .{});
+}
+
+fn untrusted(a: Allocator, chain: []const []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!Trust {
+    return .{ .trusted = false, .message = try std.fmt.allocPrint(a, fmt, args), .chain = chain };
+}
+
+/// A root certificate of `roots` with subject `body`. Roots come from the
+/// system store or user-given files and are parsed with the same care.
+fn rootFor(roots: *const Bundle, body: []const u8) ?Certificate {
+    const index = roots.find(body) orelse return null;
+    const bytes = roots.bytes.items[index..];
+    const e = der.parse(bytes) catch return null;
+    return Certificate.parse(e.raw) catch null;
+}
+
+test "parse certificate and verify its self-signature" {
+    // openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -subj "/CN=Test Root/O=pdftools" -days 36500
+    const pem =
+        \\-----BEGIN CERTIFICATE-----
+        \\MIIBpTCCAUugAwIBAgIUbKbqRpSzDnXudmgqHgO7lUqoACUwCgYIKoZIzj0EAwIw
+        \\JzESMBAGA1UEAwwJVGVzdCBSb290MREwDwYDVQQKDAhwZGZ0b29sczAgFw0yNjEy
+        \\MDcwNzUwMzhaGA8yMTI2MTExMzA3NTAzOFowJzESMBAGA1UEAwwJVGVzdCBSb290
+        \\MREwDwYDVQQKDAhwZGZ0b29sczBZMBMGByqGSM49AgEGCCqGSM49AwEHA0IABMH5
+        \\xQk50RFrTBaFDRpaBbhzdvl4A6ctuGvcGqYSTkWPr+r5UWFt+RaTVxhCLmcRKkoy
+        \\nVaP3COakqY2++JilMKjUzBRMB0GA1UdDgQWBBQvSddljg8ZDSoi4u4f+U5+lQWP
+        \\ajAfBgNVHSMEGDAWgBQvSddljg8ZDSoi4u4f+U5+lQWPajAPBgNVHRMBAf8EBTAD
+        \\AQH/MAoGCCqGSM49BAMCA0gAMEUCIFo3ETcVzYrc/ZPiSUpdElGLZiECycoX9Kp9
+        \\1g1t6DBEAiEAjwnHkVW1FUNRqFCM/UwuUk3YF8kicg9IDaww9aBnSs4=
+        \\-----END CERTIFICATE-----
+    ;
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const blocks = try der.pemBlocks(a, pem);
+    const c = try Certificate.parse(blocks[0].der);
+    try t.expectEqual(@as(i64, 3), c.version);
+    try t.expect(c.is_ca.?);
+    try t.expect(c.selfIssued());
+    try t.expect(c.public_key == .ec and c.public_key.ec.curve == .p256);
+    try t.expectEqualStrings("Test Root", (try nameAttribute(a, c.subject, oids.common_name)).?);
+    try t.expectEqualStrings("O=pdftools, CN=Test Root", try formatName(a, c.subject));
+    try t.expect(c.signedBy(&c));
+    try t.expectEqualStrings("2126-11-13 07:50:38 UTC", try der.formatTime(a, c.not_after));
+
+    // A flipped bit in the signed part breaks the signature.
+    const copy = try a.dupe(u8, blocks[0].der);
+    copy[40] ^= 1;
+    const bad = try Certificate.parse(copy);
+    try t.expect(!bad.signedBy(&c));
+
+    // Truncations never read out of bounds.
+    for (0..blocks[0].der.len) |n| _ = Certificate.parse(blocks[0].der[0..n]) catch continue;
+}
+
+test "RSA PKCS#1 v1.5 and PSS checks" {
+    const t = std.testing;
+    // RSA-PSS vector from std's Certificate tests (SHA-256, salt 32).
+    const modulus_hex = "a1757161bd6ddb93e4a96329dfed3cf5bd729156686893b74e36cabfc929781316ab7a2ecab1d5a0e3fe1d2ab4b14f34dbb02d3a7c879fded3b2ba26d41f554a183f906b3b32a7c11be8194d25f7a26fef17020373fea72906ba2db5259a4ab4ba91937f078bcb57f9f82b06ca6dac17a2e0b673c721b1f7d0600b208fef0d43";
+    const signature_hex = "32079b2b70f8828e4c70331abc9f08d2ccb805b29b7330c80f4ed17ddaa8c72b544faed138e9e7d41ca55e5770f408cb13d1149da7f1c13034dc5ce0da35dfc8417a2a8bfee1056b81e73954aae23acf6113c8db5b57b4a9242fd943c59c6b693d3d5d2dc40146dd75fc631507d1e43c6ce4f5a44b243804018107ae8bcacc86";
+    var n: [modulus_hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&n, modulus_hex);
+    var sig: [signature_hex.len / 2]u8 = undefined;
+    _ = try std.fmt.hexToBytes(&sig, signature_hex);
+    const key: PublicKey = .{ .rsa = .{ .n = &n, .e = &.{ 1, 0, 1 } } };
+    var out: [HashAlg.max_len]u8 = undefined;
+    const d = HashAlg.sha256.digest(&.{"Zig RSA-PSS wrapper regression"}, &out);
+    const pss: Scheme = .{ .rsa_pss = .{ .hash = .sha256, .mgf_hash = .sha256, .salt_len = 32 } };
+    try verifyDigest(key, pss, .sha256, d, &sig);
+    try t.expectError(error.BadSignature, verifyDigest(key, .{ .rsa_pkcs1 = .sha256 }, .sha256, d, &sig));
+    sig[5] ^= 1;
+    try t.expectError(error.BadSignature, verifyDigest(key, pss, .sha256, d, &sig));
+
+    var em: [128]u8 = undefined;
+    try pkcs1Encode(&em, .sha256, d);
+    try pkcs1Check(&em, .sha256, d);
+    try t.expectError(error.BadSignature, pkcs1Check(&em, .sha1, d[0..20]));
+}

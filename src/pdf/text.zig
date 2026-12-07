@@ -3,11 +3,12 @@
 //! The content stream is interpreted (text state, text/graphics matrices,
 //! q/Q, form XObjects) to collect positioned glyphs in page space. Glyphs
 //! are mapped to Unicode via ToUnicode CMaps, simple-font encodings
-//! (base encoding + /Differences, built-in Type 1 encodings, glyph names)
-//! or predefined Unicode CMaps. Layout: glyphs are grouped by writing
-//! direction, then into lines by baseline, lines are sorted top to bottom,
-//! glyphs left to right, and spaces are inserted at gaps wider than
-//! ~0.15 em.
+//! (base encoding + /Differences, built-in Type 1 encodings, glyph names),
+//! predefined Unicode CMaps, the built-in CID -> Unicode tables of the
+//! Adobe CJK collections (cjk.zig), or the cmap of an embedded TrueType
+//! font. Layout: glyphs are grouped by writing direction, then into lines
+//! by baseline, lines are sorted top to bottom, glyphs left to right, and
+//! spaces are inserted at gaps wider than ~0.15 em.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const document = @import("document.zig");
@@ -17,9 +18,11 @@ const Object = object.Object;
 const Dict = object.Dict;
 const Array = object.Array;
 const Stream = object.Stream;
+const cjk = @import("cjk.zig");
 const content = @import("content.zig");
 const encodings = @import("encodings.zig");
 const lexer = @import("lexer.zig");
+const sfnt = @import("sfnt.zig");
 const std14 = @import("std14.zig");
 const textstr = @import("textstr.zig");
 
@@ -109,6 +112,12 @@ pub const CMap = struct {
     cid_chars: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     cid_ranges: std.ArrayList(CidRange) = .empty,
     wmode: u8 = 0,
+    /// Predefined CMap this one builds on (a named encoding, or `usecmap`):
+    /// its codespace and CIDs apply where this one has none.
+    base: ?*const cjk.CMap = null,
+    /// ToUnicode built on an Adobe-*-UCS2 CMap: codes are CIDs of that
+    /// collection.
+    ucs2: ?cjk.Collection = null,
 
     fn key(code: u32, len: u8) u64 {
         return (@as(u64, len) << 32) | code;
@@ -116,7 +125,7 @@ pub const CMap = struct {
 
     /// Byte length of the code starting at `bytes[0]` per the codespace ranges.
     fn codeLength(m: *const CMap, bytes: []const u8) ?u8 {
-        if (m.codespace.items.len == 0) return null;
+        if (m.codespace.items.len == 0) return if (m.base) |b| b.codeLength(bytes) else null;
         var n: u8 = 1;
         while (n <= 4 and n <= bytes.len) : (n += 1) {
             const c = beCode(bytes[0..n]);
@@ -124,6 +133,7 @@ pub const CMap = struct {
                 if (r.len == n and c >= r.lo and c <= r.hi) return n;
             }
         }
+        if (m.base) |b| return b.codeLength(bytes);
         // No match: use the shortest range length that fits.
         var best: u8 = 4;
         for (m.codespace.items) |r| best = @min(best, r.len);
@@ -146,6 +156,7 @@ pub const CMap = struct {
             if (code < r.lo or code > r.hi) continue;
             return rangeValue(r, code, buf);
         }
+        if (m.ucs2) |c| return cjk.cidToUnicode(c, code, buf);
         return null;
     }
 
@@ -168,6 +179,7 @@ pub const CMap = struct {
         for (m.cid_ranges.items) |r| {
             if (r.len == len and code >= r.lo and code <= r.hi) return r.cid + (code - r.lo);
         }
+        if (m.base) |b| return b.cid(code, len);
         return null;
     }
 };
@@ -305,9 +317,16 @@ fn dstToUtf8(a: Allocator, t: lexer.Token) !?[]const u8 {
     }
 }
 
-/// Predefined CMaps we understand: Identity-H/V and the Unicode ones.
+/// A CMap stream builds on a predefined one: Identity-H/V, the built-in
+/// CJK encodings, or (in a ToUnicode stream) an Adobe-*-UCS2 map. Unicode
+/// CMaps and unknown names get a two-byte codespace.
 fn usePredefined(a: Allocator, name: []const u8, m: *CMap) !void {
     if (std.mem.endsWith(u8, name, "-V")) m.wmode = 1;
+    if (cjk.Collection.fromUcs2Name(name)) |c| m.ucs2 = c;
+    if (cjk.findCMap(name)) |p| if (!p.unicode()) {
+        m.base = p;
+        return;
+    };
     if (m.codespace.items.len == 0) {
         try m.codespace.append(a, .{ .lo = 0, .hi = 0xFFFF, .len = 2 });
     }
@@ -324,10 +343,15 @@ const Font = struct {
     encoding: ?*CMap = null,
     /// Type0 with a Unicode predefined CMap (UniXXX-UCS2/UTF16): codes are UTF-16.
     unicode_codes: bool = false,
-    /// Type0 with an Adobe CJK character collection (Japan1, GB1, CNS1,
-    /// Korea1) and no ToUnicode: only the shared ASCII range (CIDs 1-95)
-    /// is mapped, the full collection tables are not built in.
-    adobe_cjk: enum { none, japan, other } = .none,
+    /// Type0 whose CIDs belong to an Adobe CJK character collection (from
+    /// CIDSystemInfo, the embedded CFF font's ROS, or the encoding CMap):
+    /// CIDs the ToUnicode CMap does not map go through the built-in table.
+    collection: ?cjk.Collection = null,
+    /// Type0 with an embedded TrueType font and no other source of Unicode:
+    /// glyph id -> Unicode from the font's own cmap (0 = none), and the
+    /// CIDToGIDMap stream (null = Identity).
+    glyph_unicode: ?[]const u21 = null,
+    cid_to_gid: ?[]const u8 = null,
     vertical: bool = false,
     /// Simple fonts: advance per code in text space (per unit font size).
     widths: [256]f32 = @splat(0),
@@ -338,6 +362,10 @@ const Font = struct {
     cid_widths: std.AutoHashMapUnmanaged(u32, f32) = .empty,
     cid_width_ranges: std.ArrayList(struct { lo: u32, hi: u32, w: f32 }) = .empty,
     dw: f32 = 1.0,
+    /// Type0, vertical writing: downward advances from /W2 and /DW2.
+    cid_vadvances: std.AutoHashMapUnmanaged(u32, f32) = .empty,
+    cid_vadvance_ranges: std.ArrayList(struct { lo: u32, hi: u32, w: f32 }) = .empty,
+    dw2: f32 = 1.0,
     /// Em size relative to the font size (Type 3 fonts differ).
     em: f64 = 1.0,
     /// Type 3: horizontal glyph-space -> text-space scale (FontMatrix[0]).
@@ -369,7 +397,7 @@ const Font = struct {
                 return guessWidth(unicode);
             },
             .type0 => {
-                const cid = if (f.encoding) |e| (e.cid(code, len) orelse code) else code;
+                const cid = f.cidOf(code, len);
                 if (f.cid_widths.get(cid)) |w| return w;
                 for (f.cid_width_ranges.items) |r| {
                     if (cid >= r.lo and cid <= r.hi) return r.w;
@@ -379,21 +407,36 @@ const Font = struct {
         }
     }
 
+    /// Vertical writing: downward advance in text space per unit font size.
+    fn vAdvance(f: *const Font, code: u32, len: u8) f32 {
+        const cid = f.cidOf(code, len);
+        if (f.cid_vadvances.get(cid)) |w| return w;
+        for (f.cid_vadvance_ranges.items) |r| {
+            if (cid >= r.lo and cid <= r.hi) return r.w;
+        }
+        return f.dw2;
+    }
+
+    /// Type0: the CID of a code, through the encoding CMap. Identity and
+    /// Unicode CMaps (except their vertical and half-width forms) use the
+    /// code itself; a code a predefined CMap does not map is CID 0.
+    fn cidOf(f: *const Font, code: u32, len: u8) u32 {
+        const e = f.encoding orelse return code;
+        if (e.cid(code, len)) |c| return c;
+        return if (e.base != null and !f.unicode_codes) 0 else code;
+    }
+
     fn toUnicode(f: *const Font, code: u32, len: u8, buf: []u8) []const u8 {
         if (f.to_unicode) |tu| if (tu.lookup(code, len, buf)) |s| return s;
         switch (f.kind) {
             .simple, .type3 => return f.simple_map[@as(u8, @truncate(code))],
             .type0 => {
-                if (f.adobe_cjk != .none) {
-                    const cid = if (f.encoding) |e| (e.cid(code, len) orelse code) else code;
-                    if (cid >= 1 and cid <= 95) {
-                        const cp: u21 = if (f.adobe_cjk == .japan and cid == 61) 0xA5 else @intCast(cid + 31);
-                        const n = std.unicode.utf8Encode(cp, buf) catch return "";
-                        return buf[0..n];
-                    }
-                    return "";
-                }
                 if (f.unicode_codes) {
+                    // Vertical and half-width forms are other CIDs: their
+                    // Unicode comes from the collection's table.
+                    if (f.encoding) |e| if (e.base) |b| if (e.cid(code, len)) |cid| {
+                        if (cjk.cidToUnicode(b.collection(), cid, buf)) |s| return s;
+                    };
                     var b: [4]u8 = undefined;
                     var n: usize = 0;
                     var k: usize = len;
@@ -402,6 +445,15 @@ const Font = struct {
                         n += 1;
                     }
                     return utf16ToUtf8(b[0..n], buf);
+                }
+                const cid = f.cidOf(code, len);
+                if (f.collection) |c| return cjk.cidToUnicode(c, cid, buf) orelse "";
+                if (f.glyph_unicode) |gu| {
+                    const gid = if (f.cid_to_gid) |m| (if (cid < m.len / 2) std.mem.readInt(u16, m[cid * 2 ..][0..2], .big) else 0) else cid;
+                    if (gid < gu.len and gu[gid] != 0) {
+                        const n = std.unicode.utf8Encode(gu[gid], buf) catch return "";
+                        return buf[0..n];
+                    }
                 }
                 return "";
             },
@@ -754,7 +806,7 @@ const Extractor = struct {
             var tx: f64 = 0;
             var ty: f64 = 0;
             if (f.vertical) {
-                ty = -w0 * fs + spacing;
+                ty = -f.vAdvance(code, n) * fs + spacing;
                 if (ty > 0) ty = -ty; // vertical text always advances downwards
             } else {
                 tx = (w0 * fs + spacing) * gs.hscale;
@@ -840,7 +892,13 @@ const Extractor = struct {
             if (try doc.getObj(fd, "Encoding")) |enc| switch (enc) {
                 .name => |n| {
                     if (std.mem.endsWith(u8, n, "-V")) f.vertical = true;
-                    if (std.mem.indexOf(u8, n, "UCS2") != null or std.mem.indexOf(u8, n, "UTF16") != null) {
+                    if (cjk.findCMap(n)) |p| {
+                        const m = try a.create(CMap);
+                        m.* = .{ .base = p, .wmode = @intFromBool(p.vertical()) };
+                        f.encoding = m;
+                        f.unicode_codes = p.unicode();
+                        f.vertical = p.vertical(); // "V" is vertical too
+                    } else if (std.mem.indexOf(u8, n, "UCS2") != null or std.mem.indexOf(u8, n, "UTF16") != null) {
                         f.unicode_codes = true;
                     }
                 },
@@ -855,12 +913,23 @@ const Extractor = struct {
             if (desc) |d| {
                 if (try doc.getNumber(d, "DW")) |dw| f.dw = @floatCast(dw / 1000);
                 if (try doc.getArray(d, "W")) |warr| try ex.loadCidWidths(f, warr);
+                if (f.vertical) try ex.loadCidVAdvances(f, d);
                 if (try doc.getDict(d, "CIDSystemInfo")) |csi| if (try doc.getString(csi, "Ordering")) |ord| {
-                    if (std.mem.eql(u8, ord, "Japan1")) {
-                        f.adobe_cjk = .japan;
-                    } else if (std.mem.eql(u8, ord, "GB1") or std.mem.eql(u8, ord, "CNS1") or std.mem.eql(u8, ord, "Korea1")) {
-                        f.adobe_cjk = .other;
+                    f.collection = cjk.Collection.fromOrdering((try doc.getString(csi, "Registry")) orelse "Adobe", ord);
+                };
+                if (f.to_unicode == null and !f.unicode_codes) {
+                    if (try doc.getDict(d, "FontDescriptor")) |fdesc| {
+                        ex.cidFontProgram(f, d, fdesc) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            else => {},
+                        };
                     }
+                }
+            }
+            // A predefined encoding implies its character collection.
+            if (f.collection == null and !f.unicode_codes) {
+                if (f.encoding) |e| if (e.base) |b| {
+                    f.collection = b.collection();
                 };
             }
             return f;
@@ -988,6 +1057,14 @@ const Extractor = struct {
                 f.simple_map[c] = try a.dupe(u8, b4[0..len]);
             }
         }
+        if (std.mem.eql(u8, subtype, "TrueType") and symbolic and enc_obj == null and f.to_unicode == null) {
+            if (descriptor) |desc| if (try doc.getStream(desc, "FontFile2")) |ff| {
+                ex.trueTypeUnicode(f, ff) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => {},
+                };
+            };
+        }
         return f;
     }
 
@@ -1017,6 +1094,87 @@ const Extractor = struct {
                 }
                 i += 3;
             }
+        }
+    }
+
+    /// /DW2 [vy w1y] and /W2 (`c [w1y vx vy ...]` or `first last w1y vx vy`):
+    /// only the vertical displacements w1y are kept, as positive advances.
+    fn loadCidVAdvances(ex: *Extractor, f: *Font, d: *Dict) !void {
+        const doc = ex.doc;
+        const a = ex.font_arena.allocator();
+        if (try doc.getArray(d, "DW2")) |dw2| if (dw2.items.len >= 2) {
+            if ((try doc.resolve(dw2.items[1])).asNumber()) |w| f.dw2 = @floatCast(@abs(w) / 1000);
+        };
+        const items = ((try doc.getArray(d, "W2")) orelse return).items;
+        var i: usize = 0;
+        while (i + 1 < items.len) {
+            const first = (try doc.resolve(items[i])).asInt() orelse break;
+            const second = try doc.resolve(items[i + 1]);
+            if (second.asArray()) |list| {
+                var k: usize = 0;
+                while (k < list.items.len) : (k += 3) {
+                    const cid = first + @as(i64, @intCast(k / 3));
+                    const w = (try doc.resolve(list.items[k])).asNumber() orelse continue;
+                    if (cid >= 0) try f.cid_vadvances.put(a, @intCast(cid), @floatCast(@abs(w) / 1000));
+                }
+                i += 2;
+            } else {
+                const last = second.asInt() orelse break;
+                if (i + 2 >= items.len) break;
+                const w = (try doc.resolve(items[i + 2])).asNumber() orelse 1000;
+                if (first >= 0 and last >= first) {
+                    try f.cid_vadvance_ranges.append(a, .{ .lo = @intCast(first), .hi = @intCast(last), .w = @floatCast(@abs(w) / 1000) });
+                }
+                i += 5;
+            }
+        }
+    }
+
+    /// Unicode from the embedded program of a CIDFont without a ToUnicode
+    /// CMap: a CID-keyed CFF font's ROS names its character collection
+    /// (overriding CIDSystemInfo); a TrueType font outside the Adobe
+    /// collections has CIDs that are glyph ids (through CIDToGIDMap), and
+    /// its own cmap says what those glyphs are.
+    fn cidFontProgram(ex: *Extractor, f: *Font, d: *Dict, fdesc: *Dict) !void {
+        const doc = ex.doc;
+        if (try doc.getStream(fdesc, "FontFile3")) |ff| {
+            const ros = sfnt.cffRos(try doc.decodeStream(ff)) orelse return;
+            if (cjk.Collection.fromOrdering(ros.registry, ros.ordering)) |c| f.collection = c;
+            return;
+        }
+        if (f.collection != null) return;
+        const ff = (try doc.getStream(fdesc, "FontFile2")) orelse return;
+        f.glyph_unicode = (try sfnt.glyphUnicode(ex.font_arena.allocator(), try doc.decodeStream(ff))) orelse return;
+        if (try doc.getStream(d, "CIDToGIDMap")) |m| f.cid_to_gid = try doc.decodeStream(m);
+    }
+
+    /// A symbolic TrueType font without an encoding selects glyphs by code
+    /// through its (3,0) or (1,0) cmap; its Unicode cmap, inverted, says
+    /// what those glyphs are. Codes it does not resolve keep their mapping.
+    fn trueTypeUnicode(ex: *Extractor, f: *Font, ff: *Stream) !void {
+        const a = ex.font_arena.allocator();
+        const data = try ex.doc.decodeStream(ff);
+        const cmap = sfnt.table(data, "cmap") orelse return;
+        const sym = sfnt.Cmap.find(cmap, 3, 0);
+        const mac = sfnt.Cmap.find(cmap, 1, 0);
+        if (sym == null and mac == null) return;
+        const uni = (try sfnt.glyphUnicode(a, data)) orelse return;
+        for (0..256) |c| {
+            var gid: u16 = 0;
+            if (sym) |s| for ([_]u32{ 0, 0xF000, 0xF100, 0xF200 }) |hi| {
+                gid = s.glyph(hi + @as(u32, @intCast(c)));
+                if (gid != 0) break;
+            };
+            if (gid == 0) if (mac) |m| {
+                gid = m.glyph(@intCast(c));
+            };
+            if (gid == 0 or gid >= uni.len) continue;
+            const cp = uni[gid];
+            // Controls and private-use code points say nothing.
+            if (cp < 0x20 or (cp >= 0x7F and cp < 0xA0) or (cp >= 0xE000 and cp <= 0xF8FF)) continue;
+            var b4: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(cp, &b4) catch continue;
+            f.simple_map[c] = try a.dupe(u8, b4[0..n]);
         }
     }
 
@@ -1435,6 +1593,83 @@ test "TJ spacing, lines, differences, ToUnicode" {
     const t = try extractPage(doc, gpa, 0);
     defer gpa.free(t);
     try testing.expectEqualStrings("Hello World Up\n\u{C1}ff x\nHabcfi\u{C9}\u{1F600}\n", t);
+}
+
+test "CJK fonts without ToUnicode" {
+    const gpa = testing.allocator;
+    const tu = "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /Adobe-Japan1-UCS2 usecmap endcmap end end";
+    var tu_buf: [256]u8 = undefined;
+    const tu_obj = try std.fmt.bufPrint(&tu_buf, "<< /Length {d} >>\nstream\n{s}\nendstream", .{ tu.len, tu });
+    const doc = try testDoc(gpa,
+        \\BT /F1 10 Tf 72 700 Td <4193FA967B8CEA> Tj ET
+        \\BT /F2 10 Tf 72 680 Td <034B> Tj ET
+        \\BT /F3 10 Tf 72 660 Td <3042D840DC0B> Tj ET
+        \\BT /F4 10 Tf 72 640 Td <D6D0CEC4> Tj ET
+        \\BT /F5 10 Tf 72 620 Td <C7D1B1B9> Tj ET
+        \\BT /F6 10 Tf 72 600 Td <A4A4A4E5> Tj ET
+        \\BT /F7 10 Tf 72 580 Td <034B> Tj ET
+        \\BT /F8 10 Tf 72 560 Td <82A0> Tj ET
+    , &.{
+        "<< /Type /Font /Subtype /Type0 /BaseFont /A /Encoding /90ms-RKSJ-H /DescendantFonts [13 0 R] >>",
+        "<< /Type /Font /Subtype /Type0 /BaseFont /A /Encoding /Identity-H /DescendantFonts [13 0 R] >>",
+        "<< /Type /Font /Subtype /Type0 /BaseFont /A /Encoding /UniJIS-UTF16-H /DescendantFonts [13 0 R] >>",
+        "<< /Type /Font /Subtype /Type0 /BaseFont /B /Encoding /GBK-EUC-H /DescendantFonts [<< /Subtype /CIDFontType0 /CIDSystemInfo << /Registry (Adobe) /Ordering (GB1) >> >>] >>",
+        "<< /Type /Font /Subtype /Type0 /BaseFont /C /Encoding /KSC-EUC-H /DescendantFonts [<< /Subtype /CIDFontType0 /CIDSystemInfo << /Registry (Adobe) /Ordering (Korea1) >> >>] >>",
+        "<< /Type /Font /Subtype /Type0 /BaseFont /D /Encoding /ETen-B5-H /DescendantFonts [<< /Subtype /CIDFontType0 /CIDSystemInfo << /Registry (Adobe) /Ordering (CNS1) >> >>] >>",
+        // ToUnicode that builds on Adobe's CID -> Unicode map.
+        "<< /Type /Font /Subtype /Type0 /BaseFont /E /Encoding /Identity-H /DescendantFonts [<< /Subtype /CIDFontType0 /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) >> >>] /ToUnicode 14 0 R >>",
+        // No CIDSystemInfo: the encoding names the collection.
+        "<< /Type /Font /Subtype /Type0 /BaseFont /F /Encoding /90ms-RKSJ-H /DescendantFonts [<< /Subtype /CIDFontType0 >>] >>",
+        "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /A /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> >>",
+        tu_obj,
+    }, "/F1 5 0 R /F2 6 0 R /F3 7 0 R /F4 8 0 R /F5 9 0 R /F6 10 0 R /F7 11 0 R /F8 12 0 R");
+    defer doc.deinit();
+    const t = try extractPage(doc, gpa, 0);
+    defer gpa.free(t);
+    try testing.expectEqualStrings("A日本語\nあ\nあ\u{2000B}\n中文\n한국\n中文\nあ\nあ\n", t);
+}
+
+test "vertical CJK: vertical forms, W2 and DW2" {
+    const gpa = testing.allocator;
+    // Column 1: a Unicode -V CMap sends the ideographic comma to its
+    // vertical form. Column 2: separately placed glyphs whose vertical
+    // advances (DW2, W2) differ from their widths: no gaps, no spaces.
+    const doc = try testDoc(gpa,
+        \\BT /F1 10 Tf 1 0 0 1 300 700 Tm <30423001> Tj ET
+        \\BT /F2 10 Tf 1 0 0 1 200 700 Tm <0022> Tj 0 -5 Td <034B> Tj 0 -10 Td <034B> Tj ET
+    , &.{
+        "<< /Type /Font /Subtype /Type0 /BaseFont /A /Encoding /UniJIS-UTF16-V /DescendantFonts [7 0 R] >>",
+        "<< /Type /Font /Subtype /Type0 /BaseFont /A /Encoding /Identity-V /DescendantFonts [8 0 R] >>",
+        "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /A /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> >>",
+        "<< /Type /Font /Subtype /CIDFontType0 /BaseFont /A /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 6 >> /DW 500 /W [34 [250]] /DW2 [880 -500] /W2 [843 [-1000 500 880]] >>",
+    }, "/F1 5 0 R /F2 6 0 R");
+    defer doc.deinit();
+    const t = try extractPage(doc, gpa, 0);
+    defer gpa.free(t);
+    try testing.expectEqualStrings("あ\u{FE11}\nAああ\n", t);
+}
+
+test "CJK fixtures (tests/fixtures/cjk)" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var dir = std.Io.Dir.cwd().openDir(io, "tests/fixtures/cjk", .{}) catch return error.SkipZigTest;
+    defer dir.close(io);
+    for ([_][]const u8{ "cid-h", "cid-v", "truetype", "cff-ros" }) |name| {
+        var path_buf: [32]u8 = undefined;
+        const bytes = try dir.readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}.pdf", .{name}), gpa, .unlimited);
+        defer gpa.free(bytes);
+        const want = try dir.readFileAlloc(io, try std.fmt.bufPrint(&path_buf, "{s}.txt", .{name}), gpa, .unlimited);
+        defer gpa.free(want);
+        const doc = try Document.open(gpa, bytes, .{});
+        defer doc.deinit();
+        var aw: std.Io.Writer.Allocating = .init(gpa);
+        defer aw.deinit();
+        try extract(doc, gpa, null, &aw.writer);
+        testing.expectEqualStrings(want, aw.written()) catch |err| {
+            std.debug.print("fixture {s}\n", .{name});
+            return err;
+        };
+    }
 }
 
 test "rotated page and form xobject" {
