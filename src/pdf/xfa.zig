@@ -46,10 +46,39 @@ const FieldValue = forms.FieldValue;
 
 pub const ns_datasets = "http://www.xfa.org/schema/xfa-data/1.0/";
 
-pub const Error = error{ NoXfa, InvalidXfa } || document.Error || xml.Error;
+/// NoXfa: the document has no XFA form. InvalidXfa: a packet is not XML,
+/// or a needed one is missing. TooComplex: the XFA nests deeper than
+/// xml.max_depth, or merging it would take more than the limits below.
+pub const Error = error{ NoXfa, InvalidXfa, TooComplex } || document.Error || xml.Error;
 
-/// Deepest template nesting followed.
-const max_depth = 256;
+/// Why an XFA form could not be used, for messages.
+pub fn describe(err: anyerror) []const u8 {
+    return switch (err) {
+        error.NoXfa => "there is no XFA form",
+        error.TooComplex, error.TooDeep => "the XFA form is nested too deeply or too large",
+        error.OutOfMemory => "out of memory",
+        else => "the XFA form is damaged",
+    };
+}
+
+// Limits, so that hostile forms fail quickly instead of exhausting time
+// or memory. Real forms stay far below them.
+
+/// Deepest template nesting followed (the XML nesting limit keeps
+/// templates within it).
+const max_depth = xml.max_depth;
+/// Deepest data node created: room within xml.max_depth for the xdp,
+/// datasets and data elements above it and `<value>` elements below.
+const max_data_depth = xml.max_depth - 4;
+/// Work one merge may do, counted in nodes created (a field instance also
+/// counts its items and the length of its name): room for a few hundred
+/// thousand fields, and a stop (at a few hundred MB) for templates whose
+/// `occur` counts multiply.
+const max_work = 1 << 20;
+/// Data nodes the `..` searches of one merge may look at.
+const max_search = 1 << 24;
+/// Most data nodes an index (`Item[n]`) may create past the existing ones.
+const max_gap = 1 << 16;
 
 // The /XFA entry
 
@@ -198,6 +227,7 @@ fn buildNode(a: Allocator, el: *const xml.Node, kind: Kind, depth: usize) Error!
     const t = try a.create(TNode);
     t.* = .{ .kind = kind, .name = nonEmpty(el.attr("name")) };
     var occur: ?*const xml.Node = null;
+    var members: Members = .{};
     for (el.children.items) |c| {
         if (c.kind != .element) continue;
         const local = c.localName();
@@ -212,14 +242,24 @@ fn buildNode(a: Allocator, el: *const xml.Node, kind: Kind, depth: usize) Error!
         } else if (kind == .field) {
             try fieldProperty(a, t, c);
         } else if (kind == .excl_group) {
-            if (std.mem.eql(u8, local, "field")) try exclMember(a, t, c);
+            if (std.mem.eql(u8, local, "field")) try exclMember(a, t, &members, c);
         } else if (containerKind(local)) |k| {
             if (depth < max_depth) try t.children.append(a, try buildNode(a, c, k, depth + 1));
         }
     }
+    if (kind == .excl_group) {
+        t.items = try members.on.toOwnedSlice(a);
+        t.save = try members.captions.toOwnedSlice(a);
+    }
     readOccur(t, occur);
     return t;
 }
+
+/// The members of an exclusion group, collected while building it.
+const Members = struct {
+    on: std.ArrayList([]const u8) = .empty,
+    captions: std.ArrayList([]const u8) = .empty,
+};
 
 /// Occurrence limits, defaulted as PDF.js does: min 1 (0 on page areas),
 /// max = min when only min is given, initial = min.
@@ -287,7 +327,7 @@ fn fieldProperty(a: Allocator, t: *TNode, c: *const xml.Node) !void {
 
 /// A radio button of an exclusion group: its on value, and its caption
 /// (also the group's default when its value is the on value).
-fn exclMember(a: Allocator, t: *TNode, f: *const xml.Node) !void {
+fn exclMember(a: Allocator, t: *TNode, m: *Members, f: *const xml.Node) !void {
     var on: []const u8 = "";
     var caption: []const u8 = "";
     var value: ?[]const u8 = null;
@@ -307,15 +347,8 @@ fn exclMember(a: Allocator, t: *TNode, f: *const xml.Node) !void {
     if (value) |v| if (on.len > 0 and std.mem.eql(u8, v, on)) {
         t.default = on;
     };
-    t.items = try appendOne(a, t.items, on);
-    t.save = try appendOne(a, t.save, caption);
-}
-
-fn appendOne(a: Allocator, list: []const []const u8, item: []const u8) ![]const []const u8 {
-    const out = try a.alloc([]const u8, list.len + 1);
-    @memcpy(out[0..list.len], list);
-    out[list.len] = item;
-    return out;
+    try m.on.append(a, on);
+    try m.captions.append(a, caption);
 }
 
 // Data binding
@@ -326,14 +359,68 @@ const DNode = struct {
     name: []const u8,
     el: ?*xml.Node = null,
     parent: ?*DNode = null,
+    /// Only ever appended to.
     children: std.ArrayList(*DNode) = .empty,
+    /// Distance from the xfa:data node.
+    depth: usize = 0,
+    /// Index among the parent's children of the same name (once the
+    /// parent is indexed).
+    rank: usize = 0,
     /// Bound to a form node already.
     consumed: bool = false,
     /// The xfa:data node.
     is_data: bool = false,
     /// Created for a subform: marked as a data group if it stays empty.
     group: bool = false,
+    /// The children are in Form.names.
+    indexed: bool = false,
+    /// Elements were added to the element's children (Form.order).
+    grown: bool = false,
+    /// Default namespace in scope at the element, once looked up.
+    default_ns: ?[]const u8 = null,
+    /// Prefix of the datasets namespace in scope at the element, once
+    /// looked up (`ds_known`).
+    ds_prefix: ?[]const u8 = null,
+    ds_known: bool = false,
 };
+
+/// The children of one data node that share a name, in order, with
+/// cursors that keep repeated searches linear overall.
+const Named = struct {
+    nodes: std.ArrayList(*DNode) = .empty,
+    /// The nodes before these are bound, or not a data value (group).
+    next_value: usize = 0,
+    next_group: usize = 0,
+    /// The nodes before this have elements.
+    made: usize = 0,
+
+    /// The first unbound node that can be a data value (or group).
+    fn first(l: *Named, value: bool) usize {
+        const next = if (value) &l.next_value else &l.next_group;
+        while (next.* < l.nodes.items.len) : (next.* += 1) {
+            const d = l.nodes.items[next.*];
+            if (!d.consumed and kindFits(d, value)) break;
+        }
+        return next.*;
+    }
+};
+
+const NameKey = struct { parent: *const DNode, name: []const u8 };
+
+const NameContext = struct {
+    pub fn hash(_: NameContext, k: NameKey) u64 {
+        var h: std.hash.Wyhash = .init(@intFromPtr(k.parent));
+        h.update(k.name);
+        return h.final();
+    }
+    pub fn eql(_: NameContext, x: NameKey, y: NameKey) bool {
+        return x.parent == y.parent and std.mem.eql(u8, x.name, y.name);
+    }
+};
+
+fn NameMap(comptime V: type) type {
+    return std.HashMapUnmanaged(NameKey, V, NameContext, std.hash_map.default_max_load_percentage);
+}
 
 /// A field (or exclusion group) of the merged form.
 const Inst = struct {
@@ -363,6 +450,16 @@ const Form = struct {
     /// Data groups created by this fill.
     new_groups: std.ArrayList(*DNode) = .empty,
     changed: bool = false,
+    /// Children of indexed data nodes, by parent and name.
+    names: NameMap(*Named) = .empty,
+    /// Results of `..` searches, by start node and name.
+    found: NameMap(?*DNode) = .empty,
+    /// Elements created, and the data nodes they were added under.
+    fresh: std.AutoHashMapUnmanaged(*const xml.Node, void) = .empty,
+    grown: std.ArrayList(*DNode) = .empty,
+    /// Spent against max_work and max_search.
+    work: usize = 0,
+    searched: usize = 0,
 
     fn load(doc: *Document, a: Allocator) Error!?*Form {
         const src = (try source(doc)) orelse return null;
@@ -384,7 +481,10 @@ const Form = struct {
                     // A broken template only loses the binding information.
                     if (xml.parse(a, try doc.decodeStream(s))) |d| {
                         template = if (d.root()) |r| (if (r.is(null, "template")) r else null) else null;
-                    } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+                    } else |err| switch (err) {
+                        error.InvalidXml => {},
+                        else => return mapXml(err),
+                    }
                 }
                 if (try packetStream(doc, arr, "datasets")) |s| {
                     const d = xml.parse(a, try doc.decodeStream(s)) catch |err| return mapXml(err);
@@ -405,36 +505,64 @@ const Form = struct {
         return f;
     }
 
+    /// Wrap the elements under `el` (recursion bounded by xml.max_depth).
     fn wrapChildren(a: Allocator, d: *DNode, el: *xml.Node, depth: usize) Allocator.Error!void {
         if (depth > max_depth) return;
         for (el.children.items) |c| {
             if (c.kind != .element) continue;
             const n = try a.create(DNode);
-            n.* = .{ .name = c.localName(), .el = c, .parent = d };
+            n.* = .{ .name = c.localName(), .el = c, .parent = d, .depth = d.depth + 1 };
             try d.children.append(a, n);
             try wrapChildren(a, n, c, depth + 1);
         }
+    }
+
+    fn spend(f: *Form, n: usize) Error!void {
+        f.work += n;
+        if (f.work > max_work) return error.TooComplex;
+    }
+
+    /// The children of `parent` called `name`; null when there are none.
+    fn named(f: *Form, parent: *DNode, name: []const u8) !?*Named {
+        if (!parent.indexed) {
+            parent.indexed = true;
+            for (parent.children.items) |c| try f.addNamed(parent, c);
+        }
+        return f.names.get(.{ .parent = parent, .name = name });
+    }
+
+    fn addNamed(f: *Form, parent: *DNode, c: *DNode) !void {
+        const gop = try f.names.getOrPut(f.a, .{ .parent = parent, .name = c.name });
+        if (!gop.found_existing) {
+            gop.value_ptr.* = try f.a.create(Named);
+            gop.value_ptr.*.* = .{};
+        }
+        c.rank = gop.value_ptr.*.nodes.items.len;
+        try gop.value_ptr.*.nodes.append(f.a, c);
     }
 
     /// Merge the template with the data, recording every field.
     fn bind(f: *Form) Error!void {
         const t = f.template orelse return;
         // The root subform binds to the first record, whatever its name.
-        const rec = if (f.data.children.items.len > 0) f.data.children.items[0] else try f.virtualChild(f.data, t.name orelse "form1");
+        const rec = if (f.data.children.items.len > 0) f.data.children.items[0] else (try f.virtualChild(f.data, t.name orelse "form1")).?;
         rec.consumed = true;
         f.record = rec;
         var counts: std.StringHashMapUnmanaged(usize) = .empty;
         try f.bindChildren(t, rec, try f.segment("", t, &counts), 0);
     }
 
+    /// Bind the children of `t` (recursion bounded by max_depth).
     fn bindChildren(f: *Form, t: *const TNode, scope: *DNode, prefix: []const u8, depth: usize) Error!void {
         if (depth > max_depth) return;
         var counts: std.StringHashMapUnmanaged(usize) = .empty;
         for (t.children.items) |c| switch (c.kind) {
             .page_set, .page_area, .area, .subform_set => {
+                try f.spend(1);
                 try f.bindChildren(c, scope, try f.segment(prefix, c, &counts), depth + 1);
             },
-            .subform => for (0..instanceCount(c, scope)) |k| {
+            .subform => for (0..try f.instanceCount(c, scope)) |k| {
+                try f.spend(1);
                 const som = try f.segment(prefix, c, &counts);
                 const transparent = c.name == null or c.match == .none;
                 const ds = if (transparent) scope else (try f.bindData(c, scope, k, false)) orelse scope;
@@ -442,6 +570,8 @@ const Form = struct {
             },
             .field, .excl_group => {
                 const som = try f.segment(prefix, c, &counts);
+                // Listing the field repeats its items for each instance.
+                try f.spend(1 + som.len / 16 + c.items.len + c.save.len);
                 const bound = c.name != null and c.match != .none and c.holdsValue();
                 const inst = try f.a.create(Inst);
                 inst.* = .{ .som = som, .t = c, .data = if (bound) try f.bindData(c, scope, 0, true) else null };
@@ -472,12 +602,16 @@ const Form = struct {
 
     /// Instances of a subform: its initial count, or as many as the data
     /// has groups for (within its occurrence limits).
-    fn instanceCount(c: *const TNode, scope: *const DNode) usize {
+    fn instanceCount(f: *Form, c: *const TNode, scope: *DNode) !usize {
         var n: usize = 0;
-        if (c.name) |name| if (c.match == .once) for (scope.children.items) |d| {
-            if (!d.consumed and std.mem.eql(u8, d.name, name)) n += 1;
+        if (c.name) |name| if (c.match == .once) if (try f.named(scope, name)) |list| {
+            var i = list.first(false);
+            while (i < list.nodes.items.len) : (i += 1) {
+                if (c.max) |m| if (n >= m) break;
+                const d = list.nodes.items[i];
+                if (!d.consumed and kindFits(d, false)) n += 1;
+            }
         };
-        if (c.max) |m| n = @min(n, m);
         return @max(n, @max(c.initial, c.min));
     }
 
@@ -486,8 +620,8 @@ const Form = struct {
         const d = switch (c.match) {
             .none => return null,
             .data_ref => (try f.resolveRef(c.ref orelse return null, scope, k)) orelse return null,
-            .global => try f.bindGlobal(name, scope),
-            .once => findOnce(name, scope, value) orelse try f.virtualChild(scope, name),
+            .global => (try f.bindGlobal(name, scope)) orelse return null,
+            .once => (try f.findOnce(name, scope, value)) orelse (try f.virtualChild(scope, name)) orelse return null,
         };
         if (!value and d.el == null) d.group = true;
         return d;
@@ -495,13 +629,15 @@ const Form = struct {
 
     /// The first unbound node `name` of the right kind in the scope, or
     /// failing that in its parent and grandparent.
-    fn findOnce(name: []const u8, scope: *DNode, value: bool) ?*DNode {
+    fn findOnce(f: *Form, name: []const u8, scope: *DNode, value: bool) !?*DNode {
         var s: ?*DNode = scope;
         var level: usize = 0;
         while (s) |sn| : (level += 1) {
             if (level == 3) break;
-            for (sn.children.items) |d| {
-                if (!d.consumed and std.mem.eql(u8, d.name, name) and kindFits(d, value)) {
+            if (try f.named(sn, name)) |list| {
+                const i = list.first(value);
+                if (i < list.nodes.items.len) {
+                    const d = list.nodes.items[i];
                     d.consumed = true;
                     return d;
                 }
@@ -512,18 +648,19 @@ const Form = struct {
         return null;
     }
 
-    fn bindGlobal(f: *Form, name: []const u8, scope: *DNode) Error!*DNode {
+    fn bindGlobal(f: *Form, name: []const u8, scope: *DNode) Error!?*DNode {
         if (f.globals.get(name)) |g| return g;
         var found: ?*DNode = null;
         var s: ?*DNode = scope;
         search: while (s) |sn| : (s = sn.parent) {
-            for (sn.children.items) |d| if (std.mem.eql(u8, d.name, name) and kindFits(d, true)) {
+            try f.spend(1);
+            if (try f.named(sn, name)) |list| for (list.nodes.items) |d| if (kindFits(d, true)) {
                 found = d;
                 break :search;
             };
             if (sn.is_data) break;
         }
-        const g = found orelse try f.virtualChild(scope, name);
+        const g = found orelse (try f.virtualChild(scope, name)) orelse return null;
         g.consumed = true;
         try f.globals.put(f.a, name, g);
         return g;
@@ -553,9 +690,12 @@ const Form = struct {
         };
         if (!rooted and (r.len == 0 or r[0] == '!' or r[0] == '$')) return null;
         var i: usize = 0;
+        var steps: usize = 0;
         if (!rooted) r = try std.mem.concat(f.a, u8, &.{ ".", r });
         while (i < r.len) {
             if (r[i] != '.') return null;
+            steps += 1;
+            if (steps > max_depth) return null;
             i += 1;
             var descendant = false;
             if (i < r.len and r[i] == '.') {
@@ -574,30 +714,75 @@ const Form = struct {
                 i = end + 1;
             }
             if (descendant) {
-                cur = findDescendant(cur, name, 0) orelse try f.virtualChild(cur, name);
-            } else cur = try f.nthChild(cur, name, index);
+                cur = (try f.findDescendant(cur, name)) orelse blk: {
+                    const d = (try f.virtualChild(cur, name)) orelse return null;
+                    try f.found.put(f.a, .{ .parent = cur, .name = name }, d);
+                    break :blk d;
+                };
+            } else cur = (try f.nthChild(cur, name, index)) orelse return null;
         }
         cur.consumed = true;
         return cur;
     }
 
-    /// The `n`-th child called `name`, created (with any missing
-    /// predecessors) when the data has fewer.
-    fn nthChild(f: *Form, parent: *DNode, name: []const u8, n: usize) !*DNode {
-        var seen: usize = 0;
-        for (parent.children.items) |d| if (std.mem.eql(u8, d.name, name)) {
-            if (seen == n) return d;
-            seen += 1;
+    /// `..name` from `d`: the first descendant called `name`, a node's
+    /// children before their descendants. Results are cached (also when a
+    /// later node would now match, as PDF.js caches them), and the search
+    /// work of one merge is bounded.
+    fn findDescendant(f: *Form, d: *DNode, name: []const u8) Error!?*DNode {
+        const key: NameKey = .{ .parent = d, .name = name };
+        if (f.found.get(key)) |hit| return hit;
+        const hit = blk: {
+            if (try f.childNamed(d, name)) |x| break :blk x;
+            const Frame = struct { node: *DNode, next: usize = 0 };
+            var stack: std.ArrayList(Frame) = .empty;
+            defer stack.deinit(f.a);
+            try stack.append(f.a, .{ .node = d });
+            while (stack.items.len > 0) {
+                const top = &stack.items[stack.items.len - 1];
+                if (top.next == top.node.children.items.len) {
+                    _ = stack.pop();
+                    continue;
+                }
+                const c = top.node.children.items[top.next];
+                top.next += 1;
+                if (try f.childNamed(c, name)) |x| break :blk x;
+                try stack.append(f.a, .{ .node = c });
+            }
+            break :blk null;
         };
-        var last: *DNode = undefined;
-        while (seen <= n) : (seen += 1) last = try f.virtualChild(parent, name);
+        try f.found.put(f.a, key, hit);
+        return hit;
+    }
+
+    fn childNamed(f: *Form, d: *DNode, name: []const u8) Error!?*DNode {
+        f.searched += d.children.items.len + 1;
+        if (f.searched > max_search) return error.TooComplex;
+        for (d.children.items) |c| if (std.mem.eql(u8, c.name, name)) return c;
+        return null;
+    }
+
+    /// The `n`-th child called `name`, created (with any missing
+    /// predecessors) when the data has fewer. null when that takes more
+    /// than max_gap new nodes or nests too deeply.
+    fn nthChild(f: *Form, parent: *DNode, name: []const u8, n: usize) Error!?*DNode {
+        const have: []const *DNode = if (try f.named(parent, name)) |list| list.nodes.items else &.{};
+        if (n < have.len) return have[n];
+        if (n - have.len >= max_gap) return null;
+        var last: ?*DNode = null;
+        for (have.len..n + 1) |_| last = (try f.virtualChild(parent, name)) orelse return null;
         return last;
     }
 
-    fn virtualChild(f: *Form, parent: *DNode, name: []const u8) !*DNode {
+    /// A data node whose element is created when a value is written to it
+    /// (or below it); null where it would nest too deeply.
+    fn virtualChild(f: *Form, parent: *DNode, name: []const u8) Error!?*DNode {
+        if (parent.depth >= max_data_depth) return null;
+        try f.spend(1);
         const d = try f.a.create(DNode);
-        d.* = .{ .name = name, .parent = parent, .consumed = true };
+        d.* = .{ .name = name, .parent = parent, .consumed = true, .depth = parent.depth + 1 };
         try parent.children.append(f.a, d);
+        if (parent.indexed) try f.addNamed(parent, d);
         return d;
     }
 
@@ -625,15 +810,18 @@ const Form = struct {
         const first = stepName(it.first());
         var cur: *DNode = if (f.record) |r| r else if (f.data.children.items.len > 0) f.data.children.items[0] else blk: {
             if (first.base.len == 0 or first.base[0] == '#') return null;
-            break :blk try f.virtualChild(f.data, first.base);
+            break :blk (try f.virtualChild(f.data, first.base)).?;
         };
         f.record = cur;
         var any = false;
+        var steps: usize = 0;
         while (it.next()) |raw| {
+            steps += 1;
+            if (steps > max_depth) return null;
             const step = stepName(raw);
             if (step.base.len == 0) return null;
             if (step.base[0] == '#') continue;
-            cur = try f.nthChild(cur, step.base, step.index);
+            cur = (try f.nthChild(cur, step.base, step.index)) orelse return null;
             any = true;
         }
         return if (any) cur else null;
@@ -644,37 +832,128 @@ const Form = struct {
     /// elements go in binding order among their siblings.
     fn materialize(f: *Form, d: *DNode) Error!*xml.Node {
         if (d.el) |e| return e;
-        const el = if (d.is_data) blk: {
+        // The ancestors still without elements, nearest first.
+        var chain: std.ArrayList(*DNode) = .empty;
+        var cur = d;
+        while (cur.el == null) {
+            try chain.append(f.a, cur);
+            if (cur.is_data) break;
+            cur = cur.parent.?;
+        }
+        var i = chain.items.len;
+        while (i > 0) {
+            i -= 1;
+            const n = chain.items[i];
+            if (n.el == null) try f.make(n);
+        }
+        return d.el.?;
+    }
+
+    /// Create the element of `d`, whose parent has one, and first those of
+    /// its earlier namesakes still without one.
+    fn make(f: *Form, d: *DNode) Error!void {
+        if (d.is_data) {
             const ds = try f.ensureDatasets();
             const pfx = ds.prefix();
             const el = try xml.createElement(f.a, if (pfx.len > 0) try std.mem.concat(f.a, u8, &.{ pfx, ":data" }) else "data");
             try ds.insertChild(f.a, 0, el);
-            break :blk el;
-        } else blk: {
-            const parent = d.parent.?;
-            const pel = try f.materialize(parent);
-            for (parent.children.items) |sib| {
-                if (sib == d) break;
-                if (sib.el == null and std.mem.eql(u8, sib.name, d.name)) _ = try f.materialize(sib);
-            }
-            var at = pel.children.items.len;
-            var after = false;
-            for (parent.children.items) |sib| {
-                if (sib == d) {
-                    after = true;
-                } else if (after) if (sib.el) |sel| if (pel.indexOf(sel)) |i| {
-                    at = i;
-                    break;
-                };
-            }
-            const el = try xml.createElement(f.a, d.name);
-            try pel.insertChild(f.a, at, el);
-            break :blk el;
-        };
+            d.el = el;
+            f.changed = true;
+            return;
+        }
+        const list = (try f.named(d.parent.?, d.name)).?;
+        while (list.made < d.rank) : (list.made += 1) {
+            const sib = list.nodes.items[list.made];
+            if (sib.el == null) try f.makeOne(sib);
+        }
+        try f.makeOne(d);
+        if (list.made == d.rank) list.made += 1;
+    }
+
+    /// Append the element of `d` to its parent's; `order` moves it into
+    /// place before saving.
+    fn makeOne(f: *Form, d: *DNode) Error!void {
+        const parent = d.parent.?;
+        const el = try xml.createElement(f.a, d.name);
+        try parent.el.?.appendChildNs(f.a, el, try f.defaultNs(parent));
+        try f.fresh.put(f.a, el, {});
+        if (!parent.grown) {
+            parent.grown = true;
+            try f.grown.append(f.a, parent);
+        }
         d.el = el;
         if (d.group) try f.new_groups.append(f.a, d);
         f.changed = true;
-        return el;
+    }
+
+    /// Put the elements created in binding order among their siblings:
+    /// before the first later sibling that already had one. (Inserting
+    /// each in place as it is created would take quadratic time.)
+    fn order(f: *Form) Error!void {
+        for (f.grown.items) |p| {
+            p.grown = false;
+            const pel = p.el.?;
+            var present: std.AutoHashMapUnmanaged(*const xml.Node, void) = .empty;
+            for (pel.children.items) |c| if (f.fresh.contains(c)) try present.put(f.a, c, {});
+            if (present.count() == 0) continue;
+            var out: std.ArrayList(*xml.Node) = .empty;
+            try out.ensureTotalCapacity(f.a, pel.children.items.len);
+            const dn = p.children.items;
+            var di: usize = 0;
+            for (pel.children.items) |c| {
+                if (present.contains(c)) continue;
+                if (c.kind == .element) {
+                    // The new elements of the data nodes before this one.
+                    while (di < dn.len and dn[di].el != c) : (di += 1) {
+                        if (dn[di].el) |e| if (present.contains(e)) out.appendAssumeCapacity(e);
+                    }
+                    if (di < dn.len) di += 1;
+                }
+                out.appendAssumeCapacity(c);
+            }
+            for (dn[di..]) |d| if (d.el) |e| if (present.contains(e)) out.appendAssumeCapacity(e);
+            pel.children = out;
+        }
+        f.grown.clearRetainingCapacity();
+    }
+
+    /// The default namespace in scope at the element of `d`, which new
+    /// unprefixed children get.
+    fn defaultNs(f: *Form, d: *DNode) Error![]const u8 {
+        var chain: std.ArrayList(*DNode) = .empty;
+        var cur = d;
+        const ns = while (true) {
+            if (cur.default_ns) |ns| break ns;
+            const el = cur.el.?;
+            if (el.attr("xmlns")) |v| break v;
+            const p = cur.parent orelse break (el.lookupNamespace("") orelse "");
+            try chain.append(f.a, cur);
+            cur = p;
+        };
+        cur.default_ns = ns;
+        for (chain.items) |c| c.default_ns = ns;
+        return ns;
+    }
+
+    /// A prefix bound to the datasets namespace at the element of `d`.
+    fn dsPrefix(f: *Form, d: *DNode) Error!?[]const u8 {
+        var chain: std.ArrayList(*DNode) = .empty;
+        var cur = d;
+        const pfx: ?[]const u8 = while (true) {
+            if (cur.ds_known) break cur.ds_prefix;
+            const el = cur.el.?;
+            if (datasetsPrefix(el)) |p| break p;
+            // At the data node, look through the packet above it.
+            const p = cur.parent orelse break ancestorsDatasetsPrefix(el);
+            try chain.append(f.a, cur);
+            cur = p;
+        };
+        try chain.append(f.a, cur);
+        for (chain.items) |c| {
+            c.ds_known = true;
+            c.ds_prefix = pfx;
+        }
+        return pfx;
     }
 
     /// Mark new data groups that stayed empty as groups, as Acrobat does:
@@ -683,19 +962,11 @@ const Form = struct {
         for (f.new_groups.items) |d| {
             const el = d.el.?;
             if (el.hasElementChildren()) continue;
-            var pfx: ?[]const u8 = null;
-            var cur: ?*const xml.Node = el;
-            find: while (cur) |c| : (cur = c.parent) {
-                for (c.attrs.items) |at| if (std.mem.startsWith(u8, at.name, "xmlns:") and std.mem.eql(u8, at.value, ns_datasets)) {
-                    pfx = at.name[6..];
-                    break :find;
-                };
-            }
-            if (pfx == null) {
+            const pfx = (try f.dsPrefix(d)) orelse blk: {
                 try el.setAttr(f.a, "xmlns:xfa", ns_datasets);
-                pfx = "xfa";
-            }
-            try el.setAttr(f.a, try std.mem.concat(f.a, u8, &.{ pfx.?, ":dataNode" }), "dataGroup");
+                break :blk "xfa";
+            };
+            try el.setAttr(f.a, try std.mem.concat(f.a, u8, &.{ pfx, ":dataNode" }), "dataGroup");
         }
         f.new_groups.clearRetainingCapacity();
     }
@@ -731,8 +1002,9 @@ const Form = struct {
                 const pfx = el.prefix();
                 const vname = if (pfx.len > 0) try std.mem.concat(f.a, u8, &.{ pfx, ":value" }) else "value";
                 for (list) |s| {
+                    // Same prefix as `el`, so the same namespace.
                     const c = try xml.createElement(f.a, vname);
-                    try el.appendChild(f.a, c);
+                    try el.appendChildNs(f.a, c, el.ns);
                     try c.setText(f.a, s);
                 }
             },
@@ -743,6 +1015,7 @@ const Form = struct {
     /// Write the datasets packet back into the document.
     fn save(f: *Form) Error!void {
         if (!f.changed) return;
+        try f.order();
         try f.markGroups();
         const da = f.doc.allocator();
         switch (f.src) {
@@ -781,7 +1054,20 @@ fn mapXml(err: xml.Error) Error {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.InvalidXml => error.InvalidXfa,
+        error.TooDeep => error.TooComplex,
     };
+}
+
+/// The prefix an element declares for the datasets namespace.
+fn datasetsPrefix(el: *const xml.Node) ?[]const u8 {
+    for (el.attrs.items) |at| if (std.mem.startsWith(u8, at.name, "xmlns:") and std.mem.eql(u8, at.value, ns_datasets)) return at.name[6..];
+    return null;
+}
+
+fn ancestorsDatasetsPrefix(el: *const xml.Node) ?[]const u8 {
+    var up = el.parent;
+    while (up) |u| : (up = u.parent) if (datasetsPrefix(u)) |p| return p;
+    return null;
 }
 
 /// A data value or (with element children other than `<value>` or XHTML)
@@ -803,13 +1089,6 @@ fn kindFits(d: *const DNode, value: bool) bool {
         if (std.mem.trim(u8, c.text, " \t\r\n").len > 0) return false;
     };
     return true;
-}
-
-fn findDescendant(d: *DNode, name: []const u8, depth: usize) ?*DNode {
-    if (depth > max_depth) return null;
-    for (d.children.items) |c| if (std.mem.eql(u8, c.name, name)) return c;
-    for (d.children.items) |c| if (findDescendant(c, name, depth + 1)) |x| return x;
-    return null;
 }
 
 /// Where a new packet element goes in an XDP root: before the elements
@@ -875,7 +1154,17 @@ fn xfaValue(a: Allocator, t: *const TNode, fv: FieldValue) !XValue {
         .choice => {
             const wanted: []const []const u8 = if (fv.values.len > 0) fv.values else &.{v};
             const out = try a.alloc([]const u8, wanted.len);
-            for (wanted, out) |w, *o| {
+            // A save value stays; a display text becomes its save value.
+            if (wanted.len > 8 and t.items.len > 8) {
+                // Many selections from a long list: look them up.
+                var map: std.StringHashMapUnmanaged([]const u8) = .empty;
+                for (t.items, 0..) |display, i| {
+                    const gop = try map.getOrPut(a, display);
+                    if (!gop.found_existing) gop.value_ptr.* = if (i < t.save.len) t.save[i] else display;
+                }
+                for (t.save) |s| try map.put(a, s, s);
+                for (wanted, out) |w, *o| o.* = map.get(w) orelse w;
+            } else for (wanted, out) |w, *o| {
                 o.* = w;
                 var found = false;
                 for (t.save) |s| if (std.mem.eql(u8, s, w)) {
@@ -969,30 +1258,39 @@ pub fn listFields(doc: *Document, gpa: Allocator) Error![]forms.Field {
     const f = (try Form.load(doc, a)) orelse return &.{};
     try f.bind();
     var out: std.ArrayList(forms.Field) = .empty;
+    // States and options, shared by the instances of a template field.
+    const Shared = struct { states: []const []const u8 = &.{}, options: []const forms.Option = &.{} };
+    var shared: std.AutoHashMapUnmanaged(*const TNode, Shared) = .empty;
     for (f.insts.items) |inst| {
         const t = inst.t;
-        var fld: forms.Field = .{ .name = try da.dupe(u8, inst.som) };
-        if (t.tooltip) |s| fld.alt_name = try da.dupe(u8, s);
-        if (t.kind == .excl_group) {
-            fld.kind = .radio;
-            fld.flags = forms.ff_radio | forms.ff_no_toggle_to_off;
-            fld.states = try dupeAll(da, t.items);
-        } else switch (t.ui) {
-            .check => {
-                fld.kind = .checkbox;
-                fld.states = try dupeAll(da, &.{t.onValue()});
-            },
-            .choice => {
-                fld.kind = if (t.list_box) .list else .combo;
-                if (t.multi_select) fld.flags |= forms.ff_multi_select;
-                if (!t.list_box) fld.flags |= forms.ff_combo;
-                if (t.editable) fld.flags |= forms.ff_edit;
+        const gop = try shared.getOrPut(a, t);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .{};
+            if (t.kind == .excl_group) {
+                gop.value_ptr.states = try dupeAll(da, t.items);
+            } else if (t.ui == .check) {
+                gop.value_ptr.states = try dupeAll(da, &.{t.onValue()});
+            } else if (t.ui == .choice) {
                 const opts = try da.alloc(forms.Option, t.items.len);
                 for (t.items, opts, 0..) |display, *o, i| o.* = .{
                     .export_value = try da.dupe(u8, if (i < t.save.len) t.save[i] else display),
                     .display = try da.dupe(u8, display),
                 };
-                fld.options = opts;
+                gop.value_ptr.options = opts;
+            }
+        }
+        var fld: forms.Field = .{ .name = try da.dupe(u8, inst.som), .states = gop.value_ptr.states, .options = gop.value_ptr.options };
+        if (t.tooltip) |s| fld.alt_name = try da.dupe(u8, s);
+        if (t.kind == .excl_group) {
+            fld.kind = .radio;
+            fld.flags = forms.ff_radio | forms.ff_no_toggle_to_off;
+        } else switch (t.ui) {
+            .check => fld.kind = .checkbox,
+            .choice => {
+                fld.kind = if (t.list_box) .list else .combo;
+                if (t.multi_select) fld.flags |= forms.ff_multi_select;
+                if (!t.list_box) fld.flags |= forms.ff_combo;
+                if (t.editable) fld.flags |= forms.ff_edit;
             },
             .signature => fld.kind = .signature,
             .button => {
@@ -1080,7 +1378,7 @@ fn standalone(gpa: Allocator, a: Allocator, el: *xml.Node, with_decl: bool) ![]u
     errdefer aw.deinit();
     const w = &aw.writer;
     if (with_decl) w.writeAll("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n") catch return error.OutOfMemory;
-    xml.writeNode(w, el) catch return error.OutOfMemory;
+    xml.writeNode(a, w, el) catch return error.OutOfMemory;
     if (with_decl) w.writeByte('\n') catch return error.OutOfMemory;
     return aw.toOwnedSlice();
 }
@@ -1394,9 +1692,9 @@ test "dataRef paths" {
     const data = try a.create(DNode);
     data.* = .{ .name = "data", .is_data = true };
     var f: Form = .{ .a = a, .doc = undefined, .src = undefined, .data = data };
-    const rec = try f.virtualChild(data, "form1");
+    const rec = (try f.virtualChild(data, "form1")).?;
     f.record = rec;
-    const scope = try f.virtualChild(rec, "P1");
+    const scope = (try f.virtualChild(rec, "P1")).?;
     const x = (try f.resolveRef("$.a[2].b", scope, 0)).?;
     try testing.expectEqualStrings("b", x.name);
     try testing.expectEqual(@as(usize, 3), scope.children.items.len);
@@ -1550,4 +1848,139 @@ test "dynamic fixture (tests/fixtures/xfa)" {
     try testing.expectEqualStrings("premium", filled[3].value.?);
     try testing.expectEqual(@as(usize, 2), filled[4].values.len);
     try testing.expectEqualStrings("12", filled[8].value.?);
+}
+
+test "hostile forms fail cleanly" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // A template and data nesting 200,000 levels deep.
+    const n = 200_000;
+    var s: std.ArrayList(u8) = .empty;
+    try s.appendSlice(a, preamble ++ "<template xmlns=\"http://www.xfa.org/schema/xfa-template/3.3/\">");
+    for (0..n) |_| try s.appendSlice(a, "<subform name=\"a\">");
+    try s.appendSlice(a, "<field name=\"f\"/>");
+    for (0..n) |_| try s.appendSlice(a, "</subform>");
+    try s.appendSlice(a, "</template><xfa:datasets xmlns:xfa=\"" ++ ns_datasets ++ "\"><xfa:data>");
+    for (0..n) |_| try s.appendSlice(a, "<a>");
+    try s.appendSlice(a, "<f>x</f>");
+    for (0..n) |_| try s.appendSlice(a, "</a>");
+    try s.appendSlice(a, "</xfa:data></xfa:datasets>" ++ postamble);
+    {
+        const doc = try testDoc(gpa, &.{.{ "", s.items }});
+        defer doc.deinit();
+        try testing.expectError(error.TooComplex, listFields(doc, gpa));
+        try testing.expectError(error.TooComplex, exportXml(doc, gpa, false));
+        try testing.expectError(error.TooComplex, importXml(doc, gpa, "<form1/>"));
+        const report = try forms.setValues(doc, gpa, &.{.{ .name = "a.a.f", .value = "y" }}, .{});
+        try testing.expectEqual(@as(?anyerror, error.TooComplex), report.xfa_error);
+        try testing.expectEqual(@as(usize, 1), report.unknown.len);
+    }
+
+    // Past the nesting limit, a template packet is an error (rather than
+    // ignored as a damaged one is), and so is data to import.
+    var deep_t: std.ArrayList(u8) = .empty;
+    var deep_d: std.ArrayList(u8) = .empty;
+    try deep_t.appendSlice(a, "<template>");
+    try deep_d.appendSlice(a, "<form1>");
+    for (0..xml.max_depth) |_| {
+        try deep_t.appendSlice(a, "<subform name=\"a\">");
+        try deep_d.appendSlice(a, "<a>");
+    }
+    for (0..xml.max_depth) |_| {
+        try deep_t.appendSlice(a, "</subform>");
+        try deep_d.appendSlice(a, "</a>");
+    }
+    try deep_t.appendSlice(a, "</template>");
+    try deep_d.appendSlice(a, "</form1>");
+    {
+        const doc = try testDoc(gpa, &.{ .{ "preamble", preamble }, .{ "template", deep_t.items }, .{ "postamble", postamble } });
+        defer doc.deinit();
+        try testing.expectError(error.TooComplex, listFields(doc, gpa));
+    }
+    const doc = try testDoc(gpa, &.{ .{ "preamble", preamble }, .{ "template", test_template }, .{ "postamble", postamble } });
+    defer doc.deinit();
+    try testing.expectError(error.TooComplex, importXml(doc, gpa, deep_d.items));
+
+    // Names and references that would create endless data are ignored.
+    var long_ref: std.ArrayList(u8) = .empty;
+    try long_ref.appendSlice(a, "<template><subform name=\"form1\"><field name=\"f\"><bind match=\"dataRef\" ref=\"$");
+    for (0..1000) |_| try long_ref.appendSlice(a, ".a");
+    try long_ref.appendSlice(a, "\"/></field><field name=\"g\"><bind match=\"dataRef\" ref=\"$.a[99999999]\"/></field></subform></template>");
+    {
+        const d = try testDoc(gpa, &.{ .{ "preamble", preamble }, .{ "template", long_ref.items }, .{ "postamble", postamble } });
+        defer d.deinit();
+        const res = try fill(d, gpa, &.{
+            .{ .value = .{ .name = "form1.f", .value = "x" } },
+            .{ .value = .{ .name = "form1.g", .value = "x" } },
+            .{ .value = .{ .name = "form1[0].X[99999999]", .value = "x" }, .acroform = true },
+        });
+        try testing.expectEqual(@as(usize, 2), res.xfa_only);
+        try testing.expectEqual(@as(usize, 0), res.written);
+    }
+
+    // Instances that multiply (1000 x 1000 x 1000) hit the work limit.
+    const multiply = preamble ++ "<template><subform name=\"form1\">" ++
+        "<subform name=\"a\"><occur initial=\"1000\" max=\"-1\"/><subform name=\"b\"><occur initial=\"1000\" max=\"-1\"/>" ++
+        "<subform name=\"c\"><occur initial=\"1000\" max=\"-1\"/><field name=\"f\"/></subform></subform></subform>" ++
+        "</subform></template>" ++ postamble;
+    {
+        const d = try testDoc(gpa, &.{.{ "", multiply }});
+        defer d.deinit();
+        try testing.expectError(error.TooComplex, listFields(d, gpa));
+    }
+}
+
+test "wide forms bind in linear time" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // n fields with their own names, n sharing one, a [*] bind over n
+    // records and a radio group of n buttons.
+    const n = 20_000;
+    var t: std.ArrayList(u8) = .empty;
+    try t.appendSlice(a, "<template><subform name=\"form1\">");
+    for (0..n) |i| try t.print(a, "<field name=\"f{d}\"/>", .{i});
+    for (0..n) |_| try t.appendSlice(a, "<field name=\"s\"/>");
+    try t.print(a, "<subform name=\"Row\"><occur min=\"0\" max=\"-1\" initial=\"{d}\"/>" ++
+        "<bind match=\"dataRef\" ref=\"$record.Rows.Row[*]\"/><field name=\"v\"/></subform><exclGroup name=\"g\">", .{n});
+    for (0..n) |i| try t.print(a, "<field><ui><checkButton/></ui><items><text>{d}</text></items></field>", .{i});
+    try t.appendSlice(a, "</exclGroup></subform></template>");
+    var d: std.ArrayList(u8) = .empty;
+    try d.appendSlice(a, "<xfa:datasets xmlns:xfa=\"" ++ ns_datasets ++ "\"><xfa:data><form1>");
+    for (0..n) |_| try d.appendSlice(a, "<s>x</s>");
+    try d.appendSlice(a, "<Rows>");
+    for (0..n) |i| try d.print(a, "<Row><v>{d}</v></Row>", .{i});
+    try d.appendSlice(a, "</Rows></form1></xfa:data></xfa:datasets>");
+    const doc = try testDoc(gpa, &.{ .{ "preamble", preamble }, .{ "template", t.items }, .{ "datasets", d.items }, .{ "postamble", postamble } });
+    defer doc.deinit();
+
+    const listed = try listFields(doc, gpa);
+    try testing.expectEqual(3 * n + 1, listed.len);
+    // The fields named alike took the data in order.
+    try testing.expectEqualStrings("form1[0].s[19999]", listed[2 * n - 1].name);
+    try testing.expectEqualStrings("x", listed[2 * n - 1].value.?);
+    // Each Row instance bound its own record.
+    try testing.expectEqualStrings("form1[0].Row[19999].v[0]", listed[3 * n - 1].name);
+    try testing.expectEqualStrings("19999", listed[3 * n - 1].value.?);
+    try testing.expectEqual(@as(usize, n), listed[3 * n].states.len);
+
+    // Fill the fields without data, last first: their new elements still
+    // come out in binding order.
+    var entries: std.ArrayList(Entry) = .empty;
+    var i: usize = n;
+    while (i > 0) {
+        i -= 1;
+        try entries.append(a, .{ .value = .{ .name = try std.fmt.allocPrint(a, "form1.f{d}", .{i}), .value = "v" } });
+    }
+    try entries.append(a, .{ .value = .{ .name = "form1.g", .value = "19999" } });
+    const res = try fill(doc, gpa, entries.items);
+    try testing.expectEqual(@as(usize, n + 1), res.written);
+    const ds = try exportXml(doc, gpa, false);
+    defer gpa.free(ds);
+    try testing.expect(std.mem.indexOf(u8, ds, "</Rows><f0>v</f0><f1>v</f1><f2>v</f2>") != null);
+    try testing.expect(std.mem.endsWith(u8, ds, "<f19999>v</f19999><g>19999</g></form1></xfa:data></xfa:datasets>"));
 }

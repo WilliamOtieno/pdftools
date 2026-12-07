@@ -981,6 +981,11 @@ fn applyOne(c: *ApplyCtx, op: OpReq) !void {
     } else if (eql(name, "fill")) {
         const values = try fieldValues(c, op.values orelse return c.fail("missing 'values'", .{}));
         const report = try pdf.forms.setValues(doc, gpa, values, .{ .need_appearances = op.need_appearances, .flatten = op.flatten });
+        if (report.xfa_error) |err| {
+            // An XFA-only form has nothing else to fill.
+            if (pdf.xfa.isXfaOnly(doc) catch false) return c.fail("{s}", .{pdf.xfa.describe(err)});
+            c.note("the XFA form data was not updated: {s}", .{pdf.xfa.describe(err)});
+        }
         c.note("filled {d} field(s)", .{report.filled});
         if (report.unknown.len > 0) c.note("unknown fields: {d}", .{report.unknown.len});
     } else if (eql(name, "flatten")) {

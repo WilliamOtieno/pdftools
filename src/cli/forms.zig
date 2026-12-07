@@ -49,7 +49,7 @@ pub fn runFields(ctx: *Ctx, args: []const []const u8) anyerror!void {
     const doc = try ctx.openPdf(a.positional.items[0], password);
     defer doc.deinit();
     if (xfa.isXfaOnly(doc) catch false) {
-        const fields = xfa.listFields(doc, ctx.gpa) catch |err| return ctx.fail("cannot read the XFA form: {s}", .{@errorName(err)});
+        const fields = xfa.listFields(doc, ctx.gpa) catch |err| return ctx.fail("fields: {s}", .{xfa.describe(err)});
         if (json) try forms.writeFieldsJson(ctx.stdout, fields) else try forms.writeDumpFields(ctx.gpa, ctx.stdout, fields, utf8);
     } else if (json) {
         const fields = forms.listFields(doc, ctx.gpa) catch |err| return ctx.fail("cannot read form fields: {s}", .{@errorName(err)});
@@ -100,6 +100,11 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
         error.InvalidFdf, error.InvalidXfdf, error.InvalidJson => return ctx.fail("fill: cannot parse '{s}': {s}", .{ data_path, @errorName(err) }),
         else => return ctx.fail("fill: {s}", .{@errorName(err)}),
     };
+    if (report.xfa_error) |err| {
+        // An XFA-only form has nothing else to fill.
+        if (xfa.isXfaOnly(doc) catch false) return ctx.fail("fill: {s}", .{xfa.describe(err)});
+        ctx.warn("the XFA form data was not updated ({s}); XFA viewers show the old values", .{xfa.describe(err)});
+    }
     if (report.unknown.len > 0) {
         ctx.stderr.print("{s}: warning: {d} name(s) match no form field:", .{ ctx.prog, report.unknown.len }) catch {};
         for (report.unknown[0..@min(report.unknown.len, 10)]) |n| ctx.stderr.print(" '{s}'", .{n}) catch {};
@@ -107,7 +112,6 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
         ctx.stderr.writeByte('\n') catch {};
         ctx.stderr.flush() catch {};
     }
-    if (report.xfa_error) |err| ctx.warn("the XFA form data was not updated ({s}); XFA viewers show the old values", .{@errorName(err)});
     try ctx.savePdf(doc, output, .{});
 }
 
@@ -173,7 +177,7 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
         defer doc.deinit();
         const bytes = xfa.exportXml(doc, ctx.gpa, whole) catch |err| return switch (err) {
             error.NoXfa => ctx.fail("xfa: '{s}' has no XFA form", .{pos[1]}),
-            else => ctx.fail("xfa: {s}", .{@errorName(err)}),
+            else => ctx.fail("xfa: {s}", .{xfa.describe(err)}),
         };
         defer ctx.gpa.free(bytes);
         return ctx.writeOutput(output, bytes);
@@ -186,7 +190,8 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
         _ = xfa.importXml(doc, ctx.gpa, data) catch |err| return switch (err) {
             error.NoXfa => ctx.fail("xfa: '{s}' has no XFA form", .{pos[1]}),
             error.InvalidXfa => ctx.fail("xfa: '{s}' is not XFA form data, or the form's XFA is damaged", .{pos[2]}),
-            else => ctx.fail("xfa: {s}", .{@errorName(err)}),
+            error.TooComplex, error.TooDeep => ctx.fail("xfa: the form or the data is nested too deeply or too large", .{}),
+            else => ctx.fail("xfa: {s}", .{xfa.describe(err)}),
         };
         return ctx.savePdf(doc, output, .{});
     }

@@ -291,7 +291,9 @@ pdftools xfa import in.pdf data.xml -o out.pdf</pre>
           exports), and sets the AcroForm fields of a hybrid form to match.</p>
         <p>Not handled: scripts and calculations (they run in XFA viewers when the form opens), template
           prototypes, and values bound to XML attributes. pdftk-syntax reports such as
-          <code>dump_data_fields</code> list only AcroForm fields, as pdftk does.</p>
+          <code>dump_data_fields</code> list only AcroForm fields, as pdftk does. An XFA form nested more
+          than 256 levels deep, or too large to merge (about a million fields and data nodes), is refused
+          with an error; filling a hybrid form then still fills its AcroForm fields.</p>
       </section>
 
       <section id="editor">

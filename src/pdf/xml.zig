@@ -16,13 +16,21 @@
 //! to "", an undeclared entity is kept as written, and a fragment with
 //! several top-level elements (an XFA packet) is accepted.
 //!
+//! Elements may nest `max_depth` levels deep. Nothing here recurses over
+//! the tree, so trees built in memory may go deeper.
+//!
 //! All memory comes from the allocator given to `parse`; use an arena.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 
-pub const Error = error{ InvalidXml, OutOfMemory };
+pub const Error = error{ InvalidXml, TooDeep, OutOfMemory };
+pub const WriteError = Writer.Error || Allocator.Error;
+
+/// Deepest element nesting `parse` accepts (error.TooDeep beyond it). Real
+/// XFA packets nest a few dozen levels.
+pub const max_depth = 256;
 
 pub const Encoding = enum { utf8, utf8_bom, utf16le, utf16be };
 
@@ -142,16 +150,24 @@ pub const Node = struct {
         if (n.children.items.len == 1 and (n.children.items[0].kind == .text or n.children.items[0].kind == .cdata))
             return n.children.items[0].text;
         var out: std.ArrayList(u8) = .empty;
-        try appendText(a, &out, n);
+        var stack: std.ArrayList(Frame) = .empty;
+        defer stack.deinit(a);
+        try stack.append(a, .{ .node = n });
+        while (stack.items.len > 0) {
+            const top = &stack.items[stack.items.len - 1];
+            if (top.next == top.node.children.items.len) {
+                _ = stack.pop();
+                continue;
+            }
+            const c = top.node.children.items[top.next];
+            top.next += 1;
+            switch (c.kind) {
+                .text, .cdata => try out.appendSlice(a, c.text),
+                .element => try stack.append(a, .{ .node = c }),
+                else => {},
+            }
+        }
         return out.toOwnedSlice(a);
-    }
-
-    fn appendText(a: Allocator, out: *std.ArrayList(u8), n: *const Node) !void {
-        for (n.children.items) |c| switch (c.kind) {
-            .text, .cdata => try out.appendSlice(a, c.text),
-            .element => try appendText(a, out, c),
-            else => {},
-        };
     }
 
     /// Replace the children with one text node (none for "").
@@ -168,7 +184,16 @@ pub const Node = struct {
     pub fn insertChild(n: *Node, a: Allocator, index: usize, c: *Node) !void {
         c.parent = n;
         try n.children.insert(a, index, c);
-        if (c.kind == .element) resolveTree(c);
+        if (c.kind == .element) try resolveTree(a, c);
+    }
+
+    /// Append an element without element children whose namespace URI the
+    /// caller knows. Unlike appendChild it does not look through the
+    /// ancestors' declarations, which adds up when appending many.
+    pub fn appendChildNs(n: *Node, a: Allocator, c: *Node, ns: []const u8) !void {
+        c.parent = n;
+        c.ns = ns;
+        try n.children.append(a, c);
     }
 
     pub fn removeChild(n: *Node, c: *const Node) void {
@@ -193,10 +218,81 @@ fn isNsDecl(name: []const u8) bool {
     return std.mem.eql(u8, name, "xmlns") or std.mem.startsWith(u8, name, "xmlns:");
 }
 
-/// Re-resolve the namespaces of an element moved into a new scope.
-fn resolveTree(n: *Node) void {
-    n.ns = n.lookupNamespace(n.prefix()) orelse "";
-    for (n.children.items) |c| if (c.kind == .element) resolveTree(c);
+/// A step of an iterative walk: a node and its next child.
+const Frame = struct { node: *const Node, next: usize = 0, mark: usize = 0 };
+
+/// Namespace declarations in scope during a walk: each prefix's URIs,
+/// innermost last.
+const Scope = struct {
+    a: Allocator,
+    map: std.StringHashMapUnmanaged(std.ArrayList([]const u8)) = .empty,
+    /// Prefixes in declaration order, to undo them.
+    decls: std.ArrayList([]const u8) = .empty,
+
+    fn declare(s: *Scope, pfx: []const u8, uri: []const u8) !void {
+        const gop = try s.map.getOrPut(s.a, pfx);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(s.a, uri);
+        try s.decls.append(s.a, pfx);
+    }
+
+    /// Declare an element's namespaces.
+    fn enter(s: *Scope, el: *const Node) !void {
+        for (el.attrs.items) |at| {
+            if (std.mem.eql(u8, at.name, "xmlns")) {
+                try s.declare("", at.value);
+            } else if (std.mem.startsWith(u8, at.name, "xmlns:")) try s.declare(at.name[6..], at.value);
+        }
+    }
+
+    fn mark(s: *const Scope) usize {
+        return s.decls.items.len;
+    }
+
+    /// Drop the declarations made since `to`.
+    fn undo(s: *Scope, to: usize) void {
+        while (s.decls.items.len > to) _ = s.map.getPtr(s.decls.pop().?).?.pop();
+    }
+
+    /// The URI of `pfx`; "" when unbound.
+    fn lookup(s: *const Scope, pfx: []const u8) []const u8 {
+        if (std.mem.eql(u8, pfx, "xml")) return ns_xml;
+        const uris = s.map.get(pfx) orelse return "";
+        return if (uris.items.len > 0) uris.items[uris.items.len - 1] else "";
+    }
+};
+
+/// Re-resolve the namespaces of an element (and its subtree) moved into a
+/// new scope.
+fn resolveTree(a: Allocator, n: *Node) !void {
+    var scope: Scope = .{ .a = a };
+    var path: std.ArrayList(*const Node) = .empty;
+    var up = n.parent;
+    while (up) |p| : (up = p.parent) if (p.kind == .element) try path.append(a, p);
+    var i = path.items.len;
+    while (i > 0) {
+        i -= 1;
+        try scope.enter(path.items[i]);
+    }
+    var stack: std.ArrayList(Frame) = .empty;
+    try scope.enter(n);
+    n.ns = scope.lookup(n.prefix());
+    try stack.append(a, .{ .node = n, .mark = 0 });
+    while (stack.items.len > 0) {
+        const top = &stack.items[stack.items.len - 1];
+        if (top.next == top.node.children.items.len) {
+            scope.undo(top.mark);
+            _ = stack.pop();
+            continue;
+        }
+        const c = top.node.children.items[top.next];
+        top.next += 1;
+        if (c.kind != .element) continue;
+        const m = scope.mark();
+        try scope.enter(c);
+        c.ns = scope.lookup(c.prefix());
+        try stack.append(a, .{ .node = c, .mark = m });
+    }
 }
 
 pub fn createElement(a: Allocator, name: []const u8) !*Node {
@@ -221,16 +317,17 @@ pub const Document = struct {
         return d.node.firstElement();
     }
 
-    /// Serialize as UTF-8 (with the BOM when the input had one).
-    pub fn write(d: *const Document, w: *Writer) Writer.Error!void {
+    /// Serialize as UTF-8 (with the BOM when the input had one). `a`
+    /// holds the walk's stack.
+    pub fn write(d: *const Document, a: Allocator, w: *Writer) WriteError!void {
         if (d.encoding == .utf8_bom) try w.writeAll("\xEF\xBB\xBF");
-        try writeNode(w, d.node);
+        try writeNode(a, w, d.node);
     }
 
     /// Serialize in the input's encoding.
     pub fn toBytes(d: *const Document, a: Allocator) ![]u8 {
         var aw: Writer.Allocating = .init(a);
-        d.write(&aw.writer) catch return error.OutOfMemory;
+        d.write(a, &aw.writer) catch return error.OutOfMemory;
         const utf8 = aw.written();
         return switch (d.encoding) {
             .utf8, .utf8_bom => try aw.toOwnedSlice(),
@@ -239,10 +336,44 @@ pub const Document = struct {
     }
 };
 
-/// Serialize a node and its subtree as UTF-8.
-pub fn writeNode(w: *Writer, n: *const Node) Writer.Error!void {
+/// Serialize a node and its subtree as UTF-8. `a` holds the walk's stack.
+pub fn writeNode(a: Allocator, w: *Writer, n: *const Node) WriteError!void {
+    var stack: std.ArrayList(Frame) = .empty;
+    defer stack.deinit(a);
+    try writeStart(w, n);
+    if (n.kind == .element or n.kind == .document) try stack.append(a, .{ .node = n });
+    while (stack.items.len > 0) {
+        const top = &stack.items[stack.items.len - 1];
+        if (top.next == top.node.children.items.len) {
+            try writeEnd(w, top.node);
+            _ = stack.pop();
+            continue;
+        }
+        const c = top.node.children.items[top.next];
+        top.next += 1;
+        try writeStart(w, c);
+        if (c.kind == .element) try stack.append(a, .{ .node = c });
+    }
+}
+
+/// An element's end tag (when it needs one).
+fn writeEnd(w: *Writer, n: *const Node) Writer.Error!void {
+    if (n.kind != .element) return;
+    const self_closed = if (n.raw != null) n.empty_tag else true;
+    if (n.children.items.len > 0 or !self_closed) {
+        if (n.raw_end) |e| try w.writeAll(e) else {
+            try w.writeAll("</");
+            try w.writeAll(n.name);
+            try w.writeByte('>');
+        }
+    }
+}
+
+/// A node without its children: an element's start tag, or the whole of
+/// any other node.
+fn writeStart(w: *Writer, n: *const Node) Writer.Error!void {
     switch (n.kind) {
-        .document => for (n.children.items) |c| try writeNode(w, c),
+        .document => {},
         .element => {
             const has_children = n.children.items.len > 0;
             if (n.raw) |raw| {
@@ -267,15 +398,6 @@ pub fn writeNode(w: *Writer, n: *const Node) Writer.Error!void {
                     }
                 }
                 try w.writeAll(if (has_children) ">" else "/>");
-            }
-            for (n.children.items) |c| try writeNode(w, c);
-            const self_closed = if (n.raw != null) n.empty_tag else true;
-            if (has_children or !self_closed) {
-                if (n.raw_end) |e| try w.writeAll(e) else {
-                    try w.writeAll("</");
-                    try w.writeAll(n.name);
-                    try w.writeByte('>');
-                }
             }
         },
         .text => if (n.raw) |r| try w.writeAll(r) else try escape(w, n.text, false),
@@ -326,7 +448,7 @@ pub fn parse(a: Allocator, bytes: []const u8) Error!*Document {
         encoding = .utf16be;
         src = try utf16ToUtf8(a, bytes[2..], true);
     }
-    var p: Parser = .{ .a = a, .src = src };
+    var p: Parser = .{ .a = a, .src = src, .scope = .{ .a = a } };
     const node = try p.parseDocument();
     const d = try a.create(Document);
     d.* = .{ .node = node, .encoding = encoding };
@@ -405,8 +527,8 @@ const Parser = struct {
     /// General entities from the internal DTD subset.
     entities: std.StringHashMapUnmanaged([]const u8) = .empty,
     expanded: usize = 0,
-    /// In-scope namespace declarations, innermost last.
-    ns_stack: std.ArrayList([2][]const u8) = .empty,
+    /// In-scope namespace declarations.
+    scope: Scope,
 
     fn parseDocument(p: *Parser) Error!*Node {
         const doc = try p.a.create(Node);
@@ -459,13 +581,15 @@ const Parser = struct {
                 p.pos = t + 1;
                 cur.raw_end = s[start..p.pos];
                 _ = stack.pop();
-                p.ns_stack.shrinkRetainingCapacity(marks.pop().?);
+                p.scope.undo(marks.pop().?);
             } else {
-                const mark = p.ns_stack.items.len;
+                // The stack holds the document node and the open elements.
+                if (stack.items.len > max_depth) return error.TooDeep;
+                const mark = p.scope.mark();
                 const el = try p.startTag();
                 try p.add(cur, el);
                 if (el.empty_tag) {
-                    p.ns_stack.shrinkRetainingCapacity(mark);
+                    p.scope.undo(mark);
                 } else {
                     try stack.append(p.a, el);
                     try marks.append(p.a, mark);
@@ -527,25 +651,9 @@ const Parser = struct {
         }
         p.pos = i;
         el.raw = s[start..i];
-        for (el.attrs.items) |at| {
-            if (std.mem.eql(u8, at.name, "xmlns")) {
-                try p.ns_stack.append(p.a, .{ "", at.value });
-            } else if (std.mem.startsWith(u8, at.name, "xmlns:")) {
-                try p.ns_stack.append(p.a, .{ at.name[6..], at.value });
-            }
-        }
-        el.ns = p.lookup(el.prefix());
+        try p.scope.enter(el);
+        el.ns = p.scope.lookup(el.prefix());
         return el;
-    }
-
-    fn lookup(p: *const Parser, pfx: []const u8) []const u8 {
-        if (std.mem.eql(u8, pfx, "xml")) return ns_xml;
-        var i = p.ns_stack.items.len;
-        while (i > 0) {
-            i -= 1;
-            if (std.mem.eql(u8, p.ns_stack.items[i][0], pfx)) return p.ns_stack.items[i][1];
-        }
-        return "";
     }
 
     /// Skip a DOCTYPE declaration, collecting general entities from its
@@ -790,9 +898,55 @@ test "malformed input" {
     for ([_][]const u8{ "<a>", "<a></b>", "<a b=1/>", "<a b=\"1></a>", "<!-- x", "</a>", "<a><![CDATA[x</a>", "\xFF\xFE<\x00" }) |src| {
         try testing.expectError(error.InvalidXml, parse(a, src));
     }
+    // So is deep nesting, at the limit and beyond.
+    var deep: std.ArrayList(u8) = .empty;
+    for (0..max_depth) |_| try deep.appendSlice(a, "<a>");
+    for (0..max_depth) |_| try deep.appendSlice(a, "</a>");
+    try testing.expectEqualStrings(deep.items, try roundTrip(a, deep.items));
+    for ([_][]const u8{ "<a>", "<a/>" }) |inner| {
+        var s: std.ArrayList(u8) = .empty;
+        for (0..max_depth) |_| try s.appendSlice(a, "<a>");
+        try s.appendSlice(a, inner);
+        try testing.expectError(error.TooDeep, parse(a, s.items));
+    }
     // Exponential entity expansion is refused.
     try testing.expectError(error.InvalidXml, parse(a,
         \\<!DOCTYPE r [<!ENTITY a "&b;&b;"><!ENTITY b "&c;&c;"><!ENTITY c "&d;&d;"><!ENTITY d "&e;&e;">
         \\<!ENTITY e "&f;&f;"><!ENTITY f "&g;&g;"><!ENTITY g "&h;&h;"><!ENTITY h "&i;&i;"><!ENTITY i "&j;&j;"><!ENTITY j "x">]><r>&a;</r>
     ));
+}
+
+test "deep and wide trees are walked without recursion" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Deeper than parse accepts, built in memory.
+    const n = 100_000;
+    const top = try createElement(a, "a");
+    var cur = top;
+    for (0..n) |_| {
+        const c = try createElement(a, "a");
+        try cur.appendChildNs(a, c, "");
+        cur = c;
+    }
+    try cur.appendChild(a, try createText(a, "x"));
+    var aw: Writer.Allocating = .init(a);
+    try writeNode(a, &aw.writer, top);
+    try testing.expectEqual((n + 1) * "<a></a>".len + 1, aw.written().len);
+    try testing.expectEqualStrings("x", try top.textContent(a));
+    // Moving it into a new scope re-resolves every namespace.
+    const root = (try parse(a, "<r xmlns=\"urn:r\"/>")).root().?;
+    try root.appendChild(a, top);
+    try testing.expectEqualStrings("urn:r", cur.ns);
+
+    // Many siblings and namespace declarations parse in linear time.
+    var wide: std.ArrayList(u8) = .empty;
+    try wide.appendSlice(a, "<r");
+    for (0..20_000) |i| try wide.print(a, " xmlns:p{d}=\"urn:{d}\"", .{ i, i });
+    try wide.append(a, '>');
+    for (0..20_000) |i| try wide.print(a, "<p{d}:e/>", .{i});
+    try wide.appendSlice(a, "</r>");
+    const d = try parse(a, wide.items);
+    try testing.expectEqualStrings("urn:19999", d.root().?.children.items[19_999].ns);
+    try testing.expectEqualStrings(wide.items, try d.toBytes(a));
 }
