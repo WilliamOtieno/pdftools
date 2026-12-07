@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""Generate the XFA fixtures in tests/fixtures/xfa/ (python3 stdlib only),
+laid out the way Adobe LiveCycle / AEM Designer saves them.
+
+hybrid.pdf: a static form. The XFA template is mirrored by AcroForm
+fields named by SOM path (form1[0].Page1[0].Name[0]), and /XFA is an
+array of packets: preamble, config, template, datasets, postamble.
+  Name          text, prefilled "Jane Doe" in /V and in the datasets
+  Address       named subform: Street, and an unnamed subform with City, Zip
+  Agree         check box, items 1 / 0
+  Color         radio group (exclGroup) red / green / blue
+  Country       drop-down, display Kenya / Uganda / Tanzania, save KE / UG / TZ
+  BirthDate     date field
+  Notes         bind match="none" (not saved in the data)
+  Email         bind match="dataRef" ref="$.Contact.Email"
+The datasets packet already has data for Name and an empty Address group.
+
+dynamic.pdf: an XFA-only form. The AcroForm has no fields, the catalog
+has /NeedsRendering, the one page is the "Please wait" placeholder, and
+/XFA is one XDP stream without a datasets packet.
+  Applicant     FullName (text), Age (numeric), Member (check box),
+                Plan (exclGroup basic / premium), Languages (multi-select list)
+  Items.Item    repeating subform (occur initial 2): Description, Quantity
+
+Usage: python3 scripts/make_xfa_fixtures.py [out-dir]
+"""
+import os
+import sys
+
+OUT = sys.argv[1] if len(sys.argv) > 1 else "tests/fixtures/xfa"
+
+PREAMBLE = '<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/" timeStamp="2024-05-02T09:30:00Z" uuid="6c1f8a6e-3f0b-4a7d-9c42-1d2f3e4a5b6c">'
+POSTAMBLE = "</xdp:xdp>"
+
+CONFIG = """<config xmlns="http://www.xfa.org/schema/xci/3.1/">
+<agent name="designer">
+   <destination>pdf</destination>
+   <pdf>
+      <fontInfo/>
+   </pdf>
+</agent>
+<present>
+   <pdf>
+      <version>1.7</version>
+      <adobeExtensionLevel>8</adobeExtensionLevel>
+   </pdf>
+   <common/>
+   <xdp>
+      <packets>*</packets>
+   </xdp>
+</present>
+</config>"""
+
+
+def text_field(name, x, y, w, caption, extra="", ui="<textEdit><border><edge stroke=\"lowered\"/></border><margin/></textEdit>", reserve="25mm"):
+    return f"""<field name="{name}" x="{x}" y="{y}" w="{w}" h="9mm">
+   <ui>
+      {ui}
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="{reserve}">
+      <para vAlign="middle"/>
+      <value>
+         <text>{caption}</text>
+      </value>
+   </caption>{extra}
+</field>"""
+
+
+def radio(caption, value, x):
+    return f"""<field w="30mm" h="8mm" x="{x}">
+      <ui>
+         <checkButton shape="round">
+            <border>
+               <edge stroke="lowered"/>
+               <fill/>
+            </border>
+         </checkButton>
+      </ui>
+      <font typeface="Helvetica"/>
+      <margin leftInset="1mm" rightInset="1mm"/>
+      <para vAlign="middle"/>
+      <caption placement="right" reserve="20mm">
+         <para vAlign="middle"/>
+         <value>
+            <text>{caption}</text>
+         </value>
+      </caption>
+      <items>
+         <text>{value}</text>
+      </items>
+   </field>"""
+
+
+CHECK_UI = """<checkButton size="4mm">
+         <border>
+            <edge stroke="lowered"/>
+            <fill/>
+         </border>
+      </checkButton>"""
+
+HYBRID_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0static?>
+<subform name="form1" layout="tb" locale="en_US" restoreState="auto">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+<subform w="8in" h="10.5in" name="Page1">
+<draw name="Title" x="10mm" y="5mm" w="150mm" h="10mm">
+   <ui>
+      <textEdit/>
+   </ui>
+   <value>
+      <text>Membership application</text>
+   </value>
+   <font typeface="Helvetica" size="14pt" weight="bold"/>
+</draw>
+{text_field("Name", "10mm", "20mm", "120mm", "Name", extra='''
+   <assist>
+      <toolTip>Full name</toolTip>
+   </assist>''')}
+<subform name="Address" x="10mm" y="32mm" w="180mm" h="22mm">
+{text_field("Street", "0mm", "0mm", "120mm", "Street")}
+<subform x="0mm" y="11mm" w="180mm" h="11mm">
+{text_field("City", "0mm", "0mm", "80mm", "City")}
+{text_field("Zip", "85mm", "0mm", "45mm", "ZIP", reserve="12mm")}
+</subform>
+</subform>
+<field name="Agree" x="10mm" y="58mm" w="60mm" h="8mm">
+   <ui>
+      {CHECK_UI}
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption placement="right" reserve="50mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>I agree to the terms</text>
+      </value>
+   </caption>
+   <items>
+      <integer>1</integer>
+      <integer>0</integer>
+   </items>
+</field>
+<exclGroup name="Color" x="10mm" y="70mm">
+   {radio("Red", "red", "0mm")}
+   {radio("Green", "green", "35mm")}
+   {radio("Blue", "blue", "70mm")}
+   <border>
+      <edge presence="hidden"/>
+   </border>
+</exclGroup>
+{text_field("Country", "10mm", "82mm", "90mm", "Country", ui='<choiceList><border><edge stroke="lowered"/></border><margin/></choiceList>', extra='''
+   <items>
+      <text>Kenya</text>
+      <text>Uganda</text>
+      <text>Tanzania</text>
+   </items>
+   <items save="1" presence="hidden">
+      <text>KE</text>
+      <text>UG</text>
+      <text>TZ</text>
+   </items>''')}
+{text_field("BirthDate", "10mm", "94mm", "90mm", "Date of birth", ui='<dateTimeEdit><border><edge stroke="lowered"/></border><margin/></dateTimeEdit>', extra='''
+   <value>
+      <date/>
+   </value>''')}
+{text_field("Notes", "10mm", "106mm", "120mm", "Office notes", extra='''
+   <bind match="none"/>''')}
+{text_field("Email", "10mm", "118mm", "120mm", "Email", extra='''
+   <bind match="dataRef" ref="$.Contact.Email"/>''')}
+</subform>
+<proto/>
+</subform>
+</template>"""
+
+HYBRID_DATASETS = """<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+<xfa:data>
+<form1><Page1><Name>Jane Doe</Name><Address xfa:dataNode="dataGroup"/></Page1></form1>
+</xfa:data>
+</xfa:datasets>"""
+
+DYNAMIC_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" locale="en_US" restoreState="auto">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+<subform name="Applicant" layout="tb" w="8in">
+{text_field("FullName", "0mm", "0mm", "120mm", "Full name")}
+{text_field("Age", "0mm", "0mm", "60mm", "Age", ui='<numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>', extra='''
+   <value>
+      <integer/>
+   </value>''')}
+<field name="Member" w="60mm" h="8mm">
+   <ui>
+      {CHECK_UI}
+   </ui>
+   <font typeface="Helvetica"/>
+   <caption placement="right" reserve="50mm">
+      <value>
+         <text>Existing member</text>
+      </value>
+   </caption>
+   <items>
+      <integer>1</integer>
+      <integer>0</integer>
+   </items>
+</field>
+<exclGroup name="Plan" layout="lr-tb" w="120mm">
+   {radio("Basic", "basic", "0mm")}
+   {radio("Premium", "premium", "0mm")}
+</exclGroup>
+{text_field("Languages", "0mm", "0mm", "90mm", "Languages", ui='<choiceList open="multiSelect"><border><edge stroke="lowered"/></border><margin/></choiceList>', extra='''
+   <items>
+      <text>English</text>
+      <text>Swahili</text>
+      <text>French</text>
+   </items>''').replace('h="9mm"', 'h="20mm"')}
+</subform>
+<subform name="Items" layout="tb" w="8in">
+<subform name="Item" layout="lr-tb" w="8in">
+   <occur min="1" max="-1" initial="2"/>
+{text_field("Description", "0mm", "0mm", "120mm", "Item")}
+{text_field("Quantity", "0mm", "0mm", "50mm", "Qty", ui='<numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>', reserve="12mm")}
+</subform>
+</subform>
+<proto/>
+</subform>
+</template>"""
+
+PLEASE_WAIT = [
+    "Please wait...",
+    "",
+    "If this message is not eventually replaced by the proper contents of the document, your PDF",
+    "viewer may not be able to display this type of document.",
+]
+
+
+class Pdf:
+    def __init__(self):
+        self.objs = {}
+        self.next = 1
+
+    def add(self, body=None):
+        n = self.next
+        self.next += 1
+        if body is not None:
+            self.objs[n] = body
+        return n
+
+    def set(self, n, body):
+        self.objs[n] = body
+
+    def stream(self, data, extra=""):
+        # Uncompressed, so the output is the same with any zlib.
+        if isinstance(data, str):
+            data = data.encode("utf-8")
+        return ("<< %s /Length %d >>\nstream\n" % (extra.strip(), len(data))).encode("latin-1") + data + b"\nendstream"
+
+    def write(self, path, root, title):
+        info = self.add("<< /Title %s /Producer (pdftools make_xfa_fixtures.py) >>" % pstr(title))
+        out = bytearray(b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+        offsets = {}
+        for n in sorted(self.objs):
+            offsets[n] = len(out)
+            body = self.objs[n]
+            if isinstance(body, str):
+                body = body.encode("latin-1")
+            out += b"%d 0 obj\n" % n + body + b"\nendobj\n"
+        xref = len(out)
+        size = max(self.objs) + 1
+        out += b"xref\n0 %d\n0000000000 65535 f \n" % size
+        for n in range(1, size):
+            out += (b"%010d 00000 n \n" % offsets[n]) if n in offsets else b"0000000000 65535 f \n"
+        out += b"trailer\n<< /Size %d /Root %d 0 R /Info %d 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (size, root, info, xref)
+        with open(path, "wb") as f:
+            f.write(out)
+        print("wrote", path, len(out), "bytes")
+
+
+def pstr(s):
+    return "(" + s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)") + ")"
+
+
+MM = 72 / 25.4
+
+
+def rect(x_mm, y_mm, w_mm, h_mm):
+    """Designer coordinates (mm from the content area's top left, 0.25in
+    margins on letter paper) to a PDF rectangle."""
+    left = 18 + x_mm * MM
+    top = 792 - 18 - y_mm * MM
+    return [round(left, 2), round(top - h_mm * MM, 2), round(left + w_mm * MM, 2), round(top, 2)]
+
+
+def hybrid():
+    p = Pdf()
+    cat = p.add()
+    pages = p.add()
+    page = p.add()
+    helv = p.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /Helv >>")
+    zadb = p.add("<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats /Name /ZaDb >>")
+    annots = []
+
+    def node(name, parent=None):
+        n = p.add()
+        return {"num": n, "name": name, "parent": parent, "kids": []}
+
+    def finish(nd):
+        d = "<< /T %s" % pstr(nd["name"])
+        if nd["parent"]:
+            d += " /Parent %d 0 R" % nd["parent"]["num"]
+        d += " /Kids [%s] >>" % " ".join("%d 0 R" % k for k in nd["kids"])
+        p.set(nd["num"], d)
+
+    def widget(parent, name, r, ft, extra, ap):
+        n = p.add()
+        d = "<< /Type /Annot /Subtype /Widget /FT /%s /T %s /Parent %d 0 R /Rect [%s] /F 4 /P %d 0 R %s /AP %s >>" % (
+            ft, pstr(name), parent["num"], " ".join(str(v) for v in r), page, extra, ap)
+        p.set(n, d)
+        parent["kids"].append(n)
+        annots.append(n)
+        return n
+
+    def text_ap(r, value=""):
+        w = r[2] - r[0]
+        h = r[3] - r[1]
+        body = "0.5 0.5 0.5 RG 0.5 0.5 %g %g re s\n/Tx BMC\n" % (w - 1, h - 1)
+        if value:
+            body += "q BT /Helv 10 Tf 0 g 2 %g Td %s Tj ET Q\n" % (h / 2 - 3.5, pstr(value))
+        body += "EMC\n"
+        s = p.add(p.stream(body, "/Type /XObject /Subtype /Form /BBox [0 0 %g %g] /Resources << /Font << /Helv %d 0 R >> >>" % (w, h, helv)))
+        return "<< /N %d 0 R >>" % s
+
+    def check_ap(r, on_name, round_=False):
+        w = r[2] - r[0]
+        h = r[3] - r[1]
+        if round_:
+            mark = "q 0 g %g %g m %g %g l %g %g l h f Q\n" % (w / 2 - 2, h / 2 - 2, w / 2 + 2, h / 2 - 2, w / 2, h / 2 + 2)
+        else:
+            mark = "q BT 0 g /ZaDb %g Tf %g %g Td (4) Tj ET Q\n" % (h * 0.8, w * 0.15, h * 0.2)
+        frame = "0.5 0.5 0.5 RG 0.5 0.5 %g %g re s\n" % (w - 1, h - 1)
+        res = "/Resources << /Font << /ZaDb %d 0 R >> >>" % zadb
+        on = p.add(p.stream(frame + mark, "/Type /XObject /Subtype /Form /BBox [0 0 %g %g] %s" % (w, h, res)))
+        off = p.add(p.stream(frame, "/Type /XObject /Subtype /Form /BBox [0 0 %g %g]" % (w, h)))
+        return "<< /N << /%s %d 0 R /Off %d 0 R >> /D << /%s %d 0 R /Off %d 0 R >> >>" % (on_name, on, off, on_name, on, off)
+
+    form1 = node("form1[0]")
+    page1 = node("Page1[0]", form1)
+    form1["kids"].append(page1["num"])
+    tx = "/DA (/Helv 10 Tf 0 g) /Ff 0"
+
+    labels = []
+
+    def text(parent, name, x, y, w, caption, reserve=25, value=None, ff=0, tu=None):
+        r = rect(x + reserve, y, w - reserve, 9)
+        extra = "/DA (/Helv 10 Tf 0 g) /Ff %d" % ff
+        if tu:
+            extra += " /TU %s" % pstr(tu)
+        if value is not None:
+            extra += " /V %s" % pstr(value)
+        widget(parent, name, r, "Tx", extra, text_ap(r, value or ""))
+        labels.append((rect(x, y, reserve, 9), caption))
+
+    text(page1, "Name[0]", 10, 20, 120, "Name", value="Jane Doe", tu="Full name")
+    address = node("Address[0]", page1)
+    page1["kids"].append(address["num"])
+    text(address, "Street[0]", 10, 32, 120, "Street")
+    unnamed = node("#subform[0]", address)
+    address["kids"].append(unnamed["num"])
+    text(unnamed, "City[0]", 10, 43, 80, "City")
+    text(unnamed, "Zip[0]", 95, 43, 45, "ZIP", reserve=12)
+
+    r = rect(10, 60, 4, 4)
+    widget(page1, "Agree[0]", r, "Btn", "/DA (/ZaDb 0 Tf 0 g) /Ff 0 /V /Off /AS /Off /MK << /CA (4) >>", check_ap(r, "1"))
+    labels.append((rect(16, 58, 50, 8), "I agree to the terms"))
+
+    color = p.add()
+    kids = []
+    for i, (cap, val) in enumerate([("Red", "red"), ("Green", "green"), ("Blue", "blue")]):
+        r = rect(11 + 35 * i, 72, 4, 4)
+        k = p.add("<< /Type /Annot /Subtype /Widget /Parent %d 0 R /Rect [%s] /F 4 /P %d 0 R /AS /Off /MK << /CA (l) >> /AP %s >>" % (
+            color, " ".join(str(v) for v in r), page, check_ap(r, val, round_=True)))
+        kids.append(k)
+        annots.append(k)
+        labels.append((rect(17 + 35 * i, 70, 20, 8), cap))
+    p.set(color, "<< /FT /Btn /T (Color[0]) /Parent %d 0 R /Ff 49152 /V /Off /DA (/ZaDb 0 Tf 0 g) /Kids [%s] >>" % (
+        page1["num"], " ".join("%d 0 R" % k for k in kids)))
+    page1["kids"].append(color)
+
+    r = rect(35, 82, 65, 9)
+    widget(page1, "Country[0]", r, "Ch", "/DA (/Helv 10 Tf 0 g) /Ff 131072 /Opt [[(KE) (Kenya)] [(UG) (Uganda)] [(TZ) (Tanzania)]]", text_ap(r))
+    labels.append((rect(10, 82, 25, 9), "Country"))
+    text(page1, "BirthDate[0]", 10, 94, 90, "Date of birth")
+    text(page1, "Notes[0]", 10, 106, 120, "Office notes")
+    text(page1, "Email[0]", 10, 118, 120, "Email")
+
+    for nd in (form1, page1, address, unnamed):
+        finish(nd)
+
+    content = "BT /Helv 14 Tf 0 g %g %g Td (Membership application) Tj ET\n" % (rect(10, 5, 150, 10)[0], rect(10, 5, 150, 10)[1] + 8)
+    for r, cap in labels:
+        content += "BT /Helv 10 Tf 0 g %g %g Td %s Tj ET\n" % (r[0], r[1] + 8, pstr(cap))
+    contents = p.add(p.stream(content))
+    p.set(page, "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Helv %d 0 R >> >> /Contents %d 0 R /Annots [%s] >>" % (
+        pages, helv, contents, " ".join("%d 0 R" % a for a in annots)))
+    p.set(pages, "<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % page)
+
+    packets = [("preamble", PREAMBLE), ("config", CONFIG), ("template", HYBRID_TEMPLATE), ("datasets", HYBRID_DATASETS), ("postamble", POSTAMBLE)]
+    xfa = " ".join("%s %d 0 R" % (pstr(name), p.add(p.stream(body))) for name, body in packets)
+    af = p.add("<< /Fields [%d 0 R] /DR << /Font << /Helv %d 0 R /ZaDb %d 0 R >> >> /DA (/Helv 0 Tf 0 g) /XFA [%s] >>" % (form1["num"], helv, zadb, xfa))
+    p.set(cat, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R >>" % (pages, af))
+    p.write(os.path.join(OUT, "hybrid.pdf"), cat, "Hybrid XFA form")
+
+
+def dynamic():
+    p = Pdf()
+    cat = p.add()
+    pages = p.add()
+    page = p.add()
+    helv = p.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    content = "BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL\n" + "".join("%s Tj T*\n" % pstr(line) for line in PLEASE_WAIT) + "ET\n"
+    contents = p.add(p.stream(content))
+    p.set(page, "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> >> /Contents %d 0 R >>" % (pages, helv, contents))
+    p.set(pages, "<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % page)
+    xdp = '<?xml version="1.0" encoding="UTF-8"?>\n' + PREAMBLE + "\n" + CONFIG + "\n" + DYNAMIC_TEMPLATE + "\n" + POSTAMBLE + "\n"
+    xfa = p.add(p.stream(xdp))
+    af = p.add("<< /Fields [] /XFA %d 0 R >>" % xfa)
+    p.set(cat, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R /NeedsRendering true >>" % (pages, af))
+    p.write(os.path.join(OUT, "dynamic.pdf"), cat, "Dynamic XFA form")
+
+
+os.makedirs(OUT, exist_ok=True)
+hybrid()
+dynamic()
