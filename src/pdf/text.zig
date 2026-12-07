@@ -509,6 +509,12 @@ const GState = struct {
 };
 
 const max_form_depth = 12;
+/// Per-page caps on form XObject and appearance-stream runs and the bytes
+/// they interpret, and on collected glyphs. Forms that draw other forms
+/// many times over grow exponentially with nesting.
+const max_form_runs = 1 << 17;
+const max_form_bytes = 256 << 20;
+const max_glyphs = 1 << 21;
 
 const Extractor = struct {
     doc: *Document,
@@ -520,6 +526,10 @@ const Extractor = struct {
     fonts: std.AutoHashMapUnmanaged(usize, *Font) = .empty,
     glyphs: std.ArrayList(Glyph) = .empty,
     form_stack: std.ArrayList(usize) = .empty,
+    /// Decoded forms and appearance streams, by stream ("" when corrupt).
+    form_data: std.AutoHashMapUnmanaged(usize, []const u8) = .empty,
+    form_runs_left: usize = 0,
+    form_bytes_left: usize = 0,
     seq: u32 = 0,
 
     fn init(doc: *Document, gpa: Allocator) Extractor {
@@ -531,12 +541,27 @@ const Extractor = struct {
         ex.page_arena.deinit();
         ex.fonts.deinit(ex.gpa);
         ex.form_stack.deinit(ex.gpa);
+        ex.form_data.deinit(ex.gpa);
+    }
+
+    /// The decoded content of a form or appearance stream, or null once
+    /// this page's form budget is spent.
+    fn formContent(ex: *Extractor, s: *const Stream) !?[]const u8 {
+        const gop = try ex.form_data.getOrPut(ex.gpa, @intFromPtr(s));
+        if (!gop.found_existing) gop.value_ptr.* = ex.doc.decodeStream(s) catch "";
+        const data = gop.value_ptr.*;
+        if (ex.form_runs_left == 0 or data.len > ex.form_bytes_left) return null;
+        ex.form_runs_left -= 1;
+        ex.form_bytes_left -= data.len;
+        return data;
     }
 
     fn page(ex: *Extractor, index: usize, w: *std.Io.Writer) !void {
         _ = ex.page_arena.reset(.retain_capacity);
         ex.glyphs = .empty;
         ex.seq = 0;
+        ex.form_runs_left = max_form_runs;
+        ex.form_bytes_left = max_form_bytes;
         const doc = ex.doc;
         const pd = try doc.pageDict(index);
         const res = if (try doc.pageAttr(pd, "Resources")) |r| r.asDict() else null;
@@ -715,7 +740,7 @@ const Extractor = struct {
             const sx = (rect[2] - rect[0]) / bw;
             const sy = (rect[3] - rect[1]) / bh;
             const fit: Matrix = .{ sx, 0, 0, sy, rect[0] - lo[0] * sx, rect[1] - lo[1] * sy };
-            const data = doc.decodeStream(s) catch continue;
+            const data = (try ex.formContent(s)) orelse return;
             var gs: GState = .{ .ctm = mul(m, fit) };
             const res = try doc.getDict(s.dict, "Resources");
             ex.run(data, res, &gs, 1) catch |err| switch (err) {
@@ -777,7 +802,7 @@ const Extractor = struct {
         if (!std.mem.eql(u8, st, "Form")) return;
         const id = @intFromPtr(s);
         for (ex.form_stack.items) |f| if (f == id) return; // cycle
-        const data = doc.decodeStream(s) catch return;
+        const data = (try ex.formContent(s)) orelse return;
         const form_res = (doc.getDict(s.dict, "Resources") catch null) orelse res;
         var inner = gs.*;
         inner.ctm = mul(matrixFrom(doc, s.dict.get("Matrix")), gs.ctm);
@@ -816,7 +841,7 @@ const Extractor = struct {
             // Em size: length of the text-space unit vector perpendicular to the baseline.
             const up = if (f.vertical) [2]f64{ m[0], m[1] } else [2]f64{ m[2], m[3] };
             const size = @abs(fs) * f.em * @sqrt(up[0] * up[0] + up[1] * up[1]);
-            if (size > 0.01 and std.math.isFinite(o[0]) and std.math.isFinite(o[1])) {
+            if (size > 0.01 and std.math.isFinite(o[0]) and std.math.isFinite(o[1]) and ex.glyphs.items.len < max_glyphs) {
                 const text = if (uni.len > 0) try a.dupe(u8, uni) else "";
                 try ex.glyphs.append(a, .{
                     .x = o[0],
@@ -1685,4 +1710,25 @@ test "rotated page and form xobject" {
     const t = try extractPage(doc, gpa, 0);
     defer gpa.free(t);
     try testing.expectEqualStrings("Top\nInside\n", t);
+}
+
+test "forms drawn exponentially often are cut off" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Forms 6..16 each draw the next one 8 times; 17 shows text.
+    var objs: std.ArrayList([]const u8) = .empty;
+    try objs.append(a, "<< /Type /Font /Subtype /Type1 /BaseFont /Courier >>");
+    for (6..17) |n| {
+        const body = "/X Do /X Do /X Do /X Do /X Do /X Do /X Do /X Do";
+        try objs.append(a, try std.fmt.allocPrint(a, "<< /Subtype /Form /BBox [0 0 9 9] /Resources << /XObject << /X {d} 0 R >> >> /Length {d} >>\nstream\n{s}\nendstream", .{ n + 1, body.len, body }));
+    }
+    const leaf = "BT /F1 12 Tf 10 10 Td (x) Tj ET";
+    try objs.append(a, try std.fmt.allocPrint(a, "<< /Subtype /Form /BBox [0 0 9 9] /Resources << /Font << /F1 5 0 R >> >> /Length {d} >>\nstream\n{s}\nendstream", .{ leaf.len, leaf }));
+    const doc = try testDoc(gpa, "/X Do", objs.items, "/F1 5 0 R >> /XObject << /X 6 0 R");
+    defer doc.deinit();
+    const t = try extractPage(doc, gpa, 0);
+    defer gpa.free(t);
+    try testing.expect(std.mem.indexOfScalar(u8, t, 'x') != null);
 }
