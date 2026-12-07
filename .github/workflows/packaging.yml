@@ -51,7 +51,9 @@ jobs:
           bash scripts/manifests.sh "$BASE_URL" dist/manifests-test
       - uses: ./.github/actions/freebsd-pkg
       - name: Repository site
-        run: SIGNING_KEY=${{ steps.package.outputs.fingerprint }} bash scripts/repo.sh site file:///site
+        env:
+          SIGNING_KEY: ${{ steps.package.outputs.fingerprint }}
+        run: bash scripts/repo.sh site file:///site
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
@@ -220,12 +222,14 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
         with:
           api-level: ${{ matrix.api-level }}
           target: google_apis
           arch: x86_64
           disable-animations: true
-          script: bash scripts/android-termux.sh termux.apk dist/pdftools-${{ needs.build.outputs.version }}-termux-x86_64.deb
+          script: bash scripts/android-termux.sh termux.apk "dist/pdftools-$VERSION-termux-x86_64.deb"
 
   aur:
     needs: build
@@ -295,13 +299,15 @@ jobs:
           brew style local/pdftools/pdftools
           brew audit --strict local/pdftools/pdftools
       - name: Install and test
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
         run: |
           (cd dist && python3 -m http.server 8000 --bind 127.0.0.1 > /dev/null 2>&1 &)
           for _ in $(seq 1 50); do curl -sf "$BASE_URL/SHA256SUMS" > /dev/null && break; sleep 0.2; done
           cp dist/manifests-test/homebrew/pdftools.rb "$(brew --repository local/pdftools)/Formula/"
           brew install local/pdftools/pdftools
           brew test local/pdftools/pdftools
-          test "$(brew list --versions pdftools)" = "pdftools ${{ needs.build.outputs.version }}"
+          test "$(brew list --versions pdftools)" = "pdftools $VERSION"
       - run: bash scripts/smoke.sh "$(brew --prefix)/bin/pdftools"
 
   scoop:

@@ -48,12 +48,14 @@ jobs:
         with:
           persist-credentials: false
       - name: Install from the apt repository
+        env:
+          VERSION: ${{ needs.latest.outputs.version }}
         run: |
           curl -fsSL "$SITE_URL/pdftools.gpg" | sudo tee /usr/share/keyrings/pdftools.gpg > /dev/null
           echo "deb [signed-by=/usr/share/keyrings/pdftools.gpg] $SITE_URL/deb stable main" | sudo tee /etc/apt/sources.list.d/pdftools.list
           sudo apt-get update
           sudo apt-get install -y pdftools
-          test "$(pdftools version)" = "pdftools ${{ needs.latest.outputs.version }}"
+          test "$(pdftools version)" = "pdftools $VERSION"
       - run: bash scripts/smoke.sh /usr/bin/pdftools
 
   dnf:
@@ -70,10 +72,12 @@ jobs:
         with:
           persist-credentials: false
       - name: Install from the dnf repository
+        env:
+          VERSION: ${{ needs.latest.outputs.version }}
         run: |
           curl -fsSL -o /etc/yum.repos.d/pdftools.repo "$SITE_URL/pdftools.repo"
           dnf install -y pdftools
-          test "$(pdftools version)" = "pdftools ${{ needs.latest.outputs.version }}"
+          test "$(pdftools version)" = "pdftools $VERSION"
       - run: bash scripts/smoke.sh /usr/bin/pdftools
 
   freebsd:
@@ -100,11 +104,13 @@ jobs:
       - if: steps.check.outputs.published
         name: Install from the pkg repository
         uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        env:
+          VERSION: ${{ needs.latest.outputs.version }}
         with:
           release: ${{ matrix.release }}
           arch: ${{ matrix.arch }}
           copyback: false
-          envs: SITE_URL
+          envs: SITE_URL VERSION
           # Without PKG_RWHICH_DATABASE=no, pkg update recompresses the file list of
           # every FreeBSD package: over a minute, and over ten under emulation.
           prepare: env ASSUME_ALWAYS_YES=yes PKG_RWHICH_DATABASE=no pkg install -y bash curl
@@ -115,7 +121,7 @@ jobs:
             fetch -o /usr/local/etc/pkg/keys/pdftools.pub "$SITE_URL/pdftools.pub"
             fetch -o /usr/local/etc/pkg/repos/pdftools.conf "$SITE_URL/pdftools.conf"
             pkg install -y pdftools
-            test "$(pdftools version)" = "pdftools ${{ needs.latest.outputs.version }}"
+            test "$(pdftools version)" = "pdftools $VERSION"
             bash scripts/smoke.sh /usr/local/bin/pdftools
 
   termux:
@@ -142,10 +148,12 @@ jobs:
         name: Install with pkg in a Termux container
         # The container's entrypoint switches to Termux's user without the
         # environment, so the values go into the script itself.
+        env:
+          VERSION: ${{ needs.latest.outputs.version }}
         run: |
           {
-            echo "SITE_URL=$SITE_URL"
-            echo "VERSION=${{ needs.latest.outputs.version }}"
+            printf 'SITE_URL=%q\n' "$SITE_URL"
+            printf 'VERSION=%q\n' "$VERSION"
             cat <<'EOF'
           set -euo pipefail
           PREFIX=${PREFIX:-/data/data/com.termux/files/usr}
@@ -184,11 +192,15 @@ jobs:
       - name: Download and check the archive
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.latest.outputs.tag }}
+          VERSION: ${{ needs.latest.outputs.version }}
+          PLATFORM: ${{ matrix.platform }}
+          EXT: ${{ matrix.ext }}
         run: |
-          name=pdftools-${{ needs.latest.outputs.version }}-${{ matrix.platform }}
-          gh release download "${{ needs.latest.outputs.tag }}" --repo "$GITHUB_REPOSITORY" --pattern "$name.${{ matrix.ext }}" --pattern SHA256SUMS
-          grep " $name.${{ matrix.ext }}\$" SHA256SUMS | sha256sum -c -
-          if [ "${{ matrix.ext }}" = zip ]; then unzip -q "$name.zip"; else tar -xzf "$name.tar.gz"; fi
+          name=pdftools-$VERSION-$PLATFORM
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern "$name.$EXT" --pattern SHA256SUMS
+          grep " $name.$EXT\$" SHA256SUMS | sha256sum -c -
+          if [ "$EXT" = zip ]; then unzip -q "$name.zip"; else tar -xzf "$name.tar.gz"; fi
           echo "BIN=$PWD/$name/pdftools" >> "$GITHUB_ENV"
       - run: bash scripts/smoke.sh "$BIN"
 
@@ -216,9 +228,11 @@ jobs:
             echo "::notice::the Homebrew tap has no pdftools formula yet"
           fi
       - if: steps.check.outputs.published
+        env:
+          VERSION: ${{ needs.latest.outputs.version }}
         run: |
           brew install williamotieno/tap/pdftools
-          test "$(brew list --versions pdftools)" = "pdftools ${{ needs.latest.outputs.version }}"
+          test "$(brew list --versions pdftools)" = "pdftools $VERSION"
           bash scripts/smoke.sh "$(brew --prefix)/bin/pdftools"
 
   scoop:
@@ -268,13 +282,15 @@ jobs:
             echo "::notice::pdftools-bin is not on the AUR yet"
           fi
       - if: steps.check.outputs.published
+        env:
+          VERSION: ${{ needs.latest.outputs.version }}
         run: |
           useradd -m builder
           sudo -u builder git clone -q https://aur.archlinux.org/pdftools-bin.git /home/builder/pdftools-bin
           cd /home/builder/pdftools-bin
           sudo -u builder makepkg --noconfirm
           pacman -U --noconfirm pdftools-bin-*.pkg.tar.zst
-          test "$(pdftools version)" = "pdftools ${{ needs.latest.outputs.version }}"
+          test "$(pdftools version)" = "pdftools $VERSION"
       - if: steps.check.outputs.published
         run: bash scripts/smoke.sh /usr/bin/pdftools
 
