@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 """Mutation fuzzer for pdftools.
 
-Mutates seed PDFs (the fixtures, raw and uncompressed by pdftools itself) and
-runs the read-only commands, plus merge/split/rotate/flatten into a temporary
-directory, on each mutant. Build the binary with runtime safety first, so
-out-of-bounds access and integer overflow panic instead of being undefined:
+--kind pdf (the default) mutates seed PDFs (the fixtures, raw and
+uncompressed by pdftools itself) and runs the read-only commands, plus
+merge/split/rotate/flatten/unpack into a temporary directory, on each mutant.
+--kind image mutates the PNG and JPEG fixtures for convert and stamp,
+--kind data FDF and XFDF exported from the form fixtures (and a JSON
+sample) for fill, and --kind pem the DER inside the signing fixtures'
+certificates and keys for sign and signatures --trust. Build the binary
+with runtime safety first, so out-of-bounds access and integer overflow
+panic instead of being undefined:
 
     zig build -Doptimize=ReleaseSafe -p zig-out/fuzz
     python3 scripts/fuzz.py --bin zig-out/fuzz/bin/pdftools --cases 20000
+    python3 scripts/fuzz.py --bin zig-out/fuzz/bin/pdftools --kind image
 
 A crash (signal or panic), a timeout, or a run whose resident memory exceeds
 --max-rss (the run is killed at that point) is saved under WORK/crashes with
@@ -16,6 +22,7 @@ Corpus and crash files are not meant to be committed.
 """
 
 import argparse
+import base64
 import ctypes
 import hashlib
 import os
@@ -46,6 +53,35 @@ COMMANDS = [
     ["unpack", "{in}", "-d", "{out}/u"],
 ]
 
+# Fixed inputs ({form}, {plain}, ...) are paths under the fixtures directory.
+FIXED = {
+    "form": "forms/form.pdf",
+    "plain": "sign/unsigned.pdf",
+    "signed": "sign/pyhanko-rsa.pdf",
+    "cert": "sign/signer-ec.pem",
+    "key": "sign/signer-ec.key",
+}
+
+# Each kind: file extension of the mutants and the commands run on them.
+KINDS = {
+    "pdf": (".pdf", COMMANDS),
+    "image": (".img", [
+        ["convert", "{in}", "-o", "{out}/c.pdf"],
+        ["convert", "{in}", "--alpha-off", "--page", "a4", "-o", "{out}/c.pdf"],
+        ["stamp", "{plain}", "{in}", "-o", "{out}/s.pdf"],
+    ]),
+    "data": (".dat", [
+        ["fill", "{form}", "{in}", "-o", "{out}/f.pdf"],
+        ["fill", "{form}", "{in}", "--flatten", "-o", "{out}/f.pdf"],
+    ]),
+    "pem": (".pem", [
+        ["sign", "{plain}", "--cert", "{in}", "--key", "{key}", "-o", "{out}/s.pdf"],
+        ["sign", "{plain}", "--cert", "{cert}", "--key", "{in}", "-o", "{out}/s.pdf"],
+        ["sign", "{plain}", "--cert", "{cert}", "--key", "{key}", "--chain", "{in}", "-o", "{out}/s.pdf"],
+        ["signatures", "{signed}", "--no-system-trust", "--trust", "{in}"],
+    ]),
+}
+
 TOKENS = [b"[", b"]", b"<<", b">>", b"(", b")", b"<", b">", b"/", b" R ", b" 0 R",
           b" obj ", b"endobj", b"stream\n", b"endstream", b"xref\n", b"trailer",
           b"/Prev 0", b"/Length 999999999", b"/W [4 4 4]", b"/Size 8388607",
@@ -56,6 +92,16 @@ TOKENS = [b"[", b"]", b"<<", b">>", b"(", b")", b"<", b">", b"/", b" R ", b" 0 R
           b"4294967295", b"9223372036854775807", b"1e308", b"/Type /Page",
           b"/Type /Pages", b"/Subtype /Form", b"/XObject", b"Do", b"BT", b"Tj",
           b"/UF (../x)", b"/F (/tmp/x)", b"\\", b"%", b"\x00", b"\xff"]
+
+# Tokens for the FDF/XFDF/JSON and DER inputs.
+DATA_TOKENS = [b"{", b"}", b"[", b"]", b'"', b'":', b"\\u0000", b"\\ud800", b"1e999",
+               b"<field name=\"", b"</field>", b"<value>", b"</value>", b"&#0;",
+               b"&amp;", b"<!DOCTYPE x [<!ENTITY a \"b\">]>", b"<![CDATA[", b"]]>",
+               b"/T (a.b.c)", b"/Kids [", b"/V ", b"\xfe\xff", b"\\", b"\x00"]
+DER_TOKENS = [b"\x30\x80", b"\x24\x80", b"\x00\x00", b"\x30\x84\xff\xff\xff\xff",
+              b"\x02\x09\x7f\xff\xff\xff\xff\xff\xff\xff\xff", b"\x02\x01\x00",
+              b"\x06\x03\x55\x1d\x13", b"\x01\x01\xff", b"\x03\x01\x00", b"\x04\x00",
+              b"\xa0\x03\x02\x01\x7f", b"\x17\x0d991231235959Z"]
 
 NUM_RE = re.compile(rb"\d+")
 
@@ -77,7 +123,7 @@ def rss_of(pid):
         return 0
 
 
-def mutate(rng, data, seeds):
+def mutate(rng, data, seeds, tokens=TOKENS):
     data = bytearray(data)
     for _ in range(rng.choice((1, 1, 2, 3, 5, 10))):
         if not data:
@@ -95,8 +141,8 @@ def mutate(rng, data, seeds):
         elif op == 3:  # duplicate a chunk
             n = rng.randrange(1, 256)
             data[pos:pos] = data[pos:pos + n] * rng.choice((1, 2, 16))
-        elif op == 4:  # insert a PDF token
-            data[pos:pos] = rng.choice(TOKENS)
+        elif op == 4:  # insert a token of the format
+            data[pos:pos] = rng.choice(tokens)
         elif op == 5:  # replace a number
             m = list(NUM_RE.finditer(data))
             if m:
@@ -116,10 +162,62 @@ def mutate(rng, data, seeds):
     return bytes(data)
 
 
+def pem_parts(text):
+    """(label, DER) of each PEM block."""
+    return [(m.group(1), base64.b64decode(re.sub(rb"\s", b"", m.group(2))))
+            for m in re.finditer(rb"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END ", text, re.S)]
+
+
+def to_pem(label, der):
+    b64 = base64.b64encode(der)
+    lines = [b64[i:i + 64] for i in range(0, len(b64), 64)]
+    return b"-----BEGIN " + label + b"-----\n" + b"\n".join(lines) + b"\n-----END " + label + b"-----\n"
+
+
+def load_seeds(kind, binary, dirs, work):
+    """Seeds as (label, bytes); the label is the PEM label for --kind pem."""
+    exts = {"pdf": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
+            "pem": (".pem", ".key")}[kind]
+    files = []
+    for s in dirs:
+        for root, _, names in os.walk(s):
+            files += [os.path.join(root, f) for f in names if f.lower().endswith(exts)]
+    seeds = []
+    for i, f in enumerate(sorted(files)):
+        with open(f, "rb") as fh:
+            data = fh.read()
+        if kind == "pem":
+            seeds += pem_parts(data)
+        elif kind == "data":
+            # Form data exported from every PDF that has fields.
+            for flag, ext in (([], "fdf"), (["--xfdf"], "xfdf")):
+                dst = os.path.join(work, f"seed{i}.{ext}")
+                r = subprocess.run([binary, "fdf", f, "-o", dst] + flag, capture_output=True)
+                if r.returncode == 0 and os.path.getsize(dst) > 0:
+                    with open(dst, "rb") as fh:
+                        seeds.append((b"", fh.read()))
+        else:
+            seeds.append((b"", data))
+            plain = os.path.join(work, f"seed{i}-u.pdf")
+            if kind == "pdf" and subprocess.run([binary, "uncompress", f, "-o", plain],
+                                                capture_output=True).returncode == 0:
+                with open(plain, "rb") as fh:
+                    seeds.append((b"", fh.read()))
+    if kind == "data":
+        seeds.append((b"", b'{"name": "Ann", "agree": true, "langs": ["English", "fr"], '
+                           b'"person.name.first": "Bo", "notes": "a\\nb"}'))
+    return seeds
+
+
 def run_one(args):
-    binary, case_path, cmd, timeout, max_rss = args
+    binary, case_path, cmd, timeout, max_rss, fixed = args
     out = tempfile.mkdtemp(prefix="fz")
-    argv = [binary] + [a.replace("{in}", case_path).replace("{out}", out) for a in cmd]
+    argv = [binary]
+    for a in cmd:
+        a = a.replace("{in}", case_path).replace("{out}", out)
+        for k, v in fixed.items():
+            a = a.replace("{" + k + "}", v)
+        argv.append(a)
     try:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                              stderr=subprocess.PIPE, cwd=out)
@@ -158,7 +256,9 @@ def run_one(args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bin", default="zig-out/fuzz/bin/pdftools")
-    ap.add_argument("--seeds", nargs="*", default=["tests/fixtures"])
+    ap.add_argument("--kind", choices=sorted(KINDS), default="pdf", help="what to mutate")
+    ap.add_argument("--fixtures", default="tests/fixtures")
+    ap.add_argument("--seeds", nargs="*", default=None, help="seed directories (default: --fixtures)")
     ap.add_argument("--work", default="zig-out/fuzz-work")
     ap.add_argument("--cases", type=int, default=2000, help="mutants to generate")
     ap.add_argument("--jobs", type=int, default=1)
@@ -174,19 +274,14 @@ def main():
     os.makedirs(cases_dir, exist_ok=True)
     os.makedirs(crash_dir, exist_ok=True)
 
-    seed_files = []
-    for s in args.seeds:
-        for root, _, files in os.walk(s):
-            seed_files += [os.path.join(root, f) for f in files if f.endswith(".pdf")]
-    seeds = []
-    for i, f in enumerate(sorted(seed_files)):
-        with open(f, "rb") as fh:
-            seeds.append(fh.read())
-        plain = os.path.join(work, f"seed{i}-u.pdf")
-        if subprocess.run([binary, "uncompress", f, "-o", plain], capture_output=True).returncode == 0:
-            with open(plain, "rb") as fh:
-                seeds.append(fh.read())
-    print(f"{len(seeds)} seeds, {len(COMMANDS)} commands, {args.cases} mutants", flush=True)
+    ext, commands = KINDS[args.kind]
+    fixed = {k: os.path.abspath(os.path.join(args.fixtures, v)) for k, v in FIXED.items()}
+    seeds = load_seeds(args.kind, binary, args.seeds or [args.fixtures], work)
+    if not seeds:
+        sys.exit("no seeds found")
+    tokens = {"pdf": TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS, "pem": DER_TOKENS}[args.kind]
+    raw = [d for _, d in seeds]
+    print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
 
     runs = found = 0
     seen = set()
@@ -196,16 +291,20 @@ def main():
         for b in range(0, args.cases, batch):
             jobs = []
             for i in range(b, min(b + batch, args.cases)):
-                path = os.path.join(cases_dir, f"c{i % (batch * 2)}.pdf")
+                path = os.path.join(cases_dir, f"c{i % (batch * 2)}{ext}")
+                label, data = rng.choice(seeds)
+                data = mutate(rng, data, raw, tokens)
+                if args.kind == "pem":
+                    data = to_pem(label, data)
                 with open(path, "wb") as fh:
-                    fh.write(mutate(rng, rng.choice(seeds), seeds))
-                jobs += [(binary, path, c, args.timeout, args.max_rss) for c in COMMANDS]
+                    fh.write(data)
+                jobs += [(binary, path, c, args.timeout, args.max_rss, fixed) for c in commands]
             for res in pool.map(run_one, jobs):
                 runs += 1
                 if res is None:
                     continue
                 kind, argv, err = res
-                case = argv[[a.endswith(".pdf") and "/cases/" in a for a in argv].index(True)]
+                case = argv[["/cases/" in a for a in argv].index(True)]
                 with open(case, "rb") as fh:
                     data = fh.read()
                 h = hashlib.sha1(data).hexdigest()[:12]
@@ -215,11 +314,11 @@ def main():
                 seen.add(key)
                 found += 1
                 dst = os.path.join(crash_dir, f"{kind}-{argv[1]}-{h}")
-                with open(dst + ".pdf", "wb") as fh:
+                with open(dst + ext, "wb") as fh:
                     fh.write(data)
                 with open(dst + ".txt", "wb") as fh:
                     fh.write(" ".join(argv).encode() + b"\n" + err)
-                print(f"{kind}: {' '.join(argv[1:3])} -> {dst}.pdf", flush=True)
+                print(f"{kind}: {' '.join(argv[1:3])} -> {dst}{ext}", flush=True)
             print(f"{min(b + batch, args.cases)} mutants, {runs} runs, {found} findings, "
                   f"{time.monotonic() - t0:.0f}s", flush=True)
     return 1 if found else 0
