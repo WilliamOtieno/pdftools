@@ -12,6 +12,7 @@ fx=tests/fixtures
 book=$fx/server/book10.pdf
 letter=$fx/server/letter.pdf
 form=$fx/forms/form.pdf
+content=$fx/content/edit.pdf
 hybrid=$fx/xfa/hybrid.pdf
 dynamic=$fx/xfa/dynamic.pdf
 sign=$fx/sign
@@ -118,6 +119,22 @@ expect "sign integrity" 2 "$(grep -c '^  Integrity: *ok' "$out/signed.txt")"
 expect "sign earlier signature" 1 "$(grep -c '^  Coverage: *warning.*1 incremental update' "$out/signed.txt")"
 expect "sign the empty field" "Signature field: Approval (page 1)" "$(head -n 1 "$out/signed.txt")"
 
+# Page content: list, retype, delete and move what a page draws.
+listing=$("$bin" content "$content" | tr -d '\r')
+grep -q '^  l3 LiberationSans-Bold 18.0pt: Example Health Plan$' <<< "$listing" || fail "content: title line not listed"
+expect "content list" "o0 group [40.0 712.0 120.0 768.0]" "$(head -1 <<< "$listing")"
+"$bin" content "$content" --set-text l3 'Example Health Plan 2027 (draft)' -o "$out/content-text.pdf" 2> "$out/content-text.log"
+grep -q 'Helvetica-Bold' "$out/content-text.log" || fail "content --set-text: the standard font was not reported"
+text_after=$("$bin" text "$out/content-text.pdf" --pages 1)
+grep -q 'Example Health Plan 2027 (draft)' <<< "$text_after" || fail "content --set-text: new text not extracted"
+grep -q 'Service Request' <<< "$text_after" || fail "content --set-text: the next line is gone"
+"$bin" content "$content" --delete l5,o25 -o "$out/content-del.pdf"
+if grep -q 'Order Form' <<< "$("$bin" text "$out/content-del.pdf" --pages 1)"; then fail "content --delete: line kept"; fi
+expect "content --delete" 0 "$("$bin" content "$out/content-del.pdf" | grep -c ' image \[500')"
+"$bin" content "$content" --move o0 100 -10 -o "$out/content-move.pdf"
+expect "content --move" "o0 group [140.0 702.0 220.0 758.0]" "$("$bin" content "$out/content-move.pdf" | head -1 | tr -d '\r')"
+echo "ok   content"
+
 # pdftk command lines
 "$bin" "$book" cat 1-3 output "$out/cat.pdf"
 expect "pdftk cat" 3 "$(pages "$out/cat.pdf")"
@@ -171,6 +188,7 @@ port=$((20000 + RANDOM % 20000))
 server=$!
 trap 'kill $server 2>/dev/null || true' EXIT
 url="http://127.0.0.1:$port"
+status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 for _ in $(seq 1 100); do
 	curl -sf "$url/api/version" > /dev/null && break
 	sleep 0.1
@@ -191,10 +209,28 @@ id=$(curl -sf --data-binary "@$sign/pyhanko-rsa.pdf" "$url/api/docs?name=signed.
 grep -q '"integrity":{"status":"ok"' <<< "$(curl -sf "$url/api/docs/$id/signatures")" || fail "serve: signatures"
 echo "ok   serve signatures"
 
+# Page content: list objects, retype a line, delete one, undo both.
+cid=$(curl -sf --data-binary "@$content" "$url/api/docs?name=edit.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+curl -sf "$url/api/docs/$cid/pdf" -o "$out/served-content0.pdf"
+grep -q '"id":"l3","text":"Example Health Plan"' <<< "$(curl -sf "$url/api/docs/$cid/content?page=0")" || fail "serve content: title line not listed"
+json='Content-Type: application/json'
+curl -sf -H "$json" -d '{"op":"content_set_text","page":0,"id":"l3","text":"Retyped title"}' "$url/api/docs/$cid/ops" > /dev/null
+curl -sf -H "$json" -d '{"op":"content_delete","page":0,"ids":["l5"]}' "$url/api/docs/$cid/ops" > /dev/null
+expect "serve content_transform" 200 "$(status -H "$json" -d '{"op":"content_transform","page":0,"ids":["o0"],"matrix":[1,0,0,1,20,0]}' "$url/api/docs/$cid/ops")"
+expect "serve content refusal" 422 "$(status -H "$json" -d '{"op":"content_set_text","page":0,"id":"l3","text":"日"}' "$url/api/docs/$cid/ops")"
+curl -sf "$url/api/docs/$cid/pdf" -o "$out/served-content.pdf"
+served_text=$("$bin" text "$out/served-content.pdf" --pages 1)
+grep -q 'Retyped title' <<< "$served_text" || fail "serve content_set_text: text not changed"
+if grep -q 'Order Form' <<< "$served_text"; then fail "serve content_delete: line kept"; fi
+expect "serve content moved" "o0 group [60.0 712.0 140.0 768.0]" "$("$bin" content "$out/served-content.pdf" | head -1 | tr -d '\r')"
+for _ in 1 2 3; do curl -sf -X POST "$url/api/docs/$cid/undo" > /dev/null; done
+curl -sf "$url/api/docs/$cid/pdf" -o "$out/served-content-undone.pdf"
+expect "serve content undo" "$(cksum < "$out/served-content0.pdf")" "$(cksum < "$out/served-content-undone.pdf")"
+echo "ok   serve content"
+
 # Requests for other host names (DNS rebinding) and from other sites (CSRF)
 # are refused; the editor's own requests, which browsers mark as same-origin,
 # pass.
-status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 same=(-H "Origin: $url" -H 'Sec-Fetch-Site: same-origin')
 expect "serve foreign Host" 403 "$(status -H 'Host: rebind.example:80' "$url/api/docs")"
 expect "serve cross-site read" 403 "$(status -H 'Sec-Fetch-Site: cross-site' "$url/api/docs")"
