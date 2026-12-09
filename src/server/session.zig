@@ -370,6 +370,47 @@ test "session undo/redo bookkeeping" {
     try std.testing.expectEqual(@as(usize, max_undo), s.undo.items.len);
 }
 
+test "undoing a page content edit restores the original bytes" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var st: Store = .init(gpa, threaded.io());
+    defer st.deinit();
+
+    const s = try st.open("t.pdf", try pdf.document.buildTestPdf(gpa, 2), "");
+    defer st.release(s);
+    const original = try gpa.dupe(u8, s.bytes);
+    defer gpa.free(original);
+
+    const doc = try s.doc(gpa);
+    {
+        const p = try pdf.pagecontent.analyze(gpa, doc, 0);
+        defer p.deinit();
+        _ = try pdf.pagecontent.setText(p, "l0", "Edited", .{});
+    }
+    {
+        const p = try pdf.pagecontent.analyze(gpa, doc, 1);
+        defer p.deinit();
+        try pdf.pagecontent.delete(p, &.{"o0"});
+    }
+    try s.commit(gpa, try pdf.writer.saveToBytes(doc, gpa, .{}), "Edit text");
+    const edited = try gpa.dupe(u8, s.bytes);
+    defer gpa.free(edited);
+    {
+        const p = try pdf.pagecontent.analyze(gpa, try s.doc(gpa), 0);
+        defer p.deinit();
+        try std.testing.expectEqualStrings("Edited", p.lines[0].text);
+        const q = try pdf.pagecontent.analyze(gpa, try s.doc(gpa), 1);
+        defer q.deinit();
+        try std.testing.expectEqual(@as(usize, 0), q.objects.len);
+    }
+
+    try std.testing.expect(try s.undoStep(gpa));
+    try std.testing.expectEqualSlices(u8, original, s.bytes);
+    try std.testing.expect(try s.redoStep(gpa));
+    try std.testing.expectEqualSlices(u8, edited, s.bytes);
+}
+
 test "open documents are limited" {
     const gpa = std.testing.allocator;
     var threaded: std.Io.Threaded = .init(gpa, .{});
