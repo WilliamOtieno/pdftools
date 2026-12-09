@@ -26,6 +26,7 @@ pub const cms = @import("cms.zig");
 pub const signature = @import("signature.zig");
 pub const sign = @import("sign.zig");
 pub const text = @import("text.zig");
+pub const pagecontent = @import("pagecontent.zig");
 pub const cjk = @import("cjk.zig");
 pub const sfnt = @import("sfnt.zig");
 pub const image = @import("image.zig");
