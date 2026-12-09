@@ -6,6 +6,7 @@ import { api } from './api.js';
 import { Viewer, loadPdf, destroyPdf } from './viewer.js';
 import { Thumbs } from './thumbs.js';
 import { Tools, TOOL_INFO, FIELD_TYPES } from './tools.js';
+import { ContentEditor } from './content.js';
 import { Panels } from './panels.js';
 import * as dialogs from './dialogs.js';
 import { $, $$, el, formatBytes, hydrateIcons, icon, isTyping, pickFile, readFile, readDataUrl, saveBlob, toast } from './util.js';
@@ -23,12 +24,14 @@ class App {
       onPageChange: (i) => this.onPageChange(i),
       onPageRendered: (v) => {
         this.tools.decorate(v);
+        this.content.decorate(v);
         this.find.decorate(v);
       },
     });
     this.viewer.onZoom = () => this.updateZoomUi();
     this.thumbs = new Thumbs($('#thumbs'), this);
     this.tools = new Tools(this);
+    this.content = new ContentEditor(this);
     this.panels = new Panels($('#panel'), this);
     this.find = new Find(this);
     hydrateIcons();
@@ -68,6 +71,7 @@ class App {
       const same = this.docId === id;
       if (!same) {
         this.tools.select(null);
+        this.content.reset();
         this.thumbs.clearSelection();
         this.find.reset();
       }
@@ -421,7 +425,7 @@ class App {
   onToolChange(t) {
     for (const b of $$('[data-tool]')) b.classList.toggle('active', b.dataset.tool === t);
     const style = $('#tool-style');
-    const showColor = !['select', 'form', 'signature', 'prepare'].includes(t);
+    const showColor = !['select', 'form', 'signature', 'prepare', 'content'].includes(t);
     style.hidden = !showColor;
     $('#tool-color').value = this.tools.color;
     $('#tool-width-wrap').hidden = !['rect', 'ellipse', 'ink'].includes(t);
@@ -434,6 +438,7 @@ class App {
     const pad = parseFloat(getComputedStyle($('#viewer .viewer-inner')).paddingTop);
     if (pad !== this.viewerPad) $('#viewer').scrollTop += pad - this.viewerPad;
     this.viewerPad = pad;
+    this.content.onToolChange(t);
     if (t === 'prepare') {
       this.onFieldTypeChange(this.tools.fieldType);
       return;
@@ -450,6 +455,7 @@ class App {
       signature: 'Click or drag on a page to place your signature',
       form: 'Fill the fields on the page; changes are saved as you go',
       select: 'Click to select; drag to move, handles resize; arrow keys nudge (Shift: 10 pt)',
+      content: 'Click text, shapes or images on the page (Shift+click adds, drag on empty space selects an area); drag to move; double-click a line to retype it',
     }[t];
     this.status(hint || '');
   }
@@ -675,6 +681,21 @@ class App {
       } else if (!mod && !ev.altKey) {
         const arrow = { arrowleft: [-1, 0], arrowright: [1, 0], arrowup: [0, -1], arrowdown: [0, 1] }[k];
         const field = this.tools.tool === 'prepare' && Object.entries(FIELD_TYPES).find(([, v]) => v.key === k);
+        const content = this.content.hasSelection();
+        if (arrow && content) {
+          const step = ev.shiftKey ? 10 : 1;
+          if (this.content.nudge(arrow[0] * step, arrow[1] * step)) {
+            ev.preventDefault();
+            return;
+          }
+        }
+        if (content && (k === 'enter' || k === 'escape' || k === 'delete' || k === 'backspace')) {
+          ev.preventDefault();
+          if (k === 'escape') this.content.clear();
+          else if (k === 'enter') this.content.editSelected();
+          else this.content.deleteSelection();
+          return;
+        }
         if (arrow && this.tools.selected) {
           const step = ev.shiftKey ? 10 : 1;
           if (this.tools.nudge(arrow[0] * step, arrow[1] * step)) {

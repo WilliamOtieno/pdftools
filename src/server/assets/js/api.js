@@ -50,6 +50,7 @@ export const api = {
   undo: (id) => json('POST', `/api/docs/${id}/undo`),
   redo: (id) => json('POST', `/api/docs/${id}/redo`),
   text: (id, page) => json('GET', `/api/docs/${id}/text${page == null ? '' : `?page=${page}`}`),
+  content: (id, page) => json('GET', `/api/docs/${id}/content?page=${page}`),
   async download(id, options) {
     const res = await check(
       await fetch(`/api/docs/${id}/download`, {

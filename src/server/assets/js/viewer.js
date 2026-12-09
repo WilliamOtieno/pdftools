@@ -47,7 +47,8 @@ class PageView {
     this.annotLayer = el('div', { class: 'annotLayer' });
     this.formLayer = el('div', { class: 'formLayer' });
     this.overlay = el('div', { class: 'overlay' });
-    this.div.append(this.textLayerDiv, this.annotLayer, this.formLayer, this.overlay);
+    this.contentLayer = el('div', { class: 'contentLayer' });
+    this.div.append(this.textLayerDiv, this.annotLayer, this.formLayer, this.overlay, this.contentLayer);
     this.canvas = null;
     this.viewport = null;
     this.pdfPage = null;

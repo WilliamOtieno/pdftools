@@ -10,6 +10,8 @@
 //! a single operator named "BI" with `inline_image` set. Allocation (arrays,
 //! dicts, escaped strings) goes to the allocator given to `init`; use an
 //! arena. The operand slice is only valid until the next call to `next`.
+//! `start` and `end` give each operator's bytes in the stream, operands
+//! included, so that content can be rewritten one operator at a time.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const lexer = @import("lexer.zig");
@@ -28,6 +30,11 @@ pub const Op = struct {
     name: []const u8,
     operands: []const Object,
     inline_image: ?InlineImage = null,
+    /// Byte range of the operator in the stream: from its first operand
+    /// (or the operator itself) to the end of the operator (after `EI` for
+    /// an inline image).
+    start: usize = 0,
+    end: usize = 0,
 
     pub fn is(op: Op, name: []const u8) bool {
         return std.mem.eql(u8, op.name, name);
@@ -69,7 +76,12 @@ pub const Iterator = struct {
     /// Next operator, or null at the end of the stream.
     pub fn next(it: *Iterator) Error!?Op {
         it.operands.clearRetainingCapacity();
+        var start = it.lex.pos;
         while (true) {
+            if (it.operands.items.len == 0) {
+                it.lex.skipWhitespace();
+                start = it.lex.pos;
+            }
             const t = try it.lex.next();
             switch (t) {
                 .eof => {
@@ -85,9 +97,9 @@ pub const Iterator = struct {
                         try it.push(.null);
                     } else if (std.mem.eql(u8, kw, "BI")) {
                         const img = try it.readInlineImage();
-                        return .{ .name = kw, .operands = it.operands.items, .inline_image = img };
+                        return .{ .name = kw, .operands = it.operands.items, .inline_image = img, .start = start, .end = it.lex.pos };
                     } else {
-                        return .{ .name = kw, .operands = it.operands.items };
+                        return .{ .name = kw, .operands = it.operands.items, .start = start, .end = it.lex.pos };
                     }
                 },
                 else => try it.push(try it.objectFrom(t, 0)),
@@ -310,6 +322,19 @@ test "content iterator basic operators" {
         }
         if (op.is("Tj")) try std.testing.expectEqualStrings("a)b", op.operands[0].asString().?);
         if (op.is("BDC")) try std.testing.expectEqual(@as(i64, 3), op.operands[1].asDict().?.getInt("MCID").?);
+    }
+    try std.testing.expectEqual(expect.len, i);
+}
+
+test "content iterator byte ranges" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const src = " q % note\n 1 0 0 1 72 700 cm\nBT [(a) 2 (b)] TJ ET BI /W 1 /H 1 /CS /G /BPC 8 ID x EI Q";
+    var it = Iterator.init(arena.allocator(), src);
+    const expect = [_][]const u8{ "q", "1 0 0 1 72 700 cm", "BT", "[(a) 2 (b)] TJ", "ET", "BI /W 1 /H 1 /CS /G /BPC 8 ID x EI", "Q" };
+    var i: usize = 0;
+    while (try it.next()) |op| : (i += 1) {
+        try std.testing.expectEqualStrings(expect[i], src[op.start..op.end]);
     }
     try std.testing.expectEqual(expect.len, i);
 }

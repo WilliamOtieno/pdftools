@@ -10,6 +10,7 @@ const pdftk = @import("cli/pdftk.zig");
 const jam = @import("cli/jam.zig");
 const forms = @import("cli/forms.zig");
 const text = @import("cli/text.zig");
+const content = @import("cli/content.zig");
 const convert = @import("cli/convert.zig");
 const serve = @import("cli/serve.zig");
 const render = @import("cli/render.zig");
@@ -43,6 +44,7 @@ pub const commands = [_]Command{
     .{ .name = "signatures", .aliases = &.{"verify"}, .summary = "List and verify digital signatures", .usage = sign.signatures_usage, .run = sign.runSignatures },
     .{ .name = "sign", .summary = "Digitally sign a PDF (PAdES, incremental update)", .usage = sign.sign_usage, .run = sign.runSign },
     .{ .name = "text", .summary = "Extract text", .usage = text.usage, .run = text.run },
+    .{ .name = "content", .summary = "List and edit the text, paths and images of a page", .usage = content.usage, .run = content.run },
     .{ .name = "convert", .summary = "Convert images to PDF (ImageMagick-compatible)", .usage = convert.usage, .run = convert.run },
     .{ .name = "render", .summary = "Render pages to PNG images", .usage = render.usage, .run = render.run },
     .{ .name = "jam", .aliases = &.{"pdfjam"}, .summary = "Scale/offset pages onto paper (pdfjam-compatible)", .usage = jam.usage, .run = jam.run },
@@ -241,6 +243,7 @@ test {
     _ = sign;
     _ = @import("cli/forms.zig");
     _ = @import("cli/text.zig");
+    _ = content;
     _ = @import("cli/convert.zig");
     _ = render;
 }

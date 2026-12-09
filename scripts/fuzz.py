@@ -4,6 +4,8 @@
 --kind pdf (the default) mutates seed PDFs (the fixtures, raw and
 uncompressed by pdftools itself) and runs the read-only commands, plus
 merge/split/rotate/flatten/unpack into a temporary directory, on each mutant.
+--kind content mutates the same seeds and lists and edits their page
+content (content --delete, --move, --transform, --set-text).
 --kind image mutates the PNG and JPEG fixtures for convert and stamp,
 --kind data FDF and XFDF exported from the form fixtures (and a JSON
 sample) for fill, and --kind pem the DER inside the signing fixtures'
@@ -42,6 +44,7 @@ COMMANDS = [
     ["pdftk", "{in}", "dump_data"],
     ["fields", "{in}"],
     ["text", "{in}"],
+    ["content", "{in}"],
     ["unpack", "{in}", "--list"],
     ["signatures", "{in}"],
     ["meta", "{in}"],
@@ -67,6 +70,17 @@ FIXED = {
 # Each kind: file extension of the mutants and the commands run on them.
 KINDS = {
     "pdf": (".pdf", COMMANDS),
+    # Ids that most pages have: the first objects and lines.
+    "content": (".pdf", [
+        ["content", "{in}", "--json"],
+        ["content", "{in}", "--page", "2"],
+        ["content", "{in}", "--delete", "o0", "-o", "{out}/d.pdf"],
+        ["content", "{in}", "--delete", "l0", "-o", "{out}/d.pdf"],
+        ["content", "{in}", "--move", "o1,l0", "7", "-5", "-o", "{out}/m.pdf"],
+        ["content", "{in}", "--transform", "o0", "0,1,-1,0,600,0", "-o", "{out}/t.pdf"],
+        ["content", "{in}", "--set-text", "l0", "Fuzz (é) €", "-o", "{out}/s.pdf"],
+        ["content", "{in}", "--set-text", "l1", "x", "--size", "30", "--color", "ff0000", "-o", "{out}/s.pdf"],
+    ]),
     "image": (".img", [
         ["convert", "{in}", "-o", "{out}/c.pdf"],
         ["convert", "{in}", "--alpha-off", "--page", "a4", "-o", "{out}/c.pdf"],
@@ -94,6 +108,15 @@ TOKENS = [b"[", b"]", b"<<", b">>", b"(", b")", b"<", b">", b"/", b" R ", b" 0 R
           b"4294967295", b"9223372036854775807", b"1e308", b"/Type /Page",
           b"/Type /Pages", b"/Subtype /Form", b"/XObject", b"Do", b"BT", b"Tj",
           b"/UF (../x)", b"/F (/tmp/x)", b"\\", b"%", b"\x00", b"\xff"]
+
+# Content stream operators, for --kind content.
+CONTENT_TOKENS = [b" q ", b" Q ", b" BT ", b" ET ", b" cm ", b" 1 0 0 1 5 5 cm ", b" 0 0 0 0 0 0 cm ",
+                  b" Tm ", b" Td ", b" TD ", b" T* ", b" ' ", b' " ', b" Tj ", b" TJ ", b" [(a) -500 (b)] TJ ",
+                  b" /F1 0 Tf ", b" /F9 12 Tf ", b" 3 Tr ", b" 7 Tr ", b" 50 Tz ", b" 0 Tz ", b" 2 Ts ",
+                  b" W n ", b" W* n ", b" re f ", b" m l S ", b" h B* ", b" n ", b" /Im1 Do ", b" /Fm1 Do ",
+                  b" /Sh1 sh ", b" /P <</MCID 0>> BDC ", b" /Artifact BMC ", b" EMC ", b" /GS0 gs ",
+                  b" BI /W 1 /H 1 /CS /G /BPC 8 ID \x00 EI ", b" 0.5 g ", b" 1 0 0 rg ", b" /CS0 cs ",
+                  b" /Pattern cs /P0 scn ", b" 0 0 0 1 k "]
 
 # Tokens for the FDF/XFDF/JSON and DER inputs.
 DATA_TOKENS = [b"{", b"}", b"[", b"]", b'"', b'":', b"\\u0000", b"\\ud800", b"1e999",
@@ -178,7 +201,7 @@ def to_pem(label, der):
 
 def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem."""
-    exts = {"pdf": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
+    exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
             "pem": (".pem", ".key")}[kind]
     files = []
     for s in dirs:
@@ -201,7 +224,7 @@ def load_seeds(kind, binary, dirs, work):
         else:
             seeds.append((b"", data))
             plain = os.path.join(work, f"seed{i}-u.pdf")
-            if kind == "pdf" and subprocess.run([binary, "uncompress", f, "-o", plain],
+            if kind in ("pdf", "content") and subprocess.run([binary, "uncompress", f, "-o", plain],
                                                 capture_output=True).returncode == 0:
                 with open(plain, "rb") as fh:
                     seeds.append((b"", fh.read()))
@@ -281,7 +304,7 @@ def main():
     seeds = load_seeds(args.kind, binary, args.seeds or [args.fixtures], work)
     if not seeds:
         sys.exit("no seeds found")
-    tokens = {"pdf": TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS, "pem": DER_TOKENS}[args.kind]
+    tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS, "pem": DER_TOKENS}[args.kind]
     raw = [d for _, d in seeds]
     print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
 

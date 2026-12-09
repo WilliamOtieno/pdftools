@@ -335,7 +335,9 @@ fn usePredefined(a: Allocator, name: []const u8, m: *CMap) !void {
 
 // Fonts
 
-const Font = struct {
+/// A font as text extraction sees it: character codes, their Unicode
+/// values and their advances.
+pub const Font = struct {
     kind: enum { simple, type0, type3 } = .simple,
     to_unicode: ?*CMap = null,
     /// Simple fonts: UTF-8 per code ("" = unknown).
@@ -372,7 +374,8 @@ const Font = struct {
     /// Type 3: horizontal glyph-space -> text-space scale (FontMatrix[0]).
     type3_scale: f64 = 0.001,
 
-    fn codeLength(f: *const Font, bytes: []const u8) u8 {
+    /// Byte length of the character code at the start of `bytes`.
+    pub fn codeLength(f: *const Font, bytes: []const u8) u8 {
         if (f.kind != .type0) return 1;
         if (f.encoding) |e| if (e.codeLength(bytes)) |n| return n;
         if (f.to_unicode) |tu| if (f.encoding == null and !f.unicode_codes) {
@@ -382,7 +385,7 @@ const Font = struct {
     }
 
     /// Advance in text space per unit font size.
-    fn width(f: *const Font, code: u32, len: u8, unicode: []const u8) f32 {
+    pub fn width(f: *const Font, code: u32, len: u8, unicode: []const u8) f32 {
         switch (f.kind) {
             .simple, .type3 => {
                 const c: u8 = @truncate(code);
@@ -409,7 +412,7 @@ const Font = struct {
     }
 
     /// Vertical writing: downward advance in text space per unit font size.
-    fn vAdvance(f: *const Font, code: u32, len: u8) f32 {
+    pub fn vAdvance(f: *const Font, code: u32, len: u8) f32 {
         const cid = f.cidOf(code, len);
         if (f.cid_vadvances.get(cid)) |w| return w;
         for (f.cid_vadvance_ranges.items) |r| {
@@ -427,7 +430,8 @@ const Font = struct {
         return if (e.base != null and !f.unicode_codes) 0 else code;
     }
 
-    fn toUnicode(f: *const Font, code: u32, len: u8, buf: []u8) []const u8 {
+    /// UTF-8 of a character code ("" when unknown); `buf` may hold it.
+    pub fn toUnicode(f: *const Font, code: u32, len: u8, buf: []u8) []const u8 {
         if (f.to_unicode) |tu| if (tu.lookup(code, len, buf)) |s| return s;
         switch (f.kind) {
             .simple, .type3 => return f.simple_map[@as(u8, @truncate(code))],
@@ -459,6 +463,54 @@ const Font = struct {
                 return "";
             },
         }
+    }
+
+    pub const CodeLen = struct { code: u32, len: u8 };
+
+    /// Map single code points back to the codes that show them, from the
+    /// ToUnicode CMap and (simple fonts) the encoding, looking at no more
+    /// than `max` codes. The lowest code wins when several show the same
+    /// character.
+    pub fn unicodeCodes(f: *const Font, a: Allocator, out: *std.AutoHashMapUnmanaged(u21, CodeLen), max: usize) Allocator.Error!void {
+        var buf: [64]u8 = undefined;
+        var budget = max;
+        const add = struct {
+            fn add(fo: *const Font, al: Allocator, o: *std.AutoHashMapUnmanaged(u21, CodeLen), b: *[64]u8, code: u32, len: u8) Allocator.Error!void {
+                const s = fo.toUnicode(code, len, b);
+                const n = std.unicode.utf8ByteSequenceLength(if (s.len > 0) s[0] else return) catch return;
+                if (n != s.len) return;
+                const cp = std.unicode.utf8Decode(s) catch return;
+                const gop = try o.getOrPut(al, cp);
+                if (!gop.found_existing) gop.value_ptr.* = .{ .code = code, .len = len };
+            }
+        }.add;
+        if (f.kind != .type0) {
+            for (0..256) |c| try add(f, a, out, &buf, @intCast(c), 1);
+            return;
+        }
+        const tu = f.to_unicode orelse return;
+        var codes: std.ArrayList(CodeLen) = .empty;
+        defer codes.deinit(a);
+        var it = tu.chars.keyIterator();
+        while (it.next()) |k| {
+            if (budget == 0) break;
+            budget -= 1;
+            try codes.append(a, .{ .code = @truncate(k.*), .len = @intCast(k.* >> 32) });
+        }
+        for (tu.ranges.items) |r| {
+            var c = r.lo;
+            while (c <= r.hi and budget > 0) : (c += 1) {
+                budget -= 1;
+                try codes.append(a, .{ .code = c, .len = r.len });
+                if (c == std.math.maxInt(u32)) break;
+            }
+        }
+        std.mem.sort(CodeLen, codes.items, {}, struct {
+            fn lt(_: void, x: CodeLen, y: CodeLen) bool {
+                return x.code < y.code or (x.code == y.code and x.len < y.len);
+            }
+        }.lt);
+        for (codes.items) |c| try add(f, a, out, &buf, c.code, c.len);
     }
 };
 
@@ -520,10 +572,9 @@ const Extractor = struct {
     doc: *Document,
     gpa: Allocator,
     /// Fonts and CMaps: live for the whole extraction.
-    font_arena: std.heap.ArenaAllocator,
+    fonts: Fonts,
     /// Per-page data: glyphs, parsed content.
     page_arena: std.heap.ArenaAllocator,
-    fonts: std.AutoHashMapUnmanaged(usize, *Font) = .empty,
     glyphs: std.ArrayList(Glyph) = .empty,
     form_stack: std.ArrayList(usize) = .empty,
     /// Decoded forms and appearance streams, by stream ("" when corrupt).
@@ -533,13 +584,12 @@ const Extractor = struct {
     seq: u32 = 0,
 
     fn init(doc: *Document, gpa: Allocator) Extractor {
-        return .{ .doc = doc, .gpa = gpa, .font_arena = .init(gpa), .page_arena = .init(gpa) };
+        return .{ .doc = doc, .gpa = gpa, .fonts = .init(doc, gpa), .page_arena = .init(gpa) };
     }
 
     fn deinit(ex: *Extractor) void {
-        ex.font_arena.deinit();
+        ex.fonts.deinit();
         ex.page_arena.deinit();
-        ex.fonts.deinit(ex.gpa);
         ex.form_stack.deinit(ex.gpa);
         ex.form_data.deinit(ex.gpa);
     }
@@ -864,22 +914,47 @@ const Extractor = struct {
         const r = res orelse return null;
         const fonts = (doc.getDict(r, "Font") catch return null) orelse return null;
         const fd = (doc.getDict(fonts, name) catch return null) orelse return null;
+        return ex.fonts.get(fd);
+    }
+};
+
+/// The fonts of a document, each loaded once per font dictionary (text
+/// extraction, and the page content model of pagecontent.zig).
+pub const Fonts = struct {
+    doc: *Document,
+    gpa: Allocator,
+    /// Fonts and CMaps.
+    arena: std.heap.ArenaAllocator,
+    map: std.AutoHashMapUnmanaged(usize, *Font) = .empty,
+
+    pub fn init(doc: *Document, gpa: Allocator) Fonts {
+        return .{ .doc = doc, .gpa = gpa, .arena = .init(gpa) };
+    }
+
+    pub fn deinit(fc: *Fonts) void {
+        fc.arena.deinit();
+        fc.map.deinit(fc.gpa);
+    }
+
+    /// The font of a font dictionary: an empty font (no widths, no
+    /// Unicode) when it cannot be read, null when out of memory.
+    pub fn get(fc: *Fonts, fd: *Dict) ?*Font {
         const key = @intFromPtr(fd);
-        if (ex.fonts.get(key)) |f| return f;
-        const f = ex.loadFont(fd) catch |err| switch (err) {
+        if (fc.map.get(key)) |f| return f;
+        const f = fc.loadFont(fd) catch |err| switch (err) {
             error.OutOfMemory => return null,
             else => blk: {
-                const fb = ex.font_arena.allocator().create(Font) catch return null;
+                const fb = fc.arena.allocator().create(Font) catch return null;
                 fb.* = .{};
                 break :blk fb;
             },
         };
-        ex.fonts.put(ex.gpa, key, f) catch {};
+        fc.map.put(fc.gpa, key, f) catch {};
         return f;
     }
 
-    fn loadCMapStream(ex: *Extractor, s: *Stream, depth: usize) anyerror!*CMap {
-        const a = ex.font_arena.allocator();
+    fn loadCMapStream(ex: *Fonts, s: *Stream, depth: usize) anyerror!*CMap {
+        const a = ex.arena.allocator();
         const m = try a.create(CMap);
         m.* = .{};
         // A CMap stream may build on another one.
@@ -902,9 +977,9 @@ const Extractor = struct {
         return m;
     }
 
-    fn loadFont(ex: *Extractor, fd: *Dict) !*Font {
+    fn loadFont(ex: *Fonts, fd: *Dict) !*Font {
         const doc = ex.doc;
-        const a = ex.font_arena.allocator();
+        const a = ex.arena.allocator();
         const f = try a.create(Font);
         f.* = .{};
         const subtype = (try doc.getName(fd, "Subtype")) orelse "Type1";
@@ -1094,9 +1169,9 @@ const Extractor = struct {
         return f;
     }
 
-    fn loadCidWidths(ex: *Extractor, f: *Font, warr: *Array) !void {
+    fn loadCidWidths(ex: *Fonts, f: *Font, warr: *Array) !void {
         const doc = ex.doc;
-        const a = ex.font_arena.allocator();
+        const a = ex.arena.allocator();
         var i: usize = 0;
         const items = warr.items;
         while (i < items.len) {
@@ -1124,9 +1199,9 @@ const Extractor = struct {
 
     /// /DW2 [vy w1y] and /W2 (`c [w1y vx vy ...]` or `first last w1y vx vy`):
     /// only the vertical displacements w1y are kept, as positive advances.
-    fn loadCidVAdvances(ex: *Extractor, f: *Font, d: *Dict) !void {
+    fn loadCidVAdvances(ex: *Fonts, f: *Font, d: *Dict) !void {
         const doc = ex.doc;
-        const a = ex.font_arena.allocator();
+        const a = ex.arena.allocator();
         if (try doc.getArray(d, "DW2")) |dw2| if (dw2.items.len >= 2) {
             if ((try doc.resolve(dw2.items[1])).asNumber()) |w| f.dw2 = @floatCast(@abs(w) / 1000);
         };
@@ -1160,7 +1235,7 @@ const Extractor = struct {
     /// (overriding CIDSystemInfo); a TrueType font outside the Adobe
     /// collections has CIDs that are glyph ids (through CIDToGIDMap), and
     /// its own cmap says what those glyphs are.
-    fn cidFontProgram(ex: *Extractor, f: *Font, d: *Dict, fdesc: *Dict) !void {
+    fn cidFontProgram(ex: *Fonts, f: *Font, d: *Dict, fdesc: *Dict) !void {
         const doc = ex.doc;
         if (try doc.getStream(fdesc, "FontFile3")) |ff| {
             const ros = sfnt.cffRos(try doc.decodeStream(ff)) orelse return;
@@ -1169,15 +1244,15 @@ const Extractor = struct {
         }
         if (f.collection != null) return;
         const ff = (try doc.getStream(fdesc, "FontFile2")) orelse return;
-        f.glyph_unicode = (try sfnt.glyphUnicode(ex.font_arena.allocator(), try doc.decodeStream(ff))) orelse return;
+        f.glyph_unicode = (try sfnt.glyphUnicode(ex.arena.allocator(), try doc.decodeStream(ff))) orelse return;
         if (try doc.getStream(d, "CIDToGIDMap")) |m| f.cid_to_gid = try doc.decodeStream(m);
     }
 
     /// A symbolic TrueType font without an encoding selects glyphs by code
     /// through its (3,0) or (1,0) cmap; its Unicode cmap, inverted, says
     /// what those glyphs are. Codes it does not resolve keep their mapping.
-    fn trueTypeUnicode(ex: *Extractor, f: *Font, ff: *Stream) !void {
-        const a = ex.font_arena.allocator();
+    fn trueTypeUnicode(ex: *Fonts, f: *Font, ff: *Stream) !void {
+        const a = ex.arena.allocator();
         const data = try ex.doc.decodeStream(ff);
         const cmap = sfnt.table(data, "cmap") orelse return;
         const sym = sfnt.Cmap.find(cmap, 3, 0);
@@ -1204,7 +1279,7 @@ const Extractor = struct {
     }
 
     /// Read `/Encoding` from the clear-text part of a Type 1 font program.
-    fn type1Encoding(ex: *Extractor, ff: *Stream, names: *[256]?[]const u8) !void {
+    fn type1Encoding(ex: *Fonts, ff: *Stream, names: *[256]?[]const u8) !void {
         const data = try ex.doc.decodeStream(ff);
         var clear = data;
         if (ex.doc.getInt(ff.dict, "Length1") catch null) |l1| {
@@ -1212,7 +1287,7 @@ const Extractor = struct {
         }
         if (std.mem.indexOf(u8, clear, "eexec")) |e| clear = clear[0..e];
         const idx = std.mem.indexOf(u8, clear, "/Encoding") orelse return;
-        var lx = lexer.Lexer.init(ex.font_arena.allocator(), clear[idx + 9 ..]);
+        var lx = lexer.Lexer.init(ex.arena.allocator(), clear[idx + 9 ..]);
         const first = try lx.next();
         if (first.isKeyword("StandardEncoding")) return;
         var budget: usize = 4096;
@@ -1229,7 +1304,7 @@ const Extractor = struct {
                     const code = code_t.integer;
                     if (code < 0 or code > 255) continue;
                     if (std.mem.eql(u8, name_t.name, ".notdef")) continue;
-                    names[@intCast(code)] = try ex.font_arena.allocator().dupe(u8, name_t.name);
+                    names[@intCast(code)] = try ex.arena.allocator().dupe(u8, name_t.name);
                 },
                 else => {},
             }

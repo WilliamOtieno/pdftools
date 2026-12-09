@@ -15,6 +15,8 @@
 //!                                             reply adds `notes` and `select` {page, index}
 //!   POST   /api/docs/:id/undo | /redo
 //!   GET    /api/docs/:id/text?page=N          extracted text (all pages without `page`)
+//!   GET    /api/docs/:id/content?page=N       what the page's own content draws: objects
+//!                                             (id, kind, bbox) and text lines, for content_* ops
 //!   GET    /api/docs/:id/render?page=N&dpi=D  the page as PNG (`annots=0`, `gray=1`)
 //!   GET    /api/docs/:id/signatures           signature fields and verification verdicts
 //!   GET    /api/docs/:id/attachments/:i       embedded file bytes
@@ -94,6 +96,7 @@ pub fn handle(x: *Exchange) !void {
             return undoRedo(x, sess, eql(sub, "undo"));
         }
         if (eql(sub, "text")) return if (x.method == .GET) extractText(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "content")) return if (x.method == .GET) listContent(x, sess) else methodNotAllowed(x);
         if (eql(sub, "render")) return if (x.method == .GET) renderPage(x, sess) else methodNotAllowed(x);
         if (eql(sub, "signatures")) return if (x.method == .GET) signatures(x, sess) else methodNotAllowed(x);
     }
@@ -601,6 +604,38 @@ fn extractText(x: *Exchange, sess: *Session) !void {
     try x.sendJson(.ok, o.bytes());
 }
 
+/// GET /api/docs/:id/content?page=N: the objects of a page's own content
+/// (pdf.pagecontent), with the ids the content_* ops take.
+fn listContent(x: *Exchange, sess: *Session) !void {
+    const gpa = x.gpa();
+    const ps = x.queryParam("page") orelse return x.sendError(.bad_request, "BadPage", "page (a zero-based page index) is required");
+    const pi = std.fmt.parseInt(usize, ps, 10) catch return x.sendError(.bad_request, "BadPage", "page must be a zero-based page index");
+    sess.mutex.lockUncancelable(x.io());
+    defer sess.mutex.unlock(x.io());
+    const doc = sess.doc(gpa) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
+    const count = doc.pageCount() catch 0;
+    if (pi >= count) return x.sendError(.bad_request, "PageOutOfRange", "page index out of range");
+    const p = pdf.pagecontent.analyze(gpa, doc, pi) catch |err| return switch (err) {
+        error.TooComplex => x.sendError(.unprocessable_entity, "TooComplex", "the page is too complex to edit"),
+        error.OutOfMemory => x.sendError(.service_unavailable, "OutOfMemory", "out of memory"),
+        else => x.sendError(.unprocessable_entity, @errorName(err), "cannot read the page content"),
+    };
+    defer p.deinit();
+    const o = try JsonOut.create(x.arena);
+    const jw = &o.jw;
+    try jw.beginObject();
+    try jw.objectField("page");
+    try jw.write(pi);
+    try jw.objectField("version");
+    try jw.write(sess.version);
+    try jw.objectField("editable");
+    try jw.write(!p.lossy);
+    try jw.objectField("objects");
+    try pdf.pagecontent.writeObjects(p, jw);
+    try jw.endObject();
+    try x.sendJson(.ok, o.bytes());
+}
+
 fn textError(x: *Exchange, err: anyerror) !void {
     return x.sendError(.unprocessable_entity, @errorName(err), "text extraction failed");
 }
@@ -723,13 +758,19 @@ const OpReq = struct {
     multi: bool = false,
     name: ?[]const u8 = null,
     description: ?[]const u8 = null,
-    size: ?[2]f64 = null,
+    /// [w, h] for insert_blank, a number (points) for content_set_text.
+    size: ?std.json.Value = null,
     need_appearances: bool = false,
     flatten: bool = false,
     annotations: bool = false,
     to_page: ?u32 = null,
     field: ?FieldReq = null,
     set: ?std.json.Value = null,
+    ids: ?[]const []const u8 = null,
+    id: ?[]const u8 = null,
+    matrix: ?[6]f64 = null,
+    text: ?[]const u8 = null,
+    color: ?[3]f64 = null,
 };
 
 const FieldReq = struct {
@@ -865,6 +906,9 @@ pub const op_docs = [_]OpDoc{
     .{ .name = "stamp", .label = "Stamp", .fields = "blob | doc | data, mode (stamp | background), multi?, pages?" },
     .{ .name = "background", .label = "Add background", .fields = "as stamp, with mode background" },
     .{ .name = "attach", .label = "Attach file", .fields = "blob | data, name, description?, page?" },
+    .{ .name = "content_delete", .label = "Delete page content", .fields = "page, ids (object and line ids from GET content, e.g. [\"o3\", \"l7\"]; text after a deleted line keeps its place)" },
+    .{ .name = "content_transform", .label = "Move page content", .fields = "page, ids, matrix [a, b, c, d, e, f] in page space (x' = a x + c y + e, y' = b x + d y + f; [1, 0, 0, 1, dx, dy] moves)" },
+    .{ .name = "content_set_text", .label = "Edit text", .fields = "page, id (a text line), text, size? (points), color? [r, g, b]; the line keeps its font when that has every character, else uses the closest standard font" },
 };
 
 fn opLabel(op: []const u8) []const u8 {
@@ -1150,6 +1194,8 @@ fn applyOne(c: *ApplyCtx, op: OpReq) !void {
         const mode = std.meta.stringToEnum(pdf.ops.OverlayMode, mode_name) orelse return c.fail("mode must be 'stamp' or 'background'", .{});
         if (op.pages) |p| try checkPages(c, p, count);
         try pdf.ops.overlayPdf(doc, overlay, .{ .mode = mode, .multi = op.multi, .pages = op.pages });
+    } else if (eql(name, "content_delete") or eql(name, "content_transform") or eql(name, "content_set_text")) {
+        try contentOp(c, op, count);
     } else if (eql(name, "attach")) {
         const bytes = try c.input(op, "attach");
         const fname = op.name orelse return c.fail("missing 'name'", .{});
@@ -1248,13 +1294,61 @@ fn scalarString(c: *ApplyCtx, v: std.json.Value) ![]const u8 {
     };
 }
 
+fn jsonNumber(v: std.json.Value) ?f64 {
+    return switch (v) {
+        .integer => |i| @floatFromInt(i),
+        .float => |f| if (std.math.isFinite(f)) f else null,
+        .number_string => |s| std.fmt.parseFloat(f64, s) catch null,
+        else => null,
+    };
+}
+
+fn jsonPair(v: std.json.Value) ?[2]f64 {
+    if (v != .array or v.array.items.len != 2) return null;
+    return .{ jsonNumber(v.array.items[0]) orelse return null, jsonNumber(v.array.items[1]) orelse return null };
+}
+
+/// content_delete, content_transform and content_set_text: edits of what a
+/// page's own content draws (pdf.pagecontent).
+fn contentOp(c: *ApplyCtx, op: OpReq, count: usize) !void {
+    const pc = pdf.pagecontent;
+    const page = op.page orelse return c.fail("missing 'page'", .{});
+    if (page >= count) return c.fail("page index {d} out of range (document has {d} pages)", .{ page, count });
+    const p = pc.analyze(c.x.gpa(), c.doc, page) catch |err| switch (err) {
+        error.TooComplex => return c.fail("page {d} is too complex to edit", .{page + 1}),
+        else => return err,
+    };
+    defer p.deinit();
+    const res: anyerror!void = if (eql(op.op, "content_set_text")) blk: {
+        const id = op.id orelse return c.fail("missing 'id' (a line id)", .{});
+        const txt = op.text orelse return c.fail("missing 'text'", .{});
+        var opts: pc.SetTextOptions = .{ .color = op.color };
+        if (op.size) |sv| opts.size = jsonNumber(sv) orelse return c.fail("size must be a number (points)", .{});
+        if (opts.size) |s| if (!(s > 0 and s <= 1000)) return c.fail("size must be between 0 and 1000 points", .{});
+        if (opts.color) |col| for (col) |v| if (!(v >= 0 and v <= 1)) return c.fail("color components must be between 0 and 1", .{});
+        const r = pc.setText(p, id, txt, opts) catch |err| break :blk err;
+        if (r.fallback) |f| c.note("the line's font lacks some of the new characters: it now uses {s}", .{f});
+    } else blk: {
+        const ids = op.ids orelse return c.fail("missing 'ids'", .{});
+        if (eql(op.op, "content_delete")) break :blk pc.delete(p, ids);
+        const m = op.matrix orelse return c.fail("missing 'matrix'", .{});
+        break :blk pc.transform(p, ids, m);
+    };
+    res catch |err| switch (err) {
+        error.Refused => return c.fail("{s}", .{p.message}),
+        error.TooComplex => return c.fail("page {d} is too complex to edit", .{page + 1}),
+        else => return err,
+    };
+}
+
 /// A new empty page (core Document API: page object + page tree rebuild).
 fn insertBlank(c: *ApplyCtx, op: OpReq, count: usize) !void {
     const doc = c.doc;
     const a = doc.allocator();
     const at = @min(op.at orelse count, count);
     var size: [2]f64 = .{ 612, 792 };
-    if (op.size) |s| {
+    if (op.size) |sv| {
+        const s = jsonPair(sv) orelse return c.fail("size must be [width, height] in points", .{});
         if (!(s[0] >= 3 and s[1] >= 3 and s[0] <= 14400 and s[1] <= 14400)) return c.fail("page size must be between 3 and 14400 points", .{});
         size = s;
     } else if (count > 0) {

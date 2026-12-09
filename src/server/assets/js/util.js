@@ -151,6 +151,7 @@ export const icons = {
   fieldCombo: svg('<rect x="3" y="7" width="18" height="10" rx="1.5"/>' + P('m14 11 2 2 2-2')),
   fieldList: svg('<rect x="3" y="4" width="18" height="16" rx="1.5"/>' + P('M7 8h10M7 12h10M7 16h10')),
   fieldSignature: svg('<rect x="3" y="6" width="18" height="12" rx="1.5"/>' + P('M6 14c1.5 0 2-4 3.5-4s0 4 1.5 4 1.5-2 2.5-2 1 1 2 1') + P('M6 16h12')),
+  content: svg(P('M4 7V4h11v3') + P('M9.5 4v14') + P('M7 18h5') + P('m14 20 .8-3.2 4.7-4.7 2.4 2.4-4.7 4.7z')),
   flatten: svg(P('M12 3 3 8l9 5 9-5z') + P('m3 13 9 5 9-5')),
   sun: svg('<circle cx="12" cy="12" r="4"/>' + P('M12 2.5v2M12 19.5v2M4.6 4.6 6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4 6 18M18 6l1.4-1.4')),
   moon: svg(P('M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z')),

@@ -27,6 +27,24 @@ const EDITOR = {
           'Drag a box on the page; a click uses a default size. Only form fields can be selected in this mode, so fields can be drawn over annotations. ' +
           'New fields get names such as Text1; rename them in the Form tab. To add buttons to a radio group, select one of its buttons and use Add button in the Form tab.',
       ],
+      ['Edit content', '{C}', 'Select, move, resize, delete and retype the text, shapes and images the page itself draws (see Editing page content).'],
+    ],
+  },
+  content: {
+    head: ['Action', 'How'],
+    rows: [
+      [
+        'Select',
+        'Click what the page draws. Lines of a text block are picked one by one; a second click on a selected line selects the block (or the group, such as a logo) around it. ' +
+          '{Shift}+click adds or removes; dragging on an empty area, or on a background that covers the page, selects everything lying completely inside the box. The pointer outlines what a click selects, and its tooltip names the font.',
+      ],
+      ['Move', 'Drag the selection, or nudge it with the arrow keys: 1 pt, {Shift}+arrow keys 10 pt. A drag or a burst of nudges is one edit.'],
+      ['Resize', 'Drag a handle of a single shape, image, group or form XObject; {Shift} keeps the aspect ratio. Text is moved, not resized: change its font size in the selection bar.'],
+      ['Retype', 'Double-click a line, or press {Enter} with it selected, then type. {Enter} or clicking elsewhere saves, {Esc} cancels. The line keeps its starting point; longer text is not wrapped.'],
+      ['Selection bar', 'Font size, colour and Edit text for one text line; Delete for any selection.'],
+      ['Delete', '{Delete} or {Backspace}. Text after a deleted line in the same text object keeps its place.'],
+      ['Deselect', '{Esc}, or click an empty part of the page. {Esc} without a selection switches back to the Select tool.'],
+      ['Undo', '{Ctrl+Z} undoes each edit, as for every other tool.'],
     ],
   },
   select: {
@@ -92,7 +110,7 @@ const EDITOR = {
       ['{Home}, {End}', 'First page, last page.'],
       ['{Esc}', 'Close the find bar; otherwise clear the selection; otherwise switch back to the Select tool.'],
       ['{1}–{7}', 'Field type, with the Prepare form tool.'],
-      ['{Enter}', 'Properties of the selection.'],
+      ['{Enter}', 'Properties of the selection; with the Edit content tool, retype the selected line.'],
       ['Tool letters', 'Switch tools (see Tools). Keys without {Ctrl} are ignored while typing in a text field.'],
     ],
   },

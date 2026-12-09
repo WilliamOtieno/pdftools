@@ -18,6 +18,7 @@ export const TOOL_INFO = {
   signature: { label: 'Sign', key: 'g' },
   form: { label: 'Fill form', key: 'f' },
   prepare: { label: 'Prepare form', key: 'p' },
+  content: { label: 'Edit content', key: 'c' },
 };
 
 /** Field types of the Prepare form tool; `size` (points) is used for a plain click. */
@@ -150,6 +151,7 @@ export class Tools {
   }
 
   async commitPending() {
+    await this.app.content?.commitPending();
     await this.commitNudge();
     if (this.editor) await this.editor.commit();
     for (const page of [...this.pendingInk.keys()]) await this.flushInk(page);
@@ -795,7 +797,7 @@ export class Tools {
 }
 
 /** Resize box `r` (CSS px) by dragging handle `h` by (dx, dy). */
-function resizeBox(r, h, dx, dy, keepAspect) {
+export function resizeBox(r, h, dx, dy, keepAspect) {
   let x0 = r.x;
   let y0 = r.y;
   let x1 = r.x + r.w;
