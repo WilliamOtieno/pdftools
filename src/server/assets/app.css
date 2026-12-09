@@ -430,6 +430,33 @@ body[data-tool='prepare'] .annot-box.widget:not(.compact) .field-tag {
 .annot-toolbar { position: absolute; display: flex; gap: 4px; pointer-events: auto; z-index: 10; white-space: nowrap; }
 .annot-toolbar .btn { box-shadow: var(--shadow); }
 
+/* Edit content: outlines of what the page draws, above every other layer
+   while the tool is on, so annotations and fields do not take its clicks. */
+.contentLayer { position: absolute; inset: 0; pointer-events: none; z-index: 6; color-scheme: light; }
+body[data-tool='content'] .contentLayer { pointer-events: auto; touch-action: none; }
+.contentLayer.over-item { cursor: move; }
+.content-box { position: absolute; pointer-events: none; border-radius: 1px; }
+.content-box.hover { outline: 1px dashed var(--sel); }
+.content-box.selected { outline: 1.5px solid var(--sel); box-shadow: 0 0 0 2.5px var(--sel-halo); background: var(--sel-fill); }
+.content-box.dragging { background: none; z-index: 3; }
+.content-box .handle { pointer-events: auto; }
+.content-box .ghost { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; box-shadow: var(--shadow-menu); }
+.content-bar { align-items: center; }
+.content-bar .content-size { display: flex; align-items: center; gap: 2px; padding: 0 4px; background: var(--paper); color: var(--page-ink); border-radius: 4px; box-shadow: var(--shadow); font-size: 12px; }
+.content-bar input[type='number'] { width: 52px; padding: 2px 3px; }
+.content-bar input[type='color'] { width: 30px; height: 26px; padding: 1px; border-radius: 4px; box-shadow: var(--shadow); }
+.content-input {
+  position: absolute;
+  margin: 0;
+  padding: 0 2px;
+  border: 1.5px dashed var(--sel);
+  border-radius: 2px;
+  background: var(--paper);
+  line-height: 1;
+  pointer-events: auto;
+  z-index: 11;
+}
+
 .drag-preview { position: absolute; border: 1.5px dashed var(--sel); background: var(--sel-fill); pointer-events: none; }
 .drag-preview.rect, .drag-preview.ellipse { border-style: solid; background: transparent; }
 .drag-preview.prepare { border-style: solid; }
