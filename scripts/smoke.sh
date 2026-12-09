@@ -217,7 +217,7 @@ json='Content-Type: application/json'
 curl -sf -H "$json" -d '{"op":"content_set_text","page":0,"id":"l3","text":"Retyped title"}' "$url/api/docs/$cid/ops" > /dev/null
 curl -sf -H "$json" -d '{"op":"content_delete","page":0,"ids":["l5"]}' "$url/api/docs/$cid/ops" > /dev/null
 expect "serve content_transform" 200 "$(status -H "$json" -d '{"op":"content_transform","page":0,"ids":["o0"],"matrix":[1,0,0,1,20,0]}' "$url/api/docs/$cid/ops")"
-expect "serve content refusal" 422 "$(status -H "$json" -d '{"op":"content_set_text","page":0,"id":"l3","text":"日"}' "$url/api/docs/$cid/ops")"
+expect "serve content refusal" 422 "$(status -H "$json" -d '{"op":"content_set_text","page":0,"id":"l3","text":"\u65e5"}' "$url/api/docs/$cid/ops")"
 curl -sf "$url/api/docs/$cid/pdf" -o "$out/served-content.pdf"
 served_text=$("$bin" text "$out/served-content.pdf" --pages 1)
 grep -q 'Retyped title' <<< "$served_text" || fail "serve content_set_text: text not changed"
