@@ -155,6 +155,27 @@ pub const Font = struct {
         return c.len == 1 and c.code == 32;
     }
 
+    /// Whether the font program has a glyph (other than .notdef) for a
+    /// code. Fonts drawn by a substitute, and Type 3 fonts, have one for
+    /// every code that is named or has a procedure.
+    pub fn hasGlyph(f: *const Font, c: Code) bool {
+        if (f.kind == .type3) {
+            const procs = f.char_procs orelse return false;
+            const name = f.names[@as(u8, @truncate(c.code))] orelse return false;
+            return procs.contains(name);
+        }
+        if (f.prog.* == .none) return false;
+        const id = f.glyphId(c) orelse return false;
+        if (id.name) |n| return !std.mem.eql(u8, n, ".notdef");
+        if (id.gid == 0) return false;
+        return switch (f.prog.*) {
+            .truetype => |*t| t.num_glyphs == 0 or id.gid < t.num_glyphs,
+            .cff => |*cf| id.gid < cf.num_glyphs,
+            .opentype => |*o| id.gid < o.cff.num_glyphs,
+            else => true,
+        };
+    }
+
     fn programAdvance(f: *Font, c: Code) ?f32 {
         const gid = f.glyphId(c) orelse return null;
         const w: ?f64 = switch (f.prog.*) {
@@ -710,7 +731,9 @@ pub const Loader = struct {
     }
 };
 
-fn isSerif(lower: []const u8, flags: i64) bool {
+/// Whether a font (lower-case base name, descriptor flags) is a serif
+/// design, as used to pick a substitute.
+pub fn isSerif(lower: []const u8, flags: i64) bool {
     const sans_names = [_][]const u8{ "helvetica", "arial", "verdana", "tahoma", "calibri", "segoe", "trebuchet", "futura", "gill", "frutiger", "univers", "sans", "myriad", "lucida", "dejavu", "liberation", "open", "roboto", "franklin", "century gothic", "avenir" };
     for (sans_names) |n| if (std.mem.indexOf(u8, lower, n) != null) {
         // "liberation serif", "dejavu serif"...
