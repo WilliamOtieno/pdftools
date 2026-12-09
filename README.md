@@ -50,6 +50,7 @@ options.
 | `attach`, `unpack` | File attachments |
 | `compress`, `uncompress` | Compressed or decoded streams |
 | `text` | Text extraction |
+| `content` | List, move, delete and retype the text, shapes and images of a page |
 | `render` | Pages to PNG images |
 | `convert` | PNG and JPEG images to PDF, and PDF pages to PNG |
 | `jam` | Scale and n-up pages (pdfjam) |
@@ -82,6 +83,7 @@ pdftools serve --open document.pdf
 The editor runs at <http://127.0.0.1:8080/>, with PDF.js built into the binary,
 so it works offline. It reorders, rotates, inserts and deletes pages, fills
 forms and adds form fields, adds comments, highlights, signatures and images,
+changes the text and graphics already on a page (retype a line, move a logo),
 and edits metadata, with undo and redo. The reference for the CLI, the editor
 and the HTTP API is at <http://127.0.0.1:8080/docs>.
 

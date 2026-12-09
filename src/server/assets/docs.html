@@ -44,6 +44,7 @@
           <ul>
             <li><a href="#editor-tools">Tools</a></li>
             <li><a href="#editor-select">Selecting and moving</a></li>
+            <li><a href="#editor-content">Editing page content</a></li>
             <li><a href="#editor-images">Images, signatures, menus</a></li>
             <li><a href="#editor-pages">Page thumbnails</a></li>
             <li><a href="#editor-keys">Keyboard</a></li>
@@ -427,6 +428,18 @@ pdftools xfa import in.pdf data.xml -o out.pdf</pre>
         <h3 id="editor-select">Selecting and moving</h3>
         <p>Applies to the Select and Prepare form tools.</p>
         <div id="editor-select-table"></div>
+        <h3 id="editor-content">Editing page content</h3>
+        <p>The Edit content tool (<kbd>C</kbd>) works on what the page itself draws rather than on
+          annotations: its text lines, shapes, images and the groups the producer made of them (a logo is
+          usually one group). Changes are written into the page's content stream; everything else on the page
+          stays as it was. Text keeps its font when that font has every character typed; otherwise the line
+          switches to the closest standard font (Helvetica, Times or Courier, bold or italic as before),
+          stretched so that it is as wide as the original. The standard fonts cover Latin-1 and the
+          Windows-1252 characters; other characters are refused with a message. Text in a Type 3 font,
+          vertical text and the inside of form XObjects cannot be retyped, but can be moved or deleted.
+          The same edits are available from the command line (<code>pdftools content</code>) and through
+          the API (<code>content_*</code> ops).</p>
+        <div id="editor-content-table"></div>
         <h3 id="editor-images">Images, signatures, menus</h3>
         <div id="editor-images-table"></div>
         <h3 id="editor-pages">Page thumbnails</h3>
@@ -459,6 +472,7 @@ pdftools xfa import in.pdf data.xml -o out.pdf</pre>
             <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below</td></tr>
             <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code></td></tr>
             <tr><td><code>GET /api/docs/:id/text?page=N</code></td><td><code>{page, text}</code>, or <code>{pages: [...]}</code> without <code>page</code></td></tr>
+            <tr><td><code>GET /api/docs/:id/content?page=N</code></td><td>what page <code>N</code> (zero-based) draws itself: <code>{page, version, editable, objects: [{id, kind, bbox, lines?}]}</code>. <code>kind</code> is <code>text</code>, <code>path</code>, <code>image</code>, <code>form</code> (a form XObject, edited as a whole), <code>shading</code> or <code>group</code>; <code>lines</code> are <code>{id, text, font, base_font, size, color, origin, dir, bbox, editable, reason?, full_font}</code>. The ids are valid for that <code>version</code> only; see <a href="#editor-content">Editing page content</a></td></tr>
             <tr><td><code>GET /api/docs/:id/render?page=N&amp;dpi=D</code></td><td>page <code>N</code> (zero-based, default 0) rendered as a PNG at <code>D</code> dpi (default 72, or <code>scale=F</code> for 72&times;F); <code>annots=0</code> leaves out annotations, <code>gray=1</code> gives grayscale. Pages over 50 megapixels get 422 <code>PageTooLarge</code></td></tr>
             <tr><td><code>GET /api/docs/:id/signatures</code></td><td>signature fields and their verification, as <code>pdftools signatures --json</code> prints it (<a href="#signatures">Digital signatures</a>); trust is checked against the system's root certificates</td></tr>
             <tr><td><code>GET /api/docs/:id/attachments/:i</code></td><td>the bytes of an embedded file</td></tr>
