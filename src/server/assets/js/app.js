@@ -5,11 +5,11 @@
 import { api } from './api.js';
 import { Viewer, loadPdf, destroyPdf } from './viewer.js';
 import { Thumbs } from './thumbs.js';
-import { Tools, TOOL_INFO, FIELD_TYPES } from './tools.js';
+import { Tools, TOOL_INFO, FIELD_TYPES, imageRect } from './tools.js';
 import { ContentEditor } from './content.js';
 import { Panels } from './panels.js';
 import * as dialogs from './dialogs.js';
-import { $, $$, el, formatBytes, hydrateIcons, icon, isTyping, pickFile, readFile, readDataUrl, saveBlob, toast } from './util.js';
+import { $, $$, el, formatBytes, hydrateIcons, icon, isTyping, loadImage, pickFile, readFile, saveBlob, toast } from './util.js';
 import { themeButton } from './theme.js';
 
 const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5, 6, 8];
@@ -38,6 +38,7 @@ class App {
     this.bindToolbar();
     this.bindKeys();
     this.bindDrop();
+    this.bindPaste();
     this.updateUi();
     this.init();
   }
@@ -249,7 +250,7 @@ class App {
 
   async insertFiles(files, at) {
     for (const f of files) {
-      if (/^image\/(png|jpeg)$/.test(f.type)) {
+      if (f.type.startsWith('image/')) {
         toast('Drop images onto a page to place them', 'info');
         continue;
       }
@@ -363,6 +364,49 @@ class App {
     if (ok) this.tools.select(null);
   }
 
+  /**
+   * Place an image file centred on a point of page view `v` (client
+   * coordinates), at the size imageRect gives it.
+   */
+  async placeImageFile(file, v, clientX, clientY) {
+    const img = await loadImage(file).catch(() => toast(`${file.name || 'The image'}: not an image this browser can read`, 'error'));
+    if (!img) return false;
+    const r = v.div.getBoundingClientRect();
+    const [px, py] = this.viewer.toPdfPoint(v, clientX - r.left, clientY - r.top);
+    return this.placeImage(v.index, imageRect(img, px, py), img.dataUrl, 'Image');
+  }
+
+  /**
+   * Ctrl+V with an image on the clipboard places it on the page under the
+   * pointer, or in the middle of the visible part of the current page.
+   */
+  bindPaste() {
+    let pointer = null;
+    $('#viewer').addEventListener('pointermove', (ev) => (pointer = [ev.clientX, ev.clientY]));
+    $('#viewer').addEventListener('pointerleave', () => (pointer = null));
+    document.addEventListener('paste', async (ev) => {
+      if (!this.info || isTyping(ev) || document.querySelector('.modal-backdrop')) return;
+      const item = [...(ev.clipboardData?.items || [])].find((i) => i.kind === 'file' && i.type.startsWith('image/'));
+      const file = item?.getAsFile();
+      if (!file) return;
+      ev.preventDefault();
+      let v = pointer && this.viewer.viewFor(document.elementFromPoint(...pointer));
+      let at = pointer;
+      if (!v?.viewport) {
+        v = this.viewer.views[this.viewer.current];
+        if (!v?.viewport) return;
+        const page = v.div.getBoundingClientRect();
+        const view = $('#viewer').getBoundingClientRect();
+        const top = Math.max(page.top, view.top);
+        const bottom = Math.min(page.bottom, view.bottom);
+        const left = Math.max(page.left, view.left);
+        const right = Math.min(page.right, view.right);
+        at = [(left + right) / 2, (top + bottom) / 2];
+      }
+      await this.placeImageFile(file, v, ...at);
+    });
+  }
+
   /** Place an image as a movable stamp annotation. */
   placeImage(page, rect, dataUrl, description = 'Image') {
     return this.runOps([{ op: 'image', page, rect, data: dataUrl, keep_aspect: true, description }], `${description} placed`);
@@ -425,13 +469,14 @@ class App {
   onToolChange(t) {
     for (const b of $$('[data-tool]')) b.classList.toggle('active', b.dataset.tool === t);
     const style = $('#tool-style');
-    const showColor = !['select', 'form', 'signature', 'prepare', 'content'].includes(t);
+    const showColor = !['select', 'form', 'signature', 'image', 'prepare', 'content'].includes(t);
     style.hidden = !showColor;
     $('#tool-color').value = this.tools.color;
     $('#tool-width-wrap').hidden = !['rect', 'ellipse', 'ink'].includes(t);
     $('#tool-font-wrap').hidden = t !== 'text';
     $('#tool-fill-wrap').hidden = !['rect', 'ellipse'].includes(t);
     $('#btn-new-sig').hidden = t !== 'signature';
+    $('#btn-new-image').hidden = t !== 'image';
     $('#field-types').hidden = t !== 'prepare';
     // The prepare tool pads the viewer top for its palette; scroll by the
     // same amount so the pages stay where they were.
@@ -453,6 +498,7 @@ class App {
       ellipse: 'Drag to draw an ellipse',
       ink: 'Draw freehand; strokes are saved after a short pause',
       signature: 'Click or drag on a page to place your signature',
+      image: 'Click on a page to place the image, or drag a box to size it',
       form: 'Fill the fields on the page; changes are saved as you go',
       select: 'Click to select; drag to move, handles resize; arrow keys nudge (Shift: 10 pt)',
       content: 'Click text, shapes or images on the page (Shift+click adds, drag on empty space selects an area); drag to move; double-click a line to retype it',
@@ -547,6 +593,7 @@ class App {
     $('#tool-font').addEventListener('change', (ev) => (this.tools.fontSize = Number(ev.target.value)));
     $('#tool-fill').addEventListener('change', (ev) => (this.tools.fillShapes = ev.target.checked));
     $('#btn-new-sig').addEventListener('click', () => this.tools.newSignature());
+    $('#btn-new-image').addEventListener('click', () => this.tools.chooseImage());
     $('#btn-prev').addEventListener('click', () => this.viewer.scrollToPage(this.viewer.current - 1));
     $('#btn-next').addEventListener('click', () => this.viewer.scrollToPage(this.viewer.current + 1));
     $('#page-input').addEventListener('change', (ev) => {
@@ -579,6 +626,7 @@ class App {
       ['Append PDF…', 'insert', () => this.appendFile()],
       ['Insert blank page', 'blank', () => this.insertBlank()],
       ['Stamp / background PDF…', 'stamp', () => this.overlayFile()],
+      ['Insert image…', 'image', () => this.tools.chooseImage()],
       ['Attach file…', 'paperclip', () => this.attachFile()],
       ['Prepare form (add fields)', 'prepare', () => this.tools.setTool('prepare')],
       'highlight',
@@ -773,16 +821,11 @@ class App {
       depth = 0;
       zone.hidden = true;
       const files = [...ev.dataTransfer.files];
-      const images = files.filter((f) => /^image\/(png|jpeg)$/.test(f.type));
+      const images = files.filter((f) => f.type.startsWith('image/'));
       const v = this.viewer.viewFor(document.elementFromPoint(ev.clientX, ev.clientY));
       if (images.length && v?.viewport) {
-        // Image dropped on a page: centre it there, fitted into 200 x 200 pt.
-        const r = v.div.getBoundingClientRect();
-        const [x, y] = [ev.clientX - r.left, ev.clientY - r.top];
-        const [px, py] = this.viewer.toPdfPoint(v, x, y);
-        const url = await readDataUrl(images[0]);
-        const w = 200;
-        await this.placeImage(v.index, [px - w / 2, py - w / 2, px + w / 2, py + w / 2], url, 'Image');
+        // Image dropped on a page: centre it there.
+        await this.placeImageFile(images[0], v, ev.clientX, ev.clientY);
         return;
       }
       const pdfs = files.filter((f) => /\.pdf$/i.test(f.name) || f.type === 'application/pdf');

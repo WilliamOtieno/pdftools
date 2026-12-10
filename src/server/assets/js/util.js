@@ -71,11 +71,75 @@ export function readDataUrl(file) {
   });
 }
 
+/** EXIF orientation of a JPEG (1 when it has none). */
+function jpegOrientation(bytes) {
+  const d = new DataView(bytes);
+  if (d.byteLength < 4 || d.getUint16(0) !== 0xffd8) return 1;
+  let p = 2;
+  while (p + 4 <= d.byteLength) {
+    const marker = d.getUint16(p);
+    const len = d.getUint16(p + 2);
+    if (marker === 0xffe1 && p + 10 <= d.byteLength && d.getUint32(p + 4) === 0x45786966) {
+      const t = p + 10;
+      if (t + 8 > d.byteLength) return 1;
+      const le = d.getUint16(t) === 0x4949;
+      const ifd = t + d.getUint32(t + 4, le);
+      if (ifd + 2 > d.byteLength) return 1;
+      const n = d.getUint16(ifd, le);
+      for (let i = 0; i < n; i++) {
+        const e = ifd + 2 + i * 12;
+        if (e + 12 > d.byteLength) return 1;
+        if (d.getUint16(e, le) === 0x0112) return d.getUint16(e + 8, le);
+      }
+      return 1;
+    }
+    if ((marker & 0xff00) !== 0xff00 || marker === 0xffda) return 1;
+    p += 2 + len;
+  }
+  return 1;
+}
+
+/**
+ * An image file as a PNG or JPEG data URL with its size in pixels. PNG and
+ * JPEG files are kept as they are; other formats the browser reads (GIF,
+ * WebP, BMP, SVG…), rotated phone photos and images over `maxSide` pixels
+ * are redrawn, as the browser shows them, into a PNG (a JPEG for photos).
+ */
+export async function loadImage(file, maxSide = 4096) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    let w = img.naturalWidth || 512;
+    let h = img.naturalHeight || 512;
+    const jpeg = file.type === 'image/jpeg';
+    const rotated = jpeg && jpegOrientation(await file.arrayBuffer()) !== 1;
+    if ((jpeg || file.type === 'image/png') && !rotated && Math.max(w, h) <= maxSide) {
+      return { dataUrl: await readDataUrl(file), width: w, height: h };
+    }
+    const k = Math.min(1, maxSide / Math.max(w, h));
+    w = Math.max(1, Math.round(w * k));
+    h = Math.max(1, Math.round(h * k));
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    c.getContext('2d').drawImage(img, 0, 0, w, h);
+    return { dataUrl: jpeg ? c.toDataURL('image/jpeg', 0.92) : c.toDataURL('image/png'), width: w, height: h };
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
 export function pickFile(accept, multiple = false) {
   return new Promise((resolve) => {
     const input = el('input', { type: 'file', accept, multiple, style: { display: 'none' } });
     input.addEventListener('change', () => {
       resolve(multiple ? [...input.files] : input.files[0] || null);
+      input.remove();
+    });
+    input.addEventListener('cancel', () => {
+      resolve(multiple ? [] : null);
       input.remove();
     });
     document.body.append(input);
@@ -119,6 +183,7 @@ export const icons = {
   rect: svg('<rect x="4" y="6" width="16" height="12" rx="1"/>'),
   ellipse: svg('<ellipse cx="12" cy="12" rx="9" ry="6.5"/>'),
   ink: svg(P('M3 17c3-6 5-9 7-9s1 6 3 6 3-5 5-5 2 3 3 4')),
+  image: svg('<rect x="3" y="4" width="18" height="16" rx="2"/>' + '<circle cx="9" cy="10" r="2"/>' + P('m21 16-5-5-9 9')),
   signature: svg(P('M3 18c2 0 3-8 5-8s0 8 2 8 3-6 4-6 1 4 3 4 2-2 4-2') + P('M3 21h18')),
   form: svg('<rect x="3" y="4" width="18" height="16" rx="2"/>' + P('M7 9h6M7 14h10')),
   find: svg('<circle cx="11" cy="11" r="6"/>' + P('m20 20-4.5-4.5')),
