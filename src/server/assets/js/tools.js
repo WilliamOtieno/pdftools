@@ -2,7 +2,7 @@
 // boxes with resize handles, form inputs and drawing overlays. Every edit
 // becomes one server op; a drag is sent once, on pointer up.
 
-import { el, hexToRgb, toast } from './util.js';
+import { el, hexToRgb, loadImage, pickFile, toast } from './util.js';
 import { promptText, signatureDialog } from './dialogs.js';
 
 export const TOOL_INFO = {
@@ -16,10 +16,23 @@ export const TOOL_INFO = {
   ellipse: { label: 'Ellipse', key: 'e' },
   ink: { label: 'Draw', key: 'd' },
   signature: { label: 'Sign', key: 'g' },
+  image: { label: 'Image', key: 'i' },
   form: { label: 'Fill form', key: 'f' },
   prepare: { label: 'Prepare form', key: 'p' },
   content: { label: 'Edit content', key: 'c' },
 };
+
+/**
+ * Where an image goes when it is placed without a box (a click, a paste or a
+ * drop): centred on (x, y) in PDF points, at 96 pixels an inch (as a
+ * browser shows it) but at most 200 pt wide and tall.
+ */
+export function imageRect(img, x, y, max = 200) {
+  const k = Math.min(0.75, max / Math.max(img.width, img.height));
+  const w = img.width * k;
+  const h = img.height * k;
+  return [x - w / 2, y - h / 2, x + w / 2, y + h / 2];
+}
 
 /** Field types of the Prepare form tool; `size` (points) is used for a plain click. */
 export const FIELD_TYPES = {
@@ -80,6 +93,8 @@ export class Tools {
     /** page -> {strokes, timer, svg}: strokes are sent together after a pause. */
     this.pendingInk = new Map();
     this.editor = null;
+    /** The image the Image tool places: {dataUrl, width, height}. */
+    this.image = null;
     /** True while a page's layers are rebuilt, so inputs removed then do not send their value. */
     this.rebuilding = false;
     try {
@@ -128,6 +143,21 @@ export class Tools {
     this.app.onToolChange?.(t);
     this.redecorateAll();
     if (t === 'signature' && !this.signature) await this.newSignature();
+    if (t === 'image' && !this.image) await this.chooseImage();
+  }
+
+  /** Pick the image the Image tool places, then switch to that tool. */
+  async chooseImage() {
+    const f = await pickFile('image/*');
+    const img = f && (await loadImage(f).catch(() => toast(`${f.name}: not an image this browser can read`, 'error')));
+    if (!img) {
+      if (!this.image && this.tool === 'image') this.setTool('select');
+      return null;
+    }
+    this.image = img;
+    if (this.tool !== 'image') await this.setTool('image');
+    toast('Image ready: click or drag on a page to place it');
+    return img;
   }
 
   async newSignature() {
@@ -522,7 +552,7 @@ export class Tools {
     const t = this.tool;
     if (t === 'note') return this.placeNote(v, ev);
     if (t === 'ink') return this.drawInk(v, ev);
-    if (t === 'text' || t === 'rect' || t === 'ellipse' || t === 'signature' || t === 'prepare') return this.dragBox(v, ev);
+    if (t === 'text' || t === 'rect' || t === 'ellipse' || t === 'signature' || t === 'image' || t === 'prepare') return this.dragBox(v, ev);
   }
 
   /** Rubber-band a box; resolves on pointer up. */
@@ -562,6 +592,7 @@ export class Tools {
       const box = [Math.min(sx, ex), Math.min(sy, ey), w, h];
       if (t === 'text') this.startTextEditor(v, box, w < 8 && h < 8);
       else if (t === 'signature') this.placeSignature(v, box, w < 8 && h < 8);
+      else if (t === 'image') this.placeImage(v, box, w < 8 && h < 8);
       else if (t === 'prepare') this.createField(v, box, w < 8 && h < 8);
       else if (w >= 4 && h >= 4) {
         const rect = this.pdfRect(v, box[0], box[1], box[0] + w, box[1] + h);
@@ -673,6 +704,23 @@ export class Tools {
     }
     const rect = this.pdfRect(v, x, y, x + w, y + h);
     this.app.placeImage(v.index, rect, sig.dataUrl, 'Signature');
+  }
+
+  /**
+   * Place the Image tool's image: a click centres it there at its default
+   * size, a drag fits it into the box. Then select it to move or resize.
+   */
+  async placeImage(v, box, clicked) {
+    const img = this.image || (await this.chooseImage());
+    if (!img) return;
+    let rect;
+    if (clicked) {
+      const [px, py] = this.app.viewer.toPdfPoint(v, box[0], box[1]);
+      rect = imageRect(img, px, py);
+    } else {
+      rect = this.pdfRect(v, box[0], box[1], box[0] + box[2], box[1] + box[3]);
+    }
+    if (await this.app.placeImage(v.index, rect, img.dataUrl, 'Image')) await this.setTool('select');
   }
 
   async createField(v, box, clicked) {

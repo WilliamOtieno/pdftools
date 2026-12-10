@@ -19,6 +19,7 @@ const EDITOR = {
       ['Ellipse', '{E}', 'Drag a box. Colour, line width and fill are in the tool bar.'],
       ['Draw', '{D}', 'Draw freehand. Strokes drawn in quick succession are saved together after a short pause.'],
       ['Sign', '{G}', 'Click or drag on a page to place your signature. "New signature…" draws, types or uploads one; it is remembered by this browser.'],
+      ['Image', '{I}', 'Pick an image file, then click on a page to place it (at the size a browser shows it, at most 200 pt wide and tall) or drag a box to size it. "Choose image…" picks another.'],
       ['Fill form', '{F}', 'Type into the form fields on the page; each change is saved as you go.'],
       [
         'Prepare form',
@@ -70,12 +71,12 @@ const EDITOR = {
   images: {
     head: ['Action', 'How'],
     rows: [
-      ['Place an image', 'Drop a PNG or JPEG onto a page; it is centred on the drop point, at most 200 pt wide and tall. It stays a movable stamp annotation until flattened.'],
+      ['Place an image', 'Image tool or More ▸ Insert image…; or paste one with {Ctrl+V} (on the page under the pointer, or in the middle of the current page); or drop an image file onto a page. PNG and JPEG files are embedded as they are; GIF, WebP, SVG and other formats the browser reads are converted to PNG. It stays a movable stamp annotation until flattened.'],
       ['Place a signature', 'Sign tool, or click a signature field with the Fill form tool. Signatures are image stamps as well.'],
       ['Flatten annotations', 'More menu: draws all annotations, images and signatures into the page content.'],
       ['Flatten form fields', 'More menu, or the Form tab: draws the fields into the page content and removes the form.'],
       ['Highlight fields', 'More menu, on until turned off: tints every form field outside the form tools, with a red edge on required ones. The choice is remembered.'],
-      ['More menu', 'Also: insert pages from a file, append a PDF, insert a blank page, stamp or background PDF, attach a file, prepare form, highlight fields, extract the text of the current page, new signature, set the author name used for new comments, documentation, close the document.'],
+      ['More menu', 'Also: insert pages from a file, append a PDF, insert a blank page, stamp or background PDF, insert an image, attach a file, prepare form, highlight fields, extract the text of the current page, new signature, set the author name used for new comments, documentation, close the document.'],
       ['Light and dark theme', 'The sun and moon button in the tool bar. The choice applies to the editor and this page; until one is made, both follow the system setting.'],
       ['Open files', 'Drop PDF files anywhere on the window; drop them on the page thumbnails to insert their pages instead.'],
     ],

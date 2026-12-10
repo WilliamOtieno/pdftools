@@ -354,6 +354,7 @@ body[data-tool='rect'] .overlay,
 body[data-tool='ellipse'] .overlay,
 body[data-tool='ink'] .overlay,
 body[data-tool='signature'] .overlay,
+body[data-tool='image'] .overlay,
 body[data-tool='prepare'] .overlay { pointer-events: auto; cursor: crosshair; touch-action: none; }
 body[data-tool='text'] .overlay { cursor: text; }
 body[data-tool='note'] .overlay { cursor: copy; }
