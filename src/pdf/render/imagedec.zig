@@ -1,17 +1,17 @@
 //! Image XObjects and inline images -> RGBA pixels.
 //!
 //! Handles every stream filter of filters.zig plus DCTDecode (jpeg.zig),
-//! CCITTFaxDecode (ccitt.zig) and JBIG2Decode (jbig2.zig); JPXDecode is
-//! reported as unsupported. Samples of 1-16 bits are unpacked, mapped
-//! through the /Decode array and converted to sRGB by the colour space
-//! (with lookup tables for 8-bit and indexed data, and the image tables of
-//! icc.zig for ICC profiles). The image's /Intent, or the graphics state's,
-//! selects the rendering intent. JPEG data with an embedded (APP2) ICC
-//! profile is interpreted in the image's /ColorSpace, as Ghostscript and
-//! poppler do. Transparency comes from /ImageMask (stencil masks),
-//! colour-key /Mask arrays, explicit /Mask images and /SMask soft masks
-//! (with /Matte). Images much larger than their size on the page are
-//! box-filtered down by an integer factor while unpacking.
+//! CCITTFaxDecode (ccitt.zig), JPXDecode (jpx.zig) and JBIG2Decode
+//! (jbig2.zig). Samples of 1-16 bits are unpacked, mapped through the
+//! /Decode array and converted to sRGB by the colour space (with lookup
+//! tables for 8-bit and indexed data, and the image tables of icc.zig for
+//! ICC profiles). The image's /Intent, or the graphics state's, selects the
+//! rendering intent. JPEG data with an embedded (APP2) ICC profile is
+//! interpreted in the image's /ColorSpace, as Ghostscript and poppler do.
+//! Transparency comes from /ImageMask (stencil masks), colour-key /Mask
+//! arrays, explicit /Mask images and /SMask soft masks (with /Matte).
+//! Images much larger than their size on the page are box-filtered down by
+//! an integer factor while unpacking.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const document = @import("../document.zig");
@@ -24,6 +24,7 @@ const color = @import("color.zig");
 const canvas = @import("canvas.zig");
 const jpeg = @import("jpeg.zig");
 const ccitt = @import("ccitt.zig");
+const jpx = @import("jpx.zig");
 const jbig2 = @import("jbig2.zig");
 
 pub const Rgba = canvas.Rgba;
@@ -109,6 +110,11 @@ const Raw = struct {
     /// Decoded by the JPEG codec: samples are already 8-bit components.
     from_jpeg: bool = false,
     owned: ?[]u8 = null,
+    /// The colour space chosen by the codec (JPX), overriding /ColorSpace.
+    codec_cs: ?*const color.ColorSpace = null,
+    /// Opacity from the codec (JPX with /SMaskInData): 8 bits per pixel,
+    /// used when there is no /SMask.
+    alpha: ?[]const u8 = null,
 };
 
 fn decodeImpl(ctx: Ctx, d: *const Dict, raw: []const u8, target: [2]f64, depth: usize) Error!Image {
@@ -119,7 +125,8 @@ fn decodeImpl(ctx: Ctx, d: *const Dict, raw: []const u8, target: [2]f64, depth: 
     if (w_i <= 0 or h_i <= 0 or w_i > 1 << 20 or h_i > 1 << 20) return error.InvalidImage;
     const width: u32 = @intCast(w_i);
     const height: u32 = @intCast(h_i);
-    if (@as(u64, width) * height > ctx.max_pixels) return error.ImageTooLarge;
+    // JPX images are decoded at a lower resolution when large.
+    if (@as(u64, width) * height > ctx.max_pixels and codecOf(doc, d) != .jpx) return error.ImageTooLarge;
 
     const is_mask = if (get2(d, "IM", "ImageMask")) |v| (try doc.resolve(v)).asBool() orelse false else false;
     const interpolate = if (get2(d, "I", "Interpolate")) |v| (try doc.resolve(v)).asBool() orelse false else false;
@@ -207,6 +214,10 @@ fn decodeImpl(ctx: Ctx, d: *const Dict, raw: []const u8, target: [2]f64, depth: 
                 data = owned.?;
                 bpc = 1;
             },
+            .jpx => {
+                if (is_mask) return error.InvalidImage;
+                return decodeJpx(ctx, d, data, interpolate, target, depth);
+            },
             else => return error.UnsupportedImage,
         }
     }
@@ -256,7 +267,9 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
     const doc = ctx.doc;
     var raw = raw_in;
     var cs: *const color.ColorSpace = &color.ColorSpace.gray;
-    if (!is_mask) {
+    if (raw.codec_cs) |c| {
+        cs = c;
+    } else if (!is_mask) {
         if (get2(d, "CS", "ColorSpace")) |cso| {
             cs = color.loadCtx(ctx.colorCtx(), cso, ctx.resources) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
@@ -340,6 +353,9 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
                 else => {},
             }
         }
+        if (raw.alpha) |a| if (d.get("SMask") == null) {
+            smask_img = try alphaImage(ctx.gpa, a, w, h, fx, fy);
+        };
         if (try doc.getStream(d, "SMask")) |s| {
             if (decodeImpl(ctx, s.dict, s.data, .{ @floatFromInt(ow), @floatFromInt(oh) }, depth + 1)) |img| {
                 smask_img = img;
@@ -433,6 +449,167 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
     }
     if (key != null) opaque_ = false;
     return .{ .width = ow, .height = oh, .pixels = pixels, .stencil = is_mask, .interpolate = interpolate, .opaque_ = opaque_ };
+}
+
+/// JPXDecode: the codestream's colour, or /ColorSpace when the dictionary
+/// has one, and its opacity channel when /SMaskInData asks for it.
+fn decodeJpx(ctx: Ctx, d: *const Dict, data: []const u8, interpolate: bool, target: [2]f64, depth: usize) Error!Image {
+    const doc = ctx.doc;
+    var dict_cs: ?*const color.ColorSpace = null;
+    if (get2(d, "CS", "ColorSpace")) |cso| {
+        dict_cs = color.loadCtx(ctx.colorCtx(), cso, ctx.resources) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        if (dict_cs) |c| if (c.family == .pattern) {
+            dict_cs = null;
+        };
+    }
+    const indexed = if (dict_cs) |c| c.family == .indexed else false;
+    var want: ?[2]u32 = null;
+    if (target[0] > 0 and target[1] > 0 and std.math.isFinite(target[0]) and std.math.isFinite(target[1])) {
+        want = .{ @intFromFloat(@min(@ceil(target[0]), 1 << 20)), @intFromFloat(@min(@ceil(target[1]), 1 << 20)) };
+    }
+    var img = jpx.decode(ctx.gpa, data, .{
+        .max_pixels = ctx.max_pixels,
+        .reduce_to = want,
+        .palette = !indexed,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.ImageTooLarge => return error.ImageTooLarge,
+        error.Unsupported => return error.UnsupportedImage,
+        error.InvalidJpx => return error.InvalidImage,
+    };
+    defer img.deinit(ctx.gpa);
+
+    const smask_in_data = if (d.get("SMaskInData")) |v| (try doc.resolve(v)).asInt() orelse 0 else 0;
+    var ncolor: usize = img.color_channels;
+    var alpha_ch: ?usize = if (img.alpha != .none) ncolor else null;
+    // Opacity without a channel definition: the extra channel.
+    if (alpha_ch == null and smask_in_data != 0) {
+        const n = if (dict_cs) |c| c.n else ncolor - 1;
+        if (ncolor >= 2 and n == ncolor - 1 and (dict_cs != null or ncolor == 2 or ncolor == 4 or ncolor == 5)) {
+            ncolor -= 1;
+            alpha_ch = ncolor;
+        }
+    }
+    if (smask_in_data == 0) alpha_ch = null;
+    if (alpha_ch != null and (img.alpha == .premultiplied or smask_in_data == 2)) {
+        img.alpha = .premultiplied;
+        img.color_channels = @intCast(ncolor);
+        jpx.unpremultiply(&img);
+    }
+
+    // The JPX colour space unless the dictionary has one that fits. An
+    // embedded ICC profile (img.icc) is applied with colour management, and
+    // otherwise (or when it is unusable) stands for the device space with
+    // as many components.
+    var cs: *const color.ColorSpace = switch (img.space) {
+        .gray => &color.ColorSpace.gray,
+        .srgb => &color.ColorSpace.rgb,
+        .cmyk => &color.ColorSpace.cmyk,
+        .icc, .unknown => jpxDefault(ncolor),
+    };
+    if (img.space == .icc and dict_cs == null and ctx.cms != null) {
+        // The profile is read in place, and img.icc is freed on return.
+        if (img.icc) |bytes| if (try color.fromProfile(ctx.keep, try ctx.keep.dupe(u8, bytes), ncolor)) |p| {
+            cs = p;
+        };
+    }
+    if (cs.n > ncolor) cs = jpxDefault(ncolor);
+    if (dict_cs) |c| if (c.n <= ncolor) {
+        cs = c;
+    };
+    const n = cs.n;
+
+    // Samples of the colour channels, exact for indexed spaces and
+    // colour-key masks and otherwise scaled to 8 bits.
+    const has_key = if (d.get("Mask")) |m| (try doc.resolve(m)) == .array else false;
+    const exact = indexed or has_key;
+    const bits: u32 = if (exact) img.bits else 8;
+    const nin = img.channels();
+    const pixels = @as(usize, img.width) * img.height;
+    const row_bytes = (@as(usize, img.width) * n * bits + 7) / 8;
+    const out = try ctx.gpa.alloc(u8, row_bytes * img.height);
+    defer ctx.gpa.free(out);
+    @memset(out, 0);
+    const wide = img.bits > 8;
+    const max: u32 = (@as(u32, 1) << img.bits) - 1;
+    var alpha: ?[]u8 = null;
+    defer if (alpha) |a| ctx.gpa.free(a);
+    if (alpha_ch != null) alpha = try ctx.gpa.alloc(u8, pixels);
+    // Samples scaled to 8 bits.
+    const to8 = try ctx.gpa.alloc(u8, max + 1);
+    defer ctx.gpa.free(to8);
+    for (to8, 0..) |*t, v| t.* = @intCast((v * 255 + max / 2) / max);
+    for (0..img.height) |y| {
+        const row = out[y * row_bytes ..][0..row_bytes];
+        var bit: usize = 0;
+        for (0..img.width) |x| {
+            const i = y * img.width + x;
+            for (0..n) |k| {
+                const v = sample(img.data, wide, i * nin + k);
+                if (bits == 8) {
+                    row[x * n + k] = if (exact) @intCast(v) else to8[v];
+                } else {
+                    var b: u5 = @intCast(bits);
+                    while (b > 0) : (bit += 1) {
+                        b -= 1;
+                        if ((v >> b) & 1 != 0) row[bit / 8] |= @as(u8, 0x80) >> @intCast(bit % 8);
+                    }
+                }
+            }
+            if (alpha) |a| a[i] = to8[sample(img.data, wide, i * nin + alpha_ch.?)];
+        }
+    }
+    return finish(ctx, d, .{
+        .data = out,
+        .width = img.width,
+        .height = img.height,
+        .bpc = bits,
+        .ncomp = n,
+        .codec_cs = cs,
+        .alpha = alpha,
+    }, false, interpolate, target, depth);
+}
+
+fn sample(data: []const u8, wide: bool, i: usize) u32 {
+    return if (wide) @as(u32, data[2 * i]) << 8 | data[2 * i + 1] else data[i];
+}
+
+/// A soft mask image from 8-bit opacity values, box-filtered by fx × fy
+/// like the image itself.
+fn alphaImage(gpa: Allocator, a: []const u8, w: u32, h: u32, fx: u32, fy: u32) Allocator.Error!Image {
+    const ow = (w + fx - 1) / fx;
+    const oh = (h + fy - 1) / fy;
+    const pixels = try gpa.alloc(Rgba, @as(usize, ow) * oh);
+    for (0..oh) |oy| {
+        for (0..ow) |ox| {
+            var sum: u32 = 0;
+            var cnt: u32 = 0;
+            var y = oy * fy;
+            while (y < @min(h, (oy + 1) * fy)) : (y += 1) {
+                var x = ox * fx;
+                while (x < @min(w, (ox + 1) * fx)) : (x += 1) {
+                    sum += a[y * w + x];
+                    cnt += 1;
+                }
+            }
+            const v: u8 = @intCast((sum + cnt / 2) / @max(cnt, 1));
+            pixels[oy * ow + ox] = .{ v, v, v, 255 };
+        }
+    }
+    return .{ .width = ow, .height = oh, .pixels = pixels };
+}
+
+/// The device space for JPX colour channels: the first channel of two,
+/// the first three of five or more.
+fn jpxDefault(n: usize) *const color.ColorSpace {
+    return switch (n) {
+        0...2 => &color.ColorSpace.gray,
+        4 => &color.ColorSpace.cmyk,
+        else => &color.ColorSpace.rgb,
+    };
 }
 
 fn reduceFactor(src: u32, target: f64) u32 {

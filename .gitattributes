@@ -4,6 +4,9 @@
 *.png binary
 *.jpg binary
 *.jpeg binary
+*.j2k binary
+*.jp2 binary
+*.pam binary
 *.rgba binary
 *.pfb binary
 *.ttf binary

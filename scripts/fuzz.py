@@ -14,9 +14,13 @@ revocation the DER of the fixture CRLs, OCSP responses and
 certificates, put in a DSS added to signed fixtures, for signatures
 (offline: --online is never used), --kind script the FormCalc and
 JavaScript in the XFA fixtures' scripts (rewrapped in a valid PDF), for
-fill and xfa import, and --kind jbig2 the JBIG2 streams of the fixtures
-(NAME.jb2 with globals NAME.glob.jb2 if present), each mutant wrapped in
-a one-page PDF for render. Build the binary
+fill and xfa import, --kind jpx the JPEG 2000 fixtures
+(tests/fixtures/images/jpx), each mutant drawn by a small PDF at two
+sizes (full and reduced resolution) with one of several image
+dictionaries (/SMaskInData, /ColorSpace overrides, masks), for render,
+and --kind jbig2 the JBIG2 streams of the fixtures (NAME.jb2 with
+globals NAME.glob.jb2 if present), each mutant wrapped in a one-page PDF
+for render. Build the binary
 with runtime safety first, so out-of-bounds access and integer overflow
 panic instead of being undefined:
 
@@ -110,6 +114,10 @@ KINDS = {
         ["sign", "{plain}", "--cert", "{cert}", "--key", "{key}", "--chain", "{in}", "-o", "{out}/s.pdf"],
         ["signatures", "{signed}", "--no-system-trust", "--trust", "{in}"],
     ]),
+    "jpx": (".pdf", [
+        ["render", "{in}", "-o", "{out}/r.png", "--dpi", "20"],
+        ["render", "{in}", "-o", "{out}/r.png", "--dpi", "150"],
+    ]),
     "jbig2": (".pdf", [
         ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "10"],
     ]),
@@ -152,6 +160,19 @@ DER_TOKENS = [b"\x30\x80", b"\x24\x80", b"\x00\x00", b"\x30\x84\xff\xff\xff\xff"
               b"\x02\x09\x7f\xff\xff\xff\xff\xff\xff\xff\xff", b"\x02\x01\x00",
               b"\x06\x03\x55\x1d\x13", b"\x01\x01\xff", b"\x03\x01\x00", b"\x04\x00",
               b"\xa0\x03\x02\x01\x7f", b"\x17\x0d991231235959Z"]
+
+# JPEG 2000 markers (some with plausible lengths), box types and extremes.
+JPX_TOKENS = [b"\xff\x4f", b"\xff\x51", b"\xff\x52\x00\x0c", b"\xff\x53\x00\x09", b"\xff\x5c\x00\x05",
+              b"\xff\x5d\x00\x06", b"\xff\x5e\x00\x05\x00\x00\x25", b"\xff\x5f\x00\x09", b"\xff\x60\x00\x08",
+              b"\xff\x61\x00\x08", b"\xff\x90\x00\x0a", b"\xff\x90\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x01",
+              b"\xff\x91\x00\x04", b"\xff\x92", b"\xff\x93", b"\xff\xd9", b"\xff\xff\xff\xff", b"\x00\x00\x00\x00",
+              b"\x7f\xff", b"\x80\x00\x00\x00", b"\x0f", b"\x20", b"\x21", b"\x3f", b"\x00\x00\x00\x01jp2c",
+              b"\x00\x00\x00\x00jp2c", b"pclr", b"cmap", b"cdef", b"colr\x01\x00\x00\x00\x00\x00\x12", b"colr\x02\x00\x00"]
+
+# Image dictionary entries for --kind jpx.
+JPX_DICTS = [b"", b"/SMaskInData 1", b"/SMaskInData 2", b"/ColorSpace /DeviceRGB", b"/ColorSpace /DeviceCMYK",
+             b"/ColorSpace /DeviceGray /Decode [1 0]", b"/ColorSpace [/Indexed /DeviceRGB 1 <000000FFFFFF>]",
+             b"/Mask [0 10 0 10 0 10]", b"/SMaskInData 1 /SMask 6 0 R"]
 
 # JBIG2 segment fragments: headers of each segment type, region and page
 # fields, huge sizes, and the end marker of a region of unknown length.
@@ -243,6 +264,30 @@ def mutate(rng, data, seeds, tokens=TOKENS):
         elif op == 8:  # deep nesting
             data[pos:pos] = rng.choice((b"[", b"<<", b"(", b"<</A")) * rng.choice((64, 600, 5000))
     return bytes(data)
+
+
+def jpx_pdf(data, extra):
+    """A PDF page that draws a JPXDecode image page-sized and tiny."""
+    content = b"q 500 0 0 400 50 350 cm /Im Do Q q 6 0 0 5 20 20 cm /Im Do Q"
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+            b"/Resources << /XObject << /Im 5 0 R >> >> >>",
+            b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content),
+            b"<< /Type /XObject /Subtype /Image /Width 64 /Height 64 /Filter /JPXDecode %s /Length %d >>\n"
+            b"stream\n%s\nendstream" % (extra, len(data), data),
+            b"<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+            b"/Length 4 >>\nstream\n\x00\x80\xc0\xff\nendstream"]
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = []
+    for i, o in enumerate(objs):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n%s\nendobj\n" % (i + 1, o)
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    out += b"".join(b"%010d 00000 n \n" % o for o in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
 
 
 def mutate_script(rng, xdp, seeds):
@@ -411,7 +456,7 @@ def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem,
     and (globals, (width, height)) for --kind jbig2."""
     exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
-            "script": (".pdf",), "pem": (".pem", ".key"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
+            "script": (".pdf",), "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
     files = []
     for s in dirs:
         for root, _, names in os.walk(s):
@@ -541,7 +586,7 @@ def main():
     if not seeds:
         sys.exit("no seeds found")
     tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS,
-              "script": SCRIPT_TOKENS, "pem": DER_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
+              "script": SCRIPT_TOKENS, "pem": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
     bases = dss_bases(args.fixtures) if args.kind == "revocation" else []
     raw = [d for _, d in seeds]
     print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
@@ -562,6 +607,8 @@ def main():
                     data = mutate(rng, data, raw, tokens)
                 if args.kind == "pem":
                     data = to_pem(label, data)
+                elif args.kind == "jpx":
+                    data = jpx_pdf(data, rng.choice(JPX_DICTS))
                 elif args.kind == "jbig2":
                     globals_, size = label
                     if globals_ and rng.randrange(4) == 0:
