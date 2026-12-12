@@ -2935,6 +2935,11 @@ const globals = [_]Native{
             return objectOf(it, &console_natives, .object);
         }
     }.f },
+    .{ .name = "app", .make = struct {
+        fn f(it: *Interp) Err!Value {
+            return objectOf(it, &app_natives, .object);
+        }
+    }.f },
     .{ .name = "parseInt", .f = gParseInt, .len = 2 },
     .{ .name = "parseFloat", .f = gParseFloat, .len = 1 },
     .{ .name = "isNaN", .f = gIsNaN, .len = 1 },
@@ -4561,6 +4566,29 @@ fn consolePrintln(it: *Interp, c: Call) Err!Value {
     }
     it.host.note(out.items);
     return .undefined;
+}
+
+const app_natives = [_]Native{
+    .{ .name = "alert", .f = appAlert, .len = 1 },
+    .{ .name = "beep", .f = nopFn },
+    .{ .name = "viewerType", .make = struct {
+        fn f(_: *Interp) Err!Value {
+            return Value.str("Exchange-Pro");
+        }
+    }.f },
+    .{ .name = "viewerVersion", .make = struct {
+        fn f(_: *Interp) Err!Value {
+            return Value.num(11);
+        }
+    }.f },
+};
+
+/// app.alert(cMsg) or app.alert({cMsg: ...}): a note; returns 1 (OK).
+fn appAlert(it: *Interp, c: Call) Err!Value {
+    var v = c.arg(0);
+    if (v == .object and v.object.class == .object) v = try it.get(v.object, "cMsg");
+    it.host.note(if (v == .undefined) "" else try it.toString(v));
+    return Value.num(1);
 }
 
 const util_natives = [_]Native{
@@ -6560,6 +6588,10 @@ test "arrays and objects" {
 test "Math, Date, util" {
     var t = T.init();
     defer t.deinit();
+    try t.expectNum(1, "app.alert({cMsg: 'Check the total'})");
+    try testing.expectEqualStrings("Check the total", t.host.last_note);
+    try t.expectNum(1, "app.alert('plain')");
+    try testing.expectEqualStrings("plain", t.host.last_note);
     try t.expectNum(3, "Math.round(2.5)");
     try t.expectNum(-2, "Math.round(-2.5)");
     try t.expectNum(8, "Math.pow(2, 3)");
