@@ -398,8 +398,9 @@ pdftools xfa import in.pdf data.xml -o out.pdf</pre>
         <h3 id="revocation">Revocation</h3>
         <p>Each certificate of the signer's chain, up to but not including the trusted root, is checked at the
           signature's time. That is the time of a verified signature time stamp, or of a valid document time
-          stamp added after the signature; without one it is the time the signer claims
-          (<code>signingTime</code> or <code>/M</code>), which the report marks as not trusted. The data comes
+          stamp added after the signature, from a trusted time-stamping authority; without one it is the time
+          of a time stamp from an untrusted authority or the time the signer claims (<code>signingTime</code>
+          or <code>/M</code>), which the report marks as not trusted. The data comes
           from the signature (the <code>adbe-revocationInfoArchival</code> signed attribute, the SignedData
           <code>crls</code> field, CAdES <code>revocationValues</code>) and from the document's DSS
           (<code>/DSS</code> with <code>/Certs</code>, <code>/CRLs</code>, <code>/OCSPs</code> and
@@ -534,7 +535,7 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>GET /api/docs/:id/text?page=N</code></td><td><code>{page, text}</code>, or <code>{pages: [...]}</code> without <code>page</code></td></tr>
             <tr><td><code>GET /api/docs/:id/content?page=N</code></td><td>what page <code>N</code> (zero-based) draws itself: <code>{page, version, editable, objects: [{id, kind, bbox, lines?}]}</code>. <code>kind</code> is <code>text</code>, <code>path</code>, <code>image</code>, <code>form</code> (a form XObject, edited as a whole), <code>shading</code> or <code>group</code>; <code>lines</code> are <code>{id, text, font, base_font, size, color, origin, dir, bbox, editable, reason?, full_font}</code>. The ids are valid for that <code>version</code> only; see <a href="#editor-content">Editing page content</a></td></tr>
             <tr><td><code>GET /api/docs/:id/render?page=N&amp;dpi=D</code></td><td>page <code>N</code> (zero-based, default 0) rendered as a PNG at <code>D</code> dpi (default 72, or <code>scale=F</code> for 72&times;F); <code>annots=0</code> leaves out annotations, <code>gray=1</code> gives grayscale. Pages over 50 megapixels get 422 <code>PageTooLarge</code></td></tr>
-            <tr><td><code>GET /api/docs/:id/signatures</code></td><td>signature fields and their verification, as <code>pdftools signatures --json</code> prints it (<a href="#signatures">Digital signatures</a>); trust is checked against the system's root certificates, and revocation with the data in the document only</td></tr>
+            <tr><td><code>GET /api/docs/:id/signatures</code></td><td>signature fields and their verification, as <code>pdftools signatures --json</code> prints it (<a href="#signatures">Digital signatures</a>); trust is checked against the system's root certificates, and revocation with the data in the document only (at the current time when a signature states none)</td></tr>
             <tr><td><code>GET /api/docs/:id/attachments/:i</code></td><td>the bytes of an embedded file</td></tr>
             <tr><td><code>POST /api/blobs?name=</code></td><td>upload an image or PDF for later ops; replies <code>{id, size, name}</code> (the 32 most recent uploads are kept)</td></tr>
             <tr><td><code>GET /docs</code></td><td>this page</td></tr>
