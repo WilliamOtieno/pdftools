@@ -334,6 +334,25 @@ pub fn hasEvent(t: *const TNode, activity: Activity) bool {
     return false;
 }
 
+/// The events node `t` (and, for an exclusion group, its radio buttons)
+/// has scripts for, by name, each once.
+pub fn eventNames(a: Allocator, t: *const TNode) ![]const []const u8 {
+    var seen: std.EnumSet(Activity) = .empty;
+    var out: std.ArrayList([]const u8) = .empty;
+    try addEventNames(a, t, &seen, &out);
+    for (t.members) |m| try addEventNames(a, m, &seen, &out);
+    return out.items;
+}
+
+fn addEventNames(a: Allocator, t: *const TNode, seen: *std.EnumSet(Activity), out: *std.ArrayList([]const u8)) !void {
+    const p = t.props orelse return;
+    for (p.events.items) |e| {
+        if (e.script == null or e.ref != null or seen.contains(e.activity)) continue;
+        seen.insert(e.activity);
+        try out.append(a, e.activity.name());
+    }
+}
+
 /// Whether node `t` listens to another node's events.
 fn listens(t: *const TNode) bool {
     const p = t.props orelse return false;
@@ -1072,9 +1091,10 @@ const Runner = struct {
             n.value = n.prev;
             n.original = n.prev;
         };
-        // Opening the form: initialize, calculate, form:ready,
-        // layout:ready and docReady.
+        // Opening the form: initialize, indexChange (of the instances the
+        // merge made), calculate, form:ready, layout:ready and docReady.
         try r.fireAll(.initialize);
+        try r.fireAll(.index_change);
         try r.calculate();
         for ([_]Activity{ .form_ready, .layout_ready, .doc_ready }) |act| try r.fireAll(act);
 
@@ -3437,4 +3457,35 @@ test "events and instance changes stay within limits" {
     defer t.deinit();
     try testing.expect(t.hasNote("script error in form1[0].Loop[0] (initialize"));
     try testing.expect(t.hasNote("too deeply"));
+}
+
+test "formInfo lists fields, buttons and the events they run" {
+    const gpa = testing.allocator;
+    const doc = try testDoc(gpa,
+        \\<subform name="form1">
+        \\ <subform name="Row"><occur min="1" max="-1" initial="2"/>
+        \\  <field name="A"><caption><value><text>Amount</text></value></caption>
+        \\   <event activity="change"><script>1</script></event><event activity="exit"><script>1</script></event></field>
+        \\ </subform>
+        \\ <field name="Add"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">_Row.addInstance()</script></event></field>
+        \\ <exclGroup name="G"><field name="Y"><ui><checkButton/></ui><items><text>y</text></items><event activity="click"><script>1</script></event></field></exclGroup>
+        \\ <field name="Hidden" presence="hidden" access="readOnly"/>
+        \\</subform>
+    );
+    defer doc.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const info = (try xfa.formInfo(doc, arena.allocator())).?;
+    try testing.expect(info.dynamic and info.scripts);
+    try testing.expectEqual(@as(usize, 5), info.fields.len);
+    const a1 = info.fields[1];
+    try testing.expectEqualStrings("form1[0].Row[1].A[0]", a1.name);
+    try testing.expectEqualStrings("form1[0].Row[1]", a1.parent);
+    try testing.expectEqualStrings("Amount", a1.label);
+    try testing.expectEqual(@as(usize, 2), a1.events.len);
+    try testing.expectEqualStrings("button", info.fields[2].kind);
+    try testing.expectEqualStrings("click", info.fields[2].events[0]);
+    try testing.expectEqualStrings("radio", info.fields[3].kind);
+    try testing.expectEqualStrings("click", info.fields[3].events[0]);
+    try testing.expect(info.fields[4].hidden and info.fields[4].read_only);
 }

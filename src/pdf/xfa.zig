@@ -1669,6 +1669,16 @@ pub fn fill(doc: *Document, gpa: Allocator, entries: []const Entry, opts: Script
     return res;
 }
 
+/// Click field `name` of the XFA form (by SOM path), as the editor does:
+/// the form opens, the field's click events (and the mouse, enter and
+/// exit events around them) run, then calculations, validations,
+/// preSave and postSave, and the data is saved (see fill).
+pub fn click(doc: *Document, gpa: Allocator, name: []const u8, opts: ScriptOptions) Error!FillResult {
+    var o = opts;
+    o.click = name;
+    return fill(doc, gpa, &.{}, o);
+}
+
 const ScriptRun = struct {
     notes: []const Note,
     changed: []const *xfascript.FNode,
@@ -1764,6 +1774,113 @@ pub fn listFields(doc: *Document, gpa: Allocator) Error![]forms.Field {
         try out.append(da, fld);
     }
     return out.toOwnedSlice(da);
+}
+
+/// A field of an XFA form, as the editor shows it.
+pub const FormField = struct {
+    /// Its SOM path, which `fill` takes.
+    name: []const u8,
+    /// text, numeric, date, password, checkbox, radio, combo, list,
+    /// button, signature, image or barcode.
+    kind: []const u8,
+    /// Its caption, else its tooltip.
+    label: []const u8 = "",
+    value: []const u8 = "",
+    values: []const []const u8 = &.{},
+    /// Choice lists: save values and display texts.
+    options: []const forms.Option = &.{},
+    /// Check box: its on value. Exclusion group: the on value of each
+    /// radio button, and their captions.
+    states: []const []const u8 = &.{},
+    captions: []const []const u8 = &.{},
+    multiline: bool = false,
+    multi_select: bool = false,
+    max_len: ?u32 = null,
+    read_only: bool = false,
+    hidden: bool = false,
+    /// The events it has scripts for (click, change, exit ...): what
+    /// filling or clicking it runs.
+    events: []const []const u8 = &.{},
+    /// The SOM path of the subform (instance) it is in.
+    parent: []const u8 = "",
+};
+
+pub const FormInfo = struct {
+    /// XFA-only: the AcroForm has no fields, and subform instances follow
+    /// the data.
+    dynamic: bool,
+    /// The form has scripts: filling a field or clicking a button runs
+    /// its events.
+    scripts: bool,
+    fields: []const FormField,
+    /// Fields left out (past max_info_fields).
+    more: usize = 0,
+};
+
+/// Most fields formInfo lists.
+pub const max_info_fields = 2000;
+
+/// The fields and buttons of the XFA form with their values, events and
+/// subform instances; null without XFA. Memory belongs to `a`.
+pub fn formInfo(doc: *Document, a: Allocator) Error!?FormInfo {
+    if (!try hasXfa(doc)) return null;
+    const f = (try Form.load(doc, a)) orelse return null;
+    try f.bind();
+    var out: std.ArrayList(FormField) = .empty;
+    var more: usize = 0;
+    for (f.insts.items) |inst| {
+        if (out.items.len >= max_info_fields) {
+            more += 1;
+            continue;
+        }
+        const t = inst.t;
+        var fld: FormField = .{ .name = inst.som, .kind = "text" };
+        if (std.mem.lastIndexOfScalar(u8, inst.som, '.')) |i| fld.parent = inst.som[0..i];
+        fld.label = t.caption orelse t.tooltip orelse "";
+        if (t.kind == .excl_group) {
+            fld.kind = "radio";
+            fld.states = t.items;
+            fld.captions = t.save;
+        } else switch (t.ui) {
+            .check => {
+                fld.kind = "checkbox";
+                fld.states = t.items[0..@min(t.items.len, 1)];
+                if (fld.states.len == 0) fld.states = &.{"1"};
+            },
+            .choice => {
+                fld.kind = if (t.list_box) "list" else "combo";
+                fld.multi_select = t.multi_select;
+                const opts = try a.alloc(forms.Option, t.items.len);
+                for (t.items, opts, 0..) |display, *o, i| o.* = .{ .export_value = if (i < t.save.len) t.save[i] else display, .display = display };
+                fld.options = opts;
+            },
+            .text => fld.multiline = t.multi_line,
+            .numeric => fld.kind = "numeric",
+            .date => fld.kind = "date",
+            .password => fld.kind = "password",
+            .signature => fld.kind = "signature",
+            .button => fld.kind = "button",
+            .image => fld.kind = "image",
+            .barcode => fld.kind = "barcode",
+        }
+        fld.max_len = t.max_chars;
+        if (t.holdsValue()) {
+            fld.values = try f.current(inst);
+            if (fld.values.len > 0) fld.value = fld.values[0];
+        }
+        if (t.props) |p| {
+            if (p.presence) |v| fld.hidden = !std.mem.eql(u8, v, "visible");
+            if (p.access) |v| fld.read_only = !std.mem.eql(u8, v, "open");
+        }
+        fld.events = try xfascript.eventNames(a, t);
+        try out.append(a, fld);
+    }
+    return .{
+        .dynamic = f.dynamic,
+        .scripts = if (f.template) |t| xfascript.hasScripts(t) else false,
+        .fields = out.items,
+        .more = more,
+    };
 }
 
 fn dupeAll(a: Allocator, list: []const []const u8) ![]const []const u8 {

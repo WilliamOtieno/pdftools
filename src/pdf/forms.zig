@@ -47,6 +47,9 @@ pub const FillOptions = struct {
     scripts: bool = true,
     /// The time those scripts see, in milliseconds since 1970 (UTC).
     now: i64 = 0,
+    /// An XFA field (a button) to click once the values are entered, by
+    /// SOM path: its click event runs as when it is clicked in a viewer.
+    click: ?[]const u8 = null,
 };
 
 pub const FillReport = struct {
@@ -67,6 +70,8 @@ pub const FillReport = struct {
     /// What the XFA form's scripts reported (errors, failed validations,
     /// messages).
     notes: []const xfa.Note = &.{},
+    /// The XFA field given as `click` was found and clicked.
+    clicked: bool = false,
 };
 
 pub const Kind = enum {
@@ -2408,10 +2413,11 @@ pub fn setValues(doc: *Document, gpa: Allocator, values: []const FieldValue, opt
         report.filled += 1;
         if (with_xfa) try xfa_entries.append(a, .{ .value = fv, .acroform = true });
     }
-    if (xfa_entries.items.len > 0) {
-        if (xfa.fill(doc, gpa, xfa_entries.items, .{ .scripts = opts.scripts, .now = opts.now })) |res| {
+    if (xfa_entries.items.len > 0 or (opts.click != null and with_xfa)) {
+        if (xfa.fill(doc, gpa, xfa_entries.items, .{ .scripts = opts.scripts, .now = opts.now, .click = opts.click })) |res| {
             report.filled += res.xfa_only;
-            report.xfa_updated = res.written > 0 or res.calculated > 0;
+            report.xfa_updated = res.written > 0 or res.calculated > 0 or res.added > 0 or res.script_added > 0 or res.script_removed > 0;
+            report.clicked = res.clicked;
             report.calculated = res.calculated;
             report.notes = res.notes;
             try unknown.appendSlice(a, res.unknown);

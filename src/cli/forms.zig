@@ -14,12 +14,18 @@ pub const fields_usage =
 ;
 pub const fill_usage =
     \\usage: pdftools fill <in.pdf> <data.fdf|data.xfdf|data.json|-> [-o out.pdf] [--flatten]
-    \\         [--need-appearances] [--drop-xfa] [--no-scripts] [--password PW]
+    \\         [--need-appearances] [--drop-xfa] [--no-scripts] [--click FIELD] [--password PW]
     \\  data format is detected from content; JSON: {"name": "text" | true | false | ["a","b"]}
     \\  XFA forms: the values also go into the XFA form data; XFA-only fields are named as
     \\  'pdftools fields' lists them ([0] may be left out); --drop-xfa removes the XFA instead
-    \\  the XFA form's scripts then run (FormCalc and JavaScript, sandboxed): calculated fields
-    \\  are updated and validations checked, with notes on stderr; --no-scripts skips them
+    \\  the XFA form's scripts then run (FormCalc and JavaScript, sandboxed), as when it is
+    \\  opened, filled in and saved: initialize, docReady; then for each field given, in
+    \\  document order, enter, change (when the value differs), exit (and click for check
+    \\  boxes and radio buttons); --click FIELD then clicks a button (its click event runs);
+    \\  then calculations, validations, preSave and postSave. Notes go to stderr;
+    \\  --no-scripts skips the scripts
+    \\  a dynamic (XFA-only) form gets the subform instances the values name (Item[3]),
+    \\  and its scripts may add and remove instances; a static form's instances are fixed
     \\  output defaults to stdout
 ;
 pub const fdf_usage = "usage: pdftools fdf <in.pdf> [-o out.fdf] [--xfdf] [--password PW]";
@@ -88,6 +94,8 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
             // The XFA is kept (and filled) by default; accepted for older scripts.
         } else if (common.eql(f, "--no-scripts")) {
             opts.scripts = false;
+        } else if (common.eql(f, "--click")) {
+            opts.click = try a.value(ctx, f);
         } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
             password = try a.value(ctx, f);
         } else return ctx.fail("fill: unknown option {s}", .{f});
@@ -112,6 +120,10 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
         ctx.warn("the XFA form data was not updated ({s}); XFA viewers show the old values", .{xfa.describe(err)});
     }
     printNotes(ctx, report.notes);
+    if (opts.click) |name| if (!report.clicked) {
+        if (!opts.scripts) return ctx.fail("fill: --click needs the form's scripts (drop --no-scripts)", .{});
+        return ctx.fail("fill: the XFA form has no field '{s}' with scripts to run", .{name});
+    };
     if (report.unknown.len > 0) {
         ctx.stderr.print("{s}: warning: {d} name(s) match no form field:", .{ ctx.prog, report.unknown.len }) catch {};
         for (report.unknown[0..@min(report.unknown.len, 10)]) |n| ctx.stderr.print(" '{s}'", .{n}) catch {};
