@@ -1225,8 +1225,13 @@ const Interp = struct {
             for (0..sp.n) |i| bc[i] = @floatCast(std.math.clamp((try doc.resolve(arr.items[i])).asNumber() orelse 0, 0, 1));
         };
         // Render the group in the current coordinate system, over the
-        // current clip bounds.
-        const bounds = it.gs.clip_rect;
+        // current clip bounds and the group's BBox (outside it the mask is
+        // `outside` below).
+        var bounds = it.gs.clip_rect;
+        if (try doc.getRect(g.dict, "BBox")) |b| {
+            const r = geom.Rect{ .x0 = b[0], .y0 = b[1], .x1 = b[2], .y1 = b[3] };
+            bounds = bounds.intersect(IRect.fromRect(r.transform((try it.formMatrix(g.dict)).mul(it.gs.ctm))));
+        }
         const bytes = Bitmap.bytesFor(bounds, sp.n, 0);
         if (it.r.group_bytes + bytes > max_group_bytes) {
             it.r.warn("a soft mask needs too much memory; ignored", .{});
