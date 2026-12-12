@@ -32,6 +32,8 @@ pub const Triangle = struct {
 pub const Shading = struct {
     kind: enum { function, axial, radial, mesh },
     cs: *const color.ColorSpace,
+    /// Rendering intent in effect when the shading was loaded.
+    intent: color.Intent = .relative,
     func: ?*const function.Function = null,
     background: ?Rgb = null,
     bbox: ?geom.Rect = null,
@@ -78,7 +80,7 @@ pub const Shading = struct {
                 f.eval(&.{ p.x, p.y }, out[0..@max(1, f.n_out)]);
                 var comps: [color.max_components]f32 = undefined;
                 for (0..sh.cs.n) |k| comps[k] = @floatCast(out[k]);
-                return sh.cs.toRgb(comps[0..sh.cs.n]);
+                return sh.cs.toRgbIntent(comps[0..sh.cs.n], sh.intent);
             },
             .mesh => return null,
         }
@@ -96,9 +98,9 @@ pub const Shading = struct {
             f.eval(&.{c[0]}, out[0..@max(1, f.n_out)]);
             var comps: [color.max_components]f32 = undefined;
             for (0..sh.cs.n) |k| comps[k] = @floatCast(out[k]);
-            return sh.cs.toRgb(comps[0..sh.cs.n]);
+            return sh.cs.toRgbIntent(comps[0..sh.cs.n], sh.intent);
         }
-        return sh.cs.toRgb(c[0..sh.cs.n]);
+        return sh.cs.toRgbIntent(c[0..sh.cs.n], sh.intent);
     }
 
     /// Number of colour values stored per mesh vertex.
@@ -156,16 +158,19 @@ fn nums(doc: *Document, d: *const Dict, key: []const u8, out: []f64) Error!bool 
     return true;
 }
 
-/// Load a shading dictionary or stream.
-pub fn load(doc: *Document, arena: Allocator, o: Object, resources: ?*const Dict) Error!*Shading {
+/// Load a shading dictionary or stream; colours are converted with the
+/// rendering intent `intent`.
+pub fn load(ctx: color.Ctx, o: Object, resources: ?*const Dict, intent: color.Intent) Error!*Shading {
+    const doc = ctx.doc;
+    const arena = ctx.arena;
     const v = try doc.resolve(o);
     const d = v.asDict() orelse return error.InvalidShading;
     const stype = (try doc.getInt(d, "ShadingType")) orelse return error.InvalidShading;
     const cs_obj = d.get("ColorSpace") orelse return error.InvalidShading;
-    const cs = try color.load(doc, arena, cs_obj, resources);
+    const cs = try color.loadCtx(ctx, cs_obj, resources);
     if (cs.family == .pattern or cs.n == 0) return error.InvalidShading;
     const sh = try arena.create(Shading);
-    sh.* = .{ .kind = .axial, .cs = cs };
+    sh.* = .{ .kind = .axial, .cs = cs, .intent = intent };
     if (d.get("Function")) |fo| {
         sh.func = function.load(doc, arena, fo) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -176,7 +181,7 @@ pub fn load(doc: *Document, arena: Allocator, o: Object, resources: ?*const Dict
     if (cs.n <= color.max_components and try nums(doc, d, "Background", bg[0..cs.n])) {
         var comps: [color.max_components]f32 = undefined;
         for (0..cs.n) |k| comps[k] = @floatCast(bg[k]);
-        sh.background = cs.toRgb(comps[0..cs.n]);
+        sh.background = cs.toRgbIntent(comps[0..cs.n], intent);
     }
     var bb: [4]f64 = undefined;
     if (try nums(doc, d, "BBox", &bb)) sh.bbox = .{ .x0 = @min(bb[0], bb[2]), .y0 = @min(bb[1], bb[3]), .x1 = @max(bb[0], bb[2]), .y1 = @max(bb[1], bb[3]) };
@@ -229,7 +234,7 @@ fn evalColor(sh: *const Shading, in: []const f64) Rgb {
         f.eval(in, out[0..@max(1, f.n_out)]);
         for (0..sh.cs.n) |k| comps[k] = @floatCast(out[k]);
     }
-    return sh.cs.toRgb(comps[0..sh.cs.n]);
+    return sh.cs.toRgbIntent(comps[0..sh.cs.n], sh.intent);
 }
 
 // Mesh shadings

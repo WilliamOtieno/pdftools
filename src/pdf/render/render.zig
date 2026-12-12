@@ -10,8 +10,10 @@
 //! (raster.zig), a stroker (stroke.zig), premultiplied RGBA compositing
 //! with the PDF blend modes (canvas.zig), and decoders for fonts (Type 1,
 //! CFF, TrueType/OpenType, Type 3), images (all PDF filters, JPEG, CCITT)
-//! and shadings. Fonts that are not embedded are substituted by the
-//! PDF.js standard fonts the caller passes in `Options.std_fonts`.
+//! and shadings, and ICC colour management (icc.zig): ICCBased spaces,
+//! Default* spaces, output intents and rendering intents, to sRGB. Fonts
+//! that are not embedded are substituted by the PDF.js standard fonts the
+//! caller passes in `Options.std_fonts`.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
@@ -22,6 +24,7 @@ pub const canvas = @import("canvas.zig");
 pub const png = @import("png.zig");
 pub const function = @import("function.zig");
 pub const color = @import("color.zig");
+pub const icc = @import("icc.zig");
 pub const shading = @import("shading.zig");
 pub const imagedec = @import("imagedec.zig");
 pub const jpeg = @import("jpeg.zig");
@@ -105,6 +108,7 @@ test {
     _ = png;
     _ = function;
     _ = color;
+    _ = icc;
     _ = shading;
     _ = imagedec;
     _ = jpeg;

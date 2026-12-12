@@ -28,3 +28,15 @@ jpx             4     gs        -         -
 transparency    5     gs        12        9
 # pdftoppm ignores /UserUnit.
 pages           6     pdftoppm  skip      skip
+# ICC fixtures (scripts/make_icc_fixtures.py). Page 5: Ghostscript draws
+# nothing for two damaged profiles and, like pdftoppm, uses an RGB profile
+# under /N 4 and /N 1 where pdftools takes /Alternate or the device space.
+icc             5     gs        -         -
+icc             5     pdftoppm  9         5
+# Five-channel profiles: neither reference supports them (the unit tests
+# compare with Little CMS instead).
+icc             7     *         -         -
+# pdftoppm applies a one-component DefaultRGB to rg colours.
+icc-defaults    2     pdftoppm  4         4
+# pdftoppm ignores output intents (gs is run with -dUsePDFX3Profile).
+icc-intent      1     pdftoppm  4         3

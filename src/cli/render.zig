@@ -29,6 +29,11 @@ pub const usage =
     \\  --transparent   keep the page background transparent (RGBA output)
     \\  --no-annots     don't draw annotations (form fields, stamps, comments)
     \\
+    \\Output is sRGB. Colours the PDF gives ICC profiles for are colour managed:
+    \\ICCBased spaces, DefaultGray/RGB/CMYK resources, and device colours of
+    \\the kind an output intent's profile describes (usually DeviceCMYK), with
+    \\the rendering intent of ri, /RI or an image's /Intent.
+    \\
     \\ImageMagick syntax works too: pdftools -density 150 in.pdf[0] page.png
 ;
 

@@ -42,6 +42,11 @@ pub const FillOptions = struct {
     /// field fill XFA fields by SOM name (the only fields of an XFA-only
     /// form). Ignored with `drop_xfa` or `flatten`.
     update_xfa: bool = true,
+    /// Run the XFA form's scripts (calculations, validations) once the
+    /// values are in its data; see xfascript.zig.
+    scripts: bool = true,
+    /// The time those scripts see, in milliseconds since 1970 (UTC).
+    now: i64 = 0,
 };
 
 pub const FillReport = struct {
@@ -57,6 +62,11 @@ pub const FillReport = struct {
     xfa_updated: bool = false,
     /// The XFA form data could not be updated (it is left as it was).
     xfa_error: ?anyerror = null,
+    /// Fields the XFA form's scripts changed.
+    calculated: usize = 0,
+    /// What the XFA form's scripts reported (errors, failed validations,
+    /// messages).
+    notes: []const xfa.Note = &.{},
 };
 
 pub const Kind = enum {
@@ -2374,7 +2384,11 @@ pub fn setValues(doc: *Document, gpa: Allocator, values: []const FieldValue, opt
     var report: FillReport = .{};
     var unknown: std.ArrayList([]const u8) = .empty;
     var skipped: std.ArrayList([]const u8) = .empty;
-    const with_xfa = opts.update_xfa and !opts.drop_xfa and !opts.flatten and try xfa.hasXfa(doc);
+    // When the XFA is about to go (flattening, --drop-xfa), it is still
+    // filled if it has scripts, so that their results reach the AcroForm
+    // fields of a hybrid form first.
+    const with_xfa = opts.update_xfa and try xfa.hasXfa(doc) and
+        ((!opts.drop_xfa and !opts.flatten) or (opts.scripts and xfa.hasScripts(doc, gpa)));
     var xfa_entries: std.ArrayList(xfa.Entry) = .empty;
     for (values) |fv| {
         const it = model.by_name.get(fv.name) orelse {
@@ -2395,9 +2409,11 @@ pub fn setValues(doc: *Document, gpa: Allocator, values: []const FieldValue, opt
         if (with_xfa) try xfa_entries.append(a, .{ .value = fv, .acroform = true });
     }
     if (xfa_entries.items.len > 0) {
-        if (xfa.fill(doc, gpa, xfa_entries.items)) |res| {
+        if (xfa.fill(doc, gpa, xfa_entries.items, .{ .scripts = opts.scripts, .now = opts.now })) |res| {
             report.filled += res.xfa_only;
-            report.xfa_updated = res.written > 0;
+            report.xfa_updated = res.written > 0 or res.calculated > 0;
+            report.calculated = res.calculated;
+            report.notes = res.notes;
             try unknown.appendSlice(a, res.unknown);
             try skipped.appendSlice(a, res.skipped);
         } else |err| {

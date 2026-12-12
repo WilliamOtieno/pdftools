@@ -12,9 +12,11 @@ sample) for fill, --kind pem the DER inside the signing fixtures'
 certificates and keys for sign and signatures --trust, --kind
 revocation the DER of the fixture CRLs, OCSP responses and
 certificates, put in a DSS added to signed fixtures, for signatures
-(offline: --online is never used), and --kind jpx the JPEG 2000
-fixtures (tests/fixtures/images/jpx), each mutant drawn by a small PDF
-at two sizes (full and reduced resolution) with one of several image
+(offline: --online is never used), --kind script the FormCalc and
+JavaScript in the XFA fixtures' scripts (rewrapped in a valid PDF), for
+fill and xfa import, and --kind jpx the JPEG 2000 fixtures
+(tests/fixtures/images/jpx), each mutant drawn by a small PDF at two
+sizes (full and reduced resolution) with one of several image
 dictionaries (/SMaskInData, /ColorSpace overrides, masks), for render.
 Build the binary
 with runtime safety first, so out-of-bounds access and integer overflow
@@ -63,6 +65,7 @@ COMMANDS = [
     ["unpack", "{in}", "-d", "{out}/u"],
     ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "20"],
     ["xfa", "export", "{in}", "--xdp"],
+    ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf"],
 ]
 
 # Fixed inputs ({form}, {plain}, ...) are paths under the fixtures directory.
@@ -97,6 +100,11 @@ KINDS = {
     "data": (".dat", [
         ["fill", "{form}", "{in}", "-o", "{out}/f.pdf"],
         ["fill", "{form}", "{in}", "--flatten", "-o", "{out}/f.pdf"],
+    ]),
+    "script": (".pdf", [
+        ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf"],
+        ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf"],
+        ["fields", "{in}"],
     ]),
     "pem": (".pem", [
         ["sign", "{plain}", "--cert", "{in}", "--key", "{key}", "-o", "{out}/s.pdf"],
@@ -161,7 +169,31 @@ JPX_DICTS = [b"", b"/SMaskInData 1", b"/SMaskInData 2", b"/ColorSpace /DeviceRGB
              b"/ColorSpace /DeviceGray /Decode [1 0]", b"/ColorSpace [/Indexed /DeviceRGB 1 <000000FFFFFF>]",
              b"/Mask [0 10 0 10 0 10]", b"/SMaskInData 1 /SMask 6 0 R"]
 
+# Script text: FormCalc and JavaScript (XML-escaped, as in the template).
+SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { return f(n + 1) } f(0);",
+                 b"func F(x) do F(x) endfunc F(1)", b"Eval(\"1\")", b"eval(\"1\")", b"Get(\"x\")",
+                 b"xfa.resolveNode(\"", b"xfa.resolveNodes(\"..*\")", b"$record.", b"$form.", b"!", b"..",
+                 b"[*]", b"[-1]", b"[999999999]", b".#field", b".parent", b".rawValue = ", b"$ = ",
+                 b"this.rawValue", b".formattedValue", b"_Item.", b".nodes.item(", b".instanceManager.count",
+                 b"xfa.host.messageBox(", b"util.printd(\"", b"util.printx(\"", b"new Date(", b"Date()",
+                 b"Num2Date(", b"Format(\"", b"Parse(\"", b"WordNum(", b"Sum(", b"Round(", b"Concat(",
+                 b"/(a*)*b/.test(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\")", b"new Array(4294967295)",
+                 b"var s = \"x\"; while (1) s += s;", b"Array(1e6).join(\"x\")", b"try {", b"} catch (e) {}",
+                 b"throw ", b"switch (1) { case 1: }", b"&lt;", b"&gt;", b"&amp;&amp;", b"||", b"&quot;",
+                 b"1e308", b"-0", b"NaN", b"null", b"undefined", b"Infinity", b"\\u", b"\"", b"'", b"(", b")",
+                 b"{", b"}", b";", b"\n", b"then", b"endif", b"do", b"endfor", b"foreach", b"in", b"step"]
+
 NUM_RE = re.compile(rb"\d+")
+SCRIPT_RE = re.compile(rb"(<script[^>]*>)(.*?)(</script>)", re.S)
+
+# Form data filled into XFA mutants (names of the XFA fixtures' fields).
+XFA_JSON = (b'{"form1.Order.Customer": "Acme", "form1.Order.FirstName": "Ada", "form1.Order.Phone": "5551234567", '
+            b'"form1.Order.Items.Item[0].Qty": "3", "form1.Order.Items.Item[0].Price": "1.5", '
+            b'"form1.Order.Items.Item[1].Qty": "-2", "form1.Order.Insurance": "9", "form1.Order.OrderDate": "2024-02-29", '
+            b'"form1[0].Page1[0].Name[0]": "Grace", "form1[0].Page1[0].Qty1[0]": "2", "form1[0].Page1[0].Price1[0]": "10.25", '
+            b'"form1[0].Page1[0].Code[0]": "AB-123", "form1.Applicant.FullName": "Bo", "form1.Items.Item[1].Quantity": "4"}')
+XFA_XML = (b'<?xml version="1.0"?>\n<form1><Order><FirstName>Ada</FirstName><Items><Item><Qty>2</Qty><Price>3</Price></Item>'
+           b'</Items></Order><Page1><Qty1>1</Qty1><Price1>2</Price1></Page1></form1>')
 
 if sys.platform == "darwin":
     _libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
@@ -244,6 +276,72 @@ def jpx_pdf(data, extra):
     return bytes(out)
 
 
+def mutate_script(rng, xdp, seeds):
+    """Mutate the text of one or more scripts of an XDP document."""
+    for _ in range(rng.choice((1, 1, 2, 4))):
+        scripts = list(SCRIPT_RE.finditer(xdp))
+        if not scripts:
+            return mutate(rng, xdp, seeds, SCRIPT_TOKENS)
+        m = rng.choice(scripts)
+        head, body = m.group(1), m.group(2)
+        op = rng.randrange(6)
+        if op == 0:  # swap the language
+            head = (head.replace(b' contentType="application/x-javascript"', b"") if b"javascript" in head
+                    else head.replace(b"<script", b'<script contentType="application/x-javascript"'))
+        elif op == 1:  # another script's text
+            other = rng.choice(seeds)
+            others = list(SCRIPT_RE.finditer(other))
+            if others:
+                body = rng.choice(others).group(2)
+        elif op == 2:  # tokens
+            body = bytearray(body)
+            for _ in range(rng.choice((1, 2, 5))):
+                pos = rng.randrange(len(body) + 1)
+                body[pos:pos] = rng.choice(SCRIPT_TOKENS)
+            body = bytes(body)
+        else:  # bytes
+            body = mutate(rng, body or b" ", [body or b" "], SCRIPT_TOKENS)
+        xdp = xdp[:m.start()] + head + body + m.group(3) + xdp[m.end():]
+    return xdp
+
+
+def xdp_of(pdf):
+    """The XDP of an XFA fixture (its streams are not compressed): one
+    stream, or the packets of an array joined."""
+    start = pdf.find(b"<xdp:xdp")
+    end = pdf.find(b"</xdp:xdp>")
+    if start < 0:
+        return None
+    if end > start and b"endstream" not in pdf[start:end]:
+        return pdf[start:end + 10]
+    parts = [pdf[start:pdf.find(b"\nendstream", start)]]
+    for tag in (b"<config", b"<template", b"<xfa:datasets"):
+        i = pdf.find(tag)
+        if i >= 0:
+            parts.append(pdf[i:pdf.find(b"\nendstream", i)])
+    return b"\n".join(parts) + b"\n</xdp:xdp>"
+
+
+def wrap_xdp(xdp):
+    """A one-page XFA-only PDF with this XDP."""
+    objs = [b"<< /Type /Catalog /Pages 2 0 R /AcroForm 4 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>",
+            b"<< /Fields [] /XFA 5 0 R >>",
+            b"<< /Length %d >>\nstream\n" % len(xdp) + xdp + b"\nendstream"]
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = []
+    for i, o in enumerate(objs):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % (i + 1) + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for off in offsets:
+        out += b"%010d 00000 n \n" % off
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
 def pem_parts(text):
     """(label, DER) of each PEM block."""
     return [(m.group(1), base64.b64decode(re.sub(rb"\s", b"", m.group(2))))
@@ -289,7 +387,7 @@ def dss_bases(fixtures):
 def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem."""
     exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
-            "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "revocation": (".crl", ".der", ".pem")}[kind]
+            "script": (".pdf",), "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "revocation": (".crl", ".der", ".pem")}[kind]
     files = []
     for s in dirs:
         for root, _, names in os.walk(s):
@@ -300,6 +398,11 @@ def load_seeds(kind, binary, dirs, work):
             data = fh.read()
         if kind == "pem":
             seeds += pem_parts(data)
+        elif kind == "script":
+            # The XDP of the XFA fixtures that have scripts.
+            xdp = xdp_of(data)
+            if xdp and SCRIPT_RE.search(xdp):
+                seeds.append((b"", xdp))
         elif kind == "revocation":
             if f.endswith(".pem"):
                 seeds += [(b"", d) for label, d in pem_parts(data) if label == b"CERTIFICATE"]
@@ -393,11 +496,15 @@ def main():
 
     ext, commands = KINDS[args.kind]
     fixed = {k: os.path.abspath(os.path.join(args.fixtures, v)) for k, v in FIXED.items()}
+    for name, body in (("xfajson", XFA_JSON), ("xfaxml", XFA_XML)):
+        fixed[name] = os.path.join(work, name.replace("xfa", "xfa.", 1))
+        with open(fixed[name], "wb") as fh:
+            fh.write(body)
     seeds = load_seeds(args.kind, binary, args.seeds or [args.fixtures], work)
     if not seeds:
         sys.exit("no seeds found")
     tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS,
-              "pem": DER_TOKENS, "jpx": JPX_TOKENS, "revocation": DER_TOKENS}[args.kind]
+              "script": SCRIPT_TOKENS, "pem": DER_TOKENS, "jpx": JPX_TOKENS, "revocation": DER_TOKENS}[args.kind]
     bases = dss_bases(args.fixtures) if args.kind == "revocation" else []
     raw = [d for _, d in seeds]
     print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
@@ -412,7 +519,10 @@ def main():
             for i in range(b, min(b + batch, args.cases)):
                 path = os.path.join(cases_dir, f"c{i % (batch * 2)}{ext}")
                 label, data = rng.choice(seeds)
-                data = mutate(rng, data, raw, tokens)
+                if args.kind == "script":
+                    data = wrap_xdp(mutate_script(rng, data, raw))
+                else:
+                    data = mutate(rng, data, raw, tokens)
                 if args.kind == "pem":
                     data = to_pem(label, data)
                 elif args.kind == "jpx":
