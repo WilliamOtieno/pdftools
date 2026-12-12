@@ -173,7 +173,9 @@ class App {
         this.tools.selected = info.select || null;
         await this.load(this.docId, { keepScroll: true, info });
         this.status(info.notes?.length ? info.notes.join('; ') : `${info.undoLabel || 'Edit'} (rev ${info.version})`);
-        if (okMessage) toast(okMessage, 'ok', 2000);
+        // E.g. an edit that had to rewrite a signed file.
+        if (info.warnings?.length) toast(info.warnings.join('; '), 'error', 9000);
+        else if (okMessage) toast(okMessage, 'ok', 2000);
         return true;
       } catch (err) {
         this.error(err);
@@ -415,7 +417,7 @@ class App {
   async download() {
     if (!this.docId) return;
     await this.tools.commitPending();
-    const opts = await dialogs.downloadDialog(this.info.name);
+    const opts = await dialogs.downloadDialog(this.info.name, { signed: (this.info.signatures?.signed || 0) > 0 });
     if (!opts) return;
     this.busy(true);
     try {
@@ -427,6 +429,38 @@ class App {
     } finally {
       this.busy(false);
     }
+  }
+
+  /** Sign with a certificate (POST /api/docs/:id/sign); `field` names
+   *  the unsigned signature field to preselect. */
+  async signDigitally(field = null) {
+    if (!this.docId) return;
+    await this.tools.commitPending();
+    await this.opChain;
+    let unsigned = [];
+    try {
+      const report = await this.panels.signatures.report();
+      unsigned = (report.signatures || []).filter((s) => !s.signed);
+    } catch (err) {
+      return this.error(err);
+    }
+    const info = await dialogs.digitalSignDialog({
+      fields: unsigned,
+      field,
+      page: this.viewer.current,
+      pageCount: this.info.pageCount,
+      sign: (body) => {
+        body.version = this.info.version;
+        return api.sign(this.docId, body);
+      },
+    });
+    if (!info) return;
+    this.tools.selected = null;
+    await this.load(this.docId, { keepScroll: true, info });
+    this.togglePanel(true);
+    this.panels.show('signatures');
+    this.status(info.notes?.length ? info.notes.join('; ') : `Signed ${info.signedField}`);
+    toast(`Signed ${info.signedField}`, 'ok', 2500);
   }
 
   async showText() {
@@ -634,6 +668,7 @@ class App {
       ['Flatten form fields', 'form', () => this.flatten()],
       ['Extract text of this page', 'text', () => this.showText()],
       ['New signature…', 'signature', () => this.tools.newSignature()],
+      ['Sign digitally…', 'seal', () => this.signDigitally()],
       [
         'Set author name…',
         'comment',

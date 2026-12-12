@@ -1,9 +1,12 @@
 // Right-hand panel: document properties, form fields with the field
-// editor, bookmarks, attachments, and comments with the annotation editor.
+// editor, bookmarks, attachments, comments with the annotation editor, and
+// signatures (signatures.js).
 
 import { el, formatBytes, hexToRgb, icon, rgbToHex } from './util.js';
 import { api } from './api.js';
 import { KIND_LABELS } from './tools.js';
+import { SignaturesTab } from './signatures.js';
+import { hasSignatureFields } from './sigreport.js';
 
 const TABS = [
   ['properties', 'Properties', 'info'],
@@ -11,6 +14,8 @@ const TABS = [
   ['bookmarks', 'Bookmarks', 'bookmark'],
   ['attachments', 'Files', 'paperclip'],
   ['comments', 'Comments', 'comment'],
+  // Shown when the document has signature fields (time stamps included).
+  ['signatures', 'Signatures', 'seal'],
 ];
 const STANDARD_KEYS = ['Title', 'Author', 'Subject', 'Keywords', 'Creator', 'Producer'];
 const DATE_KEYS = new Set(['CreationDate', 'ModDate']);
@@ -97,6 +102,7 @@ export class Panels {
     this.root = root;
     this.app = app;
     this.active = 'properties';
+    this.signatures = new SignaturesTab(app);
     this.tabBar = el('div', { class: 'tabs', role: 'tablist' });
     this.body = el('div', { class: 'panel-body' });
     for (const [id, label, ic] of TABS) {
@@ -117,12 +123,20 @@ export class Panels {
   render() {
     const info = this.app.info;
     this.body.replaceChildren();
+    const signed = hasSignatureFields(info);
+    if (!signed && this.active === 'signatures') this.active = 'properties';
+    this.tabBar.classList.toggle('many', signed);
     for (const b of this.tabBar.children) {
       const id = b.dataset.tab;
+      b.classList.toggle('active', id === this.active);
       let n = 0;
       if (info && id === 'comments') n = this.comments(info).length;
       if (info && id === 'attachments') n = info.attachments?.length || 0;
       if (info && id === 'fields') n = new Set(this.widgets(info).map((a) => a.widget.name)).size;
+      if (info && id === 'signatures') {
+        b.hidden = !signed;
+        n = info.signatures?.fields || 0;
+      }
       b.querySelector('.badge')?.remove();
       if (n) b.append(el('span', { class: 'badge' }, String(n)));
     }
@@ -136,6 +150,7 @@ export class Panels {
       bookmarks: () => this.renderBookmarks(info),
       attachments: () => this.renderAttachments(info),
       comments: () => this.renderComments(info),
+      signatures: () => this.signatures.render(this.body),
     }[this.active];
     fn();
   }

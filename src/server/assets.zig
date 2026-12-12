@@ -26,6 +26,8 @@ const ui_files = [_]struct { []const u8, []const u8 }{
     .{ "js/tools.js", js },
     .{ "js/content.js", js },
     .{ "js/panels.js", js },
+    .{ "js/signatures.js", js },
+    .{ "js/sigreport.js", js },
     .{ "js/dialogs.js", js },
     .{ "js/docs.js", js },
     .{ "js/theme.js", js },

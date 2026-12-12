@@ -1,6 +1,8 @@
-// Modal dialogs: generic modal, prompts, signature pad, download options.
+// Modal dialogs: generic modal, prompts, signature pad, digital signing,
+// download options.
 
-import { el, icon, pickFile, readDataUrl } from './util.js';
+import { el, icon, pickFile, readDataUrl, readFile } from './util.js';
+import { looksLikePkcs12, toBase64 } from './sigreport.js';
 
 /**
  * Show a modal. `buttons`: [{label, value, primary, danger}]. Resolves with
@@ -281,12 +283,194 @@ export async function signatureDialog(color = '#1a237e') {
   return { dataUrl: result, width: w, height: h };
 }
 
+// Digital signature
+
+const PKCS12_HELP =
+  'PKCS #12 files (.p12, .pfx) are not supported, as with pdftools sign. Extract the key and certificates first: ' +
+  'openssl pkcs12 -in id.p12 -nodes -out id.pem, then choose id.pem as both the key and the certificate.';
+
+/** The bytes of a chosen file as base64; the bytes are cleared afterwards. */
+async function fileBase64(input) {
+  const f = input.files?.[0];
+  if (!f) return '';
+  const bytes = new Uint8Array(await readFile(f));
+  try {
+    return toBase64(bytes);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+/**
+ * Sign with a certificate: which field, the signer's certificate and private
+ * key, what to record, and an optional time stamp and validation data.
+ * `fields` are the report's unsigned fields; `field` the one to preselect.
+ * `sign(body)` sends the request; the dialog stays open with its error until
+ * it succeeds. Resolves with what `sign` returned, or null.
+ */
+export async function digitalSignDialog({ fields = [], field = null, page = 0, pageCount = 1, sign }) {
+  const target = el('select', {});
+  for (const f of fields) {
+    const where = f.page != null ? ` (page ${f.page + 1}${f.visible ? '' : ', invisible'})` : '';
+    target.append(el('option', { value: `field:${f.field}` }, `${f.field}${where}`));
+  }
+  target.append(el('option', { value: 'new' }, 'New invisible signature'));
+  target.value = field ? `field:${field}` : fields.length === 1 ? `field:${fields[0].field}` : 'new';
+  const newName = el('input', { type: 'text', placeholder: 'automatic (Signature1, …)', pattern: '[^.]+', title: 'Field name (no periods)' });
+  const newPage = el('input', { type: 'number', min: '1', max: String(pageCount), step: '1', value: String(page + 1) });
+  const newBox = el(
+    'div',
+    { class: 'pair' },
+    el('label', { class: 'field' }, el('span', {}, 'New field name'), newName),
+    el('label', { class: 'field' }, el('span', {}, 'On page'), newPage),
+  );
+  const syncNew = () => (newBox.hidden = target.value !== 'new');
+  target.addEventListener('change', syncNew);
+  syncNew();
+
+  const certFile = el('input', { type: 'file', accept: '.pem,.crt,.cer,.der,application/x-pem-file,application/pkix-cert' });
+  const keyFile = el('input', { type: 'file', accept: '.pem,.key,application/x-pem-file' });
+  const chainFile = el('input', { type: 'file', accept: '.pem,.crt,.cer,.der' });
+  const name = el('input', { type: 'text', placeholder: "the certificate's name" });
+  const reason = el('input', { type: 'text', placeholder: 'e.g. I approve this document' });
+  const location = el('input', { type: 'text' });
+  const contact = el('input', { type: 'text' });
+  const tsa = el('input', { type: 'url', placeholder: 'https://… (optional)' });
+  const tsaUser = el('input', { type: 'text', autocomplete: 'off' });
+  const tsaPassword = el('input', { type: 'password', autocomplete: 'off' });
+  const ltv = el('input', { type: 'checkbox' });
+  const problem = el('div', { class: 'form-error', role: 'alert', hidden: true });
+  const say = (msg, kind = 'error') => {
+    problem.textContent = msg || '';
+    problem.className = kind === 'error' ? 'form-error' : 'form-progress';
+    problem.hidden = !msg;
+  };
+  keyFile.addEventListener('change', async () => {
+    const f = keyFile.files?.[0];
+    if (!f) return say('');
+    const head = new Uint8Array(await f.slice(0, 16).arrayBuffer());
+    if (/\.(p12|pfx)$/i.test(f.name) || looksLikePkcs12(head)) say(PKCS12_HELP);
+    else say('');
+  });
+
+  let running = false;
+  let result = null;
+  const v = await modal({
+    title: 'Sign digitally',
+    wide: true,
+    body: el(
+      'div',
+      { class: 'form-stack sign-form' },
+      el('label', { class: 'field' }, el('span', {}, 'Signature field'), target),
+      newBox,
+      el('p', { class: 'hint' }, 'A visible signature goes into a signature field: add one with Prepare form, then sign it here.'),
+      el(
+        'fieldset',
+        { class: 'sign-group' },
+        el('legend', {}, 'Signer'),
+        el('label', { class: 'field' }, el('span', {}, 'Certificate (PEM or DER)'), certFile),
+        el('label', { class: 'field' }, el('span', {}, 'Private key (PEM, not password-protected)'), keyFile),
+        el('label', { class: 'field' }, el('span', {}, 'Intermediate certificates (optional)'), chainFile),
+        el(
+          'p',
+          { class: 'hint' },
+          icon('lock'),
+          ' The key goes to this pdftools server for this one request and is not stored or logged. ',
+          'A PEM file holding both the key and its certificate can be chosen for both.',
+        ),
+      ),
+      el(
+        'fieldset',
+        { class: 'sign-group' },
+        el('legend', {}, 'Details (optional)'),
+        el('div', { class: 'pair' }, el('label', { class: 'field' }, el('span', {}, 'Name'), name), el('label', { class: 'field' }, el('span', {}, 'Reason'), reason)),
+        el('div', { class: 'pair' }, el('label', { class: 'field' }, el('span', {}, 'Location'), location), el('label', { class: 'field' }, el('span', {}, 'Contact'), contact)),
+      ),
+      el(
+        'fieldset',
+        { class: 'sign-group' },
+        el('legend', {}, 'Time stamp and validation data (network)'),
+        el('label', { class: 'field' }, el('span', {}, 'Time-stamping authority URL'), tsa),
+        el('div', { class: 'pair' }, el('label', { class: 'field' }, el('span', {}, 'TSA user'), tsaUser), el('label', { class: 'field' }, el('span', {}, 'TSA password'), tsaPassword)),
+        el('label', { class: 'check' }, ltv, 'Add validation data (LTV): fetch OCSP responses and CRLs from the CAs and embed them'),
+        el('p', { class: 'hint' }, 'The pdftools server makes these requests.'),
+      ),
+      problem,
+    ),
+    buttons: [
+      { label: 'Cancel', value: null },
+      { label: 'Sign', value: true, primary: true },
+    ],
+    onSubmit: async () => {
+      if (running) return false;
+      if (!keyFile.files?.[0]) {
+        say('Choose the private key file.');
+        keyFile.focus();
+        return false;
+      }
+      const body = { ltv: ltv.checked };
+      if (target.value === 'new') {
+        const n = newName.value.trim();
+        if (n.includes('.')) {
+          say('A field name cannot contain a period.');
+          newName.focus();
+          return false;
+        }
+        if (n) body.field = n;
+        const p = Number(newPage.value);
+        if (!Number.isInteger(p) || p < 1 || p > pageCount) {
+          say(`The page must be between 1 and ${pageCount}.`);
+          newPage.focus();
+          return false;
+        }
+        body.page = p - 1;
+      } else {
+        body.field = target.value.slice('field:'.length);
+      }
+      for (const [k, input] of [['name', name], ['reason', reason], ['location', location], ['contact', contact], ['tsa', tsa], ['tsa_user', tsaUser], ['tsa_password', tsaPassword]]) {
+        const val = input.value.trim();
+        if (val) body[k] = k === 'tsa_password' ? input.value : val;
+      }
+      running = true;
+      say('Signing…', 'progress');
+      try {
+        body.key = await fileBase64(keyFile);
+        body.cert = await fileBase64(certFile);
+        const chain = await fileBase64(chainFile);
+        if (chain) body.chain = chain;
+        result = await sign(body);
+        return true;
+      } catch (err) {
+        say(err?.message || String(err));
+        return false;
+      } finally {
+        // Drop the request's copies of the key and password.
+        for (const k of ['key', 'cert', 'chain', 'tsa_password']) delete body[k];
+        running = false;
+      }
+    },
+  });
+  // The dialog is gone; clear the file choices and the password field.
+  for (const input of [certFile, keyFile, chainFile]) input.value = '';
+  tsaPassword.value = '';
+  return v ? result : null;
+}
+
 // Download options
 
-export async function downloadDialog(name) {
+export async function downloadDialog(name, { signed = false } = {}) {
   const nameInput = el('input', { type: 'text', value: name });
   const compress = el('input', { type: 'checkbox' });
   const encrypt = el('input', { type: 'checkbox' });
+  // Compressing and encrypting rewrite the file, which breaks signatures.
+  const rewriteWarning = el(
+    'div',
+    { class: 'empty warn', role: 'alert', hidden: true },
+    'Compressing or encrypting rewrites the file, so its signatures will no longer verify. Download without them to keep the signatures.',
+  );
+  const syncWarning = () => (rewriteWarning.hidden = !signed || !(compress.checked || encrypt.checked));
+  compress.addEventListener('change', syncWarning);
+  encrypt.addEventListener('change', syncWarning);
   const userPw = el('input', { type: 'password', autocomplete: 'new-password', placeholder: 'required to open (optional)' });
   const ownerPw = el('input', { type: 'password', autocomplete: 'new-password', placeholder: 'required to change permissions' });
   const method = el(
@@ -327,6 +511,7 @@ export async function downloadDialog(name) {
       el('label', { class: 'check' }, compress, 'Compress (object streams, smaller file)'),
       el('label', { class: 'check' }, encrypt, el('span', {}, icon('lock'), ' Protect with a password')),
       encBox,
+      rewriteWarning,
     ),
     buttons: [
       { label: 'Cancel', value: null },
