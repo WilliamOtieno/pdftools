@@ -24,9 +24,13 @@
 //! template, or for an AcroForm field the template lacks, the data node is
 //! found from the field's name path instead.
 //!
+//! Once the values are written, the form's scripts run (xfascript.zig)
+//! over a form DOM built while binding, when the template has any; the
+//! values they change go into the data and the AcroForm fields.
+//!
 //! Not modelled: prototypes (`use`, `usehref`), the `consumeData` and
-//! `matchTemplate` merge modes beyond the default, scripts and
-//! calculations, data descriptions and values bound to XML attributes.
+//! `matchTemplate` merge modes beyond the default, data descriptions and
+//! values bound to XML attributes.
 //!
 //! Scratch memory comes from an arena over `gpa`; what stays attached to
 //! the document is allocated from the document arena.
@@ -38,6 +42,7 @@ const xml = @import("xml.zig");
 const obj = @import("object.zig");
 const document = @import("document.zig");
 const forms = @import("forms.zig");
+const xfascript = @import("xfascript.zig");
 const Document = document.Document;
 const Object = obj.Object;
 const Array = obj.Array;
@@ -104,6 +109,15 @@ pub fn hasXfa(doc: *Document) !bool {
     return (try source(doc)) != null;
 }
 
+/// Whether the document's XFA form has scripts or validations that
+/// filling runs (false when it cannot be read).
+pub fn hasScripts(doc: *Document, gpa: Allocator) bool {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const f = (Form.load(doc, arena.allocator()) catch return false) orelse return false;
+    return xfascript.hasScripts(f.template orelse return false);
+}
+
 /// An XFA form without AcroForm fields (a dynamic form): its pages exist
 /// only in the XFA template.
 pub fn isXfaOnly(doc: *Document) !bool {
@@ -152,11 +166,11 @@ fn datasetsSlot(doc: *Document, arr: *const Array) !usize {
 
 // Template model
 
-const Kind = enum { subform, subform_set, area, page_set, page_area, excl_group, field };
+pub const Kind = enum { subform, subform_set, area, page_set, page_area, excl_group, field };
 const Match = enum { once, none, global, data_ref };
-const Ui = enum { text, check, choice, date, numeric, password, signature, button, image, barcode };
+pub const Ui = enum { text, check, choice, date, numeric, password, signature, button, image, barcode };
 
-const TNode = struct {
+pub const TNode = struct {
     kind: Kind,
     name: ?[]const u8 = null,
     match: Match = .once,
@@ -183,6 +197,8 @@ const TNode = struct {
     default: ?[]const u8 = null,
     tooltip: ?[]const u8 = null,
     max_chars: ?u32 = null,
+    /// Scripts, validations, value type and display picture (xfascript).
+    props: ?*xfascript.Props = null,
 
     fn onValue(t: *const TNode) []const u8 {
         return if (t.items.len > 0) t.items[0] else "1";
@@ -192,7 +208,7 @@ const TNode = struct {
         return if (t.items.len > 1) t.items[1] else "0";
     }
 
-    fn holdsValue(t: *const TNode) bool {
+    pub fn holdsValue(t: *const TNode) bool {
         return t.kind == .excl_group or (t.kind == .field and t.ui != .button and t.ui != .signature);
     }
 };
@@ -226,6 +242,7 @@ fn buildTemplate(a: Allocator, template: *const xml.Node) Error!?*TNode {
 fn buildNode(a: Allocator, el: *const xml.Node, kind: Kind, depth: usize) Error!*TNode {
     const t = try a.create(TNode);
     t.* = .{ .kind = kind, .name = nonEmpty(el.attr("name")) };
+    try xfascript.nodeAttrs(a, t, el);
     var occur: ?*const xml.Node = null;
     var members: Members = .{};
     for (el.children.items) |c| {
@@ -239,6 +256,8 @@ fn buildNode(a: Allocator, el: *const xml.Node, kind: Kind, depth: usize) Error!
             occur = c;
         } else if (std.mem.eql(u8, local, "assist")) {
             if (c.child("toolTip")) |tt| t.tooltip = nonEmpty(try tt.textContent(a));
+        } else if (try xfascript.property(a, t, c)) {
+            // A script, validation or display picture.
         } else if (kind == .field) {
             try fieldProperty(a, t, c);
         } else if (kind == .excl_group) {
@@ -318,6 +337,7 @@ fn fieldProperty(a: Allocator, t: *TNode, c: *const xml.Node) !void {
         } else if (t.items.len == 0) t.items = texts;
     } else if (std.mem.eql(u8, local, "value")) {
         const v = c.firstElement() orelse return;
+        try xfascript.valueElement(a, t, v);
         if (!std.mem.eql(u8, v.localName(), "exData")) t.default = nonEmpty(try v.textContent(a));
         if (parseCount(v.attr("maxChars"))) |n| if (n > 0) {
             t.max_chars = @intCast(@min(n, std.math.maxInt(u32)));
@@ -355,7 +375,7 @@ fn exclMember(a: Allocator, t: *TNode, m: *Members, f: *const xml.Node) !void {
 
 /// A node of the data DOM: an existing element, or one to be created
 /// when a value is written.
-const DNode = struct {
+pub const DNode = struct {
     name: []const u8,
     el: ?*xml.Node = null,
     parent: ?*DNode = null,
@@ -423,15 +443,17 @@ fn NameMap(comptime V: type) type {
 }
 
 /// A field (or exclusion group) of the merged form.
-const Inst = struct {
+pub const Inst = struct {
     som: []const u8,
     t: *const TNode,
     /// null: not bound to data.
     data: ?*DNode,
+    /// Its node in the form DOM scripts see (when built).
+    node: ?*xfascript.FNode = null,
 };
 
 /// A loaded XFA form: packets, template model and merged data.
-const Form = struct {
+pub const Form = struct {
     a: Allocator,
     doc: *Document,
     src: Source,
@@ -460,6 +482,9 @@ const Form = struct {
     /// Spent against max_work and max_search.
     work: usize = 0,
     searched: usize = 0,
+    /// Build the form DOM for scripts while binding (`root_node`).
+    dom: bool = false,
+    root_node: ?*xfascript.FNode = null,
 
     fn load(doc: *Document, a: Allocator) Error!?*Form {
         const src = (try source(doc)) orelse return null;
@@ -549,24 +574,30 @@ const Form = struct {
         rec.consumed = true;
         f.record = rec;
         var counts: std.StringHashMapUnmanaged(usize) = .empty;
-        try f.bindChildren(t, rec, try f.segment("", t, &counts), 0);
+        const som = try f.segment("", t, &counts);
+        if (f.dom) f.root_node = try xfascript.addNode(f.a, null, t, som, null, rec);
+        try f.bindChildren(t, rec, som, 0, f.root_node);
     }
 
-    /// Bind the children of `t` (recursion bounded by max_depth).
-    fn bindChildren(f: *Form, t: *const TNode, scope: *DNode, prefix: []const u8, depth: usize) Error!void {
+    /// Bind the children of `t` (recursion bounded by max_depth), adding
+    /// their nodes under `fp` when building the form DOM.
+    fn bindChildren(f: *Form, t: *const TNode, scope: *DNode, prefix: []const u8, depth: usize, fp: ?*xfascript.FNode) Error!void {
         if (depth > max_depth) return;
         var counts: std.StringHashMapUnmanaged(usize) = .empty;
         for (t.children.items) |c| switch (c.kind) {
             .page_set, .page_area, .area, .subform_set => {
                 try f.spend(1);
-                try f.bindChildren(c, scope, try f.segment(prefix, c, &counts), depth + 1);
+                const som = try f.segment(prefix, c, &counts);
+                const node = if (fp) |p| try xfascript.addNode(f.a, p, c, som, null, null) else null;
+                try f.bindChildren(c, scope, som, depth + 1, node);
             },
             .subform => for (0..try f.instanceCount(c, scope)) |k| {
                 try f.spend(1);
                 const som = try f.segment(prefix, c, &counts);
                 const transparent = c.name == null or c.match == .none;
                 const ds = if (transparent) scope else (try f.bindData(c, scope, k, false)) orelse scope;
-                try f.bindChildren(c, ds, som, depth + 1);
+                const node = if (fp) |p| try xfascript.addNode(f.a, p, c, som, null, if (transparent) null else ds) else null;
+                try f.bindChildren(c, ds, som, depth + 1, node);
             },
             .field, .excl_group => {
                 const som = try f.segment(prefix, c, &counts);
@@ -575,6 +606,7 @@ const Form = struct {
                 const bound = c.name != null and c.match != .none and c.holdsValue();
                 const inst = try f.a.create(Inst);
                 inst.* = .{ .som = som, .t = c, .data = if (bound) try f.bindData(c, scope, 0, true) else null };
+                if (fp) |p| inst.node = try xfascript.addNode(f.a, p, c, som, inst, inst.data);
                 try f.insts.append(f.a, inst);
                 try f.by_som.put(f.a, som, inst);
             },
@@ -989,7 +1021,7 @@ const Form = struct {
         return f.datasets.?;
     }
 
-    fn setValue(f: *Form, d: *DNode, v: XValue) Error!void {
+    pub fn setValue(f: *Form, d: *DNode, v: XValue) Error!void {
         const existed = d.el != null;
         const el = try f.materialize(d);
         switch (v) {
@@ -1035,7 +1067,7 @@ const Form = struct {
     }
 
     /// The current value of a field: its data, or the template default.
-    fn current(f: *Form, inst: *const Inst) ![]const []const u8 {
+    pub fn current(f: *Form, inst: *const Inst) ![]const []const u8 {
         if (inst.data) |d| if (d.el) |el| {
             var vals: std.ArrayList([]const u8) = .empty;
             if (el.hasElementChildren()) {
@@ -1113,7 +1145,7 @@ fn stepName(step: []const u8) Step {
 
 // Values
 
-const XValue = union(enum) {
+pub const XValue = union(enum) {
     one: []const u8,
     /// Several selections of a multi-select list, one `<value>` each.
     many: []const []const u8,
@@ -1192,6 +1224,16 @@ pub const Entry = struct {
     acroform: bool = false,
 };
 
+/// How a fill or import runs the form's scripts.
+pub const ScriptOptions = struct {
+    /// Run the scripts (calculations, validations, initialize events).
+    scripts: bool = true,
+    /// The time scripts see, in milliseconds since 1970 (UTC).
+    now: i64 = 0,
+};
+
+pub const Note = xfascript.Note;
+
 pub const FillResult = struct {
     /// Values written into the data.
     written: usize = 0,
@@ -1201,12 +1243,19 @@ pub const FillResult = struct {
     unknown: []const []const u8 = &.{},
     /// XFA fields that hold no value (buttons, signatures).
     skipped: []const []const u8 = &.{},
+    /// Fields the form's scripts changed.
+    calculated: usize = 0,
+    /// What the scripts reported: errors, failed validations, messages.
+    notes: []const Note = &.{},
 };
 
-/// Write values into the XFA data. Entries that matched an AcroForm field
-/// are written even when the template does not know them (by name path).
-/// Name lists in the result are allocated from the document arena.
-pub fn fill(doc: *Document, gpa: Allocator, entries: []const Entry) Error!FillResult {
+/// Write values into the XFA data, then run the form's scripts (unless
+/// `opts.scripts` is false). Entries that matched an AcroForm field are
+/// written even when the template does not know them (by name path).
+/// AcroForm fields of a hybrid form whose values the scripts changed are
+/// set too. Name lists and notes in the result are allocated from the
+/// document arena.
+pub fn fill(doc: *Document, gpa: Allocator, entries: []const Entry, opts: ScriptOptions) Error!FillResult {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1219,6 +1268,7 @@ pub fn fill(doc: *Document, gpa: Allocator, entries: []const Entry) Error!FillRe
         res.unknown = try unknown.toOwnedSlice(da);
         return res;
     };
+    f.dom = opts.scripts and f.template != null and xfascript.hasScripts(f.template.?);
     try f.bind();
     for (entries) |e| {
         const name = e.value.name;
@@ -1228,10 +1278,15 @@ pub fn fill(doc: *Document, gpa: Allocator, entries: []const Entry) Error!FillRe
                 continue;
             }
             if (!e.acroform) res.xfa_only += 1;
+            const xv = try xfaValue(a, inst.t, e.value);
+            if (inst.node) |n| try xfascript.userValue(a, n, switch (xv) {
+                .one => |v| v,
+                .many => |list| try std.mem.join(a, "\n", list),
+            });
             // Fields bound to no data (match="none") keep their value in
             // the form only.
             const d = inst.data orelse continue;
-            try f.setValue(d, try xfaValue(a, inst.t, e.value));
+            try f.setValue(d, xv);
             res.written += 1;
         } else if (e.acroform) {
             const d = (try f.pathNode(name)) orelse continue;
@@ -1240,10 +1295,33 @@ pub fn fill(doc: *Document, gpa: Allocator, entries: []const Entry) Error!FillRe
             res.written += 1;
         } else try unknown.append(da, name);
     }
+    var changed: std.ArrayList([]const u8) = .empty;
+    if (f.root_node) |root| {
+        const run = try runScripts(f, gpa, a, root, opts);
+        res.notes = run.notes;
+        res.calculated = run.changed.len;
+        for (run.changed) |n| if (n.data != null) try changed.append(a, n.som);
+    }
     try f.save();
+    if (changed.items.len > 0) _ = try syncAcroForm(doc, gpa, changed.items);
     res.unknown = try unknown.toOwnedSlice(da);
     res.skipped = try skipped.toOwnedSlice(da);
     return res;
+}
+
+const ScriptRun = struct { notes: []const Note, changed: []const *xfascript.FNode };
+
+/// Run the scripts of a form bound with its DOM; notes go to the
+/// document arena.
+fn runScripts(f: *Form, gpa: Allocator, a: Allocator, root: *xfascript.FNode, opts: ScriptOptions) Error!ScriptRun {
+    const r = xfascript.run(f, gpa, a, root, .{ .now = opts.now }) catch |e| return switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.TooComplex,
+    };
+    const da = f.doc.allocator();
+    const notes = try da.alloc(Note, r.notes.len);
+    for (r.notes, notes) |n, *o| o.* = .{ .level = n.level, .text = try da.dupe(u8, n.text) };
+    return .{ .notes = notes, .changed = r.changed };
 }
 
 // Listing
@@ -1386,13 +1464,17 @@ fn standalone(gpa: Allocator, a: Allocator, el: *xml.Node, with_decl: bool) ![]u
 pub const ImportResult = struct {
     /// AcroForm fields set from the new data (hybrid forms).
     synced: usize = 0,
+    /// Fields the form's scripts changed, and what they reported.
+    calculated: usize = 0,
+    notes: []const Note = &.{},
 };
 
 /// Replace the form data with an XML document: a datasets packet, an XDP
 /// document holding one, an `xfa:data` element, or a bare data record
-/// (what Acrobat exports). The AcroForm fields of a hybrid form are then
-/// set to the values their XFA fields show.
-pub fn importXml(doc: *Document, gpa: Allocator, bytes: []const u8) Error!ImportResult {
+/// (what Acrobat exports). The form's scripts then run on the new data
+/// (unless `opts.scripts` is false), and the AcroForm fields of a hybrid
+/// form are set to the values their XFA fields show.
+pub fn importXml(doc: *Document, gpa: Allocator, bytes: []const u8, opts: ScriptOptions) Error!ImportResult {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1432,12 +1514,28 @@ pub fn importXml(doc: *Document, gpa: Allocator, bytes: []const u8) Error!Import
     }
     f.changed = true;
     try f.save();
-    return .{ .synced = try syncAcroForm(doc, gpa) };
+    var res: ImportResult = .{};
+    if (opts.scripts and f.template != null and xfascript.hasScripts(f.template.?)) {
+        // Merge the new data, then run the scripts over it.
+        if (try Form.load(doc, a)) |g| {
+            g.dom = true;
+            try g.bind();
+            if (g.root_node) |top| {
+                const run = try runScripts(g, gpa, a, top, opts);
+                res.notes = run.notes;
+                res.calculated = run.changed.len;
+                try g.save();
+            }
+        }
+    }
+    res.synced = try syncAcroForm(doc, gpa, null);
+    return res;
 }
 
 /// Set the AcroForm fields of a hybrid form to the values in the XFA
-/// data (fields whose data node exists). Returns how many were set.
-fn syncAcroForm(doc: *Document, gpa: Allocator) Error!usize {
+/// data (fields whose data node exists; with `only`, just those named).
+/// Returns how many were set.
+fn syncAcroForm(doc: *Document, gpa: Allocator, only: ?[]const []const u8) Error!usize {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1448,8 +1546,11 @@ fn syncAcroForm(doc: *Document, gpa: Allocator) Error!usize {
     if (acro.len == 0) return 0;
     const f = (try Form.load(doc, a)) orelse return 0;
     try f.bind();
+    var wanted: std.StringHashMapUnmanaged(void) = .empty;
+    if (only) |names| for (names) |n| try wanted.put(a, n, {});
     var values: std.ArrayList(FieldValue) = .empty;
     for (acro) |fld| {
+        if (only != null and !wanted.contains(fld.name)) continue;
         const inst = f.by_som.get(fld.name) orelse continue;
         const d = inst.data orelse continue;
         if (d.el == null) continue;
@@ -1570,7 +1671,7 @@ test "fill creates the datasets packet and binds as XFA does" {
         .{ .value = .{ .name = "form1[0].P1[0].Submit[0]", .value = "x" } },
         .{ .value = .{ .name = "nope", .value = "x" } },
     };
-    const res = try fill(doc, gpa, &vals);
+    const res = try fill(doc, gpa, &vals, .{});
     try testing.expectEqual(@as(usize, 13), res.written);
     try testing.expectEqual(@as(usize, 13), res.xfa_only);
     try testing.expectEqual(@as(usize, 1), res.unknown.len);
@@ -1637,7 +1738,7 @@ test "existing data is updated in place and the rest kept" {
         .{ .value = .{ .name = "form1[0].P1[0].Name[0]", .value = "New" }, .acroform = true },
         .{ .value = .{ .name = "form1[0].P1[0].Agree[0]", .value = "Off" }, .acroform = true },
         .{ .value = .{ .name = "form1[0].Item[1].Qty[0]", .value = "5" } },
-    });
+    }, .{});
     try testing.expectEqual(@as(usize, 3), res.written);
     const whole = try exportXml(doc, gpa, true);
     defer gpa.free(whole);
@@ -1650,7 +1751,7 @@ test "existing data is updated in place and the rest kept" {
     // Unchanged values leave the stream alone.
     const s = (try doc.resolve((try doc.getDict(try doc.catalog(), "AcroForm")).?.get("XFA").?)).asStream().?;
     const before = s.data.ptr;
-    _ = try fill(doc, gpa, &.{.{ .value = .{ .name = "form1[0].P1[0].Name[0]", .value = "New" } }});
+    _ = try fill(doc, gpa, &.{.{ .value = .{ .name = "form1[0].P1[0].Name[0]", .value = "New" } }}, .{});
     try testing.expectEqual(before, s.data.ptr);
 }
 
@@ -1662,7 +1763,7 @@ test "name path fallback without a template, and a single stream without dataset
         .{ .value = .{ .name = "form1[0].#subform[0].Name[0]", .value = "A" }, .acroform = true },
         .{ .value = .{ .name = "form1[0].Sub[0].Name[1]", .value = "B" }, .acroform = true },
         .{ .value = .{ .name = "other", .value = "C" } },
-    });
+    }, .{});
     try testing.expectEqual(@as(usize, 2), res.written);
     try testing.expectEqual(@as(usize, 1), res.unknown.len);
     const whole = try exportXml(doc, gpa, true);
@@ -1676,13 +1777,13 @@ test "import replaces the data" {
     const gpa = testing.allocator;
     const doc = try testDoc(gpa, &.{ .{ "preamble", preamble }, .{ "template", test_template }, .{ "datasets", "<xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data><form1><P1><Name>Old</Name></P1></form1></xfa:data></xfa:datasets>" }, .{ "postamble", postamble } });
     defer doc.deinit();
-    _ = try importXml(doc, gpa, "<?xml version=\"1.0\"?>\n<form1><P1><Name>Imported</Name><Agree>1</Agree></P1></form1>");
+    _ = try importXml(doc, gpa, "<?xml version=\"1.0\"?>\n<form1><P1><Name>Imported</Name><Agree>1</Agree></P1></form1>", .{});
     const fields = try listFields(doc, gpa);
     try testing.expectEqualStrings("Imported", fields[1].value.?);
     const ds = try datasetsOf(doc, gpa);
     defer gpa.free(ds);
     try testing.expectEqualStrings("<xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data><form1><P1><Name>Imported</Name><Agree>1</Agree></P1></form1></xfa:data></xfa:datasets>\n", ds);
-    try testing.expectError(error.InvalidXfa, importXml(doc, gpa, "<a>"));
+    try testing.expectError(error.InvalidXfa, importXml(doc, gpa, "<a>", .{}));
 }
 
 test "dataRef paths" {
@@ -1788,7 +1889,7 @@ test "hybrid fixture (tests/fixtures/xfa)" {
     }
 
     // Importing data sets the AcroForm fields to match.
-    const res = try importXml(saved, gpa, "<form1><Page1><Name>Imported</Name><Agree>0</Agree><Color>red</Color></Page1></form1>");
+    const res = try importXml(saved, gpa, "<form1><Page1><Name>Imported</Name><Agree>0</Agree><Color>red</Color></Page1></form1>", .{});
     try testing.expectEqual(@as(usize, 3), res.synced);
     for (try forms.listFields(saved, gpa)) |f| {
         if (std.mem.endsWith(u8, f.name, ".Name[0]")) try testing.expectEqualStrings("Imported", f.value.?);
@@ -1873,7 +1974,7 @@ test "hostile forms fail cleanly" {
         defer doc.deinit();
         try testing.expectError(error.TooComplex, listFields(doc, gpa));
         try testing.expectError(error.TooComplex, exportXml(doc, gpa, false));
-        try testing.expectError(error.TooComplex, importXml(doc, gpa, "<form1/>"));
+        try testing.expectError(error.TooComplex, importXml(doc, gpa, "<form1/>", .{}));
         const report = try forms.setValues(doc, gpa, &.{.{ .name = "a.a.f", .value = "y" }}, .{});
         try testing.expectEqual(@as(?anyerror, error.TooComplex), report.xfa_error);
         try testing.expectEqual(@as(usize, 1), report.unknown.len);
@@ -1902,7 +2003,7 @@ test "hostile forms fail cleanly" {
     }
     const doc = try testDoc(gpa, &.{ .{ "preamble", preamble }, .{ "template", test_template }, .{ "postamble", postamble } });
     defer doc.deinit();
-    try testing.expectError(error.TooComplex, importXml(doc, gpa, deep_d.items));
+    try testing.expectError(error.TooComplex, importXml(doc, gpa, deep_d.items, .{}));
 
     // Names and references that would create endless data are ignored.
     var long_ref: std.ArrayList(u8) = .empty;
@@ -1916,7 +2017,7 @@ test "hostile forms fail cleanly" {
             .{ .value = .{ .name = "form1.f", .value = "x" } },
             .{ .value = .{ .name = "form1.g", .value = "x" } },
             .{ .value = .{ .name = "form1[0].X[99999999]", .value = "x" }, .acroform = true },
-        });
+        }, .{});
         try testing.expectEqual(@as(usize, 2), res.xfa_only);
         try testing.expectEqual(@as(usize, 0), res.written);
     }
@@ -1977,7 +2078,7 @@ test "wide forms bind in linear time" {
         try entries.append(a, .{ .value = .{ .name = try std.fmt.allocPrint(a, "form1.f{d}", .{i}), .value = "v" } });
     }
     try entries.append(a, .{ .value = .{ .name = "form1.g", .value = "19999" } });
-    const res = try fill(doc, gpa, entries.items);
+    const res = try fill(doc, gpa, entries.items, .{});
     try testing.expectEqual(@as(usize, n + 1), res.written);
     const ds = try exportXml(doc, gpa, false);
     defer gpa.free(ds);

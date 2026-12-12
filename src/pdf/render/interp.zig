@@ -114,6 +114,8 @@ pub const Renderer = struct {
     oc_loaded: bool = false,
     /// Decoded form, pattern, group and glyph streams, by address.
     decoded: std.AutoHashMapUnmanaged(usize, document.Error![]const u8) = .empty,
+    /// ICC profiles, Default* spaces and the output intent (in the arena).
+    cms: color.Cms = .{},
 
     pub fn init(gpa: Allocator, doc: *Document, opts: Options) Renderer {
         return .{
@@ -173,6 +175,7 @@ pub const Renderer = struct {
         if (@as(u64, g.width) * g.height > r.opts.max_pixels) return error.PageTooLarge;
         r.loader = .{ .doc = doc, .arena = r.arena(), .std_fonts = r.opts.std_fonts, .warn = .{ .ctx = r, .warnFn = warnCb } };
         try r.loadOptionalContent();
+        try color.loadOutputIntent(.{ .doc = doc, .arena = r.arena(), .cms = &r.cms, .keep = r.arena() }, page);
 
         const rect: IRect = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(g.width), .y1 = @intCast(g.height) };
         var bm = try Bitmap.init(r.gpa, rect);
@@ -273,9 +276,9 @@ const Paint = struct {
     rgb: [3]u8 = .{ 0, 0, 0 },
     pattern: ?*Pattern = null,
 
-    fn update(p: *Paint) void {
+    fn update(p: *Paint, intent: color.Intent) void {
         if (p.cs.family == .pattern and p.cs.base == null) return;
-        const rgb = p.cs.toRgb(p.comps[0..@max(p.cs.n, 1)]);
+        const rgb = p.cs.toRgbIntent(p.comps[0..@max(p.cs.n, 1)], intent);
         p.rgb = .{ toByte(rgb[0]), toByte(rgb[1]), toByte(rgb[2]) };
     }
 };
@@ -304,6 +307,7 @@ const GState = struct {
     stroke_alpha: f64 = 1,
     blend: BlendMode = .normal,
     soft_mask: ?*RcSoftMask = null,
+    intent: color.Intent = .relative,
 };
 
 fn cellIndex(v: f64) i64 {
@@ -523,17 +527,17 @@ const Interp = struct {
                     const v = op.nums(4) orelse return;
                     return it.path.rect(v[0], v[1], v[2], v[3]);
                 }
-                if (eq(n, "rg")) return it.setDeviceColor(op, false, &ColorSpace.rgb);
-                if (eq(n, "ri")) return;
+                if (eq(n, "rg")) return it.setDeviceColor(op, false, .rgb);
+                if (eq(n, "ri")) return it.setIntent(op);
             },
-            'R' => if (eq(n, "RG")) return it.setDeviceColor(op, true, &ColorSpace.rgb),
+            'R' => if (eq(n, "RG")) return it.setDeviceColor(op, true, .rgb),
             'g' => {
-                if (eq(n, "g")) return it.setDeviceColor(op, false, &ColorSpace.gray);
+                if (eq(n, "g")) return it.setDeviceColor(op, false, .gray);
                 if (eq(n, "gs")) return it.setExtGState(op);
             },
-            'G' => if (eq(n, "G")) return it.setDeviceColor(op, true, &ColorSpace.gray),
-            'k' => if (eq(n, "k")) return it.setDeviceColor(op, false, &ColorSpace.cmyk),
-            'K' => if (eq(n, "K")) return it.setDeviceColor(op, true, &ColorSpace.cmyk),
+            'G' => if (eq(n, "G")) return it.setDeviceColor(op, true, .gray),
+            'k' => if (eq(n, "k")) return it.setDeviceColor(op, false, .cmyk),
+            'K' => if (eq(n, "K")) return it.setDeviceColor(op, true, .cmyk),
             's' => {
                 if (eq(n, "s")) {
                     try it.path.close();
@@ -653,10 +657,27 @@ const Interp = struct {
 
     // Colour
 
+    fn colorCtx(it: *Interp) color.Ctx {
+        return .{ .doc = it.doc, .arena = it.arena, .cms = &it.r.cms, .keep = it.r.arena() };
+    }
+
+    fn setIntent(it: *Interp, op: content.Op) void {
+        if (op.operands.len == 0) return;
+        const name = op.operands[op.operands.len - 1].asName() orelse return;
+        it.applyIntent(color.Intent.fromName(name));
+    }
+
+    fn applyIntent(it: *Interp, intent: color.Intent) void {
+        if (intent == it.gs.intent) return;
+        it.gs.intent = intent;
+        it.gs.fill.update(intent);
+        it.gs.stroke.update(intent);
+    }
+
     fn setColorSpace(it: *Interp, op: content.Op, is_stroke: bool) anyerror!void {
         if (it.in_d1) return;
         if (op.operands.len == 0) return;
-        const cs = color.load(it.doc, it.arena, op.operands[op.operands.len - 1], it.resources) catch |err| switch (err) {
+        const cs = color.loadCtx(it.colorCtx(), op.operands[op.operands.len - 1], it.resources) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
                 it.r.warn("unsupported colour space", .{});
@@ -667,18 +688,19 @@ const Interp = struct {
         p.cs = cs;
         p.pattern = null;
         cs.initialColor(&p.comps);
-        p.update();
+        p.update(it.gs.intent);
     }
 
-    fn setDeviceColor(it: *Interp, op: content.Op, is_stroke: bool, cs: *const ColorSpace) void {
+    fn setDeviceColor(it: *Interp, op: content.Op, is_stroke: bool, family: color.Family) anyerror!void {
         if (it.in_d1) return;
+        const cs = try color.device(it.colorCtx(), family, it.resources);
         const p = if (is_stroke) &it.gs.stroke else &it.gs.fill;
         p.cs = cs;
         p.pattern = null;
         const n = cs.n;
         const base = if (op.operands.len >= n) op.operands.len - n else 0;
         for (0..n) |k| p.comps[k] = @floatCast(op.num(base + k));
-        p.update();
+        p.update(it.gs.intent);
     }
 
     fn setColor(it: *Interp, op: content.Op, is_stroke: bool) anyerror!void {
@@ -699,7 +721,7 @@ const Interp = struct {
                 }
             }
         }
-        p.update();
+        p.update(it.gs.intent);
     }
 
     fn loadPattern(it: *Interp, name: []const u8) anyerror!?*Pattern {
@@ -719,7 +741,7 @@ const Interp = struct {
         p.* = .{ .kind = if (pt == 2) .shading else .tiling, .dict = d, .stream = v.asStream(), .matrix = Matrix.fromArray(m) };
         if (pt == 2) {
             const so = d.get("Shading") orelse return null;
-            p.shading = shading.load(it.doc, it.arena, so, it.resources) catch |err| switch (err) {
+            p.shading = shading.load(it.colorCtx(), so, it.resources, it.gs.intent) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => {
                     it.r.warn("unsupported shading pattern", .{});
@@ -777,6 +799,7 @@ const Interp = struct {
                 }
             }
         }
+        if (try doc.getName(d, "RI")) |v| it.applyIntent(color.Intent.fromName(v));
         if (try doc.getNumber(d, "CA")) |v| it.gs.stroke_alpha = std.math.clamp(v, 0, 1);
         if (try doc.getNumber(d, "ca")) |v| it.gs.fill_alpha = std.math.clamp(v, 0, 1);
         if (try doc.getObj(d, "BM")) |bm| {
@@ -818,13 +841,16 @@ const Interp = struct {
             if (try doc.getArray(smd, "BC")) |arr| {
                 var cs: *const ColorSpace = &ColorSpace.gray;
                 if (try doc.getDict(g.dict, "Group")) |grp| {
-                    if (grp.get("CS")) |cso| cs = color.load(doc, it.arena, cso, it.resources) catch cs;
+                    if (grp.get("CS")) |cso| cs = color.loadCtx(it.colorCtx(), cso, it.resources) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => cs,
+                    };
                 }
                 var comps: [color.max_components]f32 = @splat(0);
                 for (arr.items, 0..) |o, i| if (i < comps.len) {
                     comps[i] = @floatCast((try doc.resolve(o)).asNumber() orelse 0);
                 };
-                const rgb = cs.toRgb(comps[0..@max(cs.n, 1)]);
+                const rgb = cs.toRgbIntent(comps[0..@max(cs.n, 1)], it.gs.intent);
                 bc = .{ toByte(rgb[0]), toByte(rgb[1]), toByte(rgb[2]) };
             }
         }
@@ -1360,7 +1386,16 @@ const Interp = struct {
         const ux = ctm.applyVec(1, 0);
         const uy = ctm.applyVec(0, 1);
         const target: [2]f64 = .{ @sqrt(ux.x * ux.x + ux.y * ux.y), @sqrt(uy.x * uy.x + uy.y * uy.y) };
-        const ctx: imagedec.Ctx = .{ .doc = it.doc, .gpa = it.gpa(), .arena = it.arena, .resources = it.resources, .max_pixels = 1 << 27 };
+        const ctx: imagedec.Ctx = .{
+            .doc = it.doc,
+            .gpa = it.gpa(),
+            .arena = it.arena,
+            .resources = it.resources,
+            .max_pixels = 1 << 27,
+            .cms = &it.r.cms,
+            .keep = it.r.arena(),
+            .intent = it.gs.intent,
+        };
         var img = imagedec.decode(ctx, d, raw, target) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.UnsupportedImage => {
@@ -1418,7 +1453,7 @@ const Interp = struct {
         const res = it.resources orelse return;
         const sd = (try it.doc.getDict(res, "Shading")) orelse return;
         const so = sd.get(name) orelse return;
-        const sh = shading.load(it.doc, it.arena, so, it.resources) catch |err| switch (err) {
+        const sh = shading.load(it.colorCtx(), so, it.resources, it.gs.intent) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
                 it.r.warn("unsupported shading", .{});
@@ -1609,7 +1644,7 @@ const Interp = struct {
         if (pat.paint_type == 2) {
             var rgb = paint.rgb;
             if (paint.cs.base) |b| {
-                const c = b.toRgb(paint.comps[0..@max(1, b.n)]);
+                const c = b.toRgbIntent(paint.comps[0..@max(1, b.n)], it.gs.intent);
                 rgb = .{ toByte(c[0]), toByte(c[1]), toByte(c[2]) };
             }
             uncolored = .{ rgb[0], rgb[1], rgb[2], 255 };

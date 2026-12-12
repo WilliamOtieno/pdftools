@@ -1,0 +1,662 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 7 0 R /NeedsRendering true >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<<  /Length 241 >>
+stream
+BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL
+(Please wait...) Tj T*
+() Tj T*
+(If this message is not eventually replaced by the proper contents of the document, your PDF) Tj T*
+(viewer may not be able to display this type of document.) Tj T*
+ET
+
+endstream
+endobj
+6 0 obj
+<<  /Length 20914 >>
+stream
+<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/" timeStamp="2024-05-02T09:30:00Z" uuid="6c1f8a6e-3f0b-4a7d-9c42-1d2f3e4a5b6c">
+<config xmlns="http://www.xfa.org/schema/xci/3.1/">
+<agent name="designer">
+   <destination>pdf</destination>
+   <pdf>
+      <fontInfo/>
+   </pdf>
+</agent>
+<present>
+   <pdf>
+      <version>1.7</version>
+      <adobeExtensionLevel>8</adobeExtensionLevel>
+   </pdf>
+   <common/>
+   <xdp>
+      <packets>*</packets>
+   </xdp>
+</present>
+</config>
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" locale="en_US" restoreState="auto">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+<subform name="Order" layout="tb" w="8in">
+<variables>
+   <script name="Money" contentType="application/x-javascript">var taxRate = 0.16;
+function round2(x) {
+   return Math.round(x * 100) / 100;
+}</script>
+</variables>
+<field name="Customer" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Customer</text>
+      </value>
+   </caption>
+   <validate nullTest="error"><message><text name="nullTest">Enter the customer's name</text></message></validate>
+</field>
+<field name="FirstName" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>First name</text>
+      </value>
+   </caption>
+</field>
+<field name="LastName" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Last name</text>
+      </value>
+   </caption>
+</field>
+<field name="FullName" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Full name</text>
+      </value>
+   </caption>
+   <calculate><script>if (HasValue(FirstName) | HasValue(LastName)) then Ltrim(Rtrim(Concat(FirstName, " ", LastName))) else null endif</script></calculate>
+</field>
+<field name="Phone" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Phone</text>
+      </value>
+   </caption>
+   <validate formatTest="error"><picture>text{999-999-9999}</picture><message><text name="formatTest">Phone numbers have ten digits</text></message></validate>
+</field>
+<field name="Email" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Email</text>
+      </value>
+   </caption>
+   <validate scriptTest="warning"><script>At($, "@") &gt; 1</script><message><text name="scriptTest">An email address needs an @</text></message></validate>
+</field>
+<field name="OrderDate" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <dateTimeEdit><border><edge stroke="lowered"/></border><margin/></dateTimeEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Order date</text>
+      </value>
+   </caption>
+   <value><date/></value>
+   <event activity="initialize"><script>if (HasValue($) == 0) then $ = "2024-03-01" endif</script></event>
+</field>
+<field name="DueDate" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <dateTimeEdit><border><edge stroke="lowered"/></border><margin/></dateTimeEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Due date</text>
+      </value>
+   </caption>
+   <value><date/></value>
+   <calculate><script>if (HasValue(OrderDate)) then Num2Date(Date2Num(OrderDate, "YYYY-MM-DD") + 30, "YYYY-MM-DD") else null endif</script></calculate>
+</field>
+<field name="DueDateJs" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Due date (JS)</text>
+      </value>
+   </caption>
+   <calculate><script contentType="application/x-javascript">if (OrderDate.isNull) {
+   null;
+} else {
+   var d = util.scand("yyyy-mm-dd", OrderDate.rawValue);
+   d.setDate(d.getDate() + 30);
+   util.printd("yyyy-mm-dd", d);
+}</script></calculate>
+</field>
+<field name="Status" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Status</text>
+      </value>
+   </caption>
+   <event activity="initialize"><script contentType="application/x-javascript">if (this.isNull) this.rawValue = "new";</script></event>
+</field>
+<subform name="Items" layout="tb" w="8in">
+<subform name="Item" layout="lr-tb" w="8in">
+   <occur min="1" max="-1" initial="3"/>
+<field name="Description" x="0mm" y="0mm" w="80mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Item</text>
+      </value>
+   </caption>
+</field>
+<field name="Qty" x="0mm" y="0mm" w="30mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Qty</text>
+      </value>
+   </caption>
+   <value><integer/></value>
+   <validate scriptTest="error"><script contentType="application/x-javascript">this.isNull || this.rawValue &gt; 0</script><message><text name="scriptTest">Quantities must be more than zero</text></message></validate>
+</field>
+<field name="Price" x="0mm" y="0mm" w="40mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Price</text>
+      </value>
+   </caption>
+   <value><decimal fracDigits="2"/></value>
+</field>
+<field name="Amount" x="0mm" y="0mm" w="40mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Amount</text>
+      </value>
+   </caption>
+   <value><decimal fracDigits="2"/></value>
+   <calculate><script>if (HasValue(Qty) &amp; HasValue(Price)) then Qty * Price else null endif</script></calculate>
+</field>
+</subform>
+</subform>
+<field name="Total" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Total</text>
+      </value>
+   </caption>
+   <value><decimal/></value>
+   <calculate><script>Subtotal + Tax</script></calculate>
+</field>
+<field name="Subtotal" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Subtotal</text>
+      </value>
+   </caption>
+   <value><decimal/></value>
+   <calculate><script>Sum(Items.Item[*].Amount)</script></calculate>
+</field>
+<field name="Tax" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Tax</text>
+      </value>
+   </caption>
+   <value><decimal/></value>
+   <calculate><script>Round(Subtotal * 0.16, 2)</script></calculate>
+</field>
+<field name="Discount" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Discount</text>
+      </value>
+   </caption>
+   <value><decimal/></value>
+   <calculate><script>if (Subtotal &gt; 1000) then Round(Subtotal * 0.1, 2) elseif (Subtotal &gt; 500) then Round(Subtotal * 0.05, 2) else 0 endif</script></calculate>
+</field>
+<field name="LineCount" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Lines</text>
+      </value>
+   </caption>
+   <value><integer/></value>
+   <calculate><script>func Filled(v) do
+   if (HasValue(v)) then 1 else 0 endif
+endfunc
+var n = 0
+foreach d in (Items.Item[*].Description) do
+   n = n + Filled(d)
+endfor
+n</script></calculate>
+</field>
+<field name="Level" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Level</text>
+      </value>
+   </caption>
+   <calculate><script contentType="application/x-javascript">var t = this.resolveNode("Subtotal").rawValue;
+if (t &gt; 1000) "gold";
+else if (t &gt; 500) "silver";
+else "bronze";</script></calculate>
+</field>
+<field name="JsSubtotal" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Subtotal (JS)</text>
+      </value>
+   </caption>
+   <value><decimal/></value>
+   <calculate><script contentType="application/x-javascript">var items = Items.resolveNodes("Item[*]");
+var sum = 0;
+for (var i = 0; i &lt; items.length; i++) {
+   var a = items.item(i).Amount.rawValue;
+   if (a !== null) sum += a;
+}
+sum;</script></calculate>
+</field>
+<field name="JsTotal" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Total (JS)</text>
+      </value>
+   </caption>
+   <value><decimal/></value>
+   <calculate><script contentType="application/x-javascript">Money.round2(JsSubtotal.rawValue * (1 + Money.taxRate));</script></calculate>
+</field>
+<field name="ItemCount" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Items (JS)</text>
+      </value>
+   </caption>
+   <value><integer/></value>
+   <calculate><script contentType="application/x-javascript">Items._Item.count;</script></calculate>
+</field>
+<field name="Greeting" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Greeting</text>
+      </value>
+   </caption>
+   <calculate><script contentType="application/x-javascript">var f = FirstName.rawValue;
+f === null ? "" : "Dear " + f + (LastName.isNull ? "" : " " + LastName.rawValue) + ",";</script></calculate>
+</field>
+<field name="Shipping" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Shipping</text>
+      </value>
+   </caption>
+   <value><decimal/></value>
+   <calculate override="disabled"><script>25</script></calculate>
+</field>
+<field name="Handling" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Handling</text>
+      </value>
+   </caption>
+   <value><decimal/></value>
+   <calculate override="ignore"><script>5</script></calculate>
+</field>
+<field name="Insurance" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Insurance</text>
+      </value>
+   </caption>
+   <value><decimal/></value>
+   <calculate><script>2</script></calculate>
+</field>
+<field name="Ready" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Ready</text>
+      </value>
+   </caption>
+   <event activity="ready" ref="$form"><script contentType="application/x-javascript">this.rawValue = "ready";</script></event>
+</field>
+<field name="Welcome" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Welcome</text>
+      </value>
+   </caption>
+   <event activity="initialize"><script contentType="application/x-javascript">xfa.host.messageBox("Welcome to the order form");</script></event>
+</field>
+<field name="Broken" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Broken</text>
+      </value>
+   </caption>
+   <calculate><script>1 +</script></calculate>
+</field>
+<field name="BrokenJs" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Broken (JS)</text>
+      </value>
+   </caption>
+   <calculate><script contentType="application/x-javascript">noSuchFunction(1);</script></calculate>
+</field>
+<field name="Spin" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Spin</text>
+      </value>
+   </caption>
+   <calculate><script contentType="application/x-javascript">var i = 0;
+while (true) {
+   i++;
+}</script></calculate>
+</field>
+<field name="Sneaky" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Eval</text>
+      </value>
+   </caption>
+   <calculate><script>Eval("1 + 1")</script></calculate>
+</field>
+<field name="Fetch" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Get</text>
+      </value>
+   </caption>
+   <calculate><script>Get("http://example.com/")</script></calculate>
+</field>
+<field name="SneakyJs" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>eval (JS)</text>
+      </value>
+   </caption>
+   <calculate><script contentType="application/x-javascript">eval("1 + 1");</script></calculate>
+</field>
+</subform>
+<proto/>
+</subform>
+</template>
+</xdp:xdp>
+
+endstream
+endobj
+7 0 obj
+<< /Fields [] /XFA 6 0 R >>
+endobj
+8 0 obj
+<< /Title (Scripted XFA form) /Producer (pdftools make_xfa_fixtures.py) >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000015 00000 n 
+0000000101 00000 n 
+0000000158 00000 n 
+0000000284 00000 n 
+0000000381 00000 n 
+0000000674 00000 n 
+0000021642 00000 n 
+0000021685 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R /Info 8 0 R >>
+startxref
+21775
+%%EOF

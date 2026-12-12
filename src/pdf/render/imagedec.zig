@@ -4,11 +4,14 @@
 //! CCITTFaxDecode (ccitt.zig) and JBIG2Decode (jbig2.zig); JPXDecode is
 //! reported as unsupported. Samples of 1-16 bits are unpacked, mapped
 //! through the /Decode array and converted to sRGB by the colour space
-//! (with lookup tables for 8-bit and indexed data). Transparency comes from
-//! /ImageMask (stencil masks), colour-key /Mask arrays, explicit /Mask
-//! images and /SMask soft masks (with /Matte). Images much larger than
-//! their size on the page are box-filtered down by an integer factor while
-//! unpacking.
+//! (with lookup tables for 8-bit and indexed data, and the image tables of
+//! icc.zig for ICC profiles). The image's /Intent, or the graphics state's,
+//! selects the rendering intent. JPEG data with an embedded (APP2) ICC
+//! profile is interpreted in the image's /ColorSpace, as Ghostscript and
+//! poppler do. Transparency comes from /ImageMask (stencil masks),
+//! colour-key /Mask arrays, explicit /Mask images and /SMask soft masks
+//! (with /Matte). Images much larger than their size on the page are
+//! box-filtered down by an integer factor while unpacking.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const document = @import("../document.zig");
@@ -51,6 +54,25 @@ pub const Ctx = struct {
     arena: Allocator,
     resources: ?*const Dict,
     max_pixels: u64 = 1 << 28,
+    /// Colour management (see color.Ctx); null: none.
+    cms: ?*color.Cms = null,
+    /// Lives as long as `cms` (profiles, image tables).
+    keep: Allocator = undefined,
+    /// The graphics state's rendering intent (an image's /Intent wins).
+    intent: color.Intent = .relative,
+
+    fn colorCtx(ctx: Ctx) color.Ctx {
+        return .{ .doc = ctx.doc, .arena = ctx.arena, .cms = ctx.cms, .keep = ctx.keep };
+    }
+
+    /// The device space for JPEG data with no usable /ColorSpace.
+    fn byComponents(ctx: Ctx, n: usize) color.Error!*const color.ColorSpace {
+        return color.device(ctx.colorCtx(), switch (n) {
+            1 => .gray,
+            4 => .cmyk,
+            else => .rgb,
+        }, ctx.resources);
+    }
 };
 
 pub const Codec = enum { none, dct, ccitt, jpx, jbig2 };
@@ -236,12 +258,12 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
     var cs: *const color.ColorSpace = &color.ColorSpace.gray;
     if (!is_mask) {
         if (get2(d, "CS", "ColorSpace")) |cso| {
-            cs = color.load(doc, ctx.arena, cso, ctx.resources) catch |err| switch (err) {
+            cs = color.loadCtx(ctx.colorCtx(), cso, ctx.resources) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => if (raw.from_jpeg) byComponents(raw.ncomp) else return error.InvalidImage,
+                else => if (raw.from_jpeg) try ctx.byComponents(raw.ncomp) else return error.InvalidImage,
             };
         } else if (raw.from_jpeg) {
-            cs = byComponents(raw.ncomp);
+            cs = try ctx.byComponents(raw.ncomp);
         } else {
             // JPX carries its own colour space; anything else without one
             // is malformed: treat as gray.
@@ -249,10 +271,14 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
         }
         if (cs.family == .pattern) cs = &color.ColorSpace.gray;
         if (raw.from_jpeg) {
-            if (cs.n != raw.ncomp) cs = byComponents(raw.ncomp);
+            if (cs.n != raw.ncomp) cs = try ctx.byComponents(raw.ncomp);
         } else {
             raw.ncomp = cs.n;
         }
+    }
+    var intent = ctx.intent;
+    if (d.get("Intent")) |io| {
+        if ((try doc.resolve(io)).asName()) |n| intent = color.Intent.fromName(n);
     }
     if (raw.ncomp == 0 or raw.ncomp > color.max_components) return error.InvalidImage;
 
@@ -321,7 +347,7 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
                     if (ma.items.len >= cs.n) {
                         var comps: [color.max_components]f32 = undefined;
                         for (0..cs.n) |k| comps[k] = @floatCast((try doc.resolve(ma.items[k])).asNumber() orelse 0);
-                        matte = cs.toRgb(comps[0..cs.n]);
+                        matte = cs.toRgbIntent(comps[0..cs.n], intent);
                     }
                 }
             } else |err| if (err == error.OutOfMemory) return err;
@@ -332,7 +358,22 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
     errdefer ctx.gpa.free(pixels);
 
     // Per-sample conversion helpers.
-    var conv: Converter = try .init(ctx.arena, cs, raw, is_mask, &decode_lo, &decode_hi, decode_default);
+    var conv: Converter = try .init(ctx.arena, cs, raw, is_mask, &decode_lo, &decode_hi, decode_default, intent);
+    if (!is_mask and cs.family == .icc and conv.fast == .none and ctx.cms != null) {
+        const space = cs.icc.?;
+        if (try space.table(ctx.cms.?, ctx.keep, intent)) |t| {
+            conv.table = t;
+            conv.fast = .icc;
+            if (raw.bpc <= 8) {
+                const norm = try ctx.arena.create([4][256]f32);
+                const levels = @as(usize, 1) << @intCast(raw.bpc);
+                for (0..space.profile.n) |k| for (0..levels) |v| {
+                    norm[k][v] = space.normaliseOne(k, decode_lo[k] + @as(f32, @floatFromInt(v)) * (decode_hi[k] - decode_lo[k]) / conv.max_val);
+                };
+                conv.norm = norm;
+            }
+        }
+    }
 
     // Accumulators for box filtering.
     const acc = try ctx.gpa.alloc([4]u32, ow);
@@ -394,14 +435,6 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
     return .{ .width = ow, .height = oh, .pixels = pixels, .stencil = is_mask, .interpolate = interpolate, .opaque_ = opaque_ };
 }
 
-fn byComponents(n: usize) *const color.ColorSpace {
-    return switch (n) {
-        1 => &color.ColorSpace.gray,
-        4 => &color.ColorSpace.cmyk,
-        else => &color.ColorSpace.rgb,
-    };
-}
-
 fn reduceFactor(src: u32, target: f64) u32 {
     if (!(target > 0) or !std.math.isFinite(target)) return 1;
     const f = @floor(@as(f64, @floatFromInt(src)) / @max(1, target));
@@ -447,13 +480,19 @@ const Converter = struct {
     /// Single-component spaces with bpc <= 8, and indexed spaces: colour
     /// per raw sample value.
     lut: ?[]Rgba = null,
-    fast: enum { none, gray8, rgb8, cmyk8, lut } = .none,
+    /// ICC profiles with up to 4 channels.
+    table: ?*const color.icc.Table = null,
+    /// With `table` and bpc <= 8: normalised table input per channel and
+    /// sample value.
+    norm: ?*const [4][256]f32 = null,
+    intent: color.Intent = .relative,
+    fast: enum { none, gray8, rgb8, cmyk8, lut, icc } = .none,
     comps: [color.max_components]f32 = undefined,
     cache_key: [color.max_components]u16 = undefined,
     cache_rgb: Rgba = .{ 0, 0, 0, 255 },
     cache_valid: bool = false,
 
-    fn init(arena: Allocator, cs: *const color.ColorSpace, raw: Raw, is_mask: bool, lo: *const [color.max_components]f32, hi: *const [color.max_components]f32, default_decode: bool) Allocator.Error!Converter {
+    fn init(arena: Allocator, cs: *const color.ColorSpace, raw: Raw, is_mask: bool, lo: *const [color.max_components]f32, hi: *const [color.max_components]f32, default_decode: bool, intent: color.Intent) Allocator.Error!Converter {
         var c: Converter = .{
             .cs = cs,
             .raw = raw,
@@ -461,6 +500,7 @@ const Converter = struct {
             .lo = lo,
             .hi = hi,
             .max_val = @floatFromInt((@as(u32, 1) << @intCast(@min(raw.bpc, 16))) - 1),
+            .intent = intent,
         };
         if (is_mask) return c;
         if (raw.bpc == 8 and default_decode) {
@@ -477,7 +517,7 @@ const Converter = struct {
             const lut = try arena.alloc(Rgba, n);
             for (lut, 0..) |*e, v| {
                 const f = lo[0] + @as(f32, @floatFromInt(v)) * (hi[0] - lo[0]) / c.max_val;
-                const rgb = cs.toRgb(&.{f});
+                const rgb = cs.toRgbIntent(&.{f}, intent);
                 e.* = .{ toByte(rgb[0]), toByte(rgb[1]), toByte(rgb[2]), 255 };
             }
             c.lut = lut;
@@ -546,6 +586,45 @@ const Converter = struct {
                 const lut = c.lut.?;
                 for (out, 0..) |*o, x| o.* = lut[@min(lut.len - 1, c.sample(row, x))];
             },
+            .icc => if (c.norm) |norm| {
+                const t = c.table.?;
+                var v: [4]f32 = undefined;
+                var keyv: [4]u8 = undefined;
+                var last: ?[4]u8 = null;
+                var last_px: Rgba = .{ 0, 0, 0, 255 };
+                for (out, 0..) |*o, x| {
+                    for (0..n) |k| keyv[k] = @intCast(c.sample(row, x * n + k));
+                    if (last) |l| if (std.mem.eql(u8, l[0..n], keyv[0..n])) {
+                        o.* = last_px;
+                        continue;
+                    };
+                    for (0..n) |k| v[k] = norm[k][keyv[k]];
+                    const rgb = t.lookup(v[0..n]);
+                    o.* = .{ rgb[0], rgb[1], rgb[2], 255 };
+                    last = keyv;
+                    last_px = o.*;
+                }
+            } else {
+                const t = c.table.?;
+                const space = c.cs.icc.?;
+                var v: [color.icc.max_channels]f32 = undefined;
+                var keyv: [4]u16 = undefined;
+                var last: ?[4]u16 = null;
+                var last_px: Rgba = .{ 0, 0, 0, 255 };
+                for (out, 0..) |*o, x| {
+                    for (0..n) |k| keyv[k] = @intCast(c.sample(row, x * n + k));
+                    if (last) |l| if (std.mem.eql(u16, l[0..n], keyv[0..n])) {
+                        o.* = last_px;
+                        continue;
+                    };
+                    for (0..n) |k| c.comps[k] = c.lo[k] + @as(f32, @floatFromInt(keyv[k])) * (c.hi[k] - c.lo[k]) / c.max_val;
+                    space.normalise(c.comps[0..n], &v);
+                    const rgb = t.lookup(v[0..n]);
+                    o.* = .{ rgb[0], rgb[1], rgb[2], 255 };
+                    last = keyv;
+                    last_px = o.*;
+                }
+            },
             .none => for (out, 0..) |*o, x| {
                 var keyv: [color.max_components]u16 = undefined;
                 for (0..n) |k| keyv[k] = @intCast(c.sample(row, x * n + k));
@@ -557,7 +636,7 @@ const Converter = struct {
                     const v: f32 = @floatFromInt(keyv[k]);
                     c.comps[k] = c.lo[k] + v * (c.hi[k] - c.lo[k]) / c.max_val;
                 }
-                const rgb = c.cs.toRgb(c.comps[0..n]);
+                const rgb = c.cs.toRgbIntent(c.comps[0..n], c.intent);
                 o.* = .{ toByte(rgb[0]), toByte(rgb[1]), toByte(rgb[2]), 255 };
                 c.cache_key = keyv;
                 c.cache_rgb = o.*;

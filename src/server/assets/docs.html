@@ -39,6 +39,7 @@
           </ul>
         </li>
         <li><a href="#text">Text extraction</a></li>
+        <li><a href="#rendering">Rendering and colour</a></li>
         <li><a href="#signatures">Digital signatures</a>
           <ul>
             <li><a href="#revocation">Revocation</a></li>
@@ -245,10 +246,10 @@ pdftools -density 300 -background white -flatten in.pdf[0] cover.png</pre>
         <h2>Form data</h2>
         <p><code>pdftools fill</code>, pdftk's <code>fill_form</code> and the editor's <code>fill</code> op read
           FDF, XFDF and JSON; the format is detected from the content.</p>
-<pre>pdftools fill in.pdf data.json -o out.pdf [--flatten] [--need-appearances] [--drop-xfa] [--password PW]</pre>
+<pre>pdftools fill in.pdf data.json -o out.pdf [--flatten] [--need-appearances] [--drop-xfa] [--no-scripts] [--password PW]</pre>
         <p>Without <code>-o</code> the PDF goes to standard output. Names that match no field are reported on
-          standard error. The values also go into the data of an XFA form (see <a href="#xfa">XFA forms</a>);
-          <code>--drop-xfa</code> removes the XFA instead. <code>pdftools fdf in.pdf [--xfdf]</code> exports the
+          standard error. The values also go into the data of an XFA form, and its scripts run (see
+          <a href="#xfa">XFA forms</a>); <code>--drop-xfa</code> removes the XFA instead. <code>pdftools fdf in.pdf [--xfdf]</code> exports the
           current values.</p>
         <p>Field names are fully qualified (<code>person.name.first</code>). For check boxes and radio buttons
           the value is the on-state name (often <code>Yes</code>), or <code>Off</code>. Unlike pdftk, a check box
@@ -316,13 +317,34 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
           <code>pdftools fill</code> fills them from FDF, XFDF or JSON; <code>[0]</code> may be left out
           (<code>form1.Page1.Name</code>). Flattening an XFA-only form is refused.</p>
 <pre>pdftools xfa export in.pdf [-o data.xml] [--xdp]
-pdftools xfa import in.pdf data.xml -o out.pdf</pre>
+pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
         <p><code>xfa export</code> writes the form data (the <code>datasets</code> packet), or with
           <code>--xdp</code> the whole XFA form as one XDP document. <code>xfa import</code> replaces the form
           data with a <code>datasets</code> packet, an XDP file or a bare data record (the XML Adobe Reader
-          exports), and sets the AcroForm fields of a hybrid form to match.</p>
-        <p>Not handled: scripts and calculations (they run in XFA viewers when the form opens), template
-          prototypes, and values bound to XML attributes. pdftk-syntax reports such as
+          exports), runs the form's scripts on it, and sets the AcroForm fields of a hybrid form to match.</p>
+        <p id="xfa-scripts">Filling then runs the form's scripts, as an XFA viewer does when the form opens and
+          values are typed in: initialize events, calculations and validations, in FormCalc or JavaScript.
+          Calculated fields (totals, dates, names) get their values in the data, and in the AcroForm fields of
+          a hybrid form, with new appearances. Failed validations (required fields, patterns, validation
+          scripts), script errors with their field and line, and messages from scripts are reported on
+          standard error, or as the editor's notes; none of them stops the fill. Calculations run in document
+          order, again and again until no value changes (at most 10 passes). A value given for a calculated
+          field stands when its calculation may be overridden (<code>override</code> is
+          <code>warning</code>, <code>ignore</code> or <code>disabled</code>); otherwise the calculation
+          replaces it, with a note. <code>--no-scripts</code> fills as before without running anything, as
+          does pdftk's <code>fill_form</code>. With <code>--flatten</code> or <code>--drop-xfa</code> the
+          scripts of a hybrid form still run, so that the AcroForm fields get their results.</p>
+        <p>Scripts run in a sandbox: they see only the form (its fields, subforms and data, SOM names,
+          <code>xfa.resolveNode</code>, instance managers, script objects), cannot reach files or the network,
+          and each run is limited in steps, call depth, memory and string length; a script that goes over a
+          limit is stopped and reported. FormCalc's <code>Eval</code>, <code>Get</code>, <code>Post</code>
+          and <code>Put</code>, and JavaScript's <code>eval</code> and <code>Function</code>, are refused, and
+          <code>xfa.host.messageBox</code> becomes a note. Scripts see the current time in UTC and the
+          <code>en_US</code> locale. JavaScript is ES5 (no arrow functions, classes, template strings,
+          <code>JSON</code>, getters or setters). Not run: scripts of other events (click, change, exit),
+          scripts marked to run at the server, and scripts that add or remove subform instances (reported as
+          errors).</p>
+        <p>Not handled: template prototypes, and values bound to XML attributes. pdftk-syntax reports such as
           <code>dump_data_fields</code> list only AcroForm fields, as pdftk does. An XFA form nested more
           than 256 levels deep, or too large to merge (about a million fields and data nodes), is refused
           with an error; filling a hybrid form then still fills its AcroForm fields.</p>
@@ -353,6 +375,46 @@ pdftools xfa import in.pdf data.xml -o out.pdf</pre>
         </table>
         <p>The CJK tables are compiled in (about 110 KB, from Adobe's BSD-licensed cmap-resources and
           mapping-resources-pdf) and are decompressed only when a document uses them.</p>
+      </section>
+
+      <section id="rendering">
+        <h2>Rendering and colour</h2>
+        <p><code>pdftools render</code>, the <code>convert</code> syntax and
+          <code>GET /api/docs/:id/render</code> draw pages to sRGB PNG images. Colours that the document
+          describes with ICC profiles are colour managed, as in Ghostscript, pdftoppm and other viewers that
+          use Little CMS:</p>
+        <table class="ref wrap">
+          <thead><tr><th>In the PDF</th><th>Rendering</th></tr></thead>
+          <tbody>
+            <tr><td><code>/ICCBased</code> colour spaces (fills, strokes, images, shadings, and the base or
+              alternate of Indexed, Separation and DeviceN spaces)</td><td>through the embedded profile:
+              ICC versions 2 and 4, matrix/TRC and gray TRC profiles, lut8, lut16 and lutAtoB tables, 1 to 15
+              channels; <code>/Range</code> is applied. A profile that is damaged, unsupported or doesn't
+              match <code>/N</code> is replaced by <code>/Alternate</code>, or by the device space with
+              <code>/N</code> components</td></tr>
+            <tr><td><code>/DefaultGray</code>, <code>/DefaultRGB</code>, <code>/DefaultCMYK</code> in the
+              resources</td><td>replace DeviceGray, DeviceRGB and DeviceCMYK (<code>g</code>, <code>rg</code>,
+              <code>k</code>, <code>/DeviceRGB cs</code>, images and inline images) wherever those resources
+              apply</td></tr>
+            <tr><td>an output intent (<code>/OutputIntents</code> of the page or the catalog, PDF/X first, with
+              a <code>/DestOutputProfile</code>)</td><td>its profile interprets the device space of the same
+              kind, usually DeviceCMYK; DeviceRGB and DeviceGray are not proofed through a CMYK profile.
+              Ghostscript does the same with <code>-dUsePDFX3Profile</code>; pdftoppm ignores output
+              intents</td></tr>
+            <tr><td>rendering intents: the <code>ri</code> operator, <code>/RI</code> in an ExtGState,
+              <code>/Intent</code> of an image</td><td>select the profile's perceptual, colorimetric or
+              saturation table; relative colorimetric (the default) and the others use black point
+              compensation, absolute colorimetric keeps the media white</td></tr>
+            <tr><td>a JPEG image with an embedded (APP2) profile</td><td>the image's <code>/ColorSpace</code>
+              wins, as in Ghostscript and pdftoppm; the embedded profile is ignored</td></tr>
+          </tbody>
+        </table>
+        <p>Without any of these, DeviceCMYK is converted with a fixed table close to the default of
+          Ghostscript and pdftoppm, and DeviceRGB is taken to be sRGB. CalGray, CalRGB
+          and Lab spaces are converted from their white point and parameters. Images in ICC spaces go
+          through a precomputed table per profile and intent (per-channel curves and a matrix for
+          matrix/TRC profiles, a 33&sup3; or 17&#8308; grid for tables), so colour management costs little
+          time; profiles that describe sRGB itself are recognised and skipped.</p>
       </section>
 
       <section id="signatures">
@@ -563,7 +625,7 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           (<code>w</code>, <code>h</code>, <code>rotate</code>, <code>mediaBox</code>, <code>cropBox</code>),
           <code>info</code>, <code>outline</code>, <code>attachments</code>, <code>fields</code> and
           <code>annotations</code>. It also carries <code>notes</code> (messages such as the number of filled
-          fields) and, for ops that create or move an annotation or field, <code>select: {page, index}</code>
+          fields, and what an XFA form's scripts reported) and, for ops that create or move an annotation or field, <code>select: {page, index}</code>
           with its new address. A section that cannot be read is <code>null</code>, with the reason in
           <code>&lt;section&gt;Error</code>.</p>
 
