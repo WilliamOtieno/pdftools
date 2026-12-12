@@ -1,6 +1,8 @@
 //! Signing: a PAdES baseline-B signature (SubFilter ETSI.CAdES.detached,
-//! SHA-256, RSA PKCS#1 v1.5 or ECDSA) added in an incremental update, so
-//! the original bytes and any earlier signatures stay valid.
+//! SHA-256, RSA PKCS#1 v1.5 or ECDSA), or baseline T with a signature
+//! time stamp from a time-stamping authority, added in an incremental
+//! update, so the original bytes and any earlier signatures stay valid;
+//! and document time stamps (ETSI.RFC3161).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -19,6 +21,7 @@ const x509 = @import("x509.zig");
 const keys = @import("keys.zig");
 const cms = @import("cms.zig");
 const signature = @import("signature.zig");
+const tsp = @import("tsp.zig");
 const Document = document.Document;
 const Object = obj.Object;
 const Dict = obj.Dict;
@@ -49,6 +52,9 @@ pub const Options = struct {
     reason: ?[]const u8 = null,
     location: ?[]const u8 = null,
     contact: ?[]const u8 = null,
+    /// A time-stamping authority: the signature gets a signature
+    /// time-stamp token (PAdES baseline T).
+    tsa: ?*tsp.Client = null,
 };
 
 pub const Error = error{
@@ -72,6 +78,11 @@ pub const Error = error{
     /// writer.saveIncremental).
     DamagedDocument,
     SigningFailed,
+    /// The time-stamping authority failed or its answer failed a check
+    /// (tsp.Client.problem() says why).
+    TimeStampFailed,
+    /// The time-stamp token is larger than the space measured for it.
+    TimeStampTooLarge,
 };
 
 pub const Signed = struct {
@@ -168,32 +179,118 @@ pub fn sign(doc: *Document, gpa: Allocator, io: std.Io, opts: Options) !Signed {
     // /Contents.
     var digest_buf: [x509.HashAlg.max_len]u8 = @splat(0);
     const max_cms = try cms.maxLen(a, .{ .cert = opts.cert, .chain = opts.chain, .key = opts.key, .digest = digest_buf[0..32] });
-    const reserved = max_cms + 32;
-    const sig = try Dict.create(a);
-    try sig.put(a, "Type", .{ .name = "Sig" });
-    try sig.put(a, "Filter", .{ .name = "Adobe.PPKLite" });
-    try sig.put(a, "SubFilter", .{ .name = "ETSI.CAdES.detached" });
-    try sig.put(a, "ByteRange", try Object.newArray(a, &.{ Object.int(0), Object.int(placeholder_offset), Object.int(placeholder_offset), Object.int(placeholder_offset) }));
-    const zeros = try a.alloc(u8, reserved);
-    @memset(zeros, 0);
-    try sig.put(a, "Contents", .{ .string = .{ .bytes = zeros, .hex = true } });
+    var reserved = max_cms + 32;
+    if (opts.tsa) |tsa| reserved += tokenSpace(try measureToken(a, tsa)) + 32;
+    const sig = try placeholderDict(a, "Sig", "ETSI.CAdES.detached", reserved);
     try sig.put(a, "M", Object.str(try meta.pdfDate(a, opts.time)));
     try sig.put(a, "Name", Object.str(try textstr.fromUtf8(a, signer_name)));
     if (opts.reason) |r| try sig.put(a, "Reason", Object.str(try textstr.fromUtf8(a, r)));
     if (opts.location) |l| try sig.put(a, "Location", Object.str(try textstr.fromUtf8(a, l)));
     if (opts.contact) |c| try sig.put(a, "ContactInfo", Object.str(try textstr.fromUtf8(a, c)));
-    try sig.put(a, "Prop_Build", try appInfo(a));
     try field.put(a, "V", .{ .ref = try doc.add(.{ .dict = sig }) });
     const af = (try doc.getDict(try doc.catalog(), "AcroForm")).?;
     try af.put(a, "SigFlags", Object.int(3)); // SignaturesExist, AppendOnly
 
+    const prep = try prepare(doc, gpa, reserved);
+    errdefer gpa.free(prep.bytes);
+    const cms_opts: cms.SignOptions = .{ .cert = opts.cert, .chain = opts.chain, .key = opts.key, .digest = &prep.digest };
+    const signed = try cms.sign(a, io, cms_opts);
+    var unsigned: []const []const u8 = &.{};
+    if (opts.tsa) |tsa| {
+        // The signature time stamp covers the signature value.
+        var d: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(signed.value, &d, .{});
+        const token = try tsa.stamp(a, &d);
+        unsigned = try a.dupe([]const u8, &.{try cms.attribute(a, cms.oids.timestamp_token, token)});
+    }
+    const value = try cms.assemble(a, cms_opts, signed, unsigned);
+    if (value.len > reserved) return if (opts.tsa != null) error.TimeStampTooLarge else error.SigningFailed;
+    fill(prep, value);
+    result.bytes = prep.bytes;
+    return result;
+}
+
+pub const TimestampOptions = struct {
+    tsa: *tsp.Client,
+    /// Name of the new, invisible field (TimestampN when null).
+    field: ?[]const u8 = null,
+};
+
+/// Add a document time stamp (/Type /DocTimeStamp, SubFilter
+/// ETSI.RFC3161) over the whole file in an incremental update: a
+/// time-stamp token from `opts.tsa` over the SHA-256 digest of the signed
+/// byte ranges, in a new invisible signature field.
+pub fn timestamp(doc: *Document, gpa: Allocator, opts: TimestampOptions) !Signed {
+    const a = doc.allocator();
+    if (doc.repaired) return error.DamagedDocument;
+    const existing = try signature.collectFields(doc, a);
+    for (existing) |f| if (try doc.getDict(f.dict, "V")) |v| {
+        if ((try signature.docMdp(doc, v)) == 1) return error.CertifiedNoChanges;
+    };
+    const name = opts.field orelse try formedit.defaultName(doc, "Timestamp");
+    if (name.len == 0 or std.mem.indexOfScalar(u8, name, '.') != null or !std.unicode.utf8ValidateSlice(name)) return error.InvalidFieldName;
+    for (existing) |f| if (std.mem.eql(u8, f.name, name)) return error.DuplicateFieldName;
+    if (try nameTaken(doc, name)) return error.DuplicateFieldName;
+    if (try doc.pageCount() == 0) return error.PageOutOfRange;
+
+    const reserved = tokenSpace(try measureToken(a, opts.tsa));
+    const field = try invisibleField(doc, name, 0);
+    try field.put(a, "F", Object.int(4 | 128)); // Print, Locked
+    try emptyAppearance(doc, field);
+    const sig = try placeholderDict(a, "DocTimeStamp", "ETSI.RFC3161", reserved);
+    try field.put(a, "V", .{ .ref = try doc.add(.{ .dict = sig }) });
+    const af = (try doc.getDict(try doc.catalog(), "AcroForm")).?;
+    try af.put(a, "SigFlags", Object.int(3));
+
+    const prep = try prepare(doc, gpa, reserved);
+    errdefer gpa.free(prep.bytes);
+    const token = try opts.tsa.stamp(a, &prep.digest);
+    if (token.len > reserved) return error.TimeStampTooLarge;
+    fill(prep, token);
+    return .{ .bytes = prep.bytes, .field = name };
+}
+
+/// The length of a token for a random digest: the TSA learns nothing of
+/// the document, and the real token will be about as long.
+fn measureToken(a: Allocator, tsa: *tsp.Client) !usize {
+    var probe: [32]u8 = undefined;
+    tsa.io.random(&probe);
+    return (try tsa.stamp(a, &probe)).len;
+}
+
+/// Room for a token measured at `len` bytes: serial numbers, times and
+/// signatures vary in length from one token to the next, and a TSA
+/// behind a load balancer may sign with another certificate.
+fn tokenSpace(len: usize) usize {
+    return len + len / 8 + 2048;
+}
+
+/// A signature dictionary with /ByteRange and /Contents placeholders.
+fn placeholderDict(a: Allocator, typ: []const u8, sub_filter: []const u8, reserved: usize) !*Dict {
+    const sig = try Dict.create(a);
+    try sig.put(a, "Type", .{ .name = typ });
+    try sig.put(a, "Filter", .{ .name = "Adobe.PPKLite" });
+    try sig.put(a, "SubFilter", .{ .name = sub_filter });
+    try sig.put(a, "ByteRange", try Object.newArray(a, &.{ Object.int(0), Object.int(placeholder_offset), Object.int(placeholder_offset), Object.int(placeholder_offset) }));
+    const zeros = try a.alloc(u8, reserved);
+    @memset(zeros, 0);
+    try sig.put(a, "Contents", .{ .string = .{ .bytes = zeros, .hex = true } });
+    try sig.put(a, "Prop_Build", try appInfo(a));
+    return sig;
+}
+
+/// The updated file with its byte range set, and the SHA-256 digest of
+/// the signed bytes.
+const Prepared = struct { bytes: []u8, start: usize, reserved: usize, digest: [32]u8 };
+
+/// Write the incremental update and fill in /ByteRange: everything but
+/// the /Contents string, which holds `reserved` bytes.
+fn prepare(doc: *Document, gpa: Allocator, reserved: usize) !Prepared {
     const out = writer.saveIncremental(doc, gpa) catch |err| return switch (err) {
         error.DamagedDocument => error.DamagedDocument,
         else => |e| e,
     };
     errdefer gpa.free(out);
-
-    // Byte range: everything but the /Contents string.
     const update = doc.data.len;
     const br_text = "[0 9999999999 9999999999 9999999999]";
     const br = (std.mem.indexOfPos(u8, out, update, br_text)) orelse return error.SigningFailed;
@@ -210,16 +307,29 @@ pub fn sign(doc: *Document, gpa: Allocator, io: std.Io, opts: Options) !Signed {
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     hasher.update(out[0..start]);
     hasher.update(out[end..]);
-    const digest = hasher.finalResult();
-    const value = try cms.build(a, io, .{ .cert = opts.cert, .chain = opts.chain, .key = opts.key, .digest = &digest });
-    if (value.len > reserved) return error.SigningFailed;
+    return .{ .bytes = out, .start = start, .reserved = reserved, .digest = hasher.finalResult() };
+}
+
+/// Write `value` (at most `p.reserved` bytes) into the /Contents string.
+fn fill(p: Prepared, value: []const u8) void {
+    std.debug.assert(value.len <= p.reserved);
     const digits = "0123456789ABCDEF";
     for (value, 0..) |b, i| {
-        out[start + 1 + 2 * i] = digits[b >> 4];
-        out[start + 2 + 2 * i] = digits[b & 15];
+        p.bytes[p.start + 1 + 2 * i] = digits[b >> 4];
+        p.bytes[p.start + 2 + 2 * i] = digits[b & 15];
     }
-    result.bytes = out;
-    return result;
+}
+
+/// An empty normal appearance, as invisible widgets have.
+fn emptyAppearance(doc: *Document, w: *Dict) !void {
+    const a = doc.allocator();
+    const sd = try Dict.create(a);
+    try sd.put(a, "Type", .{ .name = "XObject" });
+    try sd.put(a, "Subtype", .{ .name = "Form" });
+    try sd.put(a, "BBox", try Object.rect(a, .{ 0, 0, 0, 0 }));
+    const ap = try Dict.create(a);
+    try ap.put(a, "N", .{ .ref = try doc.addStream(sd, "") });
+    try w.put(a, "AP", .{ .dict = ap });
 }
 
 /// Byte range values written before the real ones are known; ten digits

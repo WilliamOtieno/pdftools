@@ -1,4 +1,4 @@
-//! Digital signatures: `signatures` (verify) and `sign`.
+//! Digital signatures: `signatures` (verify), `sign` and `timestamp`.
 
 const std = @import("std");
 const pdf = @import("pdf");
@@ -91,8 +91,13 @@ pub const sign_usage =
     \\usage: pdftools sign <in.pdf> --cert cert.pem --key key.pem [-o out.pdf] [--chain ca.pem]...
     \\         [--field NAME] [--page N] [--rect 'x y w h'] [--image sig.png]
     \\         [--name NAME] [--reason TEXT] [--location TEXT] [--contact TEXT] [--password PW]
+    \\         [--tsa URL [--tsa-user USER --tsa-password PW]]
     \\  adds a PAdES signature (ETSI.CAdES.detached, SHA-256) in an incremental update; the
     \\  original bytes and earlier signatures stay intact. Output defaults to stdout.
+    \\  --tsa      an RFC 3161 time-stamping authority (http: or https: URL): the signature
+    \\             gets a trusted time stamp (PAdES baseline T). The TSA sees a digest of the
+    \\             signature, nothing of the document; two requests are made (the first
+    \\             measures the token)
     \\  --field    an empty signature field to sign, or the name of a new field; without it the
     \\             document's only empty signature field is signed (several: name one), and a
     \\             new field (SignatureN) is made when it has none or --page/--rect is given
@@ -119,8 +124,11 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var image_path: ?[]const u8 = null;
     var page: ?usize = null;
     var opts: pdf.sign.Options = .{ .cert = "", .key = undefined, .time = 0 };
+    var tsa: TsaArgs = .{};
     while (try a.nextFlag(ctx.arena)) |f| {
-        if (common.eql(f, "-o") or common.eql(f, "--output")) {
+        if (try tsa.flag(ctx, &a, f)) {
+            // taken
+        } else if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--cert")) {
             cert_path = try a.value(ctx, f);
@@ -186,6 +194,9 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     opts.key = &key;
     if (image_path) |p| opts.image = try ctx.readInput(p);
     opts.time = std.Io.Timestamp.now(ctx.io, .real).toSeconds();
+    var http: pdf.net.Http = .{ .gpa = ctx.gpa, .io = ctx.io };
+    var client: pdf.tsp.Client = undefined;
+    if (try tsa.client(ctx, &http, &client)) opts.tsa = &client;
 
     const path = a.positional.items[0];
     const bytes = try ctx.readInput(path);
@@ -208,10 +219,94 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
         error.PageOutOfRange => ctx.fail("page {d} does not exist", .{(opts.page orelse 0) + 1}),
         error.DamagedDocument => ctx.fail("'{s}' is damaged (its cross-reference table had to be rebuilt), so it cannot be updated incrementally; rewrite it first with 'pdftools compress' and sign the result", .{path}),
         error.UnsupportedImageFormat, error.InvalidImage, error.ImageTooLarge => ctx.fail("cannot use the --image file: {s}", .{@errorName(err)}),
+        error.TimeStampFailed => ctx.fail("cannot time-stamp: {s}", .{client.problem()}),
+        error.TimeStampTooLarge => ctx.fail("the time-stamp token is larger than the size measured for it; try again", .{}),
         else => ctx.fail("cannot sign: {s}", .{@errorName(err)}),
     };
     defer ctx.gpa.free(signed.bytes);
     try ctx.writeOutput(output, signed.bytes);
+}
+
+/// --tsa, --tsa-user and --tsa-password.
+const TsaArgs = struct {
+    url: ?[]const u8 = null,
+    user: ?[]const u8 = null,
+    password: ?[]const u8 = null,
+
+    fn flag(t: *TsaArgs, ctx: *Ctx, a: *Args, f: []const u8) !bool {
+        if (common.eql(f, "--tsa")) {
+            t.url = try a.value(ctx, f);
+        } else if (common.eql(f, "--tsa-user")) {
+            t.user = try a.value(ctx, f);
+        } else if (common.eql(f, "--tsa-password")) {
+            t.password = try a.value(ctx, f);
+        } else return false;
+        return true;
+    }
+
+    /// Set up `client` when --tsa was given.
+    fn client(t: *const TsaArgs, ctx: *Ctx, http: *pdf.net.Http, out: *pdf.tsp.Client) !bool {
+        const url = t.url orelse {
+            if (t.user != null or t.password != null) return ctx.fail("--tsa-user and --tsa-password go with --tsa", .{});
+            return false;
+        };
+        if (!pdf.net.allowedUrl(url, true)) return ctx.fail("--tsa needs an http: or https: URL, got '{s}'", .{url});
+        if (t.password != null and t.user == null) return ctx.fail("--tsa-password needs --tsa-user", .{});
+        if (t.user) |u| if (std.mem.indexOfScalar(u8, u, ':') != null) return ctx.fail("--tsa-user may not contain ':'", .{});
+        out.* = .{ .fetcher = http.fetcher(), .io = ctx.io, .url = url, .user = t.user, .password = t.password };
+        return true;
+    }
+};
+
+pub const timestamp_usage =
+    \\usage: pdftools timestamp <in.pdf> --tsa URL [-o out.pdf] [--field NAME]
+    \\         [--tsa-user USER --tsa-password PW] [--password PW]
+    \\  adds a document time stamp (ETSI.RFC3161) from an RFC 3161 time-stamping authority
+    \\  (http: or https: URL) in an incremental update: it proves the whole file, signatures
+    \\  included, existed at that time. The TSA sees a digest, nothing of the document; two
+    \\  requests are made (the first measures the token). Output defaults to stdout.
+    \\  --field    name of the new invisible field (default TimestampN)
+;
+
+pub fn runTimestamp(ctx: *Ctx, args: []const []const u8) anyerror!void {
+    var a = Args.init(args);
+    var password: ?[]const u8 = null;
+    var output: []const u8 = "-";
+    var field: ?[]const u8 = null;
+    var tsa: TsaArgs = .{};
+    while (try a.nextFlag(ctx.arena)) |f| {
+        if (try tsa.flag(ctx, &a, f)) {
+            // taken
+        } else if (common.eql(f, "-o") or common.eql(f, "--output")) {
+            output = try a.value(ctx, f);
+        } else if (common.eql(f, "--field")) {
+            field = try a.value(ctx, f);
+        } else if (common.eql(f, "--password")) {
+            password = try a.value(ctx, f);
+        } else return ctx.fail("unknown option '{s}'\n{s}", .{ f, timestamp_usage });
+    }
+    if (a.positional.items.len != 1) return ctx.fail("{s}", .{timestamp_usage});
+    if (tsa.url == null) return ctx.fail("--tsa is required\n{s}", .{timestamp_usage});
+    var http: pdf.net.Http = .{ .gpa = ctx.gpa, .io = ctx.io };
+    var client: pdf.tsp.Client = undefined;
+    _ = try tsa.client(ctx, &http, &client);
+
+    const path = a.positional.items[0];
+    const bytes = try ctx.readInput(path);
+    const doc = try ctx.openPdfBytes(bytes, path, password);
+    defer doc.deinit();
+    const stamped = pdf.sign.timestamp(doc, ctx.gpa, .{ .tsa = &client, .field = field }) catch |err| return switch (err) {
+        error.TimeStampFailed => ctx.fail("cannot time-stamp: {s}", .{client.problem()}),
+        error.TimeStampTooLarge => ctx.fail("the time-stamp token is larger than the size measured for it; try again", .{}),
+        error.CertifiedNoChanges => ctx.fail("'{s}' is certified with no changes allowed (DocMDP P=1); a time stamp would invalidate the certification", .{path}),
+        error.InvalidFieldName => ctx.fail("invalid field name (it may not be empty or contain a period)", .{}),
+        error.DuplicateFieldName => ctx.fail("a field named '{s}' exists already", .{field orelse "?"}),
+        error.PageOutOfRange => ctx.fail("'{s}' has no pages", .{path}),
+        error.DamagedDocument => ctx.fail("'{s}' is damaged (its cross-reference table had to be rebuilt), so it cannot be updated incrementally; rewrite it first with 'pdftools compress'", .{path}),
+        else => ctx.fail("cannot time-stamp: {s}", .{@errorName(err)}),
+    };
+    defer ctx.gpa.free(stamped.bytes);
+    try ctx.writeOutput(output, stamped.bytes);
 }
 
 /// "x y w h", separated by spaces or commas; each a length.
