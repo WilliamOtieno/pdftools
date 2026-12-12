@@ -22,6 +22,20 @@ has /NeedsRendering, the one page is the "Please wait" placeholder, and
                 Plan (exclGroup basic / premium), Languages (multi-select list)
   Items.Item    repeating subform (occur initial 2): Description, Quantity
 
+scripted.pdf: an XFA-only form with FormCalc and JavaScript scripts, laid
+out like dynamic.pdf. Order has the customer (null test, format test,
+script test), names and dates calculated in both languages, a repeating
+Items.Item subform (Qty * Price = Amount), totals out of document order
+(Total before Subtotal and Tax), a FormCalc function and foreach, a
+JavaScript script object (Money), initialize and form:ready events, a
+message box, calculations with override disabled, ignore and error, and
+scripts that fail: a syntax error, an unknown function, an endless loop
+(stopped by the step budget), Eval, Get and eval (refused).
+
+scripted-hybrid.pdf: a static form with scripts, its AcroForm fields
+named by SOM path: two order lines (Amount1 in FormCalc, Amount2 in
+JavaScript), Total, Tax, a greeting and a code with a format test.
+
 Usage: python3 scripts/make_xfa_fixtures.py [out-dir]
 """
 import os
@@ -237,6 +251,186 @@ DYNAMIC_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3
 </subform>
 </template>"""
 
+def esc(code):
+    return code.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def script(code, js=False):
+    ct = ' contentType="application/x-javascript"' if js else ""
+    return "<script%s>%s</script>" % (ct, esc(code))
+
+
+def calc(code, js=False, override=None):
+    o = ' override="%s"' % override if override else ""
+    return "\n   <calculate%s>%s</calculate>" % (o, script(code, js))
+
+
+def event(activity, code, js=False, ref=None):
+    r = ' ref="%s"' % ref if ref else ""
+    return '\n   <event activity="%s"%s>%s</event>' % (activity, r, script(code, js))
+
+
+def validate(attrs, message=None, picture=None, code=None, js=False):
+    body = ""
+    if picture:
+        body += "<picture>%s</picture>" % esc(picture)
+    if code:
+        body += script(code, js)
+    if message:
+        body += '<message><text name="%s">%s</text></message>' % message
+    return "\n   <validate %s>%s</validate>" % (attrs, body)
+
+
+NUMERIC = '<numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>'
+DATE = '<dateTimeEdit><border><edge stroke="lowered"/></border><margin/></dateTimeEdit>'
+
+
+def value(kind, attrs=""):
+    return "\n   <value><%s%s/></value>" % (kind, attrs)
+
+
+def sfield(name, caption, extra="", ui=None, w="120mm"):
+    """A field of a flowed (tb) subform."""
+    if ui is None:
+        return text_field(name, "0mm", "0mm", w, caption, extra=extra)
+    return text_field(name, "0mm", "0mm", w, caption, extra=extra, ui=ui)
+
+
+AMOUNT_FC = "if (HasValue(Qty) & HasValue(Price)) then Qty * Price else null endif"
+LINES_FC = """func Filled(v) do
+   if (HasValue(v)) then 1 else 0 endif
+endfunc
+var n = 0
+foreach d in (Items.Item[*].Description) do
+   n = n + Filled(d)
+endfor
+n"""
+LEVEL_JS = """var t = this.resolveNode("Subtotal").rawValue;
+if (t > 1000) "gold";
+else if (t > 500) "silver";
+else "bronze";"""
+JS_SUBTOTAL = """var items = Items.resolveNodes("Item[*]");
+var sum = 0;
+for (var i = 0; i < items.length; i++) {
+   var a = items.item(i).Amount.rawValue;
+   if (a !== null) sum += a;
+}
+sum;"""
+GREETING_JS = """var f = FirstName.rawValue;
+f === null ? "" : "Dear " + f + (LastName.isNull ? "" : " " + LastName.rawValue) + ",";"""
+DUE_JS = """if (OrderDate.isNull) {
+   null;
+} else {
+   var d = util.scand("yyyy-mm-dd", OrderDate.rawValue);
+   d.setDate(d.getDate() + 30);
+   util.printd("yyyy-mm-dd", d);
+}"""
+MONEY_JS = """var taxRate = 0.16;
+function round2(x) {
+   return Math.round(x * 100) / 100;
+}"""
+
+SCRIPTED_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" locale="en_US" restoreState="auto">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+<subform name="Order" layout="tb" w="8in">
+<variables>
+   <script name="Money" contentType="application/x-javascript">{esc(MONEY_JS)}</script>
+</variables>
+{sfield("Customer", "Customer", validate('nullTest="error"', ("nullTest", "Enter the customer's name")))}
+{sfield("FirstName", "First name")}
+{sfield("LastName", "Last name")}
+{sfield("FullName", "Full name", calc('if (HasValue(FirstName) | HasValue(LastName)) then Ltrim(Rtrim(Concat(FirstName, " ", LastName))) else null endif'))}
+{sfield("Phone", "Phone", validate('formatTest="error"', ("formatTest", "Phone numbers have ten digits"), picture="text{999-999-9999}"))}
+{sfield("Email", "Email", validate('scriptTest="warning"', ("scriptTest", "An email address needs an @"), code='At($, "@") > 1'))}
+{sfield("OrderDate", "Order date", value("date") + event("initialize", 'if (HasValue($) == 0) then $ = "2024-03-01" endif'), ui=DATE)}
+{sfield("DueDate", "Due date", value("date") + calc('if (HasValue(OrderDate)) then Num2Date(Date2Num(OrderDate, "YYYY-MM-DD") + 30, "YYYY-MM-DD") else null endif'), ui=DATE)}
+{sfield("DueDateJs", "Due date (JS)", calc(DUE_JS, js=True))}
+{sfield("Status", "Status", event("initialize", 'if (this.isNull) this.rawValue = "new";', js=True))}
+<subform name="Items" layout="tb" w="8in">
+<subform name="Item" layout="lr-tb" w="8in">
+   <occur min="1" max="-1" initial="3"/>
+{sfield("Description", "Item", w="80mm")}
+{sfield("Qty", "Qty", value("integer") + validate('scriptTest="error"', ("scriptTest", "Quantities must be more than zero"), code="this.isNull || this.rawValue > 0", js=True), ui=NUMERIC, w="30mm")}
+{sfield("Price", "Price", value("decimal", ' fracDigits="2"'), ui=NUMERIC, w="40mm")}
+{sfield("Amount", "Amount", value("decimal", ' fracDigits="2"') + calc(AMOUNT_FC), ui=NUMERIC, w="40mm")}
+</subform>
+</subform>
+{sfield("Total", "Total", value("decimal") + calc("Subtotal + Tax"), ui=NUMERIC)}
+{sfield("Subtotal", "Subtotal", value("decimal") + calc("Sum(Items.Item[*].Amount)"), ui=NUMERIC)}
+{sfield("Tax", "Tax", value("decimal") + calc("Round(Subtotal * 0.16, 2)"), ui=NUMERIC)}
+{sfield("Discount", "Discount", value("decimal") + calc("if (Subtotal > 1000) then Round(Subtotal * 0.1, 2) elseif (Subtotal > 500) then Round(Subtotal * 0.05, 2) else 0 endif"), ui=NUMERIC)}
+{sfield("LineCount", "Lines", value("integer") + calc(LINES_FC), ui=NUMERIC)}
+{sfield("Level", "Level", calc(LEVEL_JS, js=True))}
+{sfield("JsSubtotal", "Subtotal (JS)", value("decimal") + calc(JS_SUBTOTAL, js=True), ui=NUMERIC)}
+{sfield("JsTotal", "Total (JS)", value("decimal") + calc("Money.round2(JsSubtotal.rawValue * (1 + Money.taxRate));", js=True), ui=NUMERIC)}
+{sfield("ItemCount", "Items (JS)", value("integer") + calc("Items._Item.count;", js=True), ui=NUMERIC)}
+{sfield("Greeting", "Greeting", calc(GREETING_JS, js=True))}
+{sfield("Shipping", "Shipping", value("decimal") + calc("25", override="disabled"), ui=NUMERIC)}
+{sfield("Handling", "Handling", value("decimal") + calc("5", override="ignore"), ui=NUMERIC)}
+{sfield("Insurance", "Insurance", value("decimal") + calc("2"), ui=NUMERIC)}
+{sfield("Ready", "Ready", event("ready", 'this.rawValue = "ready";', js=True, ref="$form"))}
+{sfield("Welcome", "Welcome", event("initialize", 'xfa.host.messageBox("Welcome to the order form");', js=True))}
+{sfield("Broken", "Broken", calc("1 +"))}
+{sfield("BrokenJs", "Broken (JS)", calc("noSuchFunction(1);", js=True))}
+{sfield("Spin", "Spin", calc("var i = 0;\nwhile (true) {\n   i++;\n}", js=True))}
+{sfield("Sneaky", "Eval", calc('Eval("1 + 1")'))}
+{sfield("Fetch", "Get", calc('Get("http://example.com/")'))}
+{sfield("SneakyJs", "eval (JS)", calc('eval("1 + 1");', js=True))}
+</subform>
+<proto/>
+</subform>
+</template>"""
+
+SCRIPTED_HYBRID_FIELDS = [
+    # name, caption, template extra, x, y, w
+    ("Name", "Name", "", 10, 20, 120),
+    ("Greeting", "Greeting", calc('if (HasValue(Name)) then Concat("Hello, ", Name, "!") else null endif'), 10, 30, 120),
+    ("Qty1", "Qty 1", value("integer"), 10, 45, 50),
+    ("Price1", "Price 1", value("decimal", ' fracDigits="2"'), 65, 45, 60),
+    ("Amount1", "Amount 1", value("decimal", ' fracDigits="2"') + calc("Qty1 * Price1"), 130, 45, 60),
+    ("Qty2", "Qty 2", value("integer"), 10, 55, 50),
+    ("Price2", "Price 2", value("decimal", ' fracDigits="2"'), 65, 55, 60),
+    ("Amount2", "Amount 2", value("decimal", ' fracDigits="2"') + calc("Qty2.rawValue * Price2.rawValue;", js=True), 130, 55, 60),
+    ("Total", "Total", value("decimal", ' fracDigits="2"') + calc("Sum(Amount1, Amount2)"), 130, 70, 60),
+    ("Tax", "Tax", value("decimal", ' fracDigits="2"') + calc("Math.round(Total.rawValue * 16) / 100;", js=True), 130, 80, 60),
+    ("Code", "Code", validate('formatTest="error"', ("formatTest", "Codes look like AB-123"), picture="text{AA-999}"), 10, 95, 80),
+]
+
+
+def scripted_hybrid_template():
+    fields = []
+    for name, caption, extra, x, y, w in SCRIPTED_HYBRID_FIELDS:
+        ui = NUMERIC if value("integer") in extra or "<decimal" in extra else '<textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>'
+        fields.append(text_field(name, "%dmm" % x, "%dmm" % y, "%dmm" % w, caption, extra=extra, ui=ui))
+    body = "\n".join(fields)
+    return f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0static?>
+<subform name="form1" layout="tb" locale="en_US" restoreState="auto">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+<subform w="8in" h="10.5in" name="Page1">
+{body}
+</subform>
+<proto/>
+</subform>
+</template>"""
+
+
+SCRIPTED_HYBRID_DATASETS = """<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+<xfa:data>
+<form1><Page1/></form1>
+</xfa:data>
+</xfa:datasets>"""
+
 PLEASE_WAIT = [
     "Please wait...",
     "",
@@ -439,6 +633,60 @@ def dynamic():
     p.write(os.path.join(OUT, "dynamic.pdf"), cat, "Dynamic XFA form")
 
 
+def scripted():
+    p = Pdf()
+    cat = p.add()
+    pages = p.add()
+    page = p.add()
+    helv = p.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    content = "BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL\n" + "".join("%s Tj T*\n" % pstr(line) for line in PLEASE_WAIT) + "ET\n"
+    contents = p.add(p.stream(content))
+    p.set(page, "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> >> /Contents %d 0 R >>" % (pages, helv, contents))
+    p.set(pages, "<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % page)
+    xdp = '<?xml version="1.0" encoding="UTF-8"?>\n' + PREAMBLE + "\n" + CONFIG + "\n" + SCRIPTED_TEMPLATE + "\n" + POSTAMBLE + "\n"
+    xfa = p.add(p.stream(xdp))
+    af = p.add("<< /Fields [] /XFA %d 0 R >>" % xfa)
+    p.set(cat, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R /NeedsRendering true >>" % (pages, af))
+    p.write(os.path.join(OUT, "scripted.pdf"), cat, "Scripted XFA form")
+
+
+def scripted_hybrid():
+    p = Pdf()
+    cat = p.add()
+    pages = p.add()
+    page = p.add()
+    helv = p.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /Helv >>")
+    form1 = p.add()
+    page1 = p.add()
+    kids = []
+    content = ""
+    for name, caption, _extra, x, y, w in SCRIPTED_HYBRID_FIELDS:
+        reserve = 25
+        r = rect(x + reserve, y, w - reserve, 8)
+        fw = r[2] - r[0]
+        fh = r[3] - r[1]
+        ap = p.add(p.stream("0.5 0.5 0.5 RG 0.5 0.5 %g %g re s\n/Tx BMC\nEMC\n" % (fw - 1, fh - 1),
+                            "/Type /XObject /Subtype /Form /BBox [0 0 %g %g] /Resources << /Font << /Helv %d 0 R >> >>" % (fw, fh, helv)))
+        k = p.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T %s /Parent %d 0 R /Rect [%s] /F 4 /P %d 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N %d 0 R >> >>" % (
+            pstr(name + "[0]"), page1, " ".join(str(v) for v in r), page, ap))
+        kids.append(k)
+        lr = rect(x, y, reserve, 8)
+        content += "BT /Helv 10 Tf 0 g %g %g Td %s Tj ET\n" % (lr[0], lr[1] + 8, pstr(caption))
+    p.set(form1, "<< /T (form1[0]) /Kids [%d 0 R] >>" % page1)
+    p.set(page1, "<< /T (Page1[0]) /Parent %d 0 R /Kids [%s] >>" % (form1, " ".join("%d 0 R" % k for k in kids)))
+    contents = p.add(p.stream(content))
+    p.set(page, "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Helv %d 0 R >> >> /Contents %d 0 R /Annots [%s] >>" % (
+        pages, helv, contents, " ".join("%d 0 R" % k for k in kids)))
+    p.set(pages, "<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % page)
+    packets = [("preamble", PREAMBLE), ("config", CONFIG), ("template", scripted_hybrid_template()), ("datasets", SCRIPTED_HYBRID_DATASETS), ("postamble", POSTAMBLE)]
+    xfa = " ".join("%s %d 0 R" % (pstr(name), p.add(p.stream(body))) for name, body in packets)
+    af = p.add("<< /Fields [%d 0 R] /DR << /Font << /Helv %d 0 R >> >> /DA (/Helv 0 Tf 0 g) /XFA [%s] >>" % (form1, helv, xfa))
+    p.set(cat, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R >>" % (pages, af))
+    p.write(os.path.join(OUT, "scripted-hybrid.pdf"), cat, "Scripted hybrid XFA form")
+
+
 os.makedirs(OUT, exist_ok=True)
 hybrid()
 dynamic()
+scripted()
+scripted_hybrid()

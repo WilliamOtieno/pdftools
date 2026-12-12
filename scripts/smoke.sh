@@ -15,6 +15,8 @@ form=$fx/forms/form.pdf
 content=$fx/content/edit.pdf
 hybrid=$fx/xfa/hybrid.pdf
 dynamic=$fx/xfa/dynamic.pdf
+scripted=$fx/xfa/scripted.pdf
+scripted_hybrid=$fx/xfa/scripted-hybrid.pdf
 sign=$fx/sign
 # Fixture keys are stored as "TESTING KEY" PEM blocks (tests/fixtures/sign/make.sh).
 testkey() { sed 's/TESTING KEY-----/PRIVATE KEY-----/' "$sign/$1" > "$out/$1" && echo "$out/$1"; }
@@ -97,6 +99,29 @@ LC_ALL=C sed 's|Grace Hopper|Katherine Johnson|' "$out/dyn_data.xml" > "$out/dyn
 "$bin" xfa import "$out/dynamic_filled.pdf" "$out/dyn_data2.xml" -o "$out/dynamic_imported.pdf"
 grep -q 'FieldValue: Katherine Johnson' <<< "$("$bin" fields "$out/dynamic_imported.pdf")" || fail "xfa import: value not read back"
 echo "ok   xfa export/import"
+
+# XFA scripts: filling runs the form's calculations and validations.
+printf '{"form1.Order.FirstName": "Ada", "form1.Order.Items.Item[0].Qty": "3", "form1.Order.Items.Item[0].Price": "120.5", "form1.Order.Items.Item[1].Qty": "2", "form1.Order.Items.Item[1].Price": "99.99"}' > "$out/order.json"
+"$bin" fill "$scripted" "$out/order.json" -o "$out/scripted_filled.pdf" 2> "$out/scripted.err"
+"$bin" xfa export "$out/scripted_filled.pdf" -o "$out/scripted_data.xml"
+grep -q '<Subtotal>561.48</Subtotal><Tax>89.84</Tax>' "$out/scripted_data.xml" || fail "fill: FormCalc totals not calculated"
+grep -q '<JsTotal>651.32</JsTotal>' "$out/scripted_data.xml" || fail "fill: JavaScript total not calculated"
+grep -q 'warning: script error in form1\[0\].Order\[0\].Spin\[0\]' "$out/scripted.err" || fail "fill: endless script not reported"
+grep -q 'validation error: Enter the customer' "$out/scripted.err" || fail "fill: failed validation not reported"
+"$bin" fill "$scripted" "$out/order.json" --no-scripts -o "$out/scripted_plain.pdf" 2> "$out/scripted_plain.err"
+if grep -q '<Subtotal>' <<< "$("$bin" xfa export "$out/scripted_plain.pdf")"; then fail "fill --no-scripts: scripts ran"; fi
+[ ! -s "$out/scripted_plain.err" ] || fail "fill --no-scripts: notes printed"
+echo "ok   fill (XFA scripts)"
+
+printf '<form1><Order><Items><Item><Qty>2</Qty><Price>5</Price></Item></Items></Order></form1>' > "$out/order.xml"
+"$bin" xfa import "$scripted" "$out/order.xml" -o "$out/scripted_imported.pdf" 2> /dev/null
+grep -q '<Total>11.6</Total>' <<< "$("$bin" xfa export "$out/scripted_imported.pdf")" || fail "xfa import: scripts not run"
+echo "ok   xfa import (XFA scripts)"
+
+printf '{"form1[0].Page1[0].Qty1[0]": "2", "form1[0].Page1[0].Price1[0]": "10.25", "form1[0].Page1[0].Qty2[0]": "3", "form1[0].Page1[0].Price2[0]": "1.5"}' > "$out/hyb.json"
+"$bin" fill "$scripted_hybrid" "$out/hyb.json" -o "$out/scripted_hybrid.pdf" 2> /dev/null
+total=$("$bin" fields "$out/scripted_hybrid.pdf" | tr -d '\r' | awk '/^FieldName: form1\[0\].Page1\[0\].Total\[0\]$/ { f = 1 } f && /^FieldValue:/ { print; exit }')
+expect "fill (hybrid XFA scripts)" "FieldValue: 25" "$total"
 
 # Signatures (made by pyHanko); a changed byte breaks one.
 "$bin" signatures "$sign/pyhanko-two.pdf" --trust "$sign/ca.pem" | tr -d '\r' > "$out/sigs.txt"
@@ -256,5 +281,14 @@ curl -sf -H 'Content-Type: application/json' -d '{"op":"fill","values":{"form1[0
 curl -sf "$url/api/docs/$id/pdf" -o "$out/served_xfa.pdf"
 grep -q '<Name>Served Name</Name>' <<< "$("$bin" xfa export "$out/served_xfa.pdf")" || fail "serve fill: XFA data not updated"
 echo "ok   serve fill (XFA)"
+
+# ... and runs its scripts, with their notes in the response.
+id=$(curl -sf --data-binary "@$scripted_hybrid" "$url/api/docs?name=scripted.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: scripted upload returned no id"
+resp=$(curl -sf -H 'Content-Type: application/json' -d '{"op":"fill","values":{"form1[0].Page1[0].Qty1[0]":"4","form1[0].Page1[0].Price1[0]":"2.5"}}' "$url/api/docs/$id/ops")
+grep -q 'scripts set' <<< "$resp" || fail "serve fill: no script notes"
+curl -sf "$url/api/docs/$id/pdf" -o "$out/served_scripted.pdf"
+grep -q '<Total>10</Total>' <<< "$("$bin" xfa export "$out/served_scripted.pdf")" || fail "serve fill: XFA scripts not run"
+echo "ok   serve fill (XFA scripts)"
 
 echo "all smoke tests passed"
