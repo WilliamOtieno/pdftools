@@ -17,8 +17,6 @@ images          5     pdftoppm  8         8
 scan            *     *         5         4
 scan            1     pdftoppm  9         6
 report          *     *         5         4
-# JPX and JBIG2 are drawn as gray boxes.
-images          6     *         -         -
 # JPEG 2000 the references get wrong: poppler draws 4:2:0 components blank
 # and reads /SMaskInData opacity as colour; Ghostscript draws /Indexed over
 # JPX blank and gets 12-bit palettes and 5-bit samples wrong.
