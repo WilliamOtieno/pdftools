@@ -718,11 +718,14 @@ const Ctx = struct {
         var at: ?i64 = null;
         var source: []const u8 = "";
         var trusted = false;
+        // A time stamp's time is trusted when it verifies and its
+        // authority is trusted (a signature time stamp's check covers
+        // that).
         if (s.document_timestamp) {
             if (s.integrity.status == .ok) if (s.signing_time) |t| {
                 at = t;
                 source = "the time stamp's own time";
-                trusted = true;
+                trusted = s.trust.status == .ok;
             };
         } else if (s.timestamp) |ts| if (ts.check.status == .ok) {
             at = ts.time;
@@ -731,7 +734,7 @@ const Ctx = struct {
         };
         if (at == null and !s.document_timestamp) {
             for (sigs, 0..) |o, i| {
-                if (i == p.index or !o.signed or !o.document_timestamp or o.integrity.status != .ok or o.coverage.check.status == .failed) continue;
+                if (i == p.index or !o.signed or !o.document_timestamp or o.integrity.status != .ok or o.coverage.check.status == .failed or o.trust.status != .ok) continue;
                 if (o.coverage.signed_bytes <= s.coverage.signed_bytes) continue;
                 const t = o.signing_time orelse continue;
                 if (at == null or t < at.?) {
@@ -1596,6 +1599,15 @@ test "revocation data in the document" {
     try t.expect(dts[0].revocation.time_trusted);
     try t.expectEqualStrings("document time stamp", dts[0].revocation.time_source.?);
     try t.expectEqual(dts[1].signing_time.?, dts[0].revocation.time.?);
+    // Not when its authority is not trusted.
+    {
+        const dts_bytes = @import("keys.zig").readFixture(a, "pyhanko-doctimestamp.pdf").?;
+        const doc = try Document.open(t.allocator, dts_bytes, .{ .borrow = true });
+        defer doc.deinit();
+        const untrusted = try verify(doc, a, dts_bytes, .{});
+        try t.expect(!untrusted[0].revocation.time_trusted);
+        try t.expect(!untrusted[1].revocation.time_trusted);
+    }
 
     // The JSON report.
     var out: std.Io.Writer.Allocating = .init(a);
