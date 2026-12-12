@@ -248,6 +248,50 @@ test "JBIG2 images: no page information, a page smaller than the image, garbage"
     try expectColor(red, r.px(45, 50), 0);
 }
 
+fn readJbig2Fixture(name: []const u8) ![]u8 {
+    var dir = std.Io.Dir.cwd().openDir(testing.io, "tests/fixtures/images/jbig2", .{}) catch return error.SkipZigTest;
+    defer dir.close(testing.io);
+    return dir.readFileAlloc(testing.io, name, testing.allocator, .unlimited);
+}
+
+test "JBIG2 images: the extended template and coloured regions, one bit per pixel" {
+    // T.88's colour extension does not reach PDF: JBIG2Decode gives one
+    // bit per pixel, /ColorSpace or the fill colour of a mask colours it.
+    const gpa = testing.allocator;
+    for ([_][]const u8{ "generic-ext", "colour" }) |name| {
+        var buf: [64]u8 = undefined;
+        const jb2 = try readJbig2Fixture(try std.fmt.bufPrint(&buf, "{s}.jb2", .{name}));
+        defer gpa.free(jb2);
+        const pbm = try readJbig2Fixture(try std.fmt.bufPrint(&buf, "{s}.pbm", .{name}));
+        defer gpa.free(pbm);
+        // P4, width, height, one white space, then the rows.
+        var it = std.mem.tokenizeAny(u8, pbm, " \n");
+        try testing.expectEqualStrings("P4", it.next().?);
+        const w = try std.fmt.parseInt(usize, it.next().?, 10);
+        const h = try std.fmt.parseInt(usize, it.next().?, 10);
+        const stride = (w + 7) / 8;
+        const bits = pbm[pbm.len - stride * h ..];
+        const im = "<</Type/XObject/Subtype/Image/Width {d}/Height {d}/Filter/JBIG2Decode{s}/Length L>>\nstream\n{s}\nendstream";
+        const gray = try std.fmt.allocPrint(gpa, im, .{ w, h, "/ColorSpace/DeviceGray/BitsPerComponent 1", jb2 });
+        defer gpa.free(gray);
+        const mask = try std.fmt.allocPrint(gpa, im, .{ w, h, "/ImageMask true", jb2 });
+        defer gpa.free(mask);
+        const media = try std.fmt.allocPrint(gpa, "[0 0 {d} {d}]", .{ 2 * w, h });
+        defer gpa.free(media);
+        const content = try std.fmt.allocPrint(gpa, "q {d} 0 0 {d} 0 0 cm /Im1 Do Q 0 0 1 rg {d} 0 {d} {d} re f 1 0 0 rg q {d} 0 0 {d} {d} 0 cm /Im2 Do Q", .{ w, h, w, w, h, w, h, w });
+        defer gpa.free(content);
+        var r = try renderPdf(.{ .media = media, .content = content, .resources = "<</XObject<</Im1 5 0 R/Im2 6 0 R>>>>" }, &.{ gray, mask }, .{});
+        defer r.deinit();
+        try testing.expectEqual(0, r.warnings);
+        for (0..h) |y| for (0..w) |x| {
+            const one = bits[y * stride + x / 8] & (@as(u8, 0x80) >> @intCast(x % 8)) != 0;
+            errdefer std.debug.print("{s}: pixel {d},{d}\n", .{ name, x, y });
+            try expectColor(if (one) black else white, r.px(x, y), 0);
+            try expectColor(if (one) red else blue, r.px(w + x, y), 0);
+        };
+    }
+}
+
 fn readJpxFixture(name: []const u8) ![]u8 {
     var dir = std.Io.Dir.cwd().openDir(testing.io, "tests/fixtures/images/jpx", .{}) catch return error.SkipZigTest;
     defer dir.close(testing.io);

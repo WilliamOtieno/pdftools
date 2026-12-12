@@ -1,5 +1,5 @@
-//! JBIG2 decoder for JBIG2Decode image streams: ITU-T T.88 (with its
-//! amendment 2, the extended template) as embedded in PDF
+//! JBIG2 decoder for JBIG2Decode image streams: ITU-T T.88 (2018, which
+//! takes in amendments 2 and 3 of the 2000 edition) as embedded in PDF
 //! (ISO 32000-2 7.4.7), the usual compression of scanned black and white
 //! pages besides CCITT Group 4.
 //!
@@ -24,13 +24,11 @@
 //! transposed, refinement, the standard Huffman tables B.1 to B.15 and
 //! custom table segments); pattern dictionaries and halftone regions
 //! (gray-scale bit planes, skipping, any grid vector); intermediate
-//! regions; and the five combination operators. The other types change no
-//! pixel and are skipped by their length: profiles (52) only name the
-//! restrictions of T.88 Annex F that the data keeps to, extensions (62)
-//! hold comments, and the remaining type numbers are reserved. Colour
-//! palettes (54) and the colour extension of regions (T.88 Amd.3) are left
-//! out: palettes are skipped by their length, coloured regions decode as
-//! plain ones.
+//! regions; the five combination operators; and coloured regions (below).
+//! The other types change no pixel and are skipped by their length:
+//! profiles (52) only name the restrictions of T.88 Annex F that the data
+//! keeps to, extensions (62) hold comments, colour palettes (54) hold only
+//! colours, and the remaining type numbers are reserved.
 //!
 //! The extended template (EXTTEMPLATE, T.88 Amd.2): template 0 with twelve
 //! adaptive pixels around four fixed ones (Figure 3(b), Table 5). Only
@@ -40,6 +38,29 @@
 //! the typical prediction context is 0x9B25 for both (Figure 8), and with
 //! all twelve at their nominal places it is template 0. Amd.2 calls the AT
 //! field 32 bytes long but lists 24 (two per pixel): 24 are read.
+//!
+//! Colour (T.88 Amd.3). A JBIG2Decode filter delivers one bit per pixel
+//! (ISO 32000-2 7.4.7, ISO 32000-1 7.4.7); the image's /ColorSpace and
+//! /Decode, or the fill colour of an image mask, colour that bit, and
+//! nothing in PDF carries a JBIG2 colour. So colours never reach the page:
+//! the 1 pixels of a coloured region stay 1 and its colour (a palette
+//! entry) is dropped, which is also all that other PDF readers can show
+//! (pdfium, which pdf.js uses too, and poppler ignore COLEXTFLAG and the
+//! palettes; jbig2dec gives up on pages marked coloured). What the
+//! extension says about the pixels themselves is applied:
+//!  - the colour ID at the end of a coloured generic region (6.2.7) and the
+//!    colour section at the end of a coloured text region (6.4.12) are not
+//!    coded bitmap data, so the region's decoder never reads them;
+//!  - a coloured text region draws its instances with REPLACE (6.4.2,
+//!    Table 9), whatever its SBCOMBOP field says;
+//!  - a coloured region's background is transparent (6.2.7, 6.4.5): only
+//!    its 1 pixels go onto the page (OR), whatever its combination
+//!    operator (REPLACE, by 7.4.1.5);
+//!  - a page that may hold coloured regions (bit 7 of its flags) has a
+//!    transparent background whatever its default pixel value (7.4.8.5):
+//!    it starts with 0 pixels, which an image mask leaves unpainted.
+//! Amd.3 defines colour for generic and text regions only; the flag means
+//! nothing to the other region types.
 //!
 //! The result is the page bitmap with 1 for black, as JBIG2 codes it. The
 //! PDF filter delivers the inverse (0 = black, the DeviceGray convention),
@@ -977,6 +998,7 @@ const Kind = struct {
     const end_of_file = 51;
     const profiles = 52;
     const tables = 53;
+    const colour_palette = 54;
     const extension = 62;
 };
 
@@ -1013,6 +1035,8 @@ const RegionInfo = struct {
     x: i64,
     y: i64,
     op: Op,
+    /// COLEXTFLAG (T.88 Amd.3): a coloured generic or text region.
+    colour: bool = false,
 };
 
 fn regionInfo(r: *Reader) SegError!RegionInfo {
@@ -1021,7 +1045,13 @@ fn regionInfo(r: *Reader) SegError!RegionInfo {
     const x = try r.int(u32);
     const y = try r.int(u32);
     const flags = try r.int(u8);
-    return .{ .width = w, .height = h, .x = x, .y = y, .op = opFrom(flags & 7) };
+    return .{ .width = w, .height = h, .x = x, .y = y, .op = opFrom(flags & 7), .colour = flags & 8 != 0 };
+}
+
+/// The background of a coloured region is transparent (T.88 6.2.7, 6.4.5):
+/// only its 1 pixels go onto the page.
+fn colourOnPage(info: *RegionInfo) void {
+    if (info.colour) info.op = .@"or";
 }
 
 /// Reads `n` adaptive template pixels.
@@ -1238,9 +1268,11 @@ const Decoder = struct {
             Kind.refinement_intermediate, Kind.refinement_immediate, Kind.refinement_lossless => try d.refinementRegion(s),
             Kind.tables => try d.tableSegment(s),
             // Profiles only name restrictions the data keeps to (T.88
-            // Annex F); the extensions T.88 defines are comments (7.4.15).
-            // Colour palettes and other types: skipped.
-            Kind.profiles, Kind.extension => {},
+            // Annex F); the extensions T.88 defines are comments (7.4.15);
+            // palettes hold the colours of coloured regions, which a PDF
+            // image cannot show (see the top of the file). Other types are
+            // reserved.
+            Kind.profiles, Kind.extension, Kind.colour_palette => {},
             else => {},
         }
     }
@@ -1260,7 +1292,10 @@ const Decoder = struct {
         _ = try r.int(u32);
         const flags = try r.int(u8);
         const unknown = h == 0xFFFFFFFF;
-        try d.createPage(w, if (unknown) 0 else h, @intCast((flags >> 2) & 1), unknown);
+        // A page that may hold coloured regions has a transparent
+        // background, whatever its default pixel value (T.88 7.4.8.5).
+        const default_pixel: u1 = if (flags & 0x80 != 0) 0 else @intCast((flags >> 2) & 1);
+        try d.createPage(w, if (unknown) 0 else h, default_pixel, unknown);
     }
 
     fn createPage(d: *Decoder, w: u32, h: u32, default_pixel: u1, growable: bool) SegError!void {
@@ -1318,7 +1353,7 @@ const Decoder = struct {
 
     fn genericRegion(d: *Decoder, s: Segment) SegError!void {
         var r: Reader = .{ .data = s.data };
-        const info = try regionInfo(&r);
+        var info = try regionInfo(&r);
         const flags = try r.int(u8);
         const mmr = flags & 1 != 0;
         const template: u2 = @intCast((flags >> 1) & 3);
@@ -1327,7 +1362,12 @@ const Decoder = struct {
         const ext = !mmr and template == 0 and flags & 0x10 != 0;
         var at = nominalAt(template, ext);
         if (!mmr) try readAt(&r, at[0..atCount(template, ext)]);
-        const data = r.rest();
+        var data = r.rest();
+        // A coloured region ends with its colour ID (T.88 6.2.7). (In a
+        // region of unknown length the row count comes last instead,
+        // after the end marker: not coded data either.)
+        if (info.colour) data = data[0..data.len -| 4];
+        colourOnPage(&info);
         var height = info.height;
         if (s.rows) |rows| height = @min(height, rows);
         var bm = try d.newBitmap(d.regionAllocator(s), info.width, height);
@@ -1454,7 +1494,7 @@ const Decoder = struct {
 
     fn textRegion(d: *Decoder, s: Segment) SegError!void {
         var r: Reader = .{ .data = s.data };
-        const info = try regionInfo(&r);
+        var info = try regionInfo(&r);
         const flags = try r.int(u16);
         const huff = flags & 1 != 0;
         var p: TextParams = .{
@@ -1473,7 +1513,16 @@ const Decoder = struct {
         const hflags: u16 = if (huff) try r.int(u16) else 0;
         if (p.refine and p.rtemplate == 0) try readAt(&r, &p.rat);
         p.instances = try r.int(u32);
-        const data = r.rest();
+        var data = r.rest();
+        if (info.colour) {
+            // The colour section ends the data, its length (itself
+            // included) in its last four bytes (T.88 6.4.12.1); the
+            // instances go in with REPLACE (6.4.2).
+            const size: usize = if (s.data.len >= 4) std.mem.readInt(u32, s.data[s.data.len - 4 ..][0..4], .big) else 0;
+            data = data[0 .. data.len - std.math.clamp(size, @min(4, data.len), data.len)];
+            p.combop = .replace;
+        }
+        colourOnPage(&info);
         p.symbols = try d.referredSymbols(s.refs);
         var bm = try d.newBitmap(d.regionAllocator(s), info.width, info.height);
         if (defpixel == 1) bm.fill(1);
@@ -2570,6 +2619,19 @@ test "EXTTEMPLATE means nothing to templates 1 to 3 and MMR" {
     }
 }
 
+test "colour sections and IDs of any length" {
+    // A coloured text region (no symbols, so nothing is drawn) whose
+    // colour section length is 0, 3, 4, its data length and more: the page
+    // (coloured, default pixel 1 ignored) stays white.
+    const page = comptime testPageInfo(16, 8, 0x84);
+    inline for (.{ 0, 3, 4, 10, 11, 0xFFFFFFFF }) |size| {
+        const stream = comptime page ++ testSegment(1, Kind.text_immediate, &.{}, &(testRegionInfo(16, 8, 0, 0, 0x0C) ++ [_]u8{ 0, 0 } ++ be32(1) ++ [_]u8{ 1, 2 } ++ be32(size)));
+        try expectBlank(stream, &.{}, 16, 8, 0);
+    }
+    // A coloured generic region shorter than its colour ID.
+    try expectBlank(comptime page ++ testSegment(1, Kind.generic_immediate, &.{}, &(testRegionInfo(16, 8, 0, 0, 0x0C) ++ [_]u8{ 1, 0, 0 })), &.{}, 16, 8, 0);
+}
+
 // Fixtures: tests/fixtures/images/jbig2, made by
 // scripts/make_jbig2_fixtures.py (checked against jbig2dec or poppler
 // there, where they implement what a fixture holds, and always against
@@ -2578,6 +2640,7 @@ test "EXTTEMPLATE means nothing to templates 1 to 3 and MMR" {
 const fixture_dir = "tests/fixtures/images/jbig2";
 
 const fixtures = [_][]const u8{
+    "colour",
     "generic-ext",
     "generic-ext-regions",
     "generic-lossless",
