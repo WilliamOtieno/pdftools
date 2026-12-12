@@ -31,6 +31,9 @@ pub const ZeroingAllocator = struct {
 
     fn resize(ctx: *anyopaque, memory: []u8, alignment: Alignment, new_len: usize, ret_addr: usize) bool {
         const z: *ZeroingAllocator = @ptrCast(@alignCast(ctx));
+        // The tail is cleared before the parent is asked: once shrunk, it
+        // may already belong to another allocation. A caller that shrinks
+        // gives up the tail's contents whether or not it succeeds.
         if (new_len < memory.len) {
             std.crypto.secureZero(u8, memory[new_len..]);
         }
