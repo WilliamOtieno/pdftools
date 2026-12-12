@@ -212,32 +212,10 @@ pub const ColorSpace = struct {
                 s.normalise(c, &v);
                 return s.xf[@backingInt(intent)].evalNormalised(v[0..s.profile.n]);
             },
-            .indexed => {
-                const base = cs.base orelse return .{ 0, 0, 0 };
-                const idx: u32 = @intFromFloat(std.math.clamp(@round(at(c, 0)), 0, @as(f32, @floatFromInt(cs.hival))));
+            .indexed, .separation, .devicen, .pattern => {
                 var comps: [max_components]f32 = undefined;
-                const n = base.n;
-                for (0..n) |k| {
-                    const off = @as(usize, idx) * n + k;
-                    const byte: f32 = if (off < cs.lookup.len) @floatFromInt(cs.lookup[off]) else 0;
-                    comps[k] = if (base.family == .lab or base.family == .icc) labLookup(base, k, byte) else byte / 255;
-                }
-                return base.toRgbDepth(comps[0..n], intent, depth + 1);
-            },
-            .separation, .devicen => {
-                const alt = cs.base orelse return .{ 0, 0, 0 };
-                const f = cs.tint orelse return .{ 0, 0, 0 };
-                var in: [max_components]f64 = undefined;
-                for (0..cs.n) |k| in[k] = at(c, k);
-                var out: [max_components]f64 = @splat(0);
-                f.eval(in[0..cs.n], out[0..@max(alt.n, 1)]);
-                var comps: [max_components]f32 = undefined;
-                for (0..alt.n) |k| comps[k] = @floatCast(out[k]);
-                return alt.toRgbDepth(comps[0..alt.n], intent, depth + 1);
-            },
-            .pattern => {
-                if (cs.base) |b| return b.toRgbDepth(c, intent, depth + 1);
-                return .{ 0, 0, 0 };
+                const base = cs.underlying(c, &comps) orelse return .{ 0, 0, 0 };
+                return base.toRgbDepth(comps[0..base.n], intent, depth + 1);
             },
         }
     }
@@ -255,7 +233,214 @@ pub const ColorSpace = struct {
             else => .{ 0, 1 },
         };
     }
+
+    /// For Indexed, Separation, DeviceN and Pattern spaces: the space their
+    /// colours are defined in, with the components of `c` in it in `out`
+    /// (the lookup table entry, the tint transform's output); null for
+    /// other spaces.
+    pub fn underlying(cs: *const ColorSpace, c: []const f32, out: *[max_components]f32) ?*const ColorSpace {
+        const at = struct {
+            fn f(v: []const f32, i: usize) f32 {
+                return if (i < v.len) (if (std.math.isNan(v[i])) 0 else v[i]) else 0;
+            }
+        }.f;
+        switch (cs.family) {
+            .indexed => {
+                const base = cs.base orelse return null;
+                const idx: u32 = @intFromFloat(std.math.clamp(@round(at(c, 0)), 0, @as(f32, @floatFromInt(cs.hival))));
+                for (0..base.n) |k| {
+                    const off = @as(usize, idx) * base.n + k;
+                    const byte: f32 = if (off < cs.lookup.len) @floatFromInt(cs.lookup[off]) else 0;
+                    out[k] = if (base.family == .lab or base.family == .icc) labLookup(base, k, byte) else byte / 255;
+                }
+                return base;
+            },
+            .separation, .devicen => {
+                const alt = cs.base orelse return null;
+                const f = cs.tint orelse return null;
+                var in: [max_components]f64 = undefined;
+                for (0..cs.n) |k| in[k] = at(c, k);
+                var res: [max_components]f64 = @splat(0);
+                f.eval(in[0..cs.n], res[0..@max(alt.n, 1)]);
+                for (0..alt.n) |k| out[k] = @floatCast(res[k]);
+                return alt;
+            },
+            .pattern => {
+                const base = cs.base orelse return null;
+                for (0..base.n) |k| out[k] = at(c, k);
+                return base;
+            },
+            else => return null,
+        }
+    }
+
+    /// Whether colours of `a` and `b` are the same colours (the same
+    /// device space, profile or CIE parameters).
+    pub fn sameAs(a: *const ColorSpace, b: *const ColorSpace) bool {
+        if (a == b) return true;
+        if (a.family != b.family or a.n != b.n) return false;
+        return switch (a.family) {
+            .gray, .rgb, .cmyk => true,
+            .cal_gray, .cal_rgb => std.mem.eql(f64, &a.white, &b.white) and std.mem.eql(f64, &a.gamma, &b.gamma) and
+                (a.family == .cal_gray or std.mem.eql(f64, &a.matrix, &b.matrix)),
+            .icc => a.icc != null and a.icc == b.icc and a.device == b.device,
+            else => false,
+        };
+    }
+
+    /// sRGB (0..1) -> components of this space: the inverse of `toRgb` for
+    /// the spaces a transparency group can blend in (DeviceGray, DeviceRGB,
+    /// DeviceCMYK, CalGray, CalRGB and ICCBased spaces with 1, 3 or 4
+    /// components). ICC profiles are inverted numerically through their
+    /// device -> PCS direction, with black generated as for DeviceCMYK.
+    /// Other spaces give zeros.
+    pub fn fromSrgb(cs: *const ColorSpace, srgb: [3]f32, intent: Intent) [4]f32 {
+        switch (cs.family) {
+            .gray => return .{ rgbToGray(srgb), 0, 0, 0 },
+            .rgb => return .{ unitF(srgb[0]), unitF(srgb[1]), unitF(srgb[2]), 0 },
+            .cmyk => return rgbToCmyk(srgb),
+            .cal_gray => {
+                const xyz = srgbToXyz(srgb, cs.white);
+                return .{ root(xyz[1], cs.gamma[0]), 0, 0, 0 };
+            },
+            .cal_rgb => {
+                var xyz = srgbToXyz(srgb, cs.white);
+                for (&xyz) |*v| v.* *= if (cs.white[1] > 0) cs.white[1] else 1;
+                const m = cs.matrix;
+                const inv = invert3(.{ m[0], m[3], m[6], m[1], m[4], m[7], m[2], m[5], m[8] }) orelse return .{ 0, 0, 0, 0 };
+                var out: [4]f32 = .{ 0, 0, 0, 0 };
+                for (0..3) |k| out[k] = root(inv[3 * k] * xyz[0] + inv[3 * k + 1] * xyz[1] + inv[3 * k + 2] * xyz[2], cs.gamma[k]);
+                return out;
+            },
+            .icc => {
+                const s = cs.icc orelse return .{ 0, 0, 0, 0 };
+                return iccFromSrgb(&s.xf[@backingInt(intent)], srgb);
+            },
+            else => return .{ 0, 0, 0, 0 },
+        }
+    }
+
+    /// The luminosity of a colour of this space for a soft mask (ISO
+    /// 32000-2 11.5.3): the Y component for CalGray and CalRGB; for device
+    /// spaces the usual conversions to grey (0.30 R + 0.59 G + 0.11 B, and
+    /// for CMYK the same on the complements times 1 − K). ICCBased spaces
+    /// use the device formula for their number of components, as
+    /// Ghostscript does.
+    pub fn luminosity(cs: *const ColorSpace, c: []const f32) f32 {
+        const at = struct {
+            fn f(v: []const f32, i: usize) f32 {
+                return if (i < v.len) unitF(v[i]) else 0;
+            }
+        }.f;
+        const n: usize = switch (cs.family) {
+            .gray, .cal_gray => 1,
+            .rgb, .cal_rgb => 3,
+            .cmyk => 4,
+            .icc => cs.n,
+            else => 0,
+        };
+        switch (cs.family) {
+            .cal_gray => return @floatCast(std.math.pow(f64, at(c, 0), cs.gamma[0])),
+            .cal_rgb => {
+                const m = cs.matrix;
+                var y: f64 = 0;
+                for (0..3) |k| y += m[3 * k + 1] * std.math.pow(f64, at(c, k), cs.gamma[k]);
+                if (cs.white[1] > 0) y /= cs.white[1];
+                return unitF(@floatCast(y));
+            },
+            else => {},
+        }
+        return switch (n) {
+            1 => at(c, 0),
+            3 => unitF(0.30 * at(c, 0) + 0.59 * at(c, 1) + 0.11 * at(c, 2)),
+            4 => unitF((1 - at(c, 3)) * (1 - 0.30 * at(c, 0) - 0.59 * at(c, 1) - 0.11 * at(c, 2))),
+            else => blk: {
+                const c3 = cs.toRgb(c);
+                break :blk unitF(0.30 * c3[0] + 0.59 * c3[1] + 0.11 * c3[2]);
+            },
+        };
+    }
 };
+
+fn invert3(m: [9]f64) ?[9]f64 {
+    const det = m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+    if (!(@abs(det) > 1e-12) or !std.math.isFinite(det)) return null;
+    return .{
+        (m[4] * m[8] - m[5] * m[7]) / det,  -(m[1] * m[8] - m[2] * m[7]) / det, (m[1] * m[5] - m[2] * m[4]) / det,
+        -(m[3] * m[8] - m[5] * m[6]) / det, (m[0] * m[8] - m[2] * m[6]) / det,  -(m[0] * m[5] - m[2] * m[3]) / det,
+        (m[3] * m[7] - m[4] * m[6]) / det,  -(m[0] * m[7] - m[1] * m[6]) / det, (m[0] * m[4] - m[1] * m[3]) / det,
+    };
+}
+
+/// sRGB -> normalised device values of an ICC transform: through the
+/// profile's PCS -> device table (B2A0) when it has one, as Little CMS
+/// does; otherwise by inverting its device -> linear sRGB direction:
+/// bisection on the luminance for grey profiles; Newton's method with a
+/// numerical Jacobian for RGB, and for CMYK on cyan, magenta and yellow
+/// after generating black as `rgbToCmyk` does.
+fn iccFromSrgb(xf: *const icc.Transform, rgb: [3]f32) [4]f32 {
+    const n = xf.profile.n;
+    var target: [3]f64 = undefined;
+    for (&target, rgb) |*t, v| t.* = icc.srgbDecode(unitF(v));
+    const ym = icc.srgb_to_pcs;
+    if (xf.profile.b2a0 != null and n <= 4) {
+        const xyz: [3]f64 = .{
+            ym[0] * target[0] + ym[1] * target[1] + ym[2] * target[2],
+            ym[3] * target[0] + ym[4] * target[1] + ym[5] * target[2],
+            ym[6] * target[0] + ym[7] * target[1] + ym[8] * target[2],
+        };
+        var dev: [icc.max_channels]f64 = @splat(0);
+        if (xf.profile.fromLab(icc.xyzToLab(xyz), dev[0..n])) {
+            var out: [4]f32 = .{ 0, 0, 0, 0 };
+            for (0..n) |k| out[k] = unitF(@floatCast(dev[k]));
+            return out;
+        }
+    }
+    const lumOf = struct {
+        fn f(v: [3]f64) f64 {
+            return ym[3] * v[0] + ym[4] * v[1] + ym[5] * v[2];
+        }
+    }.f;
+    switch (n) {
+        1 => {
+            const want = lumOf(target);
+            const rising = lumOf(xf.evalLinear(&.{1})) >= lumOf(xf.evalLinear(&.{0}));
+            var lo: f32 = 0;
+            var hi: f32 = 1;
+            for (0..24) |_| {
+                const mid = (lo + hi) / 2;
+                if ((lumOf(xf.evalLinear(&.{mid})) < want) == rising) lo = mid else hi = mid;
+            }
+            return .{ (lo + hi) / 2, 0, 0, 0 };
+        },
+        3, 4 => {
+            var x: [4]f32 = .{ unitF(rgb[0]), unitF(rgb[1]), unitF(rgb[2]), 0 };
+            if (n == 4) {
+                const g = rgbToCmyk(rgb);
+                x = g;
+            }
+            const h: f32 = 1.0 / 512.0;
+            for (0..16) |_| {
+                const f = xf.evalLinear(x[0..n]);
+                var e: [3]f32 = undefined;
+                for (0..3) |k| e[k] = @floatCast(f[k] - target[k]);
+                if (@max(@abs(e[0]), @max(@abs(e[1]), @abs(e[2]))) < 1e-4) break;
+                var j: [3][3]f32 = undefined;
+                for (0..3) |b| {
+                    var xh = x;
+                    const step: f32 = if (x[b] + h <= 1) h else -h;
+                    xh[b] += step;
+                    const fh = xf.evalLinear(xh[0..n]);
+                    for (0..3) |k| j[k][b] = @floatCast((fh[k] - f[k]) / step);
+                }
+                const dx = solve3(j, e) orelse break;
+                for (0..3) |i| x[i] = unitF(x[i] - dx[i]);
+            }
+            return x;
+        },
+        else => return .{ 0, 0, 0, 0 },
+    }
+}
 
 fn labLookup(base: *const ColorSpace, k: usize, byte: f32) f32 {
     const r = base.decodeRange(k, 8);
@@ -289,6 +474,105 @@ pub fn cmykToRgb(c: f32, m: f32, y: f32, k: f32) [3]f32 {
         out[2] += w * col[2];
     }
     return .{ clamp01(out[0] / 255), clamp01(out[1] / 255), clamp01(out[2] / 255) };
+}
+
+/// `cmykToRgb` without clamping (0..1 units), and with `jac` its partial
+/// derivatives by cyan, magenta and yellow: jac[colour][ink].
+fn cmykModel(v: [4]f32, jac: ?*[3][3]f32) [3]f32 {
+    var out: [3]f32 = .{ 0, 0, 0 };
+    if (jac) |j| j.* = @splat(@splat(0));
+    for (cmyk_corners, 0..) |col, idx| {
+        var f: [4]f32 = undefined;
+        inline for (0..4) |bit| {
+            const on = (idx >> (3 - bit)) & 1 == 1;
+            f[bit] = if (on) v[bit] else 1 - v[bit];
+        }
+        const w = f[0] * f[1] * f[2] * f[3];
+        for (0..3) |k| out[k] += w * col[k] / 255;
+        if (jac) |j| inline for (0..3) |b| {
+            var p: f32 = if ((idx >> (3 - b)) & 1 == 1) 1 else -1;
+            inline for (0..4) |o| if (o != b) {
+                p *= f[o];
+            };
+            for (0..3) |k| j[k][b] += p * col[k] / 255;
+        };
+    }
+    return out;
+}
+
+/// x with J x = e (Cramer's rule), or null when J is singular.
+fn solve3(j: [3][3]f32, e: [3]f32) ?[3]f32 {
+    const det = j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1]) - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0]) + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]);
+    if (!(@abs(det) > 1e-9)) return null;
+    var out: [3]f32 = undefined;
+    for (0..3) |c| {
+        var m = j;
+        for (0..3) |r| m[r][c] = e[r];
+        out[c] = (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])) / det;
+    }
+    return out;
+}
+
+/// Clamp to 0..1; NaN becomes 0.
+fn unitF(v: f32) f32 {
+    if (!(v > 0)) return 0;
+    return if (v > 1) 1 else v;
+}
+
+/// sRGB -> DeviceCMYK, the inverse of `cmykToRgb`. Black is generated from
+/// the darkness of the colour (none down to mid grey, then rising to 0.886
+/// at black, close to Ghostscript's default CMYK profile); cyan, magenta and
+/// yellow are then solved for (Newton's method) so that the colour converts
+/// back to itself. Colours outside the CMYK gamut are clipped.
+pub fn rgbToCmyk(rgb_in: [3]f32) [4]f32 {
+    var rgb: [3]f32 = undefined;
+    for (&rgb, rgb_in) |*o, v| o.* = unitF(v);
+    const t = unitF((1 - @max(rgb[0], @max(rgb[1], rgb[2])) - 0.4) / 0.6);
+    const k: f32 = 0.886 * std.math.pow(f32, t, 1.25);
+    var c: [3]f32 = .{ 1 - rgb[0], 1 - rgb[1], 1 - rgb[2] };
+    var j: [3][3]f32 = undefined;
+    for (0..16) |_| {
+        const f = cmykModel(.{ c[0], c[1], c[2], k }, &j);
+        const e: [3]f32 = .{ f[0] - rgb[0], f[1] - rgb[1], f[2] - rgb[2] };
+        if (@max(@abs(e[0]), @max(@abs(e[1]), @abs(e[2]))) < 1e-4) break;
+        const dx = solve3(j, e) orelse break;
+        for (0..3) |i| c[i] = unitF(c[i] - dx[i]);
+    }
+    return .{ c[0], c[1], c[2], k };
+}
+
+/// sRGB -> DeviceGray: the luminance (D50 Y, as an ICC conversion through
+/// the profile connection space computes it) with the sRGB tone curve, so
+/// that greys keep their value.
+pub fn rgbToGray(rgb: [3]f32) f32 {
+    const m = icc.srgb_to_pcs;
+    const y = m[3] * icc.srgbDecode(unitF(rgb[0])) + m[4] * icc.srgbDecode(unitF(rgb[1])) + m[5] * icc.srgbDecode(unitF(rgb[2]));
+    return @floatCast(icc.srgbEncode(y));
+}
+
+/// Linear sRGB -> CIE XYZ (D65).
+const srgb_to_xyz = [9]f64{ 0.4124, 0.3576, 0.1805, 0.2126, 0.7152, 0.0722, 0.0193, 0.1192, 0.9505 };
+
+/// sRGB -> XYZ relative to `white` normalised to Y = 1 (the inverse of
+/// the first steps of `xyzToSrgb`).
+fn srgbToXyz(rgb: [3]f32, white: [3]f64) [3]f64 {
+    var lin: [3]f64 = undefined;
+    for (&lin, rgb) |*l, v| l.* = icc.srgbDecode(unitF(v));
+    const m = srgb_to_xyz;
+    const xyz: [3]f64 = .{
+        m[0] * lin[0] + m[1] * lin[1] + m[2] * lin[2],
+        m[3] * lin[0] + m[4] * lin[1] + m[5] * lin[2],
+        m[6] * lin[0] + m[7] * lin[1] + m[8] * lin[2],
+    };
+    const wn: [3]f64 = if (white[1] > 0) .{ white[0] / white[1], 1, white[2] / white[1] } else d65_white;
+    return bradford(xyz, d65_white, wn);
+}
+
+/// Inverse of a positive power, safe for any input.
+fn root(v: f64, g: f64) f32 {
+    if (!(v > 0)) return 0;
+    if (!(g > 0)) return @floatCast(@min(v, 1));
+    return @floatCast(@min(1, std.math.pow(f64, v, 1 / g)));
 }
 
 const d65_white: [3]f64 = .{ 0.9505, 1.0, 1.089 };
