@@ -6,19 +6,30 @@
 //!   GET    /api/docs                          list open documents
 //!   POST   /api/docs?name=&password=          open a PDF (raw request body)
 //!   GET    /api/docs/:id                      document info (pages, metadata, outline,
-//!                                             attachments, form fields, annotations)
+//!                                             attachments, form fields, annotations,
+//!                                             signature field counts)
 //!   DELETE /api/docs/:id                      close
 //!   GET    /api/docs/:id/pdf                  current PDF bytes (for PDF.js)
 //!   GET    /api/docs/:id/download?object_streams=1&name=
 //!   POST   /api/docs/:id/download             JSON {object_streams, name, encrypt:{...}}
 //!   POST   /api/docs/:id/ops                  JSON op, or {"ops":[...], "version":N}; the
-//!                                             reply adds `notes` and `select` {page, index}
+//!                                             reply adds `notes`, `warnings` and `select`
+//!                                             {page, index}. Edits of a signed document are
+//!                                             appended as incremental updates
 //!   POST   /api/docs/:id/undo | /redo
 //!   GET    /api/docs/:id/text?page=N          extracted text (all pages without `page`)
 //!   GET    /api/docs/:id/content?page=N       what the page's own content draws: objects
 //!                                             (id, kind, bbox) and text lines, for content_* ops
 //!   GET    /api/docs/:id/render?page=N&dpi=D  the page as PNG (`annots=0`, `gray=1`)
-//!   GET    /api/docs/:id/signatures           signature fields and verification verdicts
+//!   GET    /api/docs/:id/signatures?online=1  signature fields and verification verdicts, with
+//!                                             what the report describes (version, edited,
+//!                                             rewritten, decrypted, online); `online=1` also
+//!                                             asks the CAs about revocation (network requests)
+//!   POST   /api/docs/:id/sign                 JSON {cert, key, chain?, field?, page?, rect?,
+//!                                             name?, reason?, location?, contact?, tsa?,
+//!                                             tsa_user?, tsa_password?, ltv?, version?}: sign
+//!                                             in a new revision; the key is used for this
+//!                                             request only and never stored
 //!   GET    /api/docs/:id/attachments/:i       embedded file bytes
 //!   POST   /api/blobs?name=                   upload a resource (image/PDF) for later ops
 //!
@@ -30,6 +41,7 @@ const server = @import("server.zig");
 const session = @import("session.zig");
 const annots = @import("annots.zig");
 const assets = @import("assets.zig");
+const secret = @import("secret.zig");
 const Allocator = std.mem.Allocator;
 const Stringify = std.json.Stringify;
 const Exchange = server.Exchange;
@@ -99,6 +111,7 @@ pub fn handle(x: *Exchange) !void {
         if (eql(sub, "content")) return if (x.method == .GET) listContent(x, sess) else methodNotAllowed(x);
         if (eql(sub, "render")) return if (x.method == .GET) renderPage(x, sess) else methodNotAllowed(x);
         if (eql(sub, "signatures")) return if (x.method == .GET) signatures(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "sign")) return if (x.method == .POST) signDoc(x, sess) else methodNotAllowed(x);
     }
     if (n == 4 and eql(sub, "attachments")) {
         if (x.method != .GET) return methodNotAllowed(x);
@@ -223,11 +236,13 @@ fn baseName(path: []const u8) []const u8 {
     return if (p.len == 0) "document.pdf" else p;
 }
 
-/// Extra fields of an ops reply: notes for the status bar, and the
-/// annotation an op created or moved.
+/// Extra fields of an ops reply: notes for the status bar, warnings, the
+/// annotation an op created or moved, and the field a signature went into.
 const Outcome = struct {
     notes: []const []const u8 = &.{},
+    warnings: []const []const u8 = &.{},
     select: ?annots.Location = null,
+    signed_field: ?[]const u8 = null,
 };
 
 fn sendInfo(x: *Exchange, sess: *Session, status: Status, out: Outcome) !void {
@@ -271,9 +286,17 @@ fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, out: Outcome) !void {
         try jw.objectField("notes");
         try jw.write(out.notes);
     }
+    if (out.warnings.len > 0) {
+        try jw.objectField("warnings");
+        try jw.write(out.warnings);
+    }
     if (out.select) |sel| {
         try jw.objectField("select");
         try jw.write(sel);
+    }
+    if (out.signed_field) |f| {
+        try jw.objectField("signedField");
+        try jw.write(f);
     }
 
     const doc = sess.doc(x.gpa()) catch |err| {
@@ -358,7 +381,33 @@ fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, out: Outcome) !void {
         try jw.write(items);
     } else |err| try sectionError(jw, "annotations", err);
 
+    // Signature fields, counted (GET signatures checks them).
+    if (signatureCounts(doc, arena)) |counts| {
+        try jw.objectField("signatures");
+        try jw.write(counts);
+    } else |err| try sectionError(jw, "signatures", err);
+
     try jw.endObject();
+}
+
+const SignatureCounts = struct {
+    /// Signature fields, signed or not.
+    fields: usize = 0,
+    /// Signed fields, document time stamps included.
+    signed: usize = 0,
+    /// Document time stamps.
+    timestamps: usize = 0,
+};
+
+fn signatureCounts(doc: *pdf.Document, a: Allocator) !SignatureCounts {
+    var c: SignatureCounts = .{};
+    for (try pdf.signature.collectFields(doc, a)) |f| {
+        c.fields += 1;
+        const v = (try doc.getDict(f.dict, "V")) orelse continue;
+        c.signed += 1;
+        if (v.isType("DocTimeStamp")) c.timestamps += 1;
+    }
+    return c;
 }
 
 /// Serialize plain data (numbers, strings, enums, optionals, slices, structs
@@ -555,19 +604,343 @@ fn undoRedo(x: *Exchange, sess: *Session, undo: bool) !void {
 
 // Text, attachments, blobs
 
-/// The `pdftools signatures --json` report of the current document. An
-/// encrypted file is reported as opened while no edit has been made (the
-/// session holds a decrypted rewrite).
+/// What a signature report describes, sent before its fields.
+const ReportState = struct {
+    /// The document version checked.
+    version: u32,
+    /// The document was edited since it was opened (it is not the file as
+    /// opened).
+    edited: bool,
+    /// An edit rewrote the signed document in full (see
+    /// `Session.rewritten`): its signatures no longer verify.
+    rewritten: bool,
+    /// The file was encrypted and its signatures were checked when it was
+    /// opened; the editor works on a decrypted copy, which is not signed.
+    decrypted: bool,
+    /// Revocation was also checked with the CAs.
+    online: bool = false,
+};
+
+/// `report` (a JSON object) with the fields of `state` in front.
+fn withState(a: Allocator, report: []const u8, state: ReportState) ![]const u8 {
+    var aw: std.Io.Writer.Allocating = .init(a);
+    var jw: Stringify = .{ .writer = &aw.writer };
+    try jw.write(state);
+    const head = aw.written();
+    const body = std.mem.trim(u8, report, " \t\r\n");
+    if (body.len < 2 or body[0] != '{') return error.InvalidReport;
+    const rest = std.mem.trimStart(u8, body[1..], " \t\r\n");
+    const sep: []const u8 = if (rest.len > 0 and rest[0] == '}') "" else ",";
+    return std.mem.concat(a, u8, &.{ head[0 .. head.len - 1], sep, rest });
+}
+
+/// GET /api/docs/:id/signatures: the `pdftools signatures --json` report
+/// of the current document, after `ReportState`. An encrypted file is
+/// reported as opened while no edit has been made (the session holds a
+/// decrypted rewrite). With `online=1`, revocation is also checked with the
+/// CAs: network requests, made without holding the document.
 fn signatures(x: *Exchange, sess: *Session) !void {
     const gpa = x.gpa();
-    sess.mutex.lockUncancelable(x.io());
-    defer sess.mutex.unlock(x.io());
-    if (sess.pristine) if (sess.opened_signatures) |j| return x.sendJson(.ok, j);
-    const doc = sess.doc(gpa) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
-    const json = x.server.store.signatureReport(x.arena, doc, sess.bytes, null) catch |err| {
+    const store = &x.server.store;
+    const online = x.queryFlag("online");
+    var state: ReportState = undefined;
+    var bytes: []const u8 = undefined;
+    {
+        sess.mutex.lockUncancelable(x.io());
+        defer sess.mutex.unlock(x.io());
+        state = .{ .version = sess.version, .edited = !sess.pristine, .rewritten = sess.rewritten, .decrypted = sess.opened_signatures != null };
+        if (sess.pristine) if (sess.opened_signatures) |j| {
+            if (online) return x.sendError(.conflict, "OnlineCheckUnavailable", "the signatures were checked on the encrypted file as opened, which the editor does not keep; " ++
+                "check that file with pdftools signatures --online");
+            return x.sendJson(.ok, try withState(x.arena, j, state));
+        };
+        if (!online) {
+            const doc = sess.doc(gpa) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
+            const json = store.signatureReport(x.arena, doc, sess.bytes, null, null) catch |err| {
+                return x.sendError(.internal_server_error, @errorName(err), "cannot read the signatures");
+            };
+            return x.sendJson(.ok, try withState(x.arena, json, state));
+        }
+        bytes = try x.arena.dupe(u8, sess.bytes);
+    }
+    const doc = pdf.Document.open(gpa, bytes, .{ .borrow = true }) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
+    defer doc.deinit();
+    var http: pdf.net.Http = .{ .gpa = gpa, .io = x.io() };
+    var net_state: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = x.io() };
+    const json = store.signatureReport(x.arena, doc, bytes, null, &net_state) catch |err| {
         return x.sendError(.internal_server_error, @errorName(err), "cannot read the signatures");
     };
-    return x.sendJson(.ok, json);
+    state.online = true;
+    return x.sendJson(.ok, try withState(x.arena, json, state));
+}
+
+// Signing
+
+/// POST /api/docs/:id/sign. `cert`, `key` and `chain` are PEM text, or the
+/// base64 (or a data: URL) of a PEM or DER file; the certificates come from
+/// `key` when `cert` is empty. `rect` is [x0, y0, x1, y1] of a new visible
+/// field on `page`; see sign.Options for the rest.
+const SignReq = struct {
+    version: ?u32 = null,
+    cert: []const u8 = "",
+    key: []const u8 = "",
+    chain: ?[]const u8 = null,
+    field: ?[]const u8 = null,
+    page: ?u32 = null,
+    rect: ?[4]f64 = null,
+    name: ?[]const u8 = null,
+    reason: ?[]const u8 = null,
+    location: ?[]const u8 = null,
+    contact: ?[]const u8 = null,
+    tsa: ?[]const u8 = null,
+    tsa_user: ?[]const u8 = null,
+    tsa_password: ?[]const u8 = null,
+    ltv: bool = false,
+};
+
+/// Largest sign request: a key and certificates.
+const max_sign_body = 4 << 20;
+
+/// A file sent as PEM text, or base64 of its bytes; null if neither.
+fn fileInput(a: Allocator, s: []const u8) !?[]const u8 {
+    if (std.mem.indexOf(u8, s, "-----BEGIN ") != null) return s;
+    const b64 = if (std.mem.indexOf(u8, s, "base64,")) |i| s[i + "base64,".len ..] else s;
+    const dec = std.base64.standard.decoderWithIgnore(" \t\r\n");
+    const buf = try a.alloc(u8, dec.calcSizeUpperBound(b64.len));
+    const n = dec.decode(buf, b64) catch return null;
+    if (n == 0) return null;
+    return buf[0..n];
+}
+
+/// Why a request is refused.
+const Refusal = struct { status: Status, code: []const u8, msg: []const u8 };
+
+const Credentials = struct {
+    key: pdf.keys.PrivateKey,
+    /// The signer's certificate, then its chain (DER).
+    certs: []const []const u8,
+};
+
+/// The key and certificates of a sign request, parsed in `sa` (secret
+/// memory), or why they are refused (messages in `a`).
+fn readCredentials(sa: Allocator, a: Allocator, req: SignReq, out: *Credentials) !?Refusal {
+    if (req.key.len == 0) return .{ .status = .bad_request, .code = "MissingKey", .msg = "send the private key ('key')" };
+    const key_file = (try fileInput(sa, req.key)) orelse
+        return .{ .status = .unprocessable_entity, .code = "InvalidKey", .msg = "the private key is neither PEM text nor base64" };
+    out.key = pdf.keys.parse(sa, key_file) catch |err| return .{ .status = .unprocessable_entity, .code = @errorName(err), .msg = switch (err) {
+        error.EncryptedKey => "the private key is encrypted, which is not supported; decrypt it first, e.g. openssl pkey -in key.pem -out plain-key.pem",
+        error.Pkcs12NotSupported => "PKCS #12 files are not supported; extract the key and certificates with openssl pkcs12 -in id.p12 -nodes -out id.pem " ++
+            "and choose that file as both the key and the certificate",
+        error.UnsupportedKey => "unsupported key type (RSA and EC P-256/P-384 keys are supported)",
+        error.KeyTooSmall => "RSA keys must have at least 2048 bits",
+        error.KeyTooLarge => "RSA keys may have at most 4096 bits",
+        error.OutOfMemory => return error.OutOfMemory,
+        else => "no private key in the key file",
+    } };
+    var certs: std.ArrayList([]const u8) = .empty;
+    // Without `cert`, the certificates come from the key file (PEM).
+    const separate = req.cert.len > 0;
+    for ([_]?[]const u8{ if (separate) req.cert else null, optText(req.chain) }, 0..) |input, i| {
+        const what = if (i == 0) "certificate" else "chain";
+        const file = if (input) |text|
+            (try fileInput(sa, text)) orelse return .{
+                .status = .unprocessable_entity,
+                .code = "InvalidCertificate",
+                .msg = try std.fmt.allocPrint(a, "the {s} is neither PEM text nor base64", .{what}),
+            }
+        else if (i == 0) key_file else continue;
+        const blocks: []const pdf.der.PemBlock = pdf.der.pemBlocks(sa, file) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => &.{},
+        };
+        const before = certs.items.len;
+        for (blocks) |b| {
+            const unlabeled = b.label.len == 0 and (i > 0 or separate);
+            if (!unlabeled and !std.mem.eql(u8, b.label, "CERTIFICATE")) continue;
+            _ = pdf.x509.Certificate.parse(b.der) catch
+                return .{ .status = .unprocessable_entity, .code = "InvalidCertificate", .msg = try std.fmt.allocPrint(a, "the {s} file holds a certificate that cannot be parsed", .{what}) };
+            try certs.append(sa, b.der);
+        }
+        if (certs.items.len == before) return .{ .status = .unprocessable_entity, .code = "MissingCertificate", .msg = if (i > 0)
+            "no certificate in the chain file"
+        else if (separate)
+            "no certificate in the certificate file (PEM or DER; PKCS #12 files are not supported)"
+        else
+            "send the signer's certificate ('cert'), or a key file that holds it" };
+    }
+    out.certs = certs.items;
+    return null;
+}
+
+/// Optional text: empty counts as absent.
+fn optText(s: ?[]const u8) ?[]const u8 {
+    const v = s orelse return null;
+    return if (v.len == 0) null else v;
+}
+
+/// Sign the document in a new revision (an incremental update), as
+/// `pdftools sign` does. The key, the certificates and the TSA password
+/// live in memory that is zeroed when the request ends (secret.zig),
+/// together with everything derived from them: the parsed request, the
+/// signing document and the HTTP client of the time-stamping authority.
+/// Nothing of them is logged or kept. The document is not held while the
+/// time-stamping authority and the CAs are asked.
+fn signDoc(x: *Exchange, sess: *Session) !void {
+    const gpa = x.gpa();
+    const io = x.io();
+    var zeroing: secret.ZeroingAllocator = .{ .parent = gpa };
+    const z = zeroing.allocator();
+    var secret_arena: std.heap.ArenaAllocator = .init(z);
+    defer secret_arena.deinit();
+    const sa = secret_arena.allocator();
+    // The connection closes after the reply, and the server clears its
+    // receive buffer then.
+    x.keep_alive = false;
+    const body = try x.readBodyMax(sa, max_sign_body);
+    const req = std.json.parseFromSliceLeaky(SignReq, sa, body, .{ .ignore_unknown_fields = true }) catch
+        return x.sendError(.bad_request, "InvalidJson", "expected {cert, key, chain?, field?, page?, rect?, name?, reason?, location?, contact?, tsa?, tsa_user?, tsa_password?, ltv?, version?}");
+
+    var opts: pdf.sign.Options = .{ .cert = "", .key = undefined, .time = 0 };
+    opts.field = optText(req.field);
+    opts.name = optText(req.name);
+    opts.reason = optText(req.reason);
+    opts.location = optText(req.location);
+    opts.contact = optText(req.contact);
+    if (req.page) |p| opts.page = p;
+    if (req.rect) |r| {
+        for (r) |v| if (!std.math.isFinite(v)) return x.sendError(.bad_request, "BadRect", "rect must be [x0, y0, x1, y1] in points");
+        opts.rect = .{ @min(r[0], r[2]), @min(r[1], r[3]), @abs(r[2] - r[0]), @abs(r[3] - r[1]) };
+    }
+
+    // The key, then the certificates: the first signs, the rest are its chain.
+    var creds: Credentials = undefined;
+    if (try readCredentials(sa, x.arena, req, &creds)) |r| return x.sendError(r.status, r.code, r.msg);
+    opts.key = &creds.key;
+    opts.cert = creds.certs[0];
+    opts.chain = creds.certs[1..];
+
+    // The time-stamping authority (and the CAs, for LTV), through an HTTP
+    // client whose buffers are zeroed too: they hold the TSA password.
+    var http: pdf.net.Http = .{ .gpa = z, .io = io };
+    var tsa: pdf.tsp.Client = undefined;
+    if (optText(req.tsa)) |url| {
+        if (!pdf.net.allowedUrl(url, true)) return x.sendError(.unprocessable_entity, "BadTsaUrl", "the time-stamping authority needs an http: or https: URL");
+        const user = optText(req.tsa_user);
+        const password = optText(req.tsa_password);
+        if (password != null and user == null) return x.sendError(.unprocessable_entity, "BadTsaUser", "a TSA password needs a TSA user name");
+        if (user) |u| if (std.mem.indexOfScalar(u8, u, ':') != null) return x.sendError(.unprocessable_entity, "BadTsaUser", "the TSA user name may not contain ':'");
+        tsa = .{ .fetcher = http.fetcher(), .io = io, .url = url, .user = user, .password = password };
+        opts.tsa = &tsa;
+    } else if (optText(req.tsa_user) != null or optText(req.tsa_password) != null) {
+        return x.sendError(.unprocessable_entity, "BadTsaUser", "a TSA user name and password go with a TSA URL");
+    }
+
+    // A copy of the document, to sign without holding it.
+    var version: u32 = undefined;
+    var bytes: []const u8 = undefined;
+    {
+        sess.mutex.lockUncancelable(io);
+        defer sess.mutex.unlock(io);
+        if (req.version) |v| if (v != sess.version) {
+            const msg = try std.fmt.allocPrint(x.arena, "the document changed (version {d}, expected {d}); reload and retry", .{ sess.version, v });
+            return x.sendError(.conflict, "VersionConflict", msg);
+        };
+        version = sess.version;
+        bytes = try x.arena.dupe(u8, sess.bytes);
+    }
+
+    opts.time = std.Io.Timestamp.now(io, .real).toSeconds();
+    var notes: std.ArrayList([]const u8) = .empty;
+    var doc = pdf.Document.open(z, bytes, .{ .borrow = true }) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
+    defer doc.deinit();
+    // A damaged file cannot be updated incrementally. Unsigned, it is
+    // rewritten first, as any edit would; signed, rewriting would break its
+    // signatures, so sign() refuses it.
+    if (doc.repaired and !(pdf.signature.anySigned(doc) catch true)) {
+        const clean = pdf.writer.saveToBytes(doc, x.arena, .{}) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot rewrite the damaged document");
+        const reopened = pdf.Document.open(z, clean, .{ .borrow = true }) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse the rewritten document");
+        doc.deinit();
+        doc = reopened;
+        try notes.append(x.arena, "the damaged file was rewritten before signing");
+    }
+    const signed = pdf.sign.sign(doc, z, io, opts) catch |err| return signError(x, doc, err, if (opts.tsa) |t| t.problem() else "");
+    defer z.free(signed.bytes);
+    const field = try x.arena.dupe(u8, signed.field);
+    try notes.append(x.arena, try std.fmt.allocPrint(x.arena, "signed field {s}", .{field}));
+    if (opts.tsa != null) try notes.append(x.arena, "with a signature time stamp");
+
+    var out: []const u8 = signed.bytes;
+    var ltv_bytes: ?[]u8 = null;
+    defer if (ltv_bytes) |b| z.free(b);
+    if (req.ltv) {
+        const d2 = pdf.Document.open(z, signed.bytes, .{ .borrow = true }) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse the signed document");
+        defer d2.deinit();
+        var online: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = io };
+        const data = pdf.sign.validationData(d2, d2.allocator(), signed.field, &online, opts.time) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return x.sendError(.internal_server_error, @errorName(err), "cannot read the new signature"),
+        };
+        for (data.verdicts.items) |v| {
+            const what = switch (v.state) {
+                .good, .revoked => try std.fmt.allocPrint(x.arena, "{s} ({s})", .{ @tagName(v.state), v.method.?.text() }),
+                .unknown => try std.fmt.allocPrint(x.arena, "no answer: {s}", .{v.note orelse "?"}),
+                .not_checked => try std.fmt.allocPrint(x.arena, "not checked: {s}", .{v.note orelse "?"}),
+            };
+            try notes.append(x.arena, try std.fmt.allocPrint(x.arena, "{s}: {s}", .{ v.name, what }));
+        }
+        if (data.empty()) {
+            try notes.append(x.arena, "no revocation data could be fetched: the signature was saved without validation data");
+        } else {
+            const with = pdf.sign.addValidationData(d2, z, signed.field, &data) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return x.sendError(.internal_server_error, @errorName(err), "cannot add the validation data"),
+            };
+            ltv_bytes = with.bytes;
+            out = with.bytes;
+            try notes.append(x.arena, try std.fmt.allocPrint(x.arena, "added {d} certificate(s), {d} OCSP response(s) and {d} CRL(s) to the DSS", .{ data.certs.items.len, data.ocsps.items.len, data.crls.items.len }));
+        }
+    }
+
+    const final = try gpa.dupe(u8, out);
+    {
+        sess.mutex.lockUncancelable(io);
+        defer sess.mutex.unlock(io);
+        if (sess.version != version) {
+            gpa.free(final);
+            return x.sendError(.conflict, "VersionConflict", "the document changed while it was being signed; sign again");
+        }
+        sess.commit(gpa, final, "Digital signature") catch |err| {
+            gpa.free(final);
+            return err;
+        };
+    }
+    server.logLine("signed field '{s}' of {s}", .{ server.logSafe(x.arena, field), sess.idSlice() });
+    return sendInfo(x, sess, .ok, .{ .notes = notes.items, .signed_field = field });
+}
+
+fn signError(x: *Exchange, doc: *pdf.Document, err: anyerror, tsa_problem: []const u8) !void {
+    const status: Status, const msg: []const u8 = switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidCertificate => .{ .unprocessable_entity, "the signer's certificate cannot be parsed" },
+        error.KeyDoesNotMatchCertificate => .{ .unprocessable_entity, "the private key does not belong to the signer's certificate (the first one given)" },
+        error.FieldAlreadySigned => .{ .conflict, "this field is signed already" },
+        error.NotASignatureField => .{ .unprocessable_entity, "a form field with this name exists and is not a signature field" },
+        error.FieldExists => .{ .conflict, "this signature field exists already; leave out page and rect to sign it" },
+        error.SeveralEmptyFields => .{ .unprocessable_entity, try std.fmt.allocPrint(x.arena, "the document has several empty signature fields ({s}): choose one", .{
+            try std.mem.join(x.arena, ", ", pdf.sign.emptyFields(doc, x.arena) catch &.{}),
+        }) },
+        error.CertifiedNoChanges => .{ .conflict, "the document is certified with no changes allowed (DocMDP P=1); another signature would invalidate the certification" },
+        error.InvalidFieldName => .{ .unprocessable_entity, "invalid field name (it may not be empty or contain a period)" },
+        error.DuplicateFieldName => .{ .conflict, "a field with this name exists already" },
+        error.InvalidRect => .{ .unprocessable_entity, "the rectangle is too small (at least 2 x 2 points)" },
+        error.PageOutOfRange => .{ .unprocessable_entity, "page index out of range" },
+        error.DamagedDocument => .{ .unprocessable_entity, "the document is damaged (its cross-reference table had to be rebuilt) and signed already: " ++
+            "it cannot be updated incrementally, and rewriting it would break its signatures" },
+        error.TimeStampFailed => .{ .bad_gateway, try std.fmt.allocPrint(x.arena, "cannot time-stamp: {s}", .{tsa_problem}) },
+        error.TimeStampTooLarge => .{ .bad_gateway, "the time-stamp token is larger than the size measured for it; try again" },
+        else => .{ .unprocessable_entity, try std.fmt.allocPrint(x.arena, "cannot sign: {s}", .{@errorName(err)}) },
+    };
+    return x.sendError(status, @errorName(err), msg);
 }
 
 fn extractText(x: *Exchange, sess: *Session) !void {
@@ -970,6 +1343,9 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
         const doc = pdf.Document.open(gpa, sess.bytes, .{ .borrow = true }) catch |err|
             return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
         defer doc.deinit();
+        // Edits of a signed document are appended as an incremental update,
+        // so that its signatures stay valid for what they signed.
+        const signed = pdf.signature.anySigned(doc) catch false;
         var c: ApplyCtx = .{ .x = x, .doc = doc, .sess = sess, .docs = docs };
         defer c.deinit();
 
@@ -1001,7 +1377,8 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
             };
         }
 
-        const out = pdf.writer.saveToBytes(doc, gpa, .{}) catch |err|
+        var warnings: std.ArrayList([]const u8) = .empty;
+        const out = saveEdited(doc, gpa, signed, &c.notes, &warnings, arena) catch |err|
             return x.sendError(.internal_server_error, @errorName(err), "cannot serialize the edited document");
         const label = if (ops.items.len == 1) opLabel(ops.items[0].op) else blk: {
             const first = opLabel(ops.items[0].op);
@@ -1009,13 +1386,31 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
             for (ops.items) |op| same = same and eql(op.op, ops.items[0].op);
             break :blk if (same) first else "Multiple edits";
         };
-        sess.commit(gpa, out, label) catch |err| {
+        sess.commitEdit(gpa, out, label, warnings.items.len > 0) catch |err| {
             gpa.free(out);
             return err;
         };
-        outcome = .{ .notes = c.notes.items, .select = c.select };
+        outcome = .{ .notes = c.notes.items, .warnings = warnings.items, .select = c.select };
     }
     return sendInfo(x, sess, .ok, outcome);
+}
+
+/// The edited document's bytes (owned by `gpa`): an incremental update
+/// after the file's own bytes when it is `signed`, else a rewrite. A signed
+/// file whose cross-reference data is damaged can only be rewritten, which
+/// breaks its signatures: that adds a warning.
+fn saveEdited(doc: *pdf.Document, gpa: Allocator, signed: bool, notes: *std.ArrayList([]const u8), warnings: *std.ArrayList([]const u8), a: Allocator) ![]u8 {
+    if (signed) {
+        if (pdf.writer.saveIncremental(doc, gpa)) |out| {
+            try notes.append(a, "added as an incremental update: the signatures stay valid for what they signed");
+            return out;
+        } else |err| switch (err) {
+            error.DamagedDocument => try warnings.append(a, "the document's cross-reference data is damaged, so the edit rewrote the file: " ++
+                "its signatures no longer verify (undo restores them)"),
+            else => |e| return e,
+        }
+    }
+    return pdf.writer.saveToBytes(doc, gpa, .{});
 }
 
 fn allPages(a: Allocator, n: usize) ![]u32 {
@@ -1392,4 +1787,118 @@ test contentDisposition {
     const v = try contentDisposition(arena.allocator(), "attachment", "a\"b\r\nX-Evil: 1;\xc3\xa9.pdf");
     try std.testing.expectEqualStrings("attachment; filename=\"a_b__X-Evil: 1;__.pdf\"; " ++
         "filename*=UTF-8''a%22b%0D%0AX-Evil%3A%201%3B%C3%A9.pdf", v);
+}
+
+test withState {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const state: ReportState = .{ .version = 3, .edited = true, .rewritten = false, .decrypted = false };
+    try std.testing.expectEqualStrings(
+        "{\"version\":3,\"edited\":true,\"rewritten\":false,\"decrypted\":false,\"online\":false,\"signatures\":[]}",
+        try withState(a, "{\"signatures\":[]}", state),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"version\":3,\"edited\":true,\"rewritten\":false,\"decrypted\":false,\"online\":false}",
+        try withState(a, " { } ", state),
+    );
+    try std.testing.expectError(error.InvalidReport, withState(a, "[]", state));
+}
+
+fn base64Test(a: Allocator, bytes: []const u8) ![]const u8 {
+    const enc = std.base64.standard.Encoder;
+    return enc.encode(try a.alloc(u8, enc.calcSize(bytes.len)), bytes);
+}
+
+/// A sign request with the fixture files (null: the fixtures are missing).
+fn fixtureRequest(a: Allocator, key: []const u8, cert: []const u8, base64: bool) !?SignReq {
+    const k = pdf.keys.readFixture(a, key) orelse return null;
+    const c = pdf.keys.readFixture(a, cert) orelse return null;
+    if (!base64) return .{ .key = k, .cert = c };
+    return .{ .key = try base64Test(a, k), .cert = try std.mem.concat(a, u8, &.{ "data:application/x-pem-file;base64,", try base64Test(a, c) }) };
+}
+
+test readCredentials {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var creds: Credentials = undefined;
+
+    // PEM text, and base64 of the files (a data: URL too).
+    for ([_]bool{ false, true }) |b64| {
+        const req = (try fixtureRequest(a, "signer-rsa.key", "signer-rsa.pem", b64)) orelse return error.SkipZigTest;
+        try t.expectEqual(@as(?Refusal, null), try readCredentials(a, a, req, &creds));
+        try t.expectEqual(@as(usize, 1), creds.certs.len);
+    }
+    // A chain, and a key file holding its certificate.
+    var req = (try fixtureRequest(a, "signer-ec.key", "signer-ec.pem", false)).?;
+    req.chain = pdf.keys.readFixture(a, "intermediate.pem").?;
+    try t.expectEqual(@as(?Refusal, null), try readCredentials(a, a, req, &creds));
+    try t.expectEqual(@as(usize, 2), creds.certs.len);
+    const both = try std.mem.concat(a, u8, &.{ req.key, req.cert });
+    try t.expectEqual(@as(?Refusal, null), try readCredentials(a, a, .{ .key = both }, &creds));
+
+    // Refused, with what to do.
+    const Case = struct { req: SignReq, code: []const u8 };
+    const cases = [_]Case{
+        .{ .req = .{ .cert = req.cert }, .code = "MissingKey" },
+        .{ .req = .{ .key = req.key }, .code = "MissingCertificate" },
+        .{ .req = .{ .key = req.key, .cert = "%%%" }, .code = "InvalidCertificate" },
+        .{ .req = .{ .key = "not a key!", .cert = req.cert }, .code = "InvalidKey" },
+        .{ .req = .{ .key = pdf.keys.readFixture(a, "encrypted.key").?, .cert = req.cert }, .code = "EncryptedKey" },
+        .{ .req = .{ .key = try base64Test(a, pdf.keys.readFixture(a, "signer.p12").?), .cert = req.cert }, .code = "Pkcs12NotSupported" },
+        .{ .req = .{ .key = req.key, .cert = req.key }, .code = "MissingCertificate" },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("expected {s}\n", .{c.code});
+        const r = (try readCredentials(a, a, c.req, &creds)) orelse return error.TestUnexpectedResult;
+        try t.expectEqualStrings(c.code, r.code);
+        try t.expect(r.msg.len > 0);
+    }
+}
+
+test "edits of a signed document keep its signatures" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const unsigned = pdf.keys.readFixture(a, "unsigned.pdf") orelse return error.SkipZigTest;
+
+    // Sign as the endpoint does, with credentials from a request.
+    var creds: Credentials = undefined;
+    const req = (try fixtureRequest(a, "signer-rsa.key", "signer-rsa.pem", true)).?;
+    try t.expectEqual(@as(?Refusal, null), try readCredentials(a, a, req, &creds));
+    const signed = blk: {
+        const doc = try pdf.Document.open(t.allocator, unsigned, .{ .borrow = true });
+        defer doc.deinit();
+        try t.expectEqual(SignatureCounts{ .fields = 1 }, try signatureCounts(doc, a));
+        const s = try pdf.sign.sign(doc, a, t.io, .{ .cert = creds.certs[0], .key = &creds.key, .time = 1_800_000_000, .reason = "Approved" });
+        break :blk s.bytes;
+    };
+
+    // An edit: an incremental update, after which the signature verifies
+    // and reports the change; a rewrite would break it.
+    for ([_]bool{ true, false }) |incremental| {
+        const doc = try pdf.Document.open(t.allocator, signed, .{ .borrow = true });
+        defer doc.deinit();
+        try t.expectEqual(SignatureCounts{ .fields = 1, .signed = 1 }, try signatureCounts(doc, a));
+        try pdf.meta.setInfo(doc, "Title", "Edited");
+        var notes: std.ArrayList([]const u8) = .empty;
+        var warnings: std.ArrayList([]const u8) = .empty;
+        const out = try saveEdited(doc, t.allocator, incremental, &notes, &warnings, a);
+        defer t.allocator.free(out);
+        try t.expectEqual(@as(usize, 0), warnings.items.len);
+        try t.expectEqual(incremental, std.mem.startsWith(u8, out, signed));
+
+        const edited = try pdf.Document.open(t.allocator, out, .{ .borrow = true });
+        defer edited.deinit();
+        const sigs = try pdf.signature.verify(edited, a, out, .{});
+        try t.expectEqual(!incremental, sigs[0].broken());
+        if (incremental) {
+            try t.expectEqual(pdf.signature.Status.ok, sigs[0].integrity.status);
+            try t.expectEqual(@as(usize, 1), sigs[0].coverage.later_updates);
+            try t.expectEqualStrings("Approved", sigs[0].reason.?);
+        }
+    }
 }

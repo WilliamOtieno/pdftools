@@ -31,6 +31,8 @@ pub const Snapshot = struct {
     label: []const u8,
     /// The snapshot holds the document as it was opened.
     pristine: bool = false,
+    /// See `Session.rewritten`.
+    rewritten: bool = false,
 };
 
 pub const Session = struct {
@@ -45,6 +47,10 @@ pub const Session = struct {
     cached: ?*pdf.Document = null,
     /// `bytes` is the document as it was opened (no edit, or all undone).
     pristine: bool = true,
+    /// An edit leading to `bytes` rewrote a signed document in full (its
+    /// cross-reference data was damaged, so it could not be updated
+    /// incrementally): signatures that verified before no longer do.
+    rewritten: bool = false,
     /// Signature report (JSON) of an encrypted file as opened: the session
     /// keeps a decrypted rewrite, on which the signatures no longer verify.
     opened_signatures: ?[]u8 = null,
@@ -72,11 +78,18 @@ pub const Session = struct {
     /// Install `new_bytes` (owned by gpa) as the current state; the previous
     /// state becomes an undo step. Clears redo. Caller holds `mutex`.
     pub fn commit(s: *Session, gpa: Allocator, new_bytes: []u8, label: []const u8) !void {
+        return s.commitEdit(gpa, new_bytes, label, false);
+    }
+
+    /// `commit`, where `rewrote_signed` tells that `new_bytes` is a full
+    /// rewrite of a signed document (see `rewritten`).
+    pub fn commitEdit(s: *Session, gpa: Allocator, new_bytes: []u8, label: []const u8, rewrote_signed: bool) !void {
         try s.undo.ensureUnusedCapacity(gpa, 1);
         s.dropCache();
-        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = label, .pristine = s.pristine });
+        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = label, .pristine = s.pristine, .rewritten = s.rewritten });
         s.bytes = new_bytes;
         s.pristine = false;
+        s.rewritten = s.rewritten or rewrote_signed;
         s.version += 1;
         for (s.redo.items) |snap| gpa.free(snap.bytes);
         s.redo.clearRetainingCapacity();
@@ -88,9 +101,10 @@ pub const Session = struct {
         try s.redo.ensureUnusedCapacity(gpa, 1);
         const snap = s.undo.pop().?;
         s.dropCache();
-        s.redo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine });
+        s.redo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine, .rewritten = s.rewritten });
         s.bytes = snap.bytes;
         s.pristine = snap.pristine;
+        s.rewritten = snap.rewritten;
         s.version += 1;
         return true;
     }
@@ -100,9 +114,10 @@ pub const Session = struct {
         try s.undo.ensureUnusedCapacity(gpa, 1);
         const snap = s.redo.pop().?;
         s.dropCache();
-        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine });
+        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine, .rewritten = s.rewritten });
         s.bytes = snap.bytes;
         s.pristine = snap.pristine;
+        s.rewritten = snap.rewritten;
         s.version += 1;
         return true;
     }
@@ -186,13 +201,15 @@ pub const Store = struct {
     }
 
     /// The signature report (JSON, owned by `alloc`) of `doc`, which was
-    /// opened from `file`.
-    pub fn signatureReport(st: *Store, alloc: Allocator, doc: *pdf.Document, file: []const u8, note: ?[]const u8) ![]u8 {
+    /// opened from `file`. With `online`, revocation is also checked with
+    /// the CAs (network requests).
+    pub fn signatureReport(st: *Store, alloc: Allocator, doc: *pdf.Document, file: []const u8, note: ?[]const u8, online: ?*pdf.revocation.Online) ![]u8 {
         var arena: std.heap.ArenaAllocator = .init(st.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         var opts = st.trustRoots().options();
         opts.now = std.Io.Timestamp.now(st.io, .real).toSeconds();
+        opts.online = online;
         const sigs = try pdf.signature.verify(doc, a, file, opts);
         var out: std.Io.Writer.Allocating = .init(alloc);
         errdefer out.deinit();
@@ -233,7 +250,7 @@ pub const Store = struct {
             if (d.isEncrypted()) {
                 if (pdf.signature.anySigned(d) catch false) {
                     opened_signatures = st.signatureReport(gpa, d, owned, "checked on the encrypted file as opened; " ++
-                        "the editor works on a decrypted copy, which is not signed") catch |err| switch (err) {
+                        "the editor works on a decrypted copy, which is not signed", null) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => null,
                     };
@@ -370,6 +387,27 @@ test "session undo/redo bookkeeping" {
     try std.testing.expectEqual(@as(u32, 4), s.version);
     for (0..max_undo + 5) |_| try s.commit(gpa, try gpa.dupe(u8, "x"), "e");
     try std.testing.expectEqual(@as(usize, max_undo), s.undo.items.len);
+}
+
+test "the rewritten flag follows undo and redo" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var st: Store = .init(gpa, threaded.io());
+    defer st.deinit();
+
+    const s = try st.open("t.pdf", try pdf.document.buildTestPdf(gpa, 1), "");
+    defer st.release(s);
+    try s.commitEdit(gpa, try gpa.dupe(u8, "v2"), "a", true);
+    try std.testing.expect(s.rewritten and !s.pristine);
+    // A later incremental edit keeps it: the signatures stay broken.
+    try s.commit(gpa, try gpa.dupe(u8, "v3"), "b");
+    try std.testing.expect(s.rewritten);
+    try std.testing.expect(try s.undoStep(gpa));
+    try std.testing.expect(try s.undoStep(gpa));
+    try std.testing.expect(!s.rewritten and s.pristine);
+    try std.testing.expect(try s.redoStep(gpa));
+    try std.testing.expect(s.rewritten and !s.pristine);
 }
 
 test "undoing a page content edit restores the original bytes" {
