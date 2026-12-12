@@ -94,10 +94,6 @@ pub const sign_usage =
     \\         [--tsa URL [--tsa-user USER --tsa-password PW]]
     \\  adds a PAdES signature (ETSI.CAdES.detached, SHA-256) in an incremental update; the
     \\  original bytes and earlier signatures stay intact. Output defaults to stdout.
-    \\  --tsa      an RFC 3161 time-stamping authority (http: or https: URL): the signature
-    \\             gets a trusted time stamp (PAdES baseline T). The TSA sees a digest of the
-    \\             signature, nothing of the document; two requests are made (the first
-    \\             measures the token)
     \\  --field    an empty signature field to sign, or the name of a new field; without it the
     \\             document's only empty signature field is signed (several: name one), and a
     \\             new field (SignatureN) is made when it has none or --page/--rect is given
@@ -110,6 +106,10 @@ pub const sign_usage =
     \\             --chain adds more certificates
     \\  --key      unencrypted PEM private key: RSA 2048-4096 bits (PKCS #1 or #8) or
     \\             EC P-256/P-384 (SEC1 or PKCS #8)
+    \\  --tsa      an RFC 3161 time-stamping authority (http: or https: URL): the signature
+    \\             gets a trusted time stamp (PAdES baseline T). The TSA sees a digest of the
+    \\             signature, nothing of the document; two requests are made (the first
+    \\             measures the token)
     \\  encrypted input is signed with its encryption kept (--password: user or owner password);
     \\  a document certified with no changes allowed (DocMDP P=1) is refused
 ;

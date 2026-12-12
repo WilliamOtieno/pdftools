@@ -852,7 +852,7 @@ fn revocationSummary(a: Allocator, r: *const Revocation, online: bool) !Check {
     const when = try std.fmt.allocPrint(a, "{s} ({s}{s})", .{
         try der.formatTime(a, t),
         r.time_source orelse "?",
-        if (r.time_trusted) "" else "; claimed by the signer, not trusted",
+        if (r.time_trusted) "" else "; not trusted",
     });
     if (r.certificates.len == 0) return .{ .status = .ok, .message = "nothing to check: the signer's certificate is itself a trust anchor" };
     // The gravest revocation: before the time, then after a claimed
