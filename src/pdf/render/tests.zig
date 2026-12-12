@@ -232,6 +232,41 @@ test "JPXDecode: a palette mapping that loses a channel" {
     try testing.expectEqual(0, r.warnings);
 }
 
+test "JPXDecode: the JP2 file's ICC profile is applied" {
+    const gpa = testing.allocator;
+    const orig = try readJpxFixture("icc.jp2");
+    defer gpa.free(orig);
+    // The same image with the profile's tone curves made linear (gamma 1
+    // instead of 2.2): colour managed, its midtones come out lighter.
+    const linear = try gpa.dupe(u8, orig);
+    defer gpa.free(linear);
+    const curve = "curv\x00\x00\x00\x00\x00\x00\x00\x01\x02\x33";
+    var patched: usize = 0;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, linear, at, curve)) |i| : (at = i + curve.len) {
+        linear[i + curve.len - 2] = 1;
+        linear[i + curve.len - 1] = 0;
+        patched += 1;
+    }
+    try testing.expectEqual(3, patched);
+    const im1 = try jpxObject("/Width 37/Height 30", orig);
+    defer gpa.free(im1);
+    const im2 = try jpxObject("/Width 37/Height 30", linear);
+    defer gpa.free(im2);
+    var r = try renderPdf(.{
+        .media = "[0 0 128 48]",
+        .content = "q 64 0 0 48 0 0 cm /Im1 Do Q q 64 0 0 48 64 0 cm /Im2 Do Q",
+        .resources = "<</XObject<</Im1 5 0 R/Im2 6 0 R>>>>",
+    }, &.{ im1, im2 }, .{});
+    defer r.deinit();
+    try testing.expectEqual(0, r.warnings);
+    var sums = [2]u64{ 0, 0 };
+    for (0..48) |y| for (0..64) |x| for (0..2) |k| {
+        for (r.px(x + 64 * k, y)) |v| sums[k] += v;
+    };
+    try testing.expect(sums[1] > sums[0] + sums[0] / 10);
+}
+
 test "axial shading" {
     var r = try renderPdf(.{
         .content = "/S sh",

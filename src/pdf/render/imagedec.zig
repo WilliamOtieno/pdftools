@@ -447,14 +447,21 @@ fn decodeJpx(ctx: Ctx, d: *const Dict, data: []const u8, interpolate: bool, targ
     }
 
     // The JPX colour space unless the dictionary has one that fits. An
-    // embedded ICC profile (img.icc) stands for the device space with as
-    // many components.
+    // embedded ICC profile (img.icc) is applied with colour management, and
+    // otherwise (or when it is unusable) stands for the device space with
+    // as many components.
     var cs: *const color.ColorSpace = switch (img.space) {
         .gray => &color.ColorSpace.gray,
         .srgb => &color.ColorSpace.rgb,
         .cmyk => &color.ColorSpace.cmyk,
         .icc, .unknown => jpxDefault(ncolor),
     };
+    if (img.space == .icc and dict_cs == null and ctx.cms != null) {
+        // The profile is read in place, and img.icc is freed on return.
+        if (img.icc) |bytes| if (try color.fromProfile(ctx.keep, try ctx.keep.dupe(u8, bytes), ncolor)) |p| {
+            cs = p;
+        };
+    }
     if (cs.n > ncolor) cs = jpxDefault(ncolor);
     if (dict_cs) |c| if (c.n <= ncolor) {
         cs = c;
