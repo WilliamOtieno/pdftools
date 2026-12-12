@@ -1435,7 +1435,11 @@ pub const Parser = struct {
                     }
                     e = try p.newExpr(t.line, .{ .call = .{ .callee = e, .args = args } });
                 },
-                .template_full, .template_head => return p.fail("tagged templates are not supported", .{}),
+                .template_full, .template_head => {
+                    try p.checkCoverSince(before);
+                    const tpl = try p.template(true);
+                    e = try p.newExpr(t.line, .{ .tagged = .{ .tag = e, .tpl = tpl } });
+                },
                 else => break,
             }
         }
@@ -1488,7 +1492,10 @@ pub const Parser = struct {
                 try p.advance();
                 return p.newExpr(t.line, .{ .str = t.name() });
             },
-            .template_full, .template_head => return p.templateLiteral(),
+            .template_full, .template_head => {
+                const line = p.tok.line;
+                return p.newExpr(line, .{ .template = try p.template(false) });
+            },
             .slash, .slash_eq => {
                 const rt = p.lx.regex(t.start, t.line) catch |e| return p.lexError(e);
                 const pattern = rt.name();
@@ -1645,14 +1652,15 @@ pub const Parser = struct {
         };
     }
 
-    fn templateLiteral(p: *Parser) Error!*Expr {
-        const t = p.tok;
-        var strings: std.ArrayList([]const u8) = .empty;
+    fn template(p: *Parser, tagged: bool) Error!*const ast.Template {
+        var strings: std.ArrayList(?[]const u8) = .empty;
+        var raws: std.ArrayList([]const u8) = .empty;
         var exprs: std.ArrayList(*Expr) = .empty;
         var cur = p.tok;
         while (true) {
-            const cooked = cur.text orelse return p.failAt(cur.line, "syntax error: invalid escape in a template");
-            try strings.append(p.a, cooked);
+            if (cur.text == null and !tagged) return p.failAt(cur.line, "syntax error: invalid escape in a template");
+            try strings.append(p.a, cur.text);
+            try raws.append(p.a, cur.raw);
             if (cur.tag == .template_full or cur.tag == .template_tail) break;
             try p.advance();
             try exprs.append(p.a, try p.expression(false));
@@ -1662,8 +1670,8 @@ pub const Parser = struct {
         }
         try p.advance();
         const tpl = try p.a.create(ast.Template);
-        tpl.* = .{ .strings = try strings.toOwnedSlice(p.a), .exprs = try exprs.toOwnedSlice(p.a) };
-        return p.newExpr(t.line, .{ .template = tpl });
+        tpl.* = .{ .strings = try strings.toOwnedSlice(p.a), .raws = try raws.toOwnedSlice(p.a), .exprs = try exprs.toOwnedSlice(p.a) };
+        return tpl;
     }
 };
 

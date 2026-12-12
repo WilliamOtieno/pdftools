@@ -413,6 +413,8 @@ pub const Interp = struct {
     throw_line: u32 = 0,
     wrappers: std.AutoHashMapUnmanaged(usize, *Object) = .empty,
     script_objects: std.AutoHashMapUnmanaged(usize, *Object) = .empty,
+    /// The template objects of tagged templates, by site.
+    templates: std.AutoHashMapUnmanaged(usize, *Object) = .empty,
     seed: u64 = 0x2545F4914F6CDD1D,
     unit_cache: UnitCache = .{},
 

@@ -30,6 +30,8 @@ pub const Expr = struct {
         member: struct { obj: *Expr, name: []const u8 },
         index: struct { obj: *Expr, key: *Expr },
         call: struct { callee: *Expr, args: []const *Expr },
+        /// tag`template`
+        tagged: struct { tag: *Expr, tpl: *const Template },
         new: struct { callee: *Expr, args: []const *Expr },
         unary: struct { op: UnOp, x: *Expr },
         update: struct { inc: bool, prefix: bool, target: *Expr },
@@ -47,8 +49,11 @@ pub const Expr = struct {
 };
 
 pub const Template = struct {
-    /// Cooked strings (one more than `exprs`).
-    strings: []const []const u8,
+    /// Cooked strings (one more than `exprs`); null for one with an
+    /// invalid escape (allowed in a tagged template only).
+    strings: []const ?[]const u8,
+    /// The text as written (line terminators normalized).
+    raws: []const []const u8,
     exprs: []const *Expr,
 };
 

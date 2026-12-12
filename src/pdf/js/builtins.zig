@@ -185,6 +185,11 @@ pub const globals = [_]Native{
     }.f },
     constant("NaN", std.math.nan(f64)),
     constant("Infinity", std.math.inf(f64)),
+    .{ .name = "globalThis", .value = struct {
+        fn f(it: *Interp) Err!Value {
+            return .{ .object = it.global };
+        }
+    }.f },
     intrinsicValue("Object", .Object, Attrs.hidden),
     intrinsicValue("Function", .Function, Attrs.hidden),
     intrinsicValue("Array", .Array, Attrs.hidden),

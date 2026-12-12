@@ -258,6 +258,8 @@ fn parseLooseDate(s: []const u8) f64 {
     var offset: f64 = 0;
     var nums: [3]f64 = undefined;
     var nnums: usize = 0;
+    var plain: [2]f64 = undefined;
+    var nplain: usize = 0;
     var neg_year = false;
     var i: usize = 0;
     while (i < s.len) {
@@ -319,14 +321,14 @@ fn parseLooseDate(s: []const u8) f64 {
                 month = nums[0] - 1;
                 day = nums[1];
                 year = nums[2];
-            } else if (day == null and month != null and v <= 31) {
-                day = v;
-            } else if (year == null) {
-                year = if (neg_year) -v else v;
-            } else if (day == null) {
-                day = v;
-            } else return nan;
-        } else if (ch == '-' and i + 1 < s.len and std.ascii.isDigit(s[i + 1]) and year == null and day != null) {
+            } else {
+                // Day and year next to a month name, in either order.
+                if (nplain == plain.len or nnums != 0) return nan;
+                plain[nplain] = if (neg_year) -v else v;
+                nplain += 1;
+                neg_year = false;
+            }
+        } else if (ch == '-' and i + 1 < s.len and std.ascii.isDigit(s[i + 1]) and month != null and nplain == 1) {
             neg_year = true;
             i += 1;
         } else if (ch == ' ' or ch == ',' or ch == '-' or ch == '.' or ch == '(' or ch == ')') {
@@ -336,6 +338,16 @@ fn parseLooseDate(s: []const u8) f64 {
             offset = @as(f64, @floatFromInt((v / 100) * 60 + v % 100)) * 60_000;
             i += 5;
         } else return nan;
+    }
+    if (nplain > 0) {
+        if (nnums != 0 or nplain != 2) return nan;
+        if (plain[0] > 31 or plain[0] < 0) {
+            year = plain[0];
+            day = plain[1];
+        } else {
+            day = plain[0];
+            year = plain[1];
+        }
     }
     const y = year orelse return nan;
     const mo = month orelse return nan;

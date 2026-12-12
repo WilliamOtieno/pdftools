@@ -131,12 +131,10 @@ pub fn callScript(it: *Interp, fo: *Object, f: *const ast.Func, parent: *Env, th
             const ao = try makeArguments(it, fo, f, env, args, false);
             _ = try env.add(it.a, .{ .name = "arguments", .value = .{ .object = ao }, .mutable = !f.strict });
         }
-        var has_defaults = false;
         it.in_params = true;
         for (f.params, 0..) |p, i| {
             var v = if (i < args.len) args[i] else .undefined;
             if (p.default) |d| {
-                has_defaults = true;
                 if (v == .undefined) v = try evalNamed(it, env, d, patternName(p.target));
             }
             try bindPattern(it, env, p.target, v, .init);
@@ -146,7 +144,7 @@ pub fn callScript(it: *Interp, fo: *Object, f: *const ast.Func, parent: *Env, th
             try bindPattern(it, env, r, .{ .object = try it.newArray(rest) }, .init);
         }
         it.in_params = false;
-        if (has_defaults) {
+        if (paramExpressions(f)) {
             // Closures in parameter defaults do not see the body's vars.
             var_env = try it.a.create(Env);
             var_env.* = .{ .parent = env };
@@ -188,11 +186,34 @@ pub fn callScript(it: *Interp, fo: *Object, f: *const ast.Func, parent: *Env, th
 fn needsArguments(f: *const ast.Func) bool {
     if (f.kind == .arrow or !f.uses_args) return false;
     for (f.param_names) |n| if (std.mem.eql(u8, n, "arguments")) return false;
-    if (f.simple) {
+    // A function or lexical `arguments` in the body hides the object,
+    // unless the parameters have expressions that may see it.
+    if (!paramExpressions(f)) {
         for (f.funcs) |g| if (std.mem.eql(u8, g.name.?, "arguments")) return false;
+        for (f.lex) |l| if (std.mem.eql(u8, l.name, "arguments")) return false;
     }
-    for (f.lex) |l| if (std.mem.eql(u8, l.name, "arguments")) return false;
     return true;
+}
+
+fn paramExpressions(f: *const ast.Func) bool {
+    if (f.simple) return false;
+    for (f.params) |p| if (p.default != null or patternExpressions(p.target)) return true;
+    if (f.rest) |r| return patternExpressions(r);
+    return false;
+}
+
+fn patternExpressions(p: *const Pattern) bool {
+    return switch (p.*) {
+        .ident, .expr => false,
+        .array => |arr| blk: {
+            for (arr.elems) |el| if (el) |e| if (e.default != null or patternExpressions(e.target)) break :blk true;
+            break :blk if (arr.rest) |r| patternExpressions(r) else false;
+        },
+        .object => |o| blk: {
+            for (o.props) |pp| if (pp.key == .computed or pp.default != null or patternExpressions(pp.target)) break :blk true;
+            break :blk if (o.rest) |r| patternExpressions(r) else false;
+        },
+    };
 }
 
 /// The arguments object (ES5 10.6): mapped to the parameters in sloppy
@@ -265,9 +286,13 @@ pub fn evalCode(it: *Interp, env0: *Env, src: []const u8, direct: bool) Err!Valu
         }
     }
     if (!f.strict and direct and it.in_params) {
-        // eval in parameter expressions may not declare `arguments`.
-        for (f.vars) |name| if (std.mem.eql(u8, name, "arguments"))
-            return it.throwError(.syntax_error, "eval in parameters cannot declare 'arguments'", .{});
+        // The vars of eval in parameter expressions belong outside the
+        // parameters: one may not have the name of a parameter (or of
+        // `arguments`).
+        for (f.vars) |name| if (it.var_env.find(name) != null)
+            return it.throwError(.syntax_error, "eval in parameters cannot redeclare '{s}'", .{name});
+        for (f.funcs) |fd| if (it.var_env.find(fd.name.?) != null)
+            return it.throwError(.syntax_error, "eval in parameters cannot redeclare '{s}'", .{fd.name.?});
     }
     if (var_env.obj != null) {
         try globalDeclarations(it, f.vars, f.funcs, &.{}, lex_env, true);
@@ -795,7 +820,12 @@ fn putRef(it: *Interp, ref: Ref, name: []const u8, v: Value) Err!void {
             }
             x.value = v;
         },
-        .object => |o| try it.put(o.obj, Key.of(name), v, it.strict),
+        .object => |o| {
+            // Strict code may not recreate a binding deleted meanwhile.
+            if (it.strict and !try it.hasProperty(o.obj, Key.of(name)))
+                return it.throwError(.reference_error, "{s} is not defined", .{name});
+            try it.put(o.obj, Key.of(name), v, it.strict);
+        },
         .unresolved => {
             if (it.strict) return it.throwError(.reference_error, "{s} is not defined", .{name});
             try it.put(it.global, Key.of(name), v, false);
@@ -952,6 +982,27 @@ fn evalNamed(it: *Interp, env: *Env, e: *const Expr, name: ?[]const u8) Err!Valu
     return evalExpr(it, env, e);
 }
 
+/// The frozen strings of a tagged template, with their raw text: one
+/// object for each place in the source.
+fn templateObject(it: *Interp, tpl: *const ast.Template) Err!*Object {
+    const site = @intFromPtr(tpl);
+    if (it.templates.get(site)) |o| return o;
+    const cooked = try it.a.alloc(Value, tpl.strings.len);
+    for (tpl.strings, cooked) |s, *v| v.* = if (s) |x| Value.str(x) else .undefined;
+    const raw = try it.a.alloc(Value, tpl.raws.len);
+    for (tpl.raws, raw) |s, *v| v.* = Value.str(s);
+    const o = try it.newArray(cooked);
+    const r = try it.newArray(raw);
+    _ = try it.defineOwn(o, Key.of("raw"), Desc.data(.{ .object = r }, Attrs.none), true);
+    for ([_]*Object{ o, r }) |x| {
+        for (0..x.length) |i| _ = try it.defineOwn(x, .{ .idx = @intCast(i) }, .{ .writable = false, .configurable = false }, true);
+        _ = try it.defineOwn(x, Key.of("length"), .{ .writable = false }, true);
+        x.extensible = false;
+    }
+    try it.templates.put(it.a, site, o);
+    return o;
+}
+
 fn describe(e: *const Expr) []const u8 {
     return switch (e.data) {
         .ident => |n| n,
@@ -978,7 +1029,7 @@ pub fn evalExpr(it: *Interp, env: *Env, e: *const Expr) Err!Value {
         .template => |t| {
             var out: std.ArrayList(u8) = .empty;
             for (t.strings, 0..) |s, i| {
-                try out.appendSlice(it.a, s);
+                try out.appendSlice(it.a, s.?);
                 if (i < t.exprs.len) {
                     const v = try evalExpr(it, env, t.exprs[i]);
                     try out.appendSlice(it.a, try it.toString(v));
@@ -1032,6 +1083,29 @@ pub fn evalExpr(it: *Interp, env: *Env, e: *const Expr) Err!Value {
             return it.getV(base, try it.toKey(kv));
         },
         .call => return evalCall(it, env, e),
+        .tagged => |tg| {
+            var this: Value = .undefined;
+            var f: Value = undefined;
+            switch (tg.tag.data) {
+                .member, .index => {
+                    const base, const key = try evalMemberRef(it, env, tg.tag);
+                    f = try it.getV(base, key);
+                    this = base;
+                },
+                .ident => |name| {
+                    const ref = try resolve(it, env, name);
+                    f = try getRef(it, ref, name);
+                    if (ref == .object and ref.object.with) this = .{ .object = ref.object.obj };
+                },
+                else => f = try evalExpr(it, env, tg.tag),
+            }
+            const args = try it.a.alloc(Value, tg.tpl.exprs.len + 1);
+            args[0] = .{ .object = try templateObject(it, tg.tpl) };
+            for (tg.tpl.exprs, args[1..]) |x, *v| v.* = try evalExpr(it, env, x);
+            it.line = e.line;
+            if (!f.isCallable()) return it.throwError(.type_error, "{s} is not a function", .{describe(tg.tag)});
+            return it.call(f, this, args);
+        },
         .new => |n| {
             const f = try evalExpr(it, env, n.callee);
             const args = try evalArgs(it, env, n.args);
