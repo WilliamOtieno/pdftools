@@ -46,7 +46,7 @@ options.
 | `fields`, `fill`, `fdf`, `flatten` | Form fields, filled from FDF, XFDF or JSON |
 | `xfa` | XFA form data as XML; `fill` fills XFA forms too |
 | `encrypt`, `decrypt` | AES-256, AES-128 and RC4 passwords |
-| `sign`, `signatures` | Digital signatures (PAdES): sign, and verify existing ones |
+| `sign`, `signatures`, `timestamp` | Digital signatures (PAdES): sign, time-stamp, and verify existing ones with revocation checks |
 | `attach`, `unpack` | File attachments |
 | `compress`, `uncompress` | Compressed or decoded streams |
 | `text` | Text extraction |

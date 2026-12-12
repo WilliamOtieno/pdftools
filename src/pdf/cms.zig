@@ -2,7 +2,8 @@
 //! verifying the signer of a PKCS #7 / CAdES signature or an RFC 3161
 //! time-stamp token, and building a detached CAdES signature (PAdES
 //! baseline B: contentType, messageDigest and signingCertificateV2
-//! signed attributes, no signingTime).
+//! signed attributes, no signingTime), optionally with a signature
+//! time-stamp token as an unsigned attribute (baseline T).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -65,6 +66,9 @@ pub const SignedData = struct {
     content_type: []const u8,
     /// Encapsulated content, absent for detached signatures.
     content: ?[]const u8,
+    /// The [1] RevocationInfoChoices (CRLs and other revocation data), if
+    /// present.
+    crls: ?Element = null,
     signers: []SignerInfo,
 
     /// The certificate `si` identifies.
@@ -101,11 +105,11 @@ pub fn parse(a: Allocator, bytes: []const u8) Error!SignedData {
             try certs.append(a, Certificate.parse(e.raw) catch continue);
         }
     }
-    _ = try r.optional(der.tag.context(1, true)); // crls
+    const crls = try r.optional(der.tag.context(1, true));
     var signers: std.ArrayList(SignerInfo) = .empty;
     var sr = (try r.expect(der.tag.set)).reader();
     while (!sr.atEnd()) try signers.append(a, try parseSignerInfo(try sr.expect(der.tag.sequence)));
-    return .{ .certificates = certs.items, .content_type = content_type, .content = content, .signers = signers.items };
+    return .{ .certificates = certs.items, .content_type = content_type, .content = content, .crls = crls, .signers = signers.items };
 }
 
 fn parseSignerInfo(e: Element) Error!SignerInfo {
@@ -222,6 +226,8 @@ pub const TimeStamp = struct {
     /// Digest algorithm and value the stamp covers.
     imprint_alg: ?HashAlg,
     imprint: []const u8,
+    /// The nonce INTEGER's contents, when the request had one.
+    nonce: ?[]const u8 = null,
     sd: SignedData,
     result: Result,
 };
@@ -239,8 +245,18 @@ pub fn parseTimeStamp(a: Allocator, token: []const u8) Error!TimeStamp {
     const imprint = (try mi.expect(der.tag.octet_string)).body;
     _ = try r.expect(der.tag.integer); // serial
     const time = try der.parseTime(try r.expect(der.tag.generalized_time));
+    _ = try r.optional(der.tag.sequence); // accuracy
+    _ = try r.optional(der.tag.boolean); // ordering
+    const nonce = try r.optional(der.tag.integer);
     const result = try verifySigner(a, &sd, &sd.signers[0], &.{info});
-    return .{ .time = time, .imprint_alg = HashAlg.fromOid(alg.body), .imprint = imprint, .sd = sd, .result = result };
+    return .{
+        .time = time,
+        .imprint_alg = HashAlg.fromOid(alg.body),
+        .imprint = imprint,
+        .nonce = if (nonce) |n| n.body else null,
+        .sd = sd,
+        .result = result,
+    };
 }
 
 /// Whether a time stamp's imprint is the digest of `parts`.
@@ -260,27 +276,40 @@ pub const SignOptions = struct {
     key: *const keys.PrivateKey,
     /// SHA-256 digest of the signed content.
     digest: []const u8,
+    /// eContentType, and the content itself when it is encapsulated (as
+    /// in a time-stamp token, whose content is the TSTInfo).
+    content_type: []const u8 = oids.data,
+    content: ?[]const u8 = null,
 };
 
-/// A detached CAdES SignedData (ContentInfo DER) over `opts.digest`.
-pub fn build(a: Allocator, io: std.Io, opts: SignOptions) (Error || keys.Error || error{SigningFailed})![]u8 {
-    const attrs = try signedAttributes(a, opts.cert, opts.digest);
+/// The signed attributes (DER SET) and the signature value over them.
+pub const SignerSignature = struct { attrs: []const u8, value: []const u8 };
+
+/// Sign: the signed attributes and the signature over them, to `assemble`
+/// with or without unsigned attributes.
+pub fn sign(a: Allocator, io: std.Io, opts: SignOptions) (Error || keys.Error || error{SigningFailed})!SignerSignature {
+    const attrs = try signedAttributes(a, opts.cert, opts.content_type, opts.digest);
     var buf: [HashAlg.max_len]u8 = undefined;
     const to_sign = HashAlg.sha256.digest(&.{attrs}, &buf);
-    const sig = try opts.key.sign(a, io, to_sign);
-    return assemble(a, opts, attrs, sig);
+    return .{ .attrs = attrs, .value = try opts.key.sign(a, io, to_sign) };
+}
+
+/// A CAdES SignedData (ContentInfo DER) over `opts.digest`, detached
+/// unless `opts.content` is given.
+pub fn build(a: Allocator, io: std.Io, opts: SignOptions) (Error || keys.Error || error{SigningFailed})![]u8 {
+    return assemble(a, opts, try sign(a, io, opts), &.{});
 }
 
 /// Upper bound of `build`'s output length.
 pub fn maxLen(a: Allocator, opts: SignOptions) (Error || error{SigningFailed})!usize {
-    const attrs = try signedAttributes(a, opts.cert, opts.digest);
+    const attrs = try signedAttributes(a, opts.cert, opts.content_type, opts.digest);
     const sig = try a.alloc(u8, opts.key.maxSignatureLen());
     @memset(sig, 0xFF);
-    return (try assemble(a, opts, attrs, sig)).len;
+    return (try assemble(a, opts, .{ .attrs = attrs, .value = sig }, &.{})).len;
 }
 
 /// The signed attributes, encoded as the SET the signature covers.
-fn signedAttributes(a: Allocator, cert_der: []const u8, digest: []const u8) Error![]u8 {
+fn signedAttributes(a: Allocator, cert_der: []const u8, content_type: []const u8, digest: []const u8) Error![]u8 {
     const cert = Certificate.parse(cert_der) catch return error.InvalidDer;
     var cert_hash: [HashAlg.max_len]u8 = undefined;
     const ch = HashAlg.sha256.digest(&.{cert_der}, &cert_hash);
@@ -294,18 +323,22 @@ fn signedAttributes(a: Allocator, cert_der: []const u8, digest: []const u8) Erro
     const signing_cert = try der.encode(a, der.tag.sequence, &.{try der.encode(a, der.tag.sequence, &.{ess_cert_id})});
 
     var items = [_][]const u8{
-        try attribute(a, oids.content_type, try der.encodeOid(a, oids.data)),
+        try attribute(a, oids.content_type, try der.encodeOid(a, content_type)),
         try attribute(a, oids.message_digest, try der.encode(a, der.tag.octet_string, &.{digest})),
         try attribute(a, oids.signing_certificate_v2, signing_cert),
     };
     return der.encodeSetOf(a, der.tag.set, &items);
 }
 
-fn attribute(a: Allocator, attr_oid: []const u8, value: []const u8) Error![]u8 {
+/// An Attribute { type, SET { value } }.
+pub fn attribute(a: Allocator, attr_oid: []const u8, value: []const u8) Error![]u8 {
     return der.encode(a, der.tag.sequence, &.{ try der.encodeOid(a, attr_oid), try der.encode(a, der.tag.set, &.{value}) });
 }
 
-fn assemble(a: Allocator, opts: SignOptions, attrs_set: []const u8, sig: []const u8) Error![]u8 {
+/// The ContentInfo of a SignedData with one signer whose signed attributes
+/// and signature are `signed`, and whose unsigned attributes (Attribute
+/// encodings, see `attribute`) are `unsigned`.
+pub fn assemble(a: Allocator, opts: SignOptions, signed: SignerSignature, unsigned: []const []const u8) Error![]u8 {
     const cert = Certificate.parse(opts.cert) catch return error.InvalidDer;
     const sha256_alg = try der.encode(a, der.tag.sequence, &.{try der.encodeOid(a, x509.oids.sha256)});
     const sig_alg = switch (opts.key.*) {
@@ -313,22 +346,31 @@ fn assemble(a: Allocator, opts: SignOptions, attrs_set: []const u8, sig: []const
         .ec => try der.encode(a, der.tag.sequence, &.{try der.encodeOid(a, x509.oids.ecdsa_with_sha256)}),
     };
     // [0] IMPLICIT: the SET's contents under the context tag.
-    const attrs_el = try der.parse(attrs_set);
+    const attrs_el = try der.parse(signed.attrs);
+    var unsigned_el: []const u8 = "";
+    if (unsigned.len > 0) unsigned_el = try der.encodeSetOf(a, der.tag.context(1, true), try a.dupe([]const u8, unsigned));
     const signer_info = try der.encode(a, der.tag.sequence, &.{
         "\x02\x01\x01",
         try der.encode(a, der.tag.sequence, &.{ cert.issuer, try der.encode(a, der.tag.integer, &.{cert.serial}) }),
         sha256_alg,
         try der.encode(a, der.tag.context(0, true), &.{attrs_el.body}),
         sig_alg,
-        try der.encode(a, der.tag.octet_string, &.{sig}),
+        try der.encode(a, der.tag.octet_string, &.{signed.value}),
+        unsigned_el,
     });
     var certs: std.ArrayList([]const u8) = .empty;
     try certs.append(a, opts.cert);
     for (opts.chain) |c| try certs.append(a, c);
+    const ct_oid = try der.encodeOid(a, opts.content_type);
+    const encap = if (opts.content) |content|
+        try der.encode(a, der.tag.sequence, &.{ ct_oid, try der.encode(a, der.tag.context(0, true), &.{try der.encode(a, der.tag.octet_string, &.{content})}) })
+    else
+        try der.encode(a, der.tag.sequence, &.{ct_oid});
     const signed_data = try der.encode(a, der.tag.sequence, &.{
-        "\x02\x01\x01",
+        // Version 3 when the content is not id-data (RFC 5652 5.1).
+        if (std.mem.eql(u8, opts.content_type, oids.data)) "\x02\x01\x01" else "\x02\x01\x03",
         try der.encode(a, der.tag.set, &.{sha256_alg}),
-        try der.encode(a, der.tag.sequence, &.{try der.encodeOid(a, oids.data)}),
+        encap,
         try der.encodeSetOf(a, der.tag.context(0, true), certs.items),
         try der.encode(a, der.tag.set, &.{signer_info}),
     });
