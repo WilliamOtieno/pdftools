@@ -19,10 +19,11 @@
 //! except null eq null (and null eq ""), `and`/`or`/`not` of nulls are
 //! null, and string functions return null for a null string.
 //!
-//! The built-in functions are listed in `builtins`. Eval and the URL
-//! functions (Get, Post, Put) are refused: scripts have no way to run
-//! text as code or to reach the network. Numbers convert to text with up
-//! to 15 significant digits (picture.numberText).
+//! The built-in functions are listed in `builtins`, with Eval (which runs
+//! FormCalc text in the calling script's scope, within the same budget),
+//! Exists and Ref. The URL functions (Get, Post, Put) are refused:
+//! scripts have no way to reach the network. Numbers convert to text with
+//! up to 15 significant digits (picture.numberText).
 //!
 //! Memory comes from the allocator given to `parse` (the tree) and `run`
 //! (values); every step is counted against the budget.
@@ -1290,7 +1291,13 @@ pub const Interp = struct {
         var lower_buf: [16]u8 = undefined;
         if (name.len > lower_buf.len) return it.err("unknown function '{s}'", .{name});
         const lower = std.ascii.lowerString(&lower_buf, name);
-        for (refused) |r| if (std.mem.eql(u8, lower, r)) return it.err("{s} is not allowed: scripts cannot run text as code or reach the network", .{name});
+        for (refused) |r| if (std.mem.eql(u8, lower, r)) return it.err("{s} is not allowed: scripts cannot reach the network", .{name});
+        if (std.mem.eql(u8, lower, "eval")) {
+            if (args.len != 1) return it.err("wrong number of arguments to {s}", .{name});
+            const text = (try it.str(try it.simpleValue(args[0]))) orelse return .null;
+            it.line = n.line;
+            return it.evalText(text);
+        }
         const b = builtin(lower) orelse return it.err("unknown function '{s}'", .{name});
         if (args.len < b.min or (b.max >= 0 and args.len > @as(usize, @intCast(b.max))))
             return it.err("wrong number of arguments to {s}", .{name});
@@ -1314,6 +1321,37 @@ pub const Interp = struct {
         it.line = n.line;
         if (b.expand and vals.len < b.min) return it.err("wrong number of arguments to {s}", .{name});
         return b.f(it, vals);
+    }
+
+    /// Eval: run FormCalc text in the current scope (its variables and
+    /// functions), as a nested call.
+    fn evalText(it: *Interp, text: []const u8) Error!Value {
+        try it.budget.step(1 + text.len / 16);
+        const script = parse(it.a, text, it.d) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ScriptError => {
+                it.d.message = std.fmt.allocPrint(it.a, "Eval: {s}", .{it.d.message}) catch it.d.message;
+                it.d.line = it.line;
+                return error.ScriptError;
+            },
+        };
+        try it.budget.enterCall();
+        defer it.budget.leaveCall();
+        const line = it.line;
+        defer it.line = line;
+        var v = try it.list(script.body);
+        switch (it.flow) {
+            .normal => {},
+            .return_ => {
+                v = it.ret;
+                it.flow = .normal;
+            },
+            .break_, .continue_ => return it.err("break or continue outside a loop", .{}),
+        }
+        return switch (v) {
+            .ref, .list => it.valueOf(v),
+            else => v,
+        };
     }
 
     fn callUser(it: *Interp, f: *const Func, args: []const *Node) Error!Value {
@@ -1397,7 +1435,7 @@ const Builtin = struct {
     f: *const fn (it: *Interp, args: []const Value) Error!Value,
 };
 
-const refused = [_][]const u8{ "eval", "get", "post", "put" };
+const refused = [_][]const u8{ "get", "post", "put" };
 
 fn builtin(lower: []const u8) ?*const Builtin {
     for (&builtins) |*b| if (std.mem.eql(u8, b.name, lower)) return b;
@@ -2422,10 +2460,22 @@ test "control flow, variables and functions" {
     try t.expectError("func f(a) do a endfunc f(1, 2)", "argument");
 }
 
+test "Eval" {
+    var t = TestRun.init();
+    defer t.deinit();
+    try t.expectNum(50, "Eval(\"10*3+5*4\")");
+    try t.expectNum(7, "var x = 3 Eval(\"x + 4\")");
+    try t.expectNum(9, "var x = 3 Eval(\"x = 9\") x");
+    try t.expectNum(6, "func f(a) do a * 2 endfunc Eval(\"f(3)\")");
+    try t.expectNull("Eval(null)");
+    try t.expectError("Eval(\"1 +\")", "Eval:");
+    // Eval of itself runs out of calls, not of stack.
+    try testing.expectError(error.TooDeep, t.eval("var s = \"Eval(s)\" Eval(s)"));
+}
+
 test "refused functions" {
     var t = TestRun.init();
     defer t.deinit();
-    try t.expectError("Eval(\"1 + 1\")", "not allowed");
     try t.expectError("Get(\"http://example.com\")", "not allowed");
     try t.expectError("Post(\"http://example.com\", \"x\")", "not allowed");
     try t.expectError("Put(\"http://example.com\", \"x\")", "not allowed");

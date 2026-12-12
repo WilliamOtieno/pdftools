@@ -3098,7 +3098,7 @@ test "script errors, refused functions and budgets become notes" {
         \\  noSuch(1)</script></calculate></field>
         \\ <field name="Spin"><calculate><script contentType="application/x-javascript">while (true) {}</script></calculate></field>
         \\ <field name="SpinFc"><calculate><script>while (1) do endwhile</script></calculate></field>
-        \\ <field name="Eval"><calculate><script>Eval("1+1")</script></calculate></field>
+        \\ <field name="Eval"><calculate><script>Eval("1+")</script></calculate></field>
         \\ <field name="Get"><calculate><script>Get("http://example.com/")</script></calculate></field>
         \\ <field name="JsEval"><calculate><script contentType="application/x-javascript">eval("1")</script></calculate></field>
         \\ <field name="Fn"><calculate><script contentType="application/x-javascript">new Function("return 1")()</script></calculate></field>
