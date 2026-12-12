@@ -9,15 +9,22 @@ const signature = pdf.signature;
 
 pub const signatures_usage =
     \\usage: pdftools signatures <in.pdf> [--json] [--trust roots.pem]... [--no-system-trust]
-    \\         [--password PW]
+    \\         [--online] [--password PW]
     \\  lists every signature field and checks each signature:
     \\    integrity    the signed bytes are unchanged and the signature verifies
     \\    coverage     what the signature covers; incremental updates made after it
     \\    certificate  the signer's certificate was valid at the signing time
     \\    trust        the certificate chains to a trusted root (the system's store
-    \\                 and --trust files); revocation is not checked
+    \\                 and --trust files)
+    \\    revocation   no certificate of the chain was revoked at the signing time (a
+    \\                 time stamp's time, else the time the signer claims), by the CRLs
+    \\                 and OCSP responses in the signature and the document's DSS
+    \\  --online     also ask the CAs: OCSP responders and CRLs (http) named in the
+    \\               certificates, and missing issuer certificates; this tells the CAs
+    \\               which certificates you check. Without it nothing uses the network
     \\  supported: adbe.pkcs7.detached, ETSI.CAdES.detached, adbe.pkcs7.sha1, ETSI.RFC3161
-    \\  exit status 1 when a signature is broken (integrity or byte range failed)
+    \\  exit status 1 when a signature is broken (integrity or byte range failed) or a
+    \\  certificate was revoked before the signing time
 ;
 
 pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
@@ -26,9 +33,12 @@ pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var json = false;
     var system = true;
     var trust: std.ArrayList([]const u8) = .empty;
+    var online = false;
     while (try a.nextFlag(ctx.arena)) |f| {
         if (common.eql(f, "--json")) {
             json = true;
+        } else if (common.eql(f, "--online")) {
+            online = true;
         } else if (common.eql(f, "--trust")) {
             try trust.append(ctx.arena, try a.value(ctx, f));
         } else if (common.eql(f, "--no-system-trust")) {
@@ -50,7 +60,12 @@ pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
     };
     defer roots.deinit(ctx.gpa);
 
-    const sigs = signature.verify(doc, ctx.arena, bytes, roots.options()) catch |err| {
+    var opts = roots.options();
+    opts.now = std.Io.Timestamp.now(ctx.io, .real).toSeconds();
+    var http: pdf.net.Http = .{ .gpa = ctx.gpa, .io = ctx.io };
+    var net_state: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = ctx.io };
+    if (online) opts.online = &net_state;
+    const sigs = signature.verify(doc, ctx.arena, bytes, opts) catch |err| {
         return ctx.fail("cannot read the signatures: {s}", .{@errorName(err)});
     };
     if (json) {
@@ -62,8 +77,14 @@ pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
     }
     try ctx.stdout.flush();
     var broken: usize = 0;
-    for (sigs) |*s| broken += @intFromBool(s.broken());
+    var revoked: usize = 0;
+    for (sigs) |*s| {
+        broken += @intFromBool(s.broken());
+        revoked += @intFromBool(!s.broken() and s.invalid());
+    }
+    if (broken > 0 and revoked > 0) return ctx.fail("{d} signature(s) do not match the document, and {d} were made with a revoked certificate", .{ broken, revoked });
     if (broken > 0) return ctx.fail("{d} signature(s) do not match the document", .{broken});
+    if (revoked > 0) return ctx.fail("{d} signature(s) were made with a certificate revoked before the signing time", .{revoked});
 }
 
 pub const sign_usage =

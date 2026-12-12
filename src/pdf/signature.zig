@@ -2,11 +2,13 @@
 //! with its signer, signing time and the verdicts on integrity (the
 //! /ByteRange digest and the CMS signature), coverage (what the signature
 //! does not cover, and what later incremental updates changed),
-//! certificate validity at signing time and chain trust.
+//! certificate validity at signing time, chain trust and revocation.
 //!
 //! Supported SubFilters: adbe.pkcs7.detached, ETSI.CAdES.detached,
 //! adbe.pkcs7.sha1 and ETSI.RFC3161 (document time stamps). Revocation
-//! (CRL, OCSP) is not checked.
+//! data (CRLs, OCSP responses) comes from the signature and the DSS
+//! dictionary, and from the CAs only when the caller allows the network
+//! (see revocation.zig).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -19,6 +21,7 @@ const textstr = @import("textstr.zig");
 const der = @import("der.zig");
 const x509 = @import("x509.zig");
 const cms = @import("cms.zig");
+const revocation = @import("revocation.zig");
 const Document = document.Document;
 const Object = obj.Object;
 const Dict = obj.Dict;
@@ -103,12 +106,34 @@ pub const Signature = struct {
     trust: Check = .{},
     chain: []const []const u8 = &.{},
     timestamp: ?TimeStampInfo = null,
+    revocation: Revocation = .{},
 
     /// The signature does not match the document: integrity or the byte
     /// range failed.
     pub fn broken(s: *const Signature) bool {
         return s.signed and (s.integrity.status == .failed or s.coverage.check.status == .failed);
     }
+
+    /// Broken, or a certificate of the signer's chain was revoked before
+    /// the signing time.
+    pub fn invalid(s: *const Signature) bool {
+        return s.broken() or (s.signed and s.revocation.revoked);
+    }
+};
+
+pub const Revocation = struct {
+    /// Summary verdict; the message is empty when nothing was checked
+    /// (no signer certificate).
+    check: Check = .{},
+    /// The time the certificates were checked at, where it came from, and
+    /// whether a time stamp vouches for it (otherwise the signer claims it).
+    time: ?i64 = null,
+    time_source: ?[]const u8 = null,
+    time_trusted: bool = false,
+    /// The signer's chain from the signer up, without the trust anchor.
+    certificates: []const revocation.Verdict = &.{},
+    /// A certificate was revoked before the time checked.
+    revoked: bool = false,
 };
 
 pub const Options = struct {
@@ -116,6 +141,12 @@ pub const Options = struct {
     roots: ?*const Bundle = null,
     /// Why `roots` is null, shown as the trust verdict.
     roots_unavailable: []const u8 = "no trusted roots were given",
+    /// Fetch revocation data (and missing issuer certificates) from the
+    /// CAs. Null: the document's data only, no network.
+    online: ?*revocation.Online = null,
+    /// Unix seconds; revocation is checked at this time for signatures
+    /// that state no signing time.
+    now: ?i64 = null,
 };
 
 /// Trusted root certificates: the operating system's store and/or PEM
@@ -186,8 +217,14 @@ pub fn verify(doc: *Document, a: Allocator, file: []const u8, opts: Options) ![]
         for (annots.items) |e| if (e == .ref) try pages.put(a, e.ref.num, i);
     }
     var ctx: Ctx = .{ .doc = doc, .a = a, .file = file, .opts = opts, .contents_left = file.len + (1 << 20) };
+    ctx.dss = dssMaterial(doc, a) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => .{},
+    };
     // Fields sharing a signature dictionary share its verdict.
     var checked: std.AutoHashMapUnmanaged(*const Dict, usize) = .empty;
+    // (copy, original) indices of such fields.
+    var copies: std.ArrayList([2]usize) = .empty;
     for (fields) |f| {
         var s: Signature = .{ .field = try a.dupe(u8, f.name) };
         for (f.widgets) |wr| {
@@ -206,6 +243,7 @@ pub fn verify(doc: *Document, a: Allocator, file: []const u8, opts: Options) ![]
                 same.field = s.field;
                 same.page = s.page;
                 same.visible = s.visible;
+                try copies.append(a, .{ out.items.len, gop.value_ptr.* });
                 try out.append(a, same);
                 continue;
             }
@@ -215,6 +253,7 @@ pub fn verify(doc: *Document, a: Allocator, file: []const u8, opts: Options) ![]
                 try out.append(a, s);
                 continue;
             }
+            ctx.index = out.items.len;
             ctx.check(&s, v) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
@@ -224,7 +263,53 @@ pub fn verify(doc: *Document, a: Allocator, file: []const u8, opts: Options) ![]
         }
         try out.append(a, s);
     }
+    // Revocation needs every signature's verdict first: a later document
+    // time stamp can vouch for an earlier signature's time.
+    for (ctx.pending.items) |*p| try ctx.checkRevocation(&out.items[p.index], p, out.items);
+    for (copies.items) |cp| out.items[cp[0]].revocation = out.items[cp[1]].revocation;
     return out.items;
+}
+
+/// The revocation data and certificates of the document's DSS dictionary
+/// (ETSI EN 319 142-1): its /Certs, /CRLs and /OCSPs and those of every
+/// /VRI entry. All of it is offered to every signature; what applies is
+/// found by issuer and serial number.
+fn dssMaterial(doc: *Document, a: Allocator) !revocation.Material {
+    var m: revocation.Material = .{};
+    const dss = (try doc.getDict(try doc.catalog(), "DSS")) orelse return m;
+    var budget: usize = 64 << 20; // decoded bytes
+    try dssArrays(doc, a, dss, .{ "Certs", "CRLs", "OCSPs" }, &m, &budget);
+    if (try doc.getDict(dss, "VRI")) |vri| {
+        for (vri.entries.items, 0..) |e, i| {
+            if (i == revocation.Material.max_items) break;
+            const d = (try doc.resolveDict(e.value)) orelse continue;
+            try dssArrays(doc, a, d, .{ "Cert", "CRL", "OCSP" }, &m, &budget);
+        }
+    }
+    return m;
+}
+
+fn dssArrays(doc: *Document, a: Allocator, d: *const Dict, keys: [3][]const u8, m: *revocation.Material, budget: *usize) !void {
+    for (keys, 0..) |key, kind| {
+        const arr = (try doc.getArray(d, key)) orelse continue;
+        for (arr.items, 0..) |item, i| {
+            if (i == revocation.Material.max_items) break;
+            const o = try doc.resolve(item);
+            const st = o.asStream() orelse continue;
+            if (st.data.len > budget.*) return;
+            const data = doc.decodeStream(st) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            if (data.len > budget.*) return;
+            budget.* -= data.len;
+            switch (kind) {
+                0 => try m.addCert(a, data),
+                1 => try m.addCrl(a, data),
+                else => try m.addOcspResponse(a, data),
+            }
+        }
+    }
 }
 
 /// Whether any signature field of `doc` is signed.
@@ -295,11 +380,29 @@ fn isVisible(doc: *Document, w: *const Dict) !bool {
 /// and a few public-key operations.
 const max_signatures = 100;
 
+/// What the revocation pass needs of a checked signature.
+const Pending = struct {
+    /// Index in the report.
+    index: usize,
+    cert: x509.Certificate,
+    /// Certificates to build the chain from.
+    pool: []const x509.Certificate,
+    /// Revocation data carried by the signature itself.
+    material: revocation.Material,
+};
+
 const Ctx = struct {
     doc: *Document,
     a: Allocator,
     file: []const u8,
     opts: Options,
+    /// The DSS dictionary's data, for every signature.
+    dss: revocation.Material = .{},
+    /// Index in the report of the signature being checked.
+    index: usize = 0,
+    pending: std.ArrayList(Pending) = .empty,
+    /// Public-key operations left for CRL and OCSP signatures.
+    ops_left: usize = 512,
     sections: ?[]const Section = null,
     /// What is left of the /Contents bytes to check. Genuine signatures
     /// hold distinct strings of the file; dictionaries sharing one large
@@ -371,7 +474,9 @@ const Ctx = struct {
             } else {
                 s.integrity = .{ .status = .ok, .message = "the document digest matches the time stamp and its signature verifies" };
             }
-            if (ts.result.cert) |cert| try c.certChecks(s, cert, ts.sd.certificates, ts.time);
+            var material: revocation.Material = .{};
+            try c.cmsMaterial(&material, &ts.sd, &ts.sd.signers[0]);
+            if (ts.result.cert) |cert| try c.certChecks(s, cert, ts.sd.certificates, ts.time, &material);
             return;
         }
 
@@ -427,7 +532,20 @@ const Ctx = struct {
             s.timestamp = try c.timeStamp(tok.raw, si.signature);
             if (s.timestamp.?.check.status == .ok) check_time = s.timestamp.?.time;
         }
-        if (res.cert) |cert| try c.certChecks(s, cert, sd.certificates, check_time);
+        var material: revocation.Material = .{};
+        try c.cmsMaterial(&material, &sd, si);
+        if (res.cert) |cert| try c.certChecks(s, cert, sd.certificates, check_time, &material);
+    }
+
+    /// Revocation data inside the CMS signature: the SignedData crls
+    /// field, the adbe-revocationInfoArchival signed attribute, and the
+    /// CAdES revocationValues and certificateValues unsigned attributes.
+    fn cmsMaterial(c: *Ctx, m: *revocation.Material, sd: *const cms.SignedData, si: *const cms.SignerInfo) !void {
+        const a = c.a;
+        if (sd.crls) |crls| try m.addSignedDataCrls(a, crls);
+        if (si.attribute(true, revocation.oids.adbe_revocation_info) catch null) |v| try m.addArchival(a, v);
+        if (si.attribute(false, revocation.oids.revocation_values) catch null) |v| try m.addRevocationValues(a, v);
+        if (si.attribute(false, revocation.oids.certificate_values) catch null) |v| try m.addCertificateValues(a, v);
     }
 
     fn text(c: *Ctx, d: *const Dict, key: []const u8) !?[]const u8 {
@@ -528,8 +646,18 @@ const Ctx = struct {
         }
     }
 
-    fn certChecks(c: *Ctx, s: *Signature, cert: *const x509.Certificate, pool: []const x509.Certificate, at_in: ?i64) !void {
+    fn certChecks(c: *Ctx, s: *Signature, cert: *const x509.Certificate, pool_in: []const x509.Certificate, at_in: ?i64, material: *const revocation.Material) !void {
         const a = c.a;
+        // The signature's certificates, then validation data from the
+        // signature and the DSS, then (online) issuers named by
+        // authorityInfoAccess.
+        var all: std.ArrayList(x509.Certificate) = .empty;
+        try all.appendSlice(a, pool_in);
+        try all.appendSlice(a, material.certs.items);
+        try all.appendSlice(a, c.dss.certs.items);
+        if (c.opts.online) |o| try c.fetchIssuers(o, cert, &all);
+        const pool = all.items;
+        try c.pending.append(a, .{ .index = c.index, .cert = cert.*, .pool = pool, .material = material.* });
         const at = at_in orelse {
             s.certificate = .{ .status = .unknown, .message = "no signing time to check the certificate against" };
             if (c.opts.roots) |roots| {
@@ -560,6 +688,93 @@ const Ctx = struct {
         } else {
             s.trust = .{ .status = .unknown, .message = c.opts.roots_unavailable };
         }
+    }
+
+    /// Add the certificates an incomplete chain lacks from the URLs its
+    /// last certificate names (authorityInfoAccess caIssuers).
+    fn fetchIssuers(c: *Ctx, o: *revocation.Online, leaf: *const x509.Certificate, pool: *std.ArrayList(x509.Certificate)) !void {
+        var rounds: usize = 0;
+        while (rounds < 3) : (rounds += 1) {
+            const chain = try x509.buildChain(c.a, leaf, pool.items, c.opts.roots);
+            if (chain.anchored) return;
+            var added = false;
+            for (try o.fetchIssuers(c.a, &chain.certs[chain.certs.len - 1])) |got| {
+                for (pool.items) |p| {
+                    if (std.mem.eql(u8, p.der, got.der)) break;
+                } else {
+                    try pool.append(c.a, got);
+                    added = true;
+                }
+            }
+            if (!added) return;
+        }
+    }
+
+    /// The revocation status of the signer's chain at the signature's
+    /// time: a verified time stamp's (its own, or a later document time
+    /// stamp's), else the time the signer claims.
+    fn checkRevocation(c: *Ctx, s: *Signature, p: *const Pending, sigs: []const Signature) !void {
+        const a = c.a;
+        var at: ?i64 = null;
+        var source: []const u8 = "";
+        var trusted = false;
+        if (s.document_timestamp) {
+            if (s.integrity.status == .ok) if (s.signing_time) |t| {
+                at = t;
+                source = "the time stamp's own time";
+                trusted = true;
+            };
+        } else if (s.timestamp) |ts| if (ts.check.status == .ok) {
+            at = ts.time;
+            source = "signature time stamp";
+            trusted = true;
+        };
+        if (at == null and !s.document_timestamp) {
+            for (sigs, 0..) |o, i| {
+                if (i == p.index or !o.signed or !o.document_timestamp or o.integrity.status != .ok or o.coverage.check.status == .failed) continue;
+                if (o.coverage.signed_bytes <= s.coverage.signed_bytes) continue;
+                const t = o.signing_time orelse continue;
+                if (at == null or t < at.?) {
+                    at = t;
+                    source = "document time stamp";
+                    trusted = true;
+                }
+            }
+        }
+        if (at == null) if (s.signing_time) |t| {
+            at = t;
+            source = s.signing_time_source orelse "claimed by the signer";
+        };
+        if (at == null) if (c.opts.now) |t| {
+            at = t;
+            source = "the current time: the signature states none";
+        };
+        const t = at orelse {
+            s.revocation.check = .{ .status = .unknown, .message = "not checked: the signature states no signing time" };
+            return;
+        };
+        s.revocation.time = t;
+        s.revocation.time_source = source;
+        s.revocation.time_trusted = trusted;
+
+        const chain = try x509.buildChain(a, &p.cert, p.pool, c.opts.roots);
+        var material = p.material;
+        try material.merge(a, &c.dss);
+        var checker: revocation.Checker = .{ .a = a, .material = &material, .online = c.opts.online, .ops_left = &c.ops_left };
+        var verdicts: std.ArrayList(revocation.Verdict) = .empty;
+        const n = if (chain.anchored) chain.certs.len - 1 else chain.certs.len;
+        for (chain.certs[0..n], 0..) |*cert, i| {
+            const issuer: ?*const x509.Certificate = if (i + 1 < chain.certs.len) &chain.certs[i + 1] else null;
+            var v = try checker.check(cert, issuer, t);
+            // Names may point into the document, which the caller may
+            // close before using the report.
+            v.subject = try a.dupe(u8, v.subject);
+            v.name = try a.dupe(u8, v.name);
+            try verdicts.append(a, v);
+        }
+        s.revocation.certificates = verdicts.items;
+        s.revocation.check = try revocationSummary(a, &s.revocation, c.opts.online != null);
+        s.revocation.revoked = s.revocation.check.status == .failed;
     }
 
     /// A signature time stamp (unsigned attribute) over `signature`.
@@ -630,6 +845,57 @@ const Ctx = struct {
         return .{ .updates = updates, .changes = out.items };
     }
 };
+
+/// The summary verdict over the per-certificate ones.
+fn revocationSummary(a: Allocator, r: *const Revocation, online: bool) !Check {
+    const t = r.time.?;
+    const when = try std.fmt.allocPrint(a, "{s} ({s}{s})", .{
+        try der.formatTime(a, t),
+        r.time_source orelse "?",
+        if (r.time_trusted) "" else "; claimed by the signer, not trusted",
+    });
+    if (r.certificates.len == 0) return .{ .status = .ok, .message = "nothing to check: the signer's certificate is itself a trust anchor" };
+    // The gravest revocation: before the time, then after a claimed
+    // time, then after a time-stamped one.
+    var worst: ?revocation.Verdict = null;
+    var good: usize = 0;
+    var unchecked: usize = 0;
+    for (r.certificates) |v| switch (v.state) {
+        .revoked => {
+            if (worst == null or (v.revoked_at orelse t) < (worst.?.revoked_at orelse t)) worst = v;
+        },
+        .good => good += 1,
+        .not_checked => unchecked += 1,
+        .unknown => {},
+    };
+    if (worst) |v| {
+        const rt = v.revoked_at orelse t;
+        const what = try std.fmt.allocPrint(a, "'{s}' was revoked on {s} ({s})", .{ v.name, try der.formatTime(a, rt), if (v.reason) |re| re.text() else "no reason given" });
+        if (rt <= t) return .{ .status = .failed, .message = try std.fmt.allocPrint(a, "{s}, before the signing time, {s}", .{ what, when }) };
+        if (r.time_trusted) return .{ .status = .ok, .message = try std.fmt.allocPrint(a, "{s}, after the time-stamped signing time, {s}: the signature stays valid", .{ what, when }) };
+        return .{ .status = .warning, .message = try std.fmt.allocPrint(a, "{s}, after the signing time the signer claims, {s}; without a time stamp the signature may have been made after the revocation", .{ what, when }) };
+    }
+    if (good == r.certificates.len) return .{ .status = .ok, .message = try std.fmt.allocPrint(a, "not revoked at {s}", .{when}) };
+    if (unchecked == r.certificates.len) return .{ .status = .unknown, .message = if (online) "not checked (no revocation data in the document or from the CAs)" else "not checked (no revocation data; use --online)" };
+    return .{ .status = .unknown, .message = try std.fmt.allocPrint(a, "no answer for {d} of {d} certificate(s) at {s}", .{ r.certificates.len - good, r.certificates.len, when }) };
+}
+
+/// One certificate's verdict, for the text report.
+fn verdictText(a: Allocator, v: revocation.Verdict) ![]const u8 {
+    return switch (v.state) {
+        .good => std.fmt.allocPrint(a, "good ({s}, {s}, at {s}){s}{s}", .{
+            v.method.?.text(),                 v.origin.?.text(),
+            try der.formatTime(a, v.issued.?), if (v.note != null) "; " else "",
+            v.note orelse "",
+        }),
+        .revoked => std.fmt.allocPrint(a, "revoked on {s} ({s}; {s}, {s})", .{
+            try der.formatTime(a, v.revoked_at.?), if (v.reason) |r| r.text() else "no reason given",
+            v.method.?.text(),                     v.origin.?.text(),
+        }),
+        .unknown => std.fmt.allocPrint(a, "unknown: {s}", .{v.note orelse "no answer"}),
+        .not_checked => std.fmt.allocPrint(a, "not checked ({s})", .{v.note orelse "no revocation data"}),
+    };
+}
 
 /// A copy in `a`: the report must not point into the document, which the
 /// caller may close before using it.
@@ -863,6 +1129,7 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
     }
     var signed: usize = 0;
     var broken: usize = 0;
+    var revoked: usize = 0;
     for (sigs, 0..) |s, i| {
         if (i > 0) try w.writeByte('\n');
         try w.print("Signature field: {f}", .{safe(s.field)});
@@ -874,6 +1141,7 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
         }
         signed += 1;
         if (s.broken()) broken += 1;
+        if (s.revocation.revoked) revoked += 1;
         try w.print("  Signed:       {s}\n", .{if (s.document_timestamp) "yes (document time stamp)" else "yes"});
         if (s.signer) |sg| {
             const who = sg.common_name orelse sg.subject;
@@ -900,8 +1168,20 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
         if (s.coverage.later_changes.len > 0) try w.print("                later changes: {f}\n", .{safe(try std.mem.join(a, "; ", s.coverage.later_changes))});
         try verdict(w, "Certificate", s.certificate);
         try verdict(w, "Trust", s.trust);
+        if (s.revocation.check.message.len > 0) {
+            try verdict(w, "Revocation", s.revocation.check);
+            // One line per certificate once there is any data.
+            const any = for (s.revocation.certificates) |v| {
+                if (v.state != .not_checked) break true;
+            } else false;
+            if (any) for (s.revocation.certificates) |v| {
+                try w.print("                {f}: {f}\n", .{ safe(v.name), safe(try verdictText(a, v)) });
+            };
+        }
     }
-    try w.print("\n{d} signature field(s), {d} signed, {d} broken\n", .{ sigs.len, signed, broken });
+    try w.print("\n{d} signature field(s), {d} signed, {d} broken", .{ sigs.len, signed, broken });
+    if (revoked > 0) try w.print(", {d} with a certificate revoked before signing", .{revoked});
+    try w.writeByte('\n');
 }
 
 fn verdict(w: *Writer, label: []const u8, c: Check) !void {
@@ -975,6 +1255,8 @@ pub fn writeJson(jw: *std.json.Stringify, a: Allocator, sigs: []const Signature,
         if (s.signed) {
             try jw.objectField("broken");
             try jw.write(s.broken());
+            try jw.objectField("revoked");
+            try jw.write(s.revocation.revoked);
             try jw.objectField("documentTimestamp");
             try jw.write(s.document_timestamp);
             try jw.objectField("filter");
@@ -1034,7 +1316,54 @@ pub fn writeJson(jw: *std.json.Stringify, a: Allocator, sigs: []const Signature,
             try jw.write(s.certificate);
             try jw.objectField("trust");
             try jw.write(.{ .status = s.trust.status, .message = s.trust.message, .chain = s.chain });
+            try jw.objectField("revocation");
+            try writeRevocationJson(jw, a, &s.revocation);
         }
+        try jw.endObject();
+    }
+    try jw.endArray();
+    try jw.endObject();
+}
+
+fn writeRevocationJson(jw: *std.json.Stringify, a: Allocator, r: *const Revocation) !void {
+    try jw.beginObject();
+    try jw.objectField("status");
+    try jw.write(if (r.check.message.len > 0) r.check.status else Status.unknown);
+    try jw.objectField("message");
+    try jw.write(if (r.check.message.len > 0) r.check.message else "not checked: no signer certificate");
+    try jw.objectField("time");
+    try jw.write(if (r.time) |t| try isoTime(a, t) else null);
+    try jw.objectField("timeSource");
+    try jw.write(r.time_source);
+    try jw.objectField("timeTrusted");
+    try jw.write(r.time_trusted);
+    try jw.objectField("certificates");
+    try jw.beginArray();
+    for (r.certificates) |v| {
+        try jw.beginObject();
+        try jw.objectField("subject");
+        try jw.write(v.subject);
+        try jw.objectField("name");
+        try jw.write(v.name);
+        try jw.objectField("status");
+        try jw.write(switch (v.state) {
+            .good => "good",
+            .revoked => "revoked",
+            .unknown => "unknown",
+            .not_checked => "notChecked",
+        });
+        try jw.objectField("method");
+        try jw.write(if (v.method) |m| m.text() else null);
+        try jw.objectField("source");
+        try jw.write(if (v.origin) |o| @tagName(o) else null);
+        try jw.objectField("issued");
+        try jw.write(if (v.issued) |t| try isoTime(a, t) else null);
+        try jw.objectField("revokedAt");
+        try jw.write(if (v.revoked_at) |t| try isoTime(a, t) else null);
+        try jw.objectField("reason");
+        try jw.write(if (v.reason) |re| re.text() else null);
+        try jw.objectField("note");
+        try jw.write(v.note);
         try jw.endObject();
     }
     try jw.endArray();
@@ -1209,4 +1538,72 @@ test "tampering breaks the signature" {
     const ss = try verifyFixture(a, "", "", shifted);
     try t.expect(ss[0].broken());
     try t.expectEqual(Status.failed, ss[0].coverage.check.status);
+}
+
+test "revocation data in the document" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const june = der.unixTime(2026, 6, 1, 0, 0, 0);
+
+    // adbe-revocationInfoArchival, a signature time stamp.
+    const arch = (try verifyFixture(a, "revocation-archival.pdf", "", null))[0];
+    try t.expectEqual(Status.ok, arch.revocation.check.status);
+    try t.expect(arch.revocation.time_trusted);
+    try t.expectEqualStrings("signature time stamp", arch.revocation.time_source.?);
+    try t.expectEqual(der.unixTime(2026, 11, 1, 10, 0, 0), arch.revocation.time.?);
+    try t.expectEqual(@as(usize, 1), arch.revocation.certificates.len);
+    try t.expectEqual(revocation.State.good, arch.revocation.certificates[0].state);
+    try t.expectEqual(revocation.Method.ocsp, arch.revocation.certificates[0].method.?);
+    try t.expectEqual(revocation.Origin.document, arch.revocation.certificates[0].origin.?);
+
+    // Time-stamped after the revocation: invalid, though intact.
+    const late = (try verifyFixture(a, "revocation-revoked.pdf", "", null))[0];
+    try t.expectEqual(Status.failed, late.revocation.check.status);
+    try t.expect(late.revocation.revoked and late.invalid() and !late.broken());
+    try t.expectEqual(june, late.revocation.certificates[0].revoked_at.?);
+
+    // Time-stamped before the revocation, the data in a later DSS: valid.
+    const early = (try verifyFixture(a, "revocation-dss.pdf", "", null))[0];
+    try t.expectEqual(Status.ok, early.revocation.check.status);
+    try t.expect(!early.invalid());
+    try t.expectEqual(revocation.State.revoked, early.revocation.certificates[0].state);
+    try t.expect(std.mem.indexOf(u8, early.revocation.check.message, "the signature stays valid") != null);
+    // Without the DSS, there is no data.
+    const bytes = @import("keys.zig").readFixture(a, "revocation-dss.pdf").?;
+    const first = std.mem.indexOf(u8, bytes, "%%EOF").? + "%%EOF\n".len;
+    const bare = (try verifyFixture(a, "", "", bytes[0..first]))[0];
+    try t.expectEqual(revocation.State.not_checked, bare.revocation.certificates[0].state);
+
+    // A claimed time before the revocation: only a warning, since the
+    // time cannot be trusted. The data is in the SignedData crls field.
+    const claimed = (try verifyFixture(a, "revocation-claimed.pdf", "", null))[0];
+    try t.expectEqual(Status.warning, claimed.revocation.check.status);
+    try t.expect(!claimed.revocation.time_trusted and !claimed.invalid());
+
+    // A chain: CRLs of the intermediate and of the root CA.
+    const chain = (try verifyFixture(a, "revocation-chain.pdf", "", null))[0];
+    try t.expectEqual(Status.ok, chain.revocation.check.status);
+    try t.expectEqual(@as(usize, 2), chain.revocation.certificates.len);
+    for (chain.revocation.certificates) |v| {
+        try t.expectEqual(revocation.State.good, v.state);
+        try t.expectEqual(revocation.Method.crl, v.method.?);
+    }
+
+    // A document time stamp vouches for the signature it covers.
+    const dts = try verifyFixture(a, "pyhanko-doctimestamp.pdf", "", null);
+    try t.expect(dts[0].revocation.time_trusted);
+    try t.expectEqualStrings("document time stamp", dts[0].revocation.time_source.?);
+    try t.expectEqual(dts[1].signing_time.?, dts[0].revocation.time.?);
+
+    // The JSON report.
+    var out: std.Io.Writer.Allocating = .init(a);
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try writeJson(&jw, a, &.{late}, null);
+    const json = out.written();
+    for ([_][]const u8{ "\"revoked\":true", "\"revocation\":{\"status\":\"failed\"", "\"timeTrusted\":true", "\"status\":\"revoked\",\"method\":\"OCSP\",\"source\":\"document\"", "\"revokedAt\":\"2026-06-01T00:00:00Z\",\"reason\":\"key compromise\"" }) |part| {
+        errdefer std.debug.print("{s}\n", .{json});
+        try t.expect(std.mem.indexOf(u8, json, part) != null);
+    }
 }

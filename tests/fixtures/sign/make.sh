@@ -23,6 +23,9 @@
 # field; openssl-sha1.pdf is signed by openssl (adbe.pkcs7.sha1); the
 # pyhanko-*.pdf files are signed by pyHanko when the given Python (default
 # python3) has it, e.g. a venv with "pip install pyHanko==0.38.2".
+#
+# make_revocation.sh, run at the end, makes the revocation fixtures
+# (revocation/ and revocation-*.pdf).
 set -e
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
@@ -105,3 +108,6 @@ for k in *.key; do
 	sed 's/PRIVATE KEY-----/TESTING KEY-----/' "$k" > "$tmp/key"
 	cat "$tmp/key" > "$k"
 done
+
+# CRLs, OCSP responses and the PDFs carrying them, for the new keys.
+sh make_revocation.sh

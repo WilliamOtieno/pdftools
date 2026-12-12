@@ -3,6 +3,25 @@
 unsigned.pdf is written here directly. openssl-sha1.pdf is signed with
 `openssl cms` (adbe.pkcs7.sha1). The pyhanko-*.pdf files need pyHanko
 (tested with 0.38.2) and are skipped when it is not installed.
+
+The revocation-*.pdf files (only with --revocation, which
+make_revocation.sh runs) carry the CRLs and OCSP responses of
+revocation/: their CMS signatures are assembled here, signed with
+`openssl dgst`, with time-stamp tokens at fixed times (checked with
+`openssl ts -verify`):
+
+  revocation-archival.pdf  Revocable Signer, time-stamped 2026-11-01; ca.crl
+                           and ocsp-good.der in adbe-revocationInfoArchival
+  revocation-revoked.pdf   Revoked Signer, time-stamped 2026-11-01, after the
+                           revocation; ca.crl and ocsp-revoked.der likewise
+  revocation-dss.pdf       Revoked Signer, time-stamped 2026-03-01, before the
+                           revocation; ca.crl and ocsp-revoked.der in a DSS
+                           added afterwards
+  revocation-claimed.pdf   Revoked Signer, signingTime 2026-03-01 claimed, no
+                           time stamp; ca.crl and ocsp-revoked.der in the
+                           SignedData crls field
+  revocation-chain.pdf     Grace Hopper through the intermediate, signingTime
+                           2026-11-01; intermediate.crl and ca.crl in crls
 """
 
 import atexit
@@ -220,7 +239,296 @@ def make_pyhanko():
     os.remove(tmp)
 
 
+# DER, for the revocation fixtures.
+
+
+def tlv(tag, body):
+    n = len(body)
+    if n < 0x80:
+        head = bytes([n])
+    else:
+        b = n.to_bytes((n.bit_length() + 7) // 8, "big")
+        head = bytes([0x80 | len(b)]) + b
+    return bytes([tag]) + head + body
+
+
+def seq(*parts):
+    return tlv(0x30, b"".join(parts))
+
+
+def set_of(*parts):
+    return tlv(0x31, b"".join(sorted(parts)))
+
+
+def ctx(n, body, constructed=True):
+    return tlv((0xA0 if constructed else 0x80) | n, body)
+
+
+def oid(dotted):
+    arcs = [int(x) for x in dotted.split(".")]
+    out = bytearray()
+    for arc in [arcs[0] * 40 + arcs[1]] + arcs[2:]:
+        enc = [arc & 0x7F]
+        arc >>= 7
+        while arc:
+            enc.append(0x80 | (arc & 0x7F))
+            arc >>= 7
+        out += bytes(reversed(enc))
+    return tlv(0x06, bytes(out))
+
+
+def integer(n):
+    return tlv(0x02, n.to_bytes(n.bit_length() // 8 + 1, "big", signed=True))
+
+
+def octets(b):
+    return tlv(0x04, b)
+
+
+def children(b):
+    """The elements inside the DER element `b` (definite lengths only)."""
+    i = 2 if b[1] < 0x80 else 2 + (b[1] & 0x7F)
+    out = []
+    while i < len(b):
+        n = b[i + 1]
+        h = 2
+        if n >= 0x80:
+            k = n & 0x7F
+            n = int.from_bytes(b[i + 2 : i + 2 + k], "big")
+            h += k
+        out.append(b[i : i + h + n])
+        i += h + n
+    return out
+
+
+def body_of(b):
+    """The contents of the DER element `b`."""
+    return b[2 if b[1] < 0x80 else 2 + (b[1] & 0x7F) :]
+
+
+def cert_der(name):
+    out = subprocess.run(["openssl", "x509", "-in", path(name), "-outform", "DER"],
+                         check=True, capture_output=True).stdout
+    return out
+
+
+def issuer_and_serial(cert):
+    tbs = children(cert)[0]
+    parts = children(tbs)
+    if parts[0][0] == 0xA0:  # version
+        parts = parts[1:]
+    return seq(parts[2], parts[0])  # issuer Name, serial INTEGER
+
+
+SHA256 = seq(oid("2.16.840.1.101.3.4.2.1"))
+SHA256_RSA = seq(oid("1.2.840.113549.1.1.11"), b"\x05\x00")
+ECDSA_SHA256 = seq(oid("1.2.840.10045.4.3.2"))
+ID_DATA = "1.2.840.113549.1.7.1"
+ID_TST_INFO = "1.2.840.113549.1.9.16.1.4"
+
+
+def attribute(attr_oid, value):
+    return seq(oid(attr_oid), set_of(value))
+
+
+def gen_time(stamp):
+    return tlv(0x18, stamp.encode())
+
+
+def utc_time(stamp):
+    return tlv(0x17, stamp[2:].encode())
+
+
+def raw_sign(key, data):
+    """openssl dgst -sha256 -sign: PKCS #1 v1.5 or DER ECDSA."""
+    with tempfile.TemporaryDirectory() as tmp:
+        f = os.path.join(tmp, "data")
+        with open(f, "wb") as fh:
+            fh.write(data)
+        return subprocess.run(["openssl", "dgst", "-sha256", "-sign", key_path(key), f],
+                              check=True, capture_output=True).stdout
+
+
+def signed_data(cert_name, key, certs, content_type, digest, extra_signed=(), unsigned=(),
+                content=None, crls=None, signing_time=None):
+    """ContentInfo { SignedData } with one signer."""
+    cert = cert_der(cert_name)
+    attrs = [
+        attribute("1.2.840.113549.1.9.3", oid(content_type)),
+        attribute("1.2.840.113549.1.9.4", octets(digest)),
+        # signingCertificateV2 { ESSCertIDv2 { certHash } } (SHA-256 by default)
+        attribute("1.2.840.113549.1.9.16.2.47", seq(seq(seq(octets(hashlib.sha256(cert).digest()))))),
+    ]
+    if signing_time:
+        attrs.append(attribute("1.2.840.113549.1.9.5", utc_time(signing_time)))
+    attrs += list(extra_signed)
+    signed_attrs = set_of(*attrs)
+    sig = raw_sign(key, signed_attrs)
+    sig_alg = ECDSA_SHA256 if "ec" in key else SHA256_RSA
+    # [0] IMPLICIT: the SET's contents under another tag.
+    signer = [integer(1), issuer_and_serial(cert), SHA256, ctx(0, body_of(signed_attrs)), sig_alg, octets(sig)]
+    if unsigned:
+        unsigned_attrs = [u(sig) for u in unsigned]
+        signer.append(tlv(0xA1, b"".join(sorted(unsigned_attrs))))
+    encap = seq(oid(content_type), ctx(0, octets(content))) if content is not None else seq(oid(content_type))
+    body = [integer(1 if content_type == ID_DATA else 3), set_of(SHA256), encap,
+            tlv(0xA0, b"".join(cert_der(c) for c in certs))]
+    if crls:
+        body.append(tlv(0xA1, b"".join(crls)))
+    body.append(set_of(seq(*signer)))
+    return seq(oid("1.2.840.113549.1.7.2"), ctx(0, seq(*body)))
+
+
+def tst(signature, when, serial):
+    """A time-stamp token over SHA-256(signature) at `when`
+    (YYYYMMDDHHMMSSZ) from the test TSA, checked with openssl ts."""
+    digest = hashlib.sha256(signature).digest()
+    info = seq(integer(1), oid("1.2.3.4.1"), seq(SHA256, octets(digest)), integer(serial), gen_time(when))
+    token = signed_data("tsa.pem", "tsa.key", ["tsa.pem", "ca.pem"], ID_TST_INFO,
+                        hashlib.sha256(info).digest(), content=info)
+    with tempfile.TemporaryDirectory() as tmp:
+        f = os.path.join(tmp, "token")
+        with open(f, "wb") as fh:
+            fh.write(token)
+        subprocess.run(["openssl", "ts", "-verify", "-in", f, "-token_in", "-digest", digest.hex(),
+                        "-CAfile", path("ca.pem"), "-untrusted", path("tsa.pem")],
+                       check=True, capture_output=True)
+    return token
+
+
+def tst_attribute(when, serial):
+    return lambda sig: attribute("1.2.840.113549.1.9.16.2.14", tst(sig, when, serial))
+
+
+def read(name):
+    with open(path(name), "rb") as f:
+        return f.read()
+
+
+def archival(crls=(), ocsps=()):
+    """adbe-revocationInfoArchival with CRLs and OCSPResponses."""
+    parts = []
+    if crls:
+        parts.append(ctx(0, seq(*[read(c) for c in crls])))
+    if ocsps:
+        parts.append(ctx(1, seq(*[read(o) for o in ocsps])))
+    return attribute("1.2.840.113583.1.1.8", seq(*parts))
+
+
+def sign_pdf(name, cms_for_digest, reason):
+    """unsigned.pdf's Approval field signed with the CMS that
+    `cms_for_digest` makes for the SHA-256 digest of the byte ranges."""
+    placeholder = b"0" * 24000
+    byte_range = b"/ByteRange [0 0000000000 0000000000 0000000000]"
+    objects = base_objects(b"/V 7 0 R ")
+    objects.append(
+        b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached "
+        + byte_range + b" /Contents <" + placeholder + b"> /Reason (" + reason + b") >>"
+    )
+    pdf = bytearray(write_pdf(objects))
+    start = pdf.index(b"/Contents <") + len(b"/Contents ")
+    end = start + len(placeholder) + 2
+    ranges = b"/ByteRange [0 %010d %010d %010d]" % (start, end, len(pdf) - end)
+    i = pdf.index(byte_range)
+    pdf[i : i + len(byte_range)] = ranges
+    digest = hashlib.sha256(bytes(pdf[:start]) + bytes(pdf[end:])).digest()
+    cms = cms_for_digest(digest)
+    hexsig = cms.hex().encode().ljust(len(placeholder), b"0")
+    assert len(hexsig) == len(placeholder)
+    pdf[start + 1 : end - 1] = hexsig
+    with open(path(name), "wb") as f:
+        f.write(pdf)
+    return bytes(pdf), bytes.fromhex(hexsig.decode())
+
+
+def add_dss(name, pdf, contents, certs=(), crls=(), ocsps=()):
+    """An incremental update adding a DSS (ETSI EN 319 142-1) with a VRI
+    entry for the signature whose /Contents is `contents`."""
+    out = bytearray(pdf)
+    offsets = {}
+    num = 8
+    refs = {"Cert": [], "CRL": [], "OCSP": []}
+    for kind, items in (("Cert", [cert_der(c) for c in certs]), ("CRL", [read(c) for c in crls]),
+                        ("OCSP", [read(o) for o in ocsps])):
+        for data in items:
+            offsets[num] = len(out)
+            out += b"%d 0 obj\n" % num + stream(data) + b"\nendobj\n"
+            refs[kind].append(b"%d 0 R" % num)
+            num += 1
+
+    def arr(kind):
+        return b"[" + b" ".join(refs[kind]) + b"]"
+
+    key = hashlib.sha1(contents).hexdigest().upper().encode()
+    dss = num
+    offsets[dss] = len(out)
+    out += (b"%d 0 obj\n<< /Type /DSS /Certs %s /CRLs %s /OCSPs %s /VRI << /%s << /Type /VRI /Cert %s"
+            b" /CRL %s /OCSP %s >> >> >>\nendobj\n"
+            % (dss, arr("Cert"), arr("CRL"), arr("OCSP"), key, arr("Cert"), arr("CRL"), arr("OCSP")))
+    offsets[1] = len(out)
+    out += (b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /SigFlags 3 >>"
+            b" /DSS %d 0 R >>\nendobj\n" % dss)
+    prev = int(pdf[pdf.rindex(b"startxref") + 9 :].split()[0])
+    xref = len(out)
+    out += b"xref\n0 1\n0000000000 65535 f \n1 1\n%010d 00000 n \n" % offsets[1]
+    out += b"8 %d\n" % (dss - 7)
+    for n in range(8, dss + 1):
+        out += b"%010d 00000 n \n" % offsets[n]
+    out += b"trailer\n<< /Size %d /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n" % (dss + 1, prev, xref)
+    with open(path(name), "wb") as f:
+        f.write(out)
+
+
+def make_revocation():
+    r = "revocation/"
+
+    def cms(cert, key, certs, **kw):
+        return lambda digest: signed_data(cert, key, certs, ID_DATA, digest, **kw)
+
+    # Revocable Signer, time-stamped 2026-11-01, with a CRL and an OCSP
+    # response in adbe-revocationInfoArchival.
+    sign_pdf("revocation-archival.pdf",
+             cms(r + "revocable.pem", "signer-rsa.key", [r + "revocable.pem", "ca.pem"],
+                 extra_signed=[archival([r + "ca.crl"], [r + "ocsp-good.der"])],
+                 unsigned=[tst_attribute("20261101100000Z", 101)]),
+             b"Revocation data in the signature")
+
+    # Revoked Signer, time-stamped after its revocation.
+    sign_pdf("revocation-revoked.pdf",
+             cms(r + "revoked.pem", "signer-rsa.key", [r + "revoked.pem", "ca.pem"],
+                 extra_signed=[archival([r + "ca.crl"], [r + "ocsp-revoked.der"])],
+                 unsigned=[tst_attribute("20261101100000Z", 102)]),
+             b"Signed after the revocation")
+
+    # Revoked Signer, time-stamped before its revocation; the revocation
+    # data comes later in a DSS.
+    pdf, contents = sign_pdf("revocation-dss.pdf",
+                             cms(r + "revoked.pem", "signer-rsa.key", [r + "revoked.pem"],
+                                 unsigned=[tst_attribute("20260301120000Z", 103)]),
+                             b"Signed before the revocation")
+    add_dss("revocation-dss.pdf", pdf, contents, certs=["ca.pem"], crls=[r + "ca.crl"],
+            ocsps=[r + "ocsp-revoked.der"])
+
+    # Revoked Signer, claiming a time before the revocation; the data in
+    # the SignedData crls field (a CRL, and an OCSP response as
+    # OtherRevocationInfoFormat id-ri-ocsp-response).
+    other = ctx(1, oid("1.3.6.1.5.5.7.16.2") + read(r + "ocsp-revoked.der"))
+    sign_pdf("revocation-claimed.pdf",
+             cms(r + "revoked.pem", "signer-rsa.key", [r + "revoked.pem", "ca.pem"],
+                 crls=[read(r + "ca.crl"), other], signing_time="20260301120000Z"),
+             b"Claimed signing time")
+
+    # Grace Hopper through the intermediate; CRLs of both CAs.
+    sign_pdf("revocation-chain.pdf",
+             cms("signer-ec.pem", "signer-ec.key", ["signer-ec.pem", "intermediate.pem", "ca.pem"],
+                 crls=[read(r + "intermediate.crl"), read(r + "ca.crl")], signing_time="20261101100000Z"),
+             b"CRLs for the chain")
+
+
 def main():
+    if sys.argv[1:] == ["--revocation"]:
+        make_revocation()
+        return
     make_unsigned()
     make_openssl_sha1()
     try:
