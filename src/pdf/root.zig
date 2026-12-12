@@ -47,4 +47,5 @@ pub const SaveOptions = writer.SaveOptions;
 
 test {
     @import("std").testing.refAllDecls(@This());
+    _ = @import("testserver.zig");
 }
