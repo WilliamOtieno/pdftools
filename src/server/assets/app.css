@@ -446,10 +446,13 @@ body[data-tool='content'] .contentLayer { pointer-events: auto; touch-action: no
 .content-bar .content-size { display: flex; align-items: center; gap: 2px; padding: 0 4px; background: var(--paper); color: var(--page-ink); border-radius: 4px; box-shadow: var(--shadow); font-size: 12px; }
 .content-bar input[type='number'] { width: 52px; padding: 2px 3px; }
 .content-bar input[type='color'] { width: 30px; height: 26px; padding: 1px; border-radius: 4px; box-shadow: var(--shadow); }
-.content-input {
+/* Scoped to the layer so the panel's input[type='text'] rule (dark surface,
+   padding, min-height) does not apply to the box drawn over the page. */
+.contentLayer .content-input {
   position: absolute;
   margin: 0;
   padding: 0 2px;
+  min-height: 0;
   border: 1.5px dashed var(--sel);
   border-radius: 2px;
   background: var(--paper);
