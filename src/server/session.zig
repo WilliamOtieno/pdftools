@@ -191,7 +191,9 @@ pub const Store = struct {
         var arena: std.heap.ArenaAllocator = .init(st.gpa);
         defer arena.deinit();
         const a = arena.allocator();
-        const sigs = try pdf.signature.verify(doc, a, file, st.trustRoots().options());
+        var opts = st.trustRoots().options();
+        opts.now = std.Io.Timestamp.now(st.io, .real).toSeconds();
+        const sigs = try pdf.signature.verify(doc, a, file, opts);
         var out: std.Io.Writer.Allocating = .init(alloc);
         errdefer out.deinit();
         var jw: std.json.Stringify = .{ .writer = &out.writer };

@@ -9,11 +9,14 @@ content (content --delete, --move, --transform, --set-text).
 --kind image mutates the PNG and JPEG fixtures for convert and stamp,
 --kind data FDF and XFDF exported from the form fixtures (and a JSON
 sample) for fill, --kind pem the DER inside the signing fixtures'
-certificates and keys for sign and signatures --trust, and --kind jpx the
-JPEG 2000 fixtures (tests/fixtures/images/jpx), each mutant drawn by a
-small PDF at two sizes (full and reduced resolution) with one of several
-image dictionaries (/SMaskInData, /ColorSpace overrides, masks), for
-render. Build the binary
+certificates and keys for sign and signatures --trust, --kind
+revocation the DER of the fixture CRLs, OCSP responses and
+certificates, put in a DSS added to signed fixtures, for signatures
+(offline: --online is never used), and --kind jpx the JPEG 2000
+fixtures (tests/fixtures/images/jpx), each mutant drawn by a small PDF
+at two sizes (full and reduced resolution) with one of several image
+dictionaries (/SMaskInData, /ColorSpace overrides, masks), for render.
+Build the binary
 with runtime safety first, so out-of-bounds access and integer overflow
 panic instead of being undefined:
 
@@ -69,6 +72,7 @@ FIXED = {
     "signed": "sign/pyhanko-rsa.pdf",
     "cert": "sign/signer-ec.pem",
     "key": "sign/signer-ec.key",
+    "ca": "sign/ca.pem",
 }
 
 # Each kind: file extension of the mutants and the commands run on them.
@@ -104,7 +108,15 @@ KINDS = {
         ["render", "{in}", "-o", "{out}/r.png", "--dpi", "20"],
         ["render", "{in}", "-o", "{out}/r.png", "--dpi", "150"],
     ]),
+    "revocation": (".pdf", [
+        ["signatures", "{in}", "--no-system-trust", "--trust", "{ca}"],
+        ["signatures", "{in}", "--json"],
+    ]),
 }
+
+# Signed fixtures that --kind revocation adds a DSS to (their first
+# revision): a revoked and a good signer, with time stamps.
+DSS_BASES = ["sign/revocation-dss.pdf", "sign/revocation-archival.pdf"]
 
 TOKENS = [b"[", b"]", b"<<", b">>", b"(", b")", b"<", b">", b"/", b" R ", b" 0 R",
           b" obj ", b"endobj", b"stream\n", b"endstream", b"xref\n", b"trailer",
@@ -244,10 +256,40 @@ def to_pem(label, der):
     return b"-----BEGIN " + label + b"-----\n" + b"\n".join(lines) + b"\n-----END " + label + b"-----\n"
 
 
+def dss_update(base, item):
+    """`base` (a classic-xref PDF whose catalog is object 1, with the
+    Approval field 6, and objects up to 7) with an incremental update
+    adding a DSS that holds `item` as a certificate, CRL and OCSP
+    response, directly and in a VRI entry."""
+    out = bytearray(base)
+    stream_at = len(out)
+    out += b"8 0 obj\n<< /Length %d >>\nstream\n" % len(item) + item + b"\nendstream\nendobj\n"
+    dss_at = len(out)
+    out += (b"9 0 obj\n<< /Type /DSS /Certs [8 0 R] /CRLs [8 0 R] /OCSPs [8 0 R] /VRI << /0123 << /Cert [8 0 R]"
+            b" /CRL [8 0 R] /OCSP [8 0 R] >> >> >>\nendobj\n")
+    cat_at = len(out)
+    out += b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R] /SigFlags 3 >> /DSS 9 0 R >>\nendobj\n"
+    prev = int(base[base.rindex(b"startxref") + 9:].split()[0])
+    xref = len(out)
+    out += b"xref\n0 1\n0000000000 65535 f \n1 1\n%010d 00000 n \n8 2\n%010d 00000 n \n%010d 00000 n \n" % (
+        cat_at, stream_at, dss_at)
+    out += b"trailer\n<< /Size 10 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n" % (prev, xref)
+    return bytes(out)
+
+
+def dss_bases(fixtures):
+    out = []
+    for name in DSS_BASES:
+        with open(os.path.join(fixtures, name), "rb") as fh:
+            data = fh.read()
+        out.append(data[:data.index(b"%%EOF") + 6])
+    return out
+
+
 def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem."""
     exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
-            "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2")}[kind]
+            "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "revocation": (".crl", ".der", ".pem")}[kind]
     files = []
     for s in dirs:
         for root, _, names in os.walk(s):
@@ -258,6 +300,11 @@ def load_seeds(kind, binary, dirs, work):
             data = fh.read()
         if kind == "pem":
             seeds += pem_parts(data)
+        elif kind == "revocation":
+            if f.endswith(".pem"):
+                seeds += [(b"", d) for label, d in pem_parts(data) if label == b"CERTIFICATE"]
+            else:
+                seeds.append((b"", data))
         elif kind == "data":
             # Form data exported from every PDF that has fields.
             for flag, ext in (([], "fdf"), (["--xfdf"], "xfdf")):
@@ -350,7 +397,8 @@ def main():
     if not seeds:
         sys.exit("no seeds found")
     tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS,
-              "pem": DER_TOKENS, "jpx": JPX_TOKENS}[args.kind]
+              "pem": DER_TOKENS, "jpx": JPX_TOKENS, "revocation": DER_TOKENS}[args.kind]
+    bases = dss_bases(args.fixtures) if args.kind == "revocation" else []
     raw = [d for _, d in seeds]
     print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
 
@@ -369,6 +417,8 @@ def main():
                     data = to_pem(label, data)
                 elif args.kind == "jpx":
                     data = jpx_pdf(data, rng.choice(JPX_DICTS))
+                elif args.kind == "revocation":
+                    data = dss_update(rng.choice(bases), data)
                 with open(path, "wb") as fh:
                     fh.write(data)
                 jobs += [(binary, path, c, args.timeout, args.max_rss, fixed) for c in commands]

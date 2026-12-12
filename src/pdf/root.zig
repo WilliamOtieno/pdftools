@@ -23,6 +23,9 @@ pub const der = @import("der.zig");
 pub const x509 = @import("x509.zig");
 pub const keys = @import("keys.zig");
 pub const cms = @import("cms.zig");
+pub const net = @import("net.zig");
+pub const tsp = @import("tsp.zig");
+pub const revocation = @import("revocation.zig");
 pub const signature = @import("signature.zig");
 pub const sign = @import("sign.zig");
 pub const text = @import("text.zig");
@@ -44,4 +47,5 @@ pub const SaveOptions = writer.SaveOptions;
 
 test {
     @import("std").testing.refAllDecls(@This());
+    _ = @import("testserver.zig");
 }
