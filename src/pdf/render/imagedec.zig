@@ -436,6 +436,10 @@ fn decodeJpx(ctx: Ctx, d: *const Dict, data: []const u8, interpolate: bool, targ
     var alpha: ?[]u8 = null;
     defer if (alpha) |a| ctx.gpa.free(a);
     if (alpha_ch != null) alpha = try ctx.gpa.alloc(u8, pixels);
+    // Samples scaled to 8 bits.
+    const to8 = try ctx.gpa.alloc(u8, max + 1);
+    defer ctx.gpa.free(to8);
+    for (to8, 0..) |*t, v| t.* = @intCast((v * 255 + max / 2) / max);
     for (0..img.height) |y| {
         const row = out[y * row_bytes ..][0..row_bytes];
         var bit: usize = 0;
@@ -444,7 +448,7 @@ fn decodeJpx(ctx: Ctx, d: *const Dict, data: []const u8, interpolate: bool, targ
             for (0..n) |k| {
                 const v = sample(img.data, wide, i * nin + k);
                 if (bits == 8) {
-                    row[x * n + k] = @intCast(if (exact) v else (v * 255 + max / 2) / max);
+                    row[x * n + k] = if (exact) @intCast(v) else to8[v];
                 } else {
                     var b: u5 = @intCast(bits);
                     while (b > 0) : (bit += 1) {
@@ -453,7 +457,7 @@ fn decodeJpx(ctx: Ctx, d: *const Dict, data: []const u8, interpolate: bool, targ
                     }
                 }
             }
-            if (alpha) |a| a[i] = @intCast((sample(img.data, wide, i * nin + alpha_ch.?) * 255 + max / 2) / max);
+            if (alpha) |a| a[i] = to8[sample(img.data, wide, i * nin + alpha_ch.?)];
         }
     }
     return finish(ctx, d, .{
