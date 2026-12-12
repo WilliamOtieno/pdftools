@@ -19,6 +19,7 @@ scripted=$fx/xfa/scripted.pdf
 scripted_hybrid=$fx/xfa/scripted-hybrid.pdf
 events=$fx/xfa/events.pdf
 events_hybrid=$fx/xfa/events-hybrid.pdf
+actions=$fx/xfa/actions.pdf
 sign=$fx/sign
 # Fixture keys are stored as "TESTING KEY" PEM blocks (tests/fixtures/sign/make.sh).
 testkey() { sed 's/TESTING KEY-----/PRIVATE KEY-----/' "$sign/$1" > "$out/$1" && echo "$out/$1"; }
@@ -148,6 +149,17 @@ expect "fill --click (hybrid)" "FieldValue: BOB FieldValue: bob" "$("$bin" field
 "$bin" fill "$events_hybrid" "$out/none.json" --click form1.Page1.AddRow -o "$out/events_static.pdf" 2> "$out/events_static.err"
 grep -q 'cannot be added, removed or moved in a static form' "$out/events_static.err" || fail "fill --click: static form's rows changed"
 echo "ok   fill --click (static form)"
+
+# Buttons that submit, print, export or merge again: the events around
+# them run, and what would leave the form is noted.
+printf '{"form1.Name": "ann"}' > "$out/actions.json"
+"$bin" fill "$actions" "$out/actions.json" --click form1.Send -o "$out/actions1.pdf" 2> "$out/actions1.err"
+grep -q 'submitting the form (xml) to https://forms.example.com/submit was not done' "$out/actions1.err" || fail "fill --click: submission not noted"
+expect "fill --click (submit events)" "<Submitted>submitting ann, done</Submitted>" "$("$bin" xfa export "$out/actions1.pdf" | grep -o '<Submitted>[^<]*</Submitted>')"
+"$bin" fill "$actions" "$out/none.json" --click form1.Export -o "$out/actions2.pdf" 2> "$out/actions2.err"
+grep -q 'asks to export its data' "$out/actions2.err" || fail "fill --click: exportData not noted"
+"$bin" fill "$actions" "$out/none.json" --click form1.Remerge -o "$out/actions3.pdf" 2> /dev/null
+expect "fill --click (remerge)" "<Merged>merged again with 2 row(s)</Merged>" "$("$bin" xfa export "$out/actions3.pdf" | grep -o '<Merged>[^<]*</Merged>')"
 
 # Signatures (made by pyHanko); a changed byte breaks one.
 "$bin" signatures "$sign/pyhanko-two.pdf" --trust "$sign/ca.pem" | tr -d '\r' > "$out/sigs.txt"
@@ -347,5 +359,19 @@ grep -q '"name":"form1\[0\].Items\[0\].Item\[1\].Qty\[0\]"' <<< "$resp" || fail 
 resp=$(curl -sf -H "$json" -d '{"op":"fill","values":{"form1.Customer.Name":"zed"}}' "$url/api/docs/$id/ops")
 grep -q '"value":"Hello, ZED!"' <<< "$resp" || fail "serve fill: XFA events not run"
 expect "serve xfa_click (unknown field)" 422 "$(status -H "$json" -d '{"op":"xfa_click","name":"form1.Nope"}' "$url/api/docs/$id/ops")"
+
+# Form events, requests from scripts, data import and export, docClose.
+id=$(curl -sf --data-binary "@$actions" "$url/api/docs?name=actions.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: actions upload returned no id"
+curl -sf -H "$json" -d '{"op":"xfa_event","event":"prePrint"}' "$url/api/docs/$id/ops" > /dev/null || fail "serve xfa_event failed"
+grep -q '<Printed>printing</Printed>' <<< "$(curl -sf "$url/api/docs/$id/xfa")" || fail "serve xfa_event: prePrint not run"
+resp=$(curl -sf -H "$json" -d '{"op":"xfa_click","name":"form1.Import"}' "$url/api/docs/$id/ops")
+grep -q '"requests":\[{"kind":"import_data"' <<< "$resp" || fail "serve xfa_click: importData not requested"
+printf '<form1><Name>Imported</Name></form1>' > "$out/import.xml"
+blob=$(curl -sf --data-binary "@$out/import.xml" "$url/api/blobs?name=import.xml" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+curl -sf -H "$json" -d "{\"op\":\"xfa_import\",\"blob\":\"$blob\"}" "$url/api/docs/$id/ops" > /dev/null || fail "serve xfa_import failed"
+grep -q '<Name>Imported</Name>' <<< "$(curl -sf "$url/api/docs/$id/xfa?xdp=1")" || fail "serve xfa_import: data not imported"
+grep -q 'message: Goodbye' <<< "$(curl -sf -X DELETE "$url/api/docs/$id")" || fail "serve close: docClose not run"
+echo "ok   serve XFA form events, import and export"
 
 echo "all smoke tests passed"

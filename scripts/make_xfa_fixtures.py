@@ -56,6 +56,20 @@ by SOM path: Name (exit sets Shout), a Copy button (click copies Name
 into Copy) and an AddRow button whose addInstance is refused (the rows
 of a static form are fixed).
 
+actions.pdf: an XFA-only form whose buttons do what a viewer does
+outside the form, with the events around it:
+  Name              a value for the data
+  Printed           set by prePrint and postPrint events
+  Signed            set by preSign and postSign events
+  Submitted         set by preSubmit and postSubmit events
+  Send              button: submits the form (format xml) to a URL
+  Print             button: xfa.host.print
+  Export, Import    buttons: xfa.host.exportData (XML), importData
+  Remerge           button: adds a row, merges the form with its data
+                    again (xfa.form.remerge) and sets Merged
+  Rows.Row          repeating subform (min 1) with a field A
+and a docClose event with a message.
+
 Usage: python3 scripts/make_xfa_fixtures.py [out-dir]
 """
 import os
@@ -821,6 +835,75 @@ def events():
     p.write(os.path.join(OUT, "events.pdf"), cat, "XFA form with events")
 
 
+REMERGE_JS = """Rows._Row.addInstance(true);
+xfa.form.remerge();
+Merged.rawValue = "merged again with " + Rows._Row.count + " row(s)";"""
+
+ACTIONS_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" locale="en_US" restoreState="auto">{event("docClose", 'xfa.host.messageBox("Goodbye");', js=True, ref="$host")}
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+{sfield("Name", "Name")}
+{sfield("Printed", "Printed", event("prePrint", 'this.rawValue = "printing";', js=True, ref="$host") + event("postPrint", 'this.rawValue = "printed";', js=True, ref="$host"))}
+{sfield("Signed", "Signed", event("preSign", 'this.rawValue = "signing";', js=True, ref="$host") + event("postSign", 'this.rawValue = "signed";', js=True, ref="$host"))}
+{sfield("Submitted", "Submitted", event("preSubmit", 'this.rawValue = "submitting " + Name.rawValue;', js=True, ref="$form") + event("postSubmit", 'this.rawValue += ", done";', js=True, ref="$form"))}
+<field name="Send" w="30mm" h="8mm">
+   <ui>
+      {BUTTON_UI}
+   </ui>
+   <bind match="none"/>
+   <caption reserve="30mm" placement="inline">
+      <para hAlign="center" vAlign="middle"/>
+      <value>
+         <text>Send</text>
+      </value>
+   </caption>
+   <event activity="click" name="event__click">
+      <submit format="xml" target="https://forms.example.com/submit" textEncoding="UTF-8"/>
+   </event>
+</field>
+{button("Print", "Print", 'xfa.host.print(1, "0", String(xfa.host.numPages - 1), 0, 1, 0, 0, 0);')}
+{button("Export", "Export data", 'xfa.host.exportData("", 0);')}
+{button("Import", "Import data", "xfa.host.importData();")}
+<subform name="Rows" layout="tb" w="8in">
+<subform name="Row" layout="tb" w="8in">
+   <occur min="1" max="-1" initial="1"/>
+{sfield("A", "A")}
+</subform>
+</subform>
+{button("Remerge", "Merge again", REMERGE_JS)}
+{sfield("Merged", "Merged")}
+<proto/>
+</subform>
+</template>"""
+
+
+def xfa_only_pdf(filename, template, title):
+    """An XFA-only PDF: the Please wait page and one XDP stream."""
+    p = Pdf()
+    cat = p.add()
+    pages = p.add()
+    page = p.add()
+    helv = p.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    content = "BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL\n" + "".join("%s Tj T*\n" % pstr(line) for line in PLEASE_WAIT) + "ET\n"
+    contents = p.add(p.stream(content))
+    p.set(page, "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> >> /Contents %d 0 R >>" % (pages, helv, contents))
+    p.set(pages, "<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % page)
+    xdp = '<?xml version="1.0" encoding="UTF-8"?>\n' + PREAMBLE + "\n" + CONFIG + "\n" + template + "\n" + POSTAMBLE + "\n"
+    xfa = p.add(p.stream(xdp))
+    af = p.add("<< /Fields [] /XFA %d 0 R >>" % xfa)
+    p.set(cat, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R /NeedsRendering true >>" % (pages, af))
+    p.write(os.path.join(OUT, filename), cat, title)
+
+
+def actions():
+    xfa_only_pdf("actions.pdf", ACTIONS_TEMPLATE, "XFA form with actions")
+
+
 def events_hybrid():
     p = Pdf()
     cat = p.add()
@@ -884,3 +967,4 @@ scripted()
 scripted_hybrid()
 events()
 events_hybrid()
+actions()
