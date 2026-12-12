@@ -246,7 +246,7 @@ pdftools -density 300 -background white -flatten in.pdf[0] cover.png</pre>
         <h2>Form data</h2>
         <p><code>pdftools fill</code>, pdftk's <code>fill_form</code> and the editor's <code>fill</code> op read
           FDF, XFDF and JSON; the format is detected from the content.</p>
-<pre>pdftools fill in.pdf data.json -o out.pdf [--flatten] [--need-appearances] [--drop-xfa] [--no-scripts] [--password PW]</pre>
+<pre>pdftools fill in.pdf data.json -o out.pdf [--flatten] [--need-appearances] [--drop-xfa] [--no-scripts] [--click FIELD] [--password PW]</pre>
         <p>Without <code>-o</code> the PDF goes to standard output. Names that match no field are reported on
           standard error. The values also go into the data of an XFA form, and its scripts run (see
           <a href="#xfa">XFA forms</a>); <code>--drop-xfa</code> removes the XFA instead. <code>pdftools fdf in.pdf [--xfdf]</code> exports the
@@ -323,27 +323,74 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           data with a <code>datasets</code> packet, an XDP file or a bare data record (the XML Adobe Reader
           exports), runs the form's scripts on it, and sets the AcroForm fields of a hybrid form to match.</p>
         <p id="xfa-scripts">Filling then runs the form's scripts, as an XFA viewer does when the form opens and
-          values are typed in: initialize events, calculations and validations, in FormCalc or JavaScript.
-          Calculated fields (totals, dates, names) get their values in the data, and in the AcroForm fields of
-          a hybrid form, with new appearances. Failed validations (required fields, patterns, validation
-          scripts), script errors with their field and line, and messages from scripts are reported on
-          standard error, or as the editor's notes; none of them stops the fill. Calculations run in document
-          order, again and again until no value changes (at most 10 passes). A value given for a calculated
-          field stands when its calculation may be overridden (<code>override</code> is
-          <code>warning</code>, <code>ignore</code> or <code>disabled</code>); otherwise the calculation
-          replaces it, with a note. <code>--no-scripts</code> fills as before without running anything, as
-          does pdftk's <code>fill_form</code>. With <code>--flatten</code> or <code>--drop-xfa</code> the
-          scripts of a hybrid form still run, so that the AcroForm fields get their results.</p>
+          a user types the values in, in FormCalc or JavaScript:</p>
+        <ol>
+          <li>The form opens with its previous values: <code>initialize</code> and <code>indexChange</code>
+            events, calculations, then <code>ready</code> (form and layout) and <code>docReady</code>.</li>
+          <li>Each value given is entered in document order: the field's <code>enter</code> event,
+            <code>preOpen</code> and <code>postOpen</code> for a drop-down list, <code>change</code> when the
+            value differs, <code>full</code> when the text is longer than the field allows,
+            <code>click</code> for a check box or radio button, then <code>exit</code>. The other fields'
+            calculations run after each event that changed something.</li>
+          <li>With <code>--click FIELD</code> (a button, or any field with a click script, named as in
+            <code>pdftools fields</code>), the field is clicked: <code>mouseEnter</code>, <code>enter</code>,
+            <code>mouseDown</code>, <code>mouseUp</code>, <code>click</code>, <code>exit</code>,
+            <code>mouseExit</code>. A field the form does not have, or one without scripts, is an error.</li>
+          <li>Validations (required fields, patterns, validation scripts), then <code>preSave</code>; values
+            set by <code>preSave</code> are saved. <code>postSave</code> runs last; what it changes is not
+            saved, as in a viewer where the file was already written.</li>
+        </ol>
+        <p>Scripts see <code>xfa.event</code> (<code>$event</code> in FormCalc): <code>name</code>,
+          <code>target</code>, <code>change</code>, <code>prevText</code>, <code>newText</code>,
+          <code>fullText</code>, <code>selStart</code>, <code>selEnd</code>, <code>commitKey</code> and
+          <code>cancelAction</code>; a <code>change</code> script may rewrite <code>xfa.event.change</code>,
+          which changes the value entered (to upper case, say). An event script with a <code>ref</code> runs for
+          the events of the node it names. Calculated fields (totals, dates, names) get their values in the
+          data, and in the AcroForm fields of a hybrid form, with new appearances. Failed validations, script
+          errors with their field and line, and messages from scripts are reported on standard error, or as
+          the editor's notes; none of them stops the fill. Calculations run in document order, again and
+          again until no value changes (at most 10 passes). A value given for a calculated field stands when
+          its calculation may be overridden (<code>override</code> is <code>warning</code>,
+          <code>ignore</code> or <code>disabled</code>); otherwise the calculation replaces it, with a note.
+          <code>--no-scripts</code> fills as before without running anything, as does pdftk's
+          <code>fill_form</code>. With <code>--flatten</code> or <code>--drop-xfa</code> the scripts of a
+          hybrid form still run, so that the AcroForm fields get their results.</p>
+        <p id="xfa-instances">Repeating subforms (table rows, say) have instance managers, as
+          <code>_Row</code> or <code>Row.instanceManager</code>: <code>count</code>, <code>min</code>,
+          <code>max</code>, <code>occur</code>, <code>addInstance</code>, <code>insertInstance</code>,
+          <code>removeInstance</code>, <code>moveInstance</code> and <code>setInstances</code>. In an XFA-only
+          form these add, remove and reorder rows: each new row gets its own data group and its
+          <code>initialize</code> and <code>indexChange</code> events, SOM names such as
+          <code>Row[2]</code> follow the new order, and the rows are saved in the data, which is what viewers
+          draw the form from. Going below <code>min</code> or above <code>max</code> is a script error, and a
+          form has at most 10,000 added rows. In an XFA-only form, values given for rows the
+          form does not have yet (<code>form1.Items.Item[4].Qty</code>, or the records of an imported data
+          file) add the rows, which is noted. A hybrid (static) form's pages and AcroForm fields are fixed, so its scripts can read the
+          instance managers but adding, removing or moving rows is refused with a script error.</p>
+        <p>In the editor, filling a field of an XFA form runs its events, as above, and the page and the Form
+          tab show the result. The Form tab lists the fields of an XFA-only form (whose pages the editor
+          cannot draw) by subform and row, with its buttons: clicking Add row, or a row's Remove, runs the
+          click script and shows the rows as they are now. Buttons of a hybrid form that have click scripts
+          can be clicked with the Fill form tool. The <code>xfa</code> section of the document info lists
+          the fields, and the <code>xfa_click</code> op clicks one.</p>
         <p>Scripts run in a sandbox: they see only the form (its fields, subforms and data, SOM names,
-          <code>xfa.resolveNode</code>, instance managers, script objects), cannot reach files or the network,
-          and each run is limited in steps, call depth, memory and string length; a script that goes over a
-          limit is stopped and reported. FormCalc's <code>Eval</code>, <code>Get</code>, <code>Post</code>
-          and <code>Put</code>, and JavaScript's <code>eval</code> and <code>Function</code>, are refused, and
-          <code>xfa.host.messageBox</code> becomes a note. Scripts see the current time in UTC and the
+          <code>xfa.resolveNode</code>, instance managers, script objects, list items, presentation
+          properties), cannot reach files or the network, and each run is limited in steps, call depth,
+          memory and string length; a script that goes over a limit, or events that set each other off more
+          than 8 deep, are stopped and reported. FormCalc's <code>Eval</code> runs its text as FormCalc.
+          FormCalc's <code>Get</code>, <code>Post</code> and <code>Put</code>, and JavaScript's
+          <code>eval</code> and <code>Function</code>, are refused; <code>xfa.host.messageBox</code> becomes
+          a note (and answers OK, or Yes when asked Yes or No), as do <code>xfa.host.print</code> and
+          <code>gotoURL</code>; <code>xfa.host.importData</code>, <code>exportData</code> and
+          <code>xfa.form.remerge</code> are refused. Scripts see the current time in UTC and the
           <code>en_US</code> locale. JavaScript is ES5 (no arrow functions, classes, template strings,
-          <code>JSON</code>, getters or setters). Not run: scripts of other events (click, change, exit),
-          scripts marked to run at the server, and scripts that add or remove subform instances (reported as
-          errors).</p>
+          <code>JSON</code>, getters or setters). Not run: the events of printing, submitting, signing and
+          closing (<code>prePrint</code>, <code>postPrint</code>, <code>preSubmit</code>,
+          <code>postSubmit</code>, <code>preSign</code>, <code>postSign</code>, <code>docClose</code>,
+          <code>preExecute</code>, <code>postExecute</code>), submit, execute and sign actions of buttons
+          (noted), and scripts marked to run at the server. Layout is not computed, and the template is not
+          changed: presentation properties and list items that scripts set (<code>presence</code>, captions,
+          colours, <code>addItem</code>) last while the scripts run, and only values and rows are saved.</p>
         <p>Not handled: template prototypes, and values bound to XML attributes. pdftk-syntax reports such as
           <code>dump_data_fields</code> list only AcroForm fields, as pdftk does. An XFA form nested more
           than 256 levels deep, or too large to merge (about a million fields and data nodes), is refused
