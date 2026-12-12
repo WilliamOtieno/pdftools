@@ -13,8 +13,10 @@ certificates and keys for sign and signatures --trust, --kind
 revocation the DER of the fixture CRLs, OCSP responses and
 certificates, put in a DSS added to signed fixtures, for signatures
 (offline: --online is never used), --kind script the FormCalc and
-JavaScript in the XFA fixtures' scripts (rewrapped in a valid PDF), for
-fill and xfa import, --kind jpx the JPEG 2000 fixtures
+JavaScript in the XFA fixtures' scripts (rewrapped in a valid PDF; the
+JavaScript also run through eval, the Function constructor, with and
+strict code, and given ES2015 syntax, deep nesting and awkward numbers),
+for fill and xfa import, --kind jpx the JPEG 2000 fixtures
 (tests/fixtures/images/jpx), each mutant drawn by a small PDF at two
 sizes (full and reduced resolution) with one of several image
 dictionaries (/SMaskInData, /ColorSpace overrides, masks), for render,
@@ -197,8 +199,80 @@ SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { ret
                  b"1e308", b"-0", b"NaN", b"null", b"undefined", b"Infinity", b"\\u", b"\"", b"'", b"(", b")",
                  b"{", b"}", b";", b"\n", b"then", b"endif", b"do", b"endfor", b"foreach", b"in", b"step"]
 
+# JavaScript only: the corners of ES5.1 and the ES2015 syntax the
+# interpreter has (XML-escaped too).
+JS_TOKENS = [b"get x() { return this.x; }", b"set x(v) { this.x = v; }", b"Object.defineProperty(this, \"x\", { get: function () { return x; } });",
+             b"Object.freeze(", b"Object.create(null)", b"Object.getOwnPropertyNames(this)", b"Object.keys(",
+             b"with (this) {", b"with ({ rawValue: 1 }) ", b"\"use strict\";", b"'use strict'; ", b"eval(", b"(0, eval)(",
+             b"new Function(\"a\", \"return a\")", b"Function(\"return this\")()", b"arguments.callee", b"arguments[0] = ",
+             b"JSON.parse(\"[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]\")", b"JSON.stringify(this)", b"JSON.stringify({}, null, 9)",
+             b"JSON.parse(\"{\\\"a\\\":1}\", function (k, v) { return v; })", b"/(?=(a+))a*b\\1/", b"/(a|ab)(c|bcd)(d*)/",
+             b"/^(\\w+\\s?)*$/.test(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaa!\")", b"/[^]*?x/i", b"/\\u{1}/", b"/(?:a{2,3}){1000}/",
+             b"new RegExp(\"(\" + \"a|\".repeat(9) + \")*\")", b"\"ab\".replace(/(?:)/g, \"$&$`$'\")", b"\"x\".split(/(?:)/)",
+             b"=> ", b"(a, b = a) => a + b", b"(...r) => r", b"`${", b"}`", b"String.raw`x\\u`", b"tag`a${1}b`",
+             b"let ", b"const ", b"{ let x = x; }", b"for (const c of \"\\ud83d\\ude00x\") ", b"for (let i = 0; i &lt; 3; i++) ",
+             b"var [a, , ...b] = ", b"var { a, b: [c = 1] = [] } = ", b"[a, b] = [b, a];", b"...", b"{ a, b }",
+             b"{ [\"k\" + 1]: 1, m() { return super; } }", b"label: for (;;) { break label; }", b"debugger;",
+             b"typeof ", b"delete ", b" in ", b" instanceof ", b"void 0", b"**", b"0x7fffffff", b"0b101", b"0o17", b"010",
+             b"\\ud800", b"\\u2028", b"\"\\u0000\"", b"Array.prototype.concat.apply([], Array(9999))",
+             b"[].concat.apply([], new Array(65536))", b"Function.prototype.apply.call(Math.max, null, Array(1e5))",
+             b"Date.parse(\"+275760-09-13T00:00:00Z\")", b"new Date(8.64e15 + 1).toISOString()", b"(1e21).toFixed(100)",
+             b"(0.000001).toPrecision(100)", b"(-0).toString(36)", b"Number.MAX_SAFE_INTEGER", b"\"\\u03a3\".toLowerCase()",
+             b"util.printf(\"%,0.100f\", 1e300)", b"console.println(", b"app.alert(", b"globalThis"]
+
 NUM_RE = re.compile(rb"\d+")
 SCRIPT_RE = re.compile(rb"(<script[^>]*>)(.*?)(</script>)", re.S)
+JS_IDENT_RE = re.compile(rb"[A-Za-z_$][\w$]*")
+JS_NUMBERS = [b"0", b"-0", b"1", b"-1", b"0.1", b"1e21", b"1e-7", b"4294967295", b"4294967296", b"2147483648",
+              b"9007199254740993", b"1.7976931348623157e308", b"5e-324", b"NaN", b"Infinity", b"0x10", b"1e6"]
+
+
+def js_string(body):
+    """`body` (XML-escaped JavaScript) as a JavaScript string literal."""
+    body = body.replace(b"\\", b"\\\\").replace(b'"', b'\\"').replace(b"\n", b"\\n").replace(b"\r", b"\\r")
+    return b'"' + body.replace(b"&quot;", b"\\x22").replace(b"&apos;", b"\\x27") + b'"'
+
+
+def mutate_js(rng, body):
+    """A JavaScript-aware mutation of one script's text."""
+    op = rng.randrange(8)
+    if op == 0:  # run it through eval, the Function constructor, with, strict code, an arrow ...
+        wrap = rng.choice([b"eval(%s)", b"(0, eval)(%s)", b"new Function(%s)()", b"Function(\"a\", %s)(1)"])
+        if rng.randrange(2):
+            return wrap % js_string(body)
+        return rng.choice([b"with (this) { %s }", b"\"use strict\"; %s", b"(() => { %s })()",
+                           b"try { %s } catch (e) { e.message }", b"for (const i of [1, 2]) { %s }",
+                           b"JSON.parse(JSON.stringify((function () { return %s; })()))",
+                           b"Object.defineProperty(this, \"rawValue\", { get: function () { return %s; } }); rawValue"]) % body
+    if op == 1:  # a token of the newer syntax
+        pos = rng.randrange(len(body) + 1)
+        return body[:pos] + rng.choice(JS_TOKENS) + body[pos:]
+    lines = body.split(b"\n")
+    if op == 2 and len(lines) > 1:  # repeat or drop a line
+        i = rng.randrange(len(lines))
+        if rng.randrange(2):
+            lines.insert(i, lines[i])
+        else:
+            del lines[i]
+        return b"\n".join(lines)
+    idents = JS_IDENT_RE.findall(body)
+    if op == 3 and len(idents) > 1:  # one identifier for another
+        a, b = rng.choice(idents), rng.choice(idents)
+        return body.replace(a, b, 1)
+    nums = list(NUM_RE.finditer(body))
+    if op == 4 and nums:  # an awkward number
+        m = rng.choice(nums)
+        return body[:m.start()] + rng.choice(JS_NUMBERS) + body[m.end():]
+    if op == 5:  # nest deeply
+        n = rng.choice((10, 100, 300, 1000))
+        return rng.choice([b"(" * n + b"1" + b")" * n, b"[" * n + b"]" * n, b"{" * n + b"}" * n,
+                           b"function f() {" * min(n, 300) + b"}" * min(n, 300), b"-" * n + b"1",
+                           b"`${" * min(n, 300) + b"1" + b"}`" * min(n, 300)])
+    if op == 6:  # a long string or array
+        return body + rng.choice([b"; var s = \"x\"; for (var i = 0; i &lt; 40; i++) s += s;",
+                                  b"; var a = []; a[4294967294] = 1; a.join();",
+                                  b"; JSON.stringify(Array(100000).fill ? 1 : Array(100000).join(\"[\"))"])
+    return body + b"\n" + rng.choice(JS_TOKENS)
 
 # Form data filled into XFA mutants (names of the XFA fixtures' fields).
 XFA_JSON = (b'{"form1.Order.Customer": "Acme", "form1.Order.FirstName": "Ada", "form1.Order.Phone": "5551234567", '
@@ -295,11 +369,15 @@ def mutate_script(rng, xdp, seeds):
     for _ in range(rng.choice((1, 1, 2, 4))):
         scripts = list(SCRIPT_RE.finditer(xdp))
         if not scripts:
-            return mutate(rng, xdp, seeds, SCRIPT_TOKENS)
+            return mutate(rng, xdp, seeds, SCRIPT_TOKENS + JS_TOKENS)
         m = rng.choice(scripts)
         head, body = m.group(1), m.group(2)
-        op = rng.randrange(6)
-        if op == 0:  # swap the language
+        op = rng.randrange(9)
+        if op >= 6:  # JavaScript mutations
+            if b"javascript" not in head:
+                head = head.replace(b"<script", b'<script contentType="application/x-javascript"')
+            body = mutate_js(rng, body)
+        elif op == 0:  # swap the language
             head = (head.replace(b' contentType="application/x-javascript"', b"") if b"javascript" in head
                     else head.replace(b"<script", b'<script contentType="application/x-javascript"'))
         elif op == 1:  # another script's text

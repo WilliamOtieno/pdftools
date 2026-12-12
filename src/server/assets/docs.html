@@ -338,10 +338,22 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           <code>xfa.resolveNode</code>, instance managers, script objects), cannot reach files or the network,
           and each run is limited in steps, call depth, memory and string length; a script that goes over a
           limit is stopped and reported. FormCalc's <code>Eval</code>, <code>Get</code>, <code>Post</code>
-          and <code>Put</code>, and JavaScript's <code>eval</code> and <code>Function</code>, are refused, and
-          <code>xfa.host.messageBox</code> becomes a note. Scripts see the current time in UTC and the
-          <code>en_US</code> locale. JavaScript is ES5 (no arrow functions, classes, template strings,
-          <code>JSON</code>, getters or setters). Not run: scripts of other events (click, change, exit),
+          and <code>Put</code> are refused; JavaScript's <code>eval</code> and <code>Function</code> work,
+          with the code they make held to the same limits. <code>xfa.host.messageBox</code> becomes a note.
+          Scripts see the current time in UTC and the <code>en_US</code> locale.</p>
+        <p id="xfa-javascript">JavaScript is ECMAScript 5.1: strict mode, getters and setters and property
+          descriptors (<code>Object.defineProperty</code>, <code>Object.freeze</code> and the rest),
+          <code>with</code>, <code>eval</code>, <code>JSON</code>, regular expressions as the specification
+          has them, and every built-in object and method of the specification. Of ES2015 it has arrow
+          functions, template literals (tagged too), <code>let</code> and <code>const</code>,
+          <code>for</code>&hellip;<code>of</code> over arrays and strings, default and rest parameters,
+          spread, destructuring, and shorthand properties and methods; not classes, generators, symbols,
+          modules, iterators of other objects, the <code>u</code> flag of regular expressions, or the newer
+          built-in objects (<code>Map</code>, <code>Promise</code>&hellip;).
+          Acrobat's <code>util.printd</code>, <code>printx</code>, <code>printf</code> and
+          <code>scand</code>, <code>console.println</code> and <code>app.alert</code> (a note) are there too.
+          An array may have at most a million elements and a string a million bytes.</p>
+        <p>Not run: scripts of other events (click, change, exit),
           scripts marked to run at the server, and scripts that add or remove subform instances (reported as
           errors).</p>
         <p>Not handled: template prototypes, and values bound to XML attributes. pdftk-syntax reports such as
