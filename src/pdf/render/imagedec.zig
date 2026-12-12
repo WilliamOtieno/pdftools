@@ -1,13 +1,14 @@
 //! Image XObjects and inline images -> RGBA pixels.
 //!
-//! Handles every stream filter of filters.zig plus DCTDecode (jpeg.zig)
-//! and CCITTFaxDecode (ccitt.zig); JPXDecode and JBIG2Decode are reported
-//! as unsupported. Samples of 1-16 bits are unpacked, mapped through the
-//! /Decode array and converted to sRGB by the colour space (with lookup
-//! tables for 8-bit and indexed data). Transparency comes from /ImageMask
-//! (stencil masks), colour-key /Mask arrays, explicit /Mask images and
-//! /SMask soft masks (with /Matte). Images much larger than their size on
-//! the page are box-filtered down by an integer factor while unpacking.
+//! Handles every stream filter of filters.zig plus DCTDecode (jpeg.zig),
+//! CCITTFaxDecode (ccitt.zig) and JBIG2Decode (jbig2.zig); JPXDecode is
+//! reported as unsupported. Samples of 1-16 bits are unpacked, mapped
+//! through the /Decode array and converted to sRGB by the colour space
+//! (with lookup tables for 8-bit and indexed data). Transparency comes from
+//! /ImageMask (stencil masks), colour-key /Mask arrays, explicit /Mask
+//! images and /SMask soft masks (with /Matte). Images much larger than
+//! their size on the page are box-filtered down by an integer factor while
+//! unpacking.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const document = @import("../document.zig");
@@ -20,6 +21,7 @@ const color = @import("color.zig");
 const canvas = @import("canvas.zig");
 const jpeg = @import("jpeg.zig");
 const ccitt = @import("ccitt.zig");
+const jbig2 = @import("jbig2.zig");
 
 pub const Rgba = canvas.Rgba;
 
@@ -168,12 +170,64 @@ fn decodeImpl(ctx: Ctx, d: *const Dict, raw: []const u8, target: [2]f64, depth: 
                 data = out.data;
                 bpc = 1;
             },
+            .jbig2 => {
+                var img = jbig2.decode(ctx.gpa, data, try jbig2Globals(ctx, codec.parms), .{
+                    .max_pixels = ctx.max_pixels,
+                    .width = width,
+                    .height = height,
+                }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.ImageTooLarge => return error.ImageTooLarge,
+                    error.InvalidData => return error.InvalidImage,
+                };
+                defer img.deinit(ctx.gpa);
+                owned = try jbig2Samples(ctx.gpa, img, width, height);
+                data = owned.?;
+                bpc = 1;
+            },
             else => return error.UnsupportedImage,
         }
     }
     var ncomp: usize = 1;
     if (jpeg_comps > 0) ncomp = jpeg_comps;
     return finish(ctx, d, .{ .data = data, .width = width, .height = height, .bpc = bpc, .ncomp = ncomp, .from_jpeg = jpeg_comps > 0 }, is_mask, interpolate, target, depth);
+}
+
+/// The decoded /JBIG2Globals stream of a JBIG2Decode filter, if any.
+/// Globals that cannot be read are left out.
+fn jbig2Globals(ctx: Ctx, parms: ?*const Dict) Error![]const u8 {
+    const p = parms orelse return &.{};
+    const s = ctx.doc.getStream(p, "JBIG2Globals") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    } orelse return &.{};
+    const specs = ctx.doc.streamFilters(s.dict) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    const res = filters.decodeChain(ctx.arena, s.data, specs) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    return if (res.remaining.len == 0) res.data else &.{};
+}
+
+/// The samples of a JBIG2 page as the filter delivers them: 0 for black
+/// (JBIG2 codes black as 1), rows of the image's width and height. Parts of
+/// the page outside the image are cut off; parts of the image outside the
+/// page are white.
+fn jbig2Samples(gpa: Allocator, img: jbig2.Image, width: u32, height: u32) Allocator.Error![]u8 {
+    const stride = (@as(usize, width) + 7) / 8;
+    const src_stride = (@as(usize, img.width) + 7) / 8;
+    const out = try gpa.alloc(u8, stride * height);
+    @memset(out, 0xFF);
+    const n = @min(stride, src_stride);
+    for (0..@min(height, img.height)) |y| {
+        // Padding bits of the page are 0, so a narrower page is white on
+        // the right.
+        for (out[y * stride ..][0..n], img.data[y * src_stride ..][0..n]) |*o, b| o.* = ~b;
+    }
+    return out;
 }
 
 fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: bool, target: [2]f64, depth: usize) Error!Image {

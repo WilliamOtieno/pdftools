@@ -172,6 +172,82 @@ test "image XObject with decode array, gray 1-bit and stencil mask" {
     try expectColor(white, r.px(90, 75), 0);
 }
 
+/// A zlib stream holding `data` in a stored (uncompressed) block.
+fn zlibStored(comptime data: []const u8) []const u8 {
+    comptime {
+        var a: u32 = 1;
+        var b: u32 = 0;
+        for (data) |c| {
+            a = (a + c) % 65521;
+            b = (b + a) % 65521;
+        }
+        const n: u16 = data.len;
+        const adler = (b << 16) | a;
+        const out = "\x78\x01\x01" ++ [_]u8{ n & 0xFF, n >> 8, ~n & 0xFF, ~n >> 8 } ++ data ++
+            [_]u8{ adler >> 24, (adler >> 16) & 0xFF, (adler >> 8) & 0xFF, adler & 0xFF };
+        return out;
+    }
+}
+
+// An 8x2 JBIG2 page: a page information segment and an immediate generic
+// region, MMR coded (horizontal mode white 3 black 2, V0; V0 V0 V0), whose
+// rows are 00011000 with 1 = black.
+const jbig2_page_info = "\x00\x00\x00\x00\x30\x00\x01\x00\x00\x00\x13" ++ "\x00\x00\x00\x08\x00\x00\x00\x02" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+const jbig2_region = "\x00\x00\x00\x01\x26\x00\x01\x00\x00\x00\x14" ++ "\x00\x00\x00\x08\x00\x00\x00\x02" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x31\xF8";
+
+test "JBIG2 images: black is 1, /Decode, image masks, filter chains and globals" {
+    const im = "<</Type/XObject/Subtype/Image/Width 8/Height 2";
+    var r = try renderPdf(.{
+        .content = "q 80 0 0 16 10 2 cm /Im1 Do Q q 80 0 0 16 10 22 cm /Im2 Do Q q 0 0 1 rg 80 0 0 16 10 42 cm /Im3 Do Q " ++
+            "q 80 0 0 16 10 62 cm /Im4 Do Q q 80 0 0 16 10 82 cm /Im5 Do Q",
+        .resources = "<</XObject<</Im1 5 0 R/Im2 6 0 R/Im3 7 0 R/Im4 8 0 R/Im5 9 0 R>>>>",
+    }, &.{
+        im ++ "/ColorSpace/DeviceGray/BitsPerComponent 1/Filter/JBIG2Decode/Length L>>\nstream\n" ++ jbig2_page_info ++ jbig2_region ++ "\nendstream",
+        im ++ "/ColorSpace/DeviceGray/BitsPerComponent 1/Decode[1 0]/Filter/JBIG2Decode/Length L>>\nstream\n" ++ jbig2_page_info ++ jbig2_region ++ "\nendstream",
+        im ++ "/ImageMask true/Filter/JBIG2Decode/Length L>>\nstream\n" ++ jbig2_page_info ++ jbig2_region ++ "\nendstream",
+        im ++ "/ColorSpace/DeviceGray/BitsPerComponent 1/Filter[/FlateDecode/JBIG2Decode]/Length L>>\nstream\n" ++ comptime zlibStored(jbig2_page_info ++ jbig2_region) ++ "\nendstream",
+        im ++ "/ColorSpace/DeviceGray/BitsPerComponent 1/Filter/JBIG2Decode/DecodeParms<</JBIG2Globals 10 0 R>>/Length L>>\nstream\n" ++ jbig2_region ++ "\nendstream",
+        "<</Length L>>\nstream\n" ++ jbig2_page_info ++ "\nendstream",
+    }, .{});
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 0), r.warnings);
+    // Column 3 of the image (x = 45) is black in JBIG2, column 0 (x = 15)
+    // white.
+    try expectColor(black, r.px(45, 90), 0);
+    try expectColor(white, r.px(15, 90), 0);
+    try expectColor(white, r.px(45, 70), 0);
+    try expectColor(black, r.px(15, 70), 0);
+    try expectColor(blue, r.px(45, 50), 0);
+    try expectColor(white, r.px(15, 50), 0);
+    try expectColor(black, r.px(45, 30), 0);
+    try expectColor(white, r.px(15, 30), 0);
+    try expectColor(black, r.px(45, 10), 0);
+    try expectColor(white, r.px(15, 10), 0);
+}
+
+test "JBIG2 images: no page information, a page smaller than the image, garbage" {
+    const im = "<</Type/XObject/Subtype/Image/ColorSpace/DeviceGray/BitsPerComponent 1/Filter/JBIG2Decode";
+    var r = try renderPdf(.{
+        .content = "q 80 0 0 16 10 2 cm /Im1 Do Q q 80 0 0 16 10 22 cm /Im2 Do Q 1 0 0 rg 0 42 100 16 re f q 80 0 0 16 10 42 cm /Im3 Do Q",
+        .resources = "<</XObject<</Im1 5 0 R/Im2 6 0 R/Im3 7 0 R>>>>",
+    }, &.{
+        // The region alone: the page is the image's size.
+        im ++ "/Width 8/Height 2/Length L>>\nstream\n" ++ jbig2_region ++ "\nendstream",
+        // A 16x4 image of an 8x2 page: the rest is white.
+        im ++ "/Width 16/Height 4/Length L>>\nstream\n" ++ jbig2_page_info ++ jbig2_region ++ "\nendstream",
+        // No segments at all: not drawn.
+        im ++ "/Width 8/Height 2/Length L>>\nstream\nnot JBIG2\nendstream",
+    }, .{});
+    defer r.deinit();
+    try expectColor(black, r.px(45, 90), 0);
+    try expectColor(white, r.px(15, 90), 0);
+    // 16x4 drawn 80x16: image column 3 is x 25-30, row 0 is y 66-70.
+    try expectColor(black, r.px(27, 67), 0);
+    try expectColor(white, r.px(27, 74), 0);
+    try expectColor(white, r.px(60, 67), 0);
+    try expectColor(red, r.px(45, 50), 0);
+}
+
 test "axial shading" {
     var r = try renderPdf(.{
         .content = "/S sh",

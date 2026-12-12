@@ -19,6 +19,9 @@ scan            1     pdftoppm  9         6
 report          *     *         5         4
 # JPX and JBIG2 are drawn as gray boxes.
 images          6     *         -         -
+# JBIG2 images drawn 1:1: gs matches exactly, pdftoppm smooths the edges.
+jbig2           *     gs        1         0.5
+jbig2           *     pdftoppm  6         4
 # Knockout groups: gs implements them, pdftools and poppler don't.
 transparency    5     gs        12        9
 # pdftoppm ignores /UserUnit.
