@@ -1956,11 +1956,12 @@ fn arg(args: []const HValue, i: usize) HValue {
     return if (i < args.len) args[i] else .undefined;
 }
 
+/// A number argument; null for NaN and what is not a number.
 fn number(v: HValue) ?f64 {
     return switch (v) {
         .number => |x| if (std.math.isNan(x)) null else x,
         .boolean => |b| if (b) 1 else 0,
-        .string => |s| std.fmt.parseFloat(f64, std.mem.trim(u8, s, " \t\r\n")) catch null,
+        .string => |s| numeric(s),
         else => null,
     };
 }
