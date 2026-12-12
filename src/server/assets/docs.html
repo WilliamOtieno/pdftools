@@ -434,6 +434,7 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
                 later changes: 1 page; 1 annotation
   Certificate:  ok - valid at the signing time (2025-01-01 00:00:00 UTC to 2027-12-31 23:59:59 UTC)
   Trust:        failed - root 'Example CA' is not trusted
+  LTV data:     DSS, with a VRI entry for this signature
   Revocation:   ok - not revoked at 2026-03-02 14:05:11 UTC (signingTime attribute; not trusted)
                 Ada Lovelace: good (OCSP, from the document, at 2026-03-02 13:58:40 UTC)</pre>
         <table class="ref">
@@ -444,6 +445,7 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
             <tr><td>Certificate</td><td>the signer's certificate was valid at the signing time: the time of a verified signature time stamp, else the signed <code>signingTime</code> attribute, else <code>/M</code>, which the signer can set freely</td></tr>
             <tr><td>Trust</td><td>the certificate chains, through the certificates in the signature, to a root in the system's certificate store or a <code>--trust</code> file</td></tr>
             <tr><td>Revocation</td><td>no certificate of the chain was revoked at the signing time, by the CRLs and OCSP responses in the document (and from the CAs with <code>--online</code>); see <a href="#revocation">Revocation</a></td></tr>
+            <tr><td>LTV data</td><td>not a verdict: whether the document has a DSS (<code>/DSS</code>) and whether it holds a VRI entry for this signature (keyed by the SHA-1 of its <code>/Contents</code>), as <code>sign --ltv</code> adds; <code>--json</code> gives <code>"ltv": {dss, vri}</code></td></tr>
           </tbody>
         </table>
         <p>Each verdict is <code>ok</code>, <code>warning</code>, <code>failed</code> or <code>unknown</code>, so a
@@ -456,7 +458,8 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           <code>unknown</code>. Encrypted files need <code>--password</code> unless their user password is
           empty. <code>--json</code> prints the report as <code>{"signatures": [...]}</code> with zero-based
           pages and ISO 8601 times; <code>GET /api/docs/:id/signatures</code> returns the same for a document
-          open in the editor. Editing a document rewrites the file, so its signatures no longer verify.</p>
+          open in the editor, which shows it in its Signatures tab (see <a href="#editor-signatures">Signing
+          and checking signatures in the editor</a>).</p>
         <h3 id="revocation">Revocation</h3>
         <p>Each certificate of the signer's chain, up to but not including the trusted root, is checked at the
           signature's time. That is the time of a verified signature time stamp, or of a valid document time
@@ -565,6 +568,44 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
         <div id="editor-content-table"></div>
         <h3 id="editor-images">Images, signatures, menus</h3>
         <div id="editor-images-table"></div>
+        <h3 id="editor-signatures">Signing and checking signatures</h3>
+        <p>A document with signature fields or document time stamps gets a <b>Signatures</b> tab in the
+          right-hand panel. It checks the current document as <code>pdftools signatures</code> does, against
+          the system's root certificates and those given with <code>serve --trust roots.pem</code>, and shows a summary, then each signature with its verdict and the
+          reasons for it: <b>Valid</b> (intact, by a trusted signer whose certificate was valid),
+          <b>Invalid</b> (changed after signing, a certificate revoked before the signing time, or a
+          certificate not valid then) or <b>Validity unknown</b> (intact, but the signer could not be
+          confirmed, e.g. a root that is not trusted). Each one lists the signer and issuer, the signing time
+          and whether a trusted time stamp backs it, the reason, location and contact, what it covers (the
+          whole document, or an earlier revision and the changes made after it), the checks with their
+          messages, revocation by certificate, whether the document holds LTV data for it (DSS, VRI), and the
+          certificate chain under <i>Certificate chain</i>. Clicking a signature's name scrolls to its field
+          and outlines it. Document time stamps and unsigned signature fields are listed after the
+          signatures.</p>
+        <p><b>Check online</b> checks again, also asking the certificate authorities about revocation (OCSP
+          and CRLs, as <code>signatures --online</code>): the pdftools server makes these requests, so they
+          only happen when you click it. For an encrypted file it is not available until an edit is made, as
+          the signatures were checked on the file as opened.</p>
+        <p>Edits of a signed document are appended as incremental updates, so its signatures stay valid for
+          the revision they signed, and the tab lists the edits under the changes made after signing (it
+          always describes the document as it is now, with its revision number). A file whose
+          cross-reference data is damaged can only be rewritten; the editor then warns that its signatures
+          no longer verify, and undo restores them. Downloading keeps the signatures unless Compress or
+          password protection is ticked, which rewrite the file; the download dialog says so. An encrypted
+          signed file is reported as it was opened: the editor works on a decrypted copy, which is not
+          signed.</p>
+        <p><b>Sign…</b> (in the tab, next to an unsigned field, or <b>Sign digitally…</b> in the More menu)
+          signs as <code>pdftools sign</code> does, in a new revision that can be undone: an unsigned
+          signature field, or a new invisible signature on a page (for a visible one, add a signature field
+          with Prepare form first, then sign it). It takes the signer's certificate (PEM or DER), the
+          unencrypted PEM private key (a PEM file holding both can be chosen for both), optional intermediate
+          certificates, name, reason, location and contact, a time-stamping authority URL with an optional
+          user and password, and LTV validation data. PKCS#12 files and encrypted keys are not supported, as
+          with <code>pdftools sign</code>; convert them with <code>openssl pkcs12 -in id.p12 -nodes -out
+          id.pem</code>. The key and the TSA password are sent to the pdftools server for that request only:
+          it keeps them in memory that it clears when the request ends, and never logs or stores them.
+          "New signature…" and the Sign tool (<kbd>G</kbd>) are different: they place a picture of a
+          handwritten signature, not a digital signature.</p>
         <h3 id="editor-pages">Page thumbnails</h3>
         <div id="editor-pages-table"></div>
         <h3 id="editor-keys">Keyboard</h3>
@@ -587,17 +628,18 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>GET /api/ops</code></td><td>the edit operation reference shown on this page</td></tr>
             <tr><td><code>GET /api/docs</code></td><td>open documents: <code>{docs: [{id, name, version, size, pageCount}]}</code></td></tr>
             <tr><td><code>POST /api/docs?name=&amp;password=</code></td><td>open a PDF sent as the raw request body; replies 201 with the document info (401 for a wrong password; encrypted files are stored decrypted)</td></tr>
-            <tr><td><code>GET /api/docs/:id</code></td><td>document info: pages, metadata, outline, attachments, form fields, annotations</td></tr>
+            <tr><td><code>GET /api/docs/:id</code></td><td>document info: pages, metadata, outline, attachments, form fields, annotations, and <code>signatures: {fields, signed, timestamps}</code> (signature fields, signed ones and document time stamps among them)</td></tr>
             <tr><td><code>DELETE /api/docs/:id</code></td><td>close the document</td></tr>
             <tr><td><code>GET /api/docs/:id/pdf</code></td><td>the current PDF bytes, inline (header <code>x-pdf-version</code>)</td></tr>
             <tr><td><code>GET /api/docs/:id/download?object_streams=1&amp;uncompress=1&amp;name=</code></td><td>the PDF as an attachment</td></tr>
             <tr><td><code>POST /api/docs/:id/download</code></td><td>JSON <code>{object_streams, uncompress, name, encrypt: {user_password, owner_password, method (rc4_40, rc4_128, aes_128, aes_256), print, print_high, copy, modify, annotate, fill_forms, assemble, accessibility}}</code></td></tr>
-            <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below</td></tr>
+            <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below. Edits of a signed document are appended as an incremental update, so its signatures stay valid; when the file is damaged and has to be rewritten, the reply has <code>warnings</code></td></tr>
             <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code></td></tr>
             <tr><td><code>GET /api/docs/:id/text?page=N</code></td><td><code>{page, text}</code>, or <code>{pages: [...]}</code> without <code>page</code></td></tr>
             <tr><td><code>GET /api/docs/:id/content?page=N</code></td><td>what page <code>N</code> (zero-based) draws itself: <code>{page, version, editable, objects: [{id, kind, bbox, lines?}]}</code>. <code>kind</code> is <code>text</code>, <code>path</code>, <code>image</code>, <code>form</code> (a form XObject, edited as a whole), <code>shading</code> or <code>group</code>; <code>lines</code> are <code>{id, text, font, base_font, size, color, origin, dir, bbox, editable, reason?, full_font}</code>. The ids are valid for that <code>version</code> only; see <a href="#editor-content">Editing page content</a></td></tr>
             <tr><td><code>GET /api/docs/:id/render?page=N&amp;dpi=D</code></td><td>page <code>N</code> (zero-based, default 0) rendered as a PNG at <code>D</code> dpi (default 72, or <code>scale=F</code> for 72&times;F); <code>annots=0</code> leaves out annotations, <code>gray=1</code> gives grayscale. Pages over 50 megapixels get 422 <code>PageTooLarge</code></td></tr>
-            <tr><td><code>GET /api/docs/:id/signatures</code></td><td>signature fields and their verification, as <code>pdftools signatures --json</code> prints it (<a href="#signatures">Digital signatures</a>); trust is checked against the system's root certificates, and revocation with the data in the document only (at the current time when a signature states none)</td></tr>
+            <tr><td><code>GET /api/docs/:id/signatures?online=1</code></td><td>signature fields and their verification, as <code>pdftools signatures --json</code> prints it (<a href="#signatures">Digital signatures</a>), after what it describes: <code>version</code>, <code>edited</code> (not the file as opened), <code>rewritten</code> (an edit rewrote the signed file, so its signatures no longer verify), <code>decrypted</code> (checked on the encrypted file as opened) and <code>online</code>. Trust is checked against the system's root certificates and the <code>serve --trust</code> files, and revocation with the data in the document (at the current time when a signature states none); <code>online=1</code> also asks the CAs, as <code>--online</code> does: network requests from the server (409 <code>OnlineCheckUnavailable</code> for an encrypted file as opened)</td></tr>
+            <tr><td><code>POST /api/docs/:id/sign</code></td><td>sign, as <code>pdftools sign</code> does, in a new revision (an undo step). JSON <code>{key, cert, chain?, field?, page?, rect?, name?, reason?, location?, contact?, tsa?, tsa_user?, tsa_password?, ltv?, version?}</code>: <code>key</code>, <code>cert</code> and <code>chain</code> are PEM text or base64 of a PEM or DER file (<code>cert</code> may be left out when the key file holds it); <code>page</code> is zero-based and <code>rect</code> <code>[x0, y0, x1, y1]</code> for a new visible field. Replies with the document info, <code>signedField</code> and <code>notes</code>; 422 for an unusable key or certificate (<code>EncryptedKey</code>, <code>Pkcs12NotSupported</code>, <code>KeyDoesNotMatchCertificate</code>…), 409 for a field signed already, a version conflict or a document certified with no changes allowed, 502 when the time-stamping authority fails. The key and password are used for this request only, in memory cleared afterwards, and never logged. Bodies are limited to 4 MB</td></tr>
             <tr><td><code>GET /api/docs/:id/attachments/:i</code></td><td>the bytes of an embedded file</td></tr>
             <tr><td><code>POST /api/blobs?name=</code></td><td>upload an image or PDF for later ops; replies <code>{id, size, name}</code> (the 32 most recent uploads are kept)</td></tr>
             <tr><td><code>GET /docs</code></td><td>this page</td></tr>
