@@ -1755,7 +1755,10 @@ const Interp = struct {
         if (!gi.isolated and (try it.scanResources(res)).blend) {
             backdrop = parent.knockout orelse .{ .bitmap = parent };
         }
-        const planes = @as(usize, @intFromBool(backdrop != null)) + @intFromBool(parent.knockout != null);
+        // An element of a knockout group knocks out by its shape, which
+        // groups inside it contribute to.
+        const track_shape = parent.knockout != null or parent.shape != null;
+        const planes = @as(usize, @intFromBool(backdrop != null)) + @intFromBool(track_shape);
         const bytes = Bitmap.bytesFor(area, sp.n, planes);
         if (it.r.group_bytes + bytes > max_group_bytes) {
             it.r.warn("transparency groups need too much memory; some are drawn without their group", .{});
@@ -1771,8 +1774,7 @@ const Interp = struct {
             try bm.addPlane(it.gpa(), .alpha_g);
             canvas.fillBackdrop(&bm, bd);
         }
-        // An element of a knockout group knocks out by its shape.
-        if (parent.knockout != null) try bm.addPlane(it.gpa(), .shape);
+        if (track_shape) try bm.addPlane(it.gpa(), .shape);
         if (gi.knockout) bm.knockout = backdrop orelse .transparent;
         const parent_space = it.space;
         {
