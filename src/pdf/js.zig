@@ -104,7 +104,12 @@ pub fn run(a: Allocator, script: Script, host: Host, budget: *sandbox.Budget, d:
 fn runIn(it: *Interp, script: Script) interp.Err!HValue {
     if (it.host.this()) |r| it.this_val = .{ .object = try it.wrap(r) };
     const v = try exec.runScript(it, script);
-    return it.toHost(v);
+    // An object that cannot be made a string (Object.create(null)) is
+    // still a value.
+    return it.toHost(v) catch |e| switch (e) {
+        error.Throw => .{ .string = "[object Object]" },
+        else => e,
+    };
 }
 
 /// The message for an uncaught exception (UTF-8).

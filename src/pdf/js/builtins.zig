@@ -321,7 +321,7 @@ fn gEncodeURI(it: *Interp, c: *const Call) Err!Value {
 
 fn hexByte(s: []const u8, i: usize) ?u8 {
     if (i + 3 > s.len or s[i] != '%') return null;
-    return std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16) catch null;
+    return @intCast(ustr.hexValue(s[i + 1 .. i + 3]) orelse return null);
 }
 
 fn uriDecode(it: *Interp, c: *const Call, reserved: []const u8) Err!Value {
@@ -391,18 +391,18 @@ fn gUnescape(it: *Interp, c: *const Call) Err!Value {
     while (i < s.len) {
         if (s[i] == '%') {
             if (i + 6 <= s.len and s[i + 1] == 'u') {
-                if (std.fmt.parseInt(u16, s[i + 2 .. i + 6], 16)) |u| {
-                    try ustr.appendUnit(it.a, &out, u);
+                if (ustr.hexValue(s[i + 2 .. i + 6])) |u| {
+                    try ustr.appendUnit(it.a, &out, @intCast(u));
                     i += 6;
                     continue;
-                } else |_| {}
+                }
             }
             if (i + 3 <= s.len) {
-                if (std.fmt.parseInt(u8, s[i + 1 .. i + 3], 16)) |b| {
-                    try ustr.appendUnit(it.a, &out, b);
+                if (ustr.hexValue(s[i + 1 .. i + 3])) |b| {
+                    try ustr.appendUnit(it.a, &out, @intCast(b));
                     i += 3;
                     continue;
-                } else |_| {}
+                }
             }
         }
         try out.append(it.a, s[i]);
@@ -635,8 +635,8 @@ const function_proto = [_]Native{
     method("apply", fnApply, 2),
     method("call", fnCall, 1),
     method("bind", fnBind, 1),
-    .{ .name = "caller", .get = throwTypeError, .set = throwTypeError, .attrs = .{ .configurable = true } },
-    .{ .name = "arguments", .get = throwTypeError, .set = throwTypeError, .attrs = .{ .configurable = true } },
+    .{ .name = "caller", .thrower = true, .attrs = .{ .configurable = true } },
+    .{ .name = "arguments", .thrower = true, .attrs = .{ .configurable = true } },
 };
 
 fn ctorFunction(it: *Interp, c: *const Call) Err!Value {
@@ -813,6 +813,10 @@ const number_statics = [_]Native{
     method("isNaN", numIsNaN, 1),
     method("isFinite", numIsFinite, 1),
     method("isInteger", numIsInteger, 1),
+    constant("EPSILON", std.math.floatEps(f64)),
+    constant("MAX_SAFE_INTEGER", 9007199254740991),
+    constant("MIN_SAFE_INTEGER", -9007199254740991),
+    method("isSafeInteger", numIsSafeInteger, 1),
 };
 
 const number_proto = [_]Native{
@@ -842,6 +846,11 @@ fn numIsFinite(_: *Interp, c: *const Call) Err!Value {
 fn numIsInteger(_: *Interp, c: *const Call) Err!Value {
     const v = c.arg(0);
     return Value.bool_(v == .number and std.math.isFinite(v.number) and @trunc(v.number) == v.number);
+}
+
+fn numIsSafeInteger(_: *Interp, c: *const Call) Err!Value {
+    const v = c.arg(0);
+    return Value.bool_(v == .number and std.math.isFinite(v.number) and @trunc(v.number) == v.number and @abs(v.number) <= 9007199254740991);
 }
 
 fn thisNumber(it: *Interp, c: *const Call) Err!f64 {

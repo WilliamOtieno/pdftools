@@ -195,6 +195,8 @@ pub const Native = struct {
     set: ?NativeFn = null,
     /// ... or a value.
     value: ?*const fn (it: *Interp) Err!Value = null,
+    /// ... or an accessor whose getter and setter are %ThrowTypeError%.
+    thrower: bool = false,
     attrs: Attrs = Attrs.hidden,
 };
 
@@ -397,6 +399,8 @@ pub const Interp = struct {
     // The running code.
     this_val: Value = .undefined,
     strict: bool = false,
+    /// Evaluating the parameters of a function.
+    in_params: bool = false,
     /// Where `var` (and direct eval's var) declarations go.
     var_env: *Env,
     flow: Flow = .normal,
@@ -552,6 +556,12 @@ pub const Interp = struct {
                 var p: Prop = .{ .key = n.name, .attrs = n.attrs };
                 if (n.f) |f| {
                     p.value = .{ .object = try it.newNative(f, n.len, n.name) };
+                } else if (n.thrower) {
+                    p.attrs.accessor = true;
+                    p.attrs.writable = false;
+                    const t = try it.intrinsic(.throw_type_error);
+                    p.getter = t;
+                    p.setter = t;
                 } else if (n.get != null or n.set != null) {
                     p.attrs.accessor = true;
                     p.attrs.writable = false;

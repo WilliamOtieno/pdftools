@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Generate src/pdf/js/unicode.zig: the Unicode tables of the JavaScript
-interpreter (identifier characters, case mapping), from the Unicode
-database of this Python (unicodedata), so they follow its Unicode
-version. Offline: the stable sets the database does not expose
-(Other_ID_Start, Other_ID_Continue, Pattern_Syntax, Pattern_White_Space)
-are written out below.
+interpreter (identifier characters, case mapping, Cased and
+Case_Ignorable), from the Unicode database of this Python (unicodedata),
+so they follow its Unicode version. Offline: the stable sets the
+database does not expose (Other_ID_Start, Other_ID_Continue,
+Pattern_Syntax, Pattern_White_Space, the word-break classes of
+Case_Ignorable) are written out below.
 
     python3 scripts/gen-js-unicode.py > src/pdf/js/unicode.zig
 """
@@ -21,6 +22,9 @@ PATTERN_SYNTAX = [(0x21, 0x2F), (0x3A, 0x40), (0x5B, 0x5E), (0x60, 0x60), (0x7B,
                   (0x2190, 0x245F), (0x2500, 0x2775), (0x2794, 0x2BFF), (0x2E00, 0x2E7F), (0x3001, 0x3003),
                   (0x3008, 0x3020), (0x3030, 0x3030), (0xFD3E, 0xFD3F), (0xFE45, 0xFE46)]
 PATTERN_WHITE_SPACE = [(0x09, 0x0D), (0x20, 0x20), (0x85, 0x85), (0x200E, 0x200F), (0x2028, 0x2029)]
+# Word_Break MidLetter, MidNumLet and Single_Quote.
+WORD_BREAK_MID = [0x27, 0x2E, 0x3A, 0xB7, 0x387, 0x55F, 0x5F4, 0x2018, 0x2019, 0x2024, 0x2027, 0xFE13, 0xFE52,
+                  0xFE55, 0xFF07, 0xFF0E, 0xFF1A]
 
 
 def in_ranges(cp, ranges):
@@ -40,6 +44,20 @@ def id_sets():
             cont.add(cp)
     excl = lambda cp: in_ranges(cp, PATTERN_SYNTAX) or in_ranges(cp, PATTERN_WHITE_SPACE)
     return {c for c in start if not excl(c)}, {c for c in cont if not excl(c)}
+
+
+def case_sets():
+    """Cased (Lowercase, Uppercase, Lt; str.islower and str.isupper of
+    one character follow the derived properties) and Case_Ignorable."""
+    cased, ignorable = set(), set()
+    for cp in range(MAX):
+        c = chr(cp)
+        cat = unicodedata.category(c)
+        if c.islower() or c.isupper() or cat == "Lt":
+            cased.add(cp)
+        if cat in ("Mn", "Me", "Cf", "Lm", "Sk") or cp in WORD_BREAK_MID:
+            ignorable.add(cp)
+    return cased, ignorable
 
 
 def ranges_of(cps):
@@ -116,6 +134,9 @@ def main():
 
     write_ranges("id_start", ranges_of(start))
     write_ranges("id_continue", ranges_of(cont - start))
+    cased, ignorable = case_sets()
+    write_ranges("cased", ranges_of(cased))
+    write_ranges("case_ignorable", ranges_of(ignorable))
 
     def write_runs(name, runs):
         out.write("/// first, last, delta, stride\n")

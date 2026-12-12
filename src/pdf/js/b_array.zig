@@ -123,6 +123,16 @@ fn callbackArg(it: *Interp, c: *const Call) Err!Value {
     return f;
 }
 
+/// ArraySpeciesCreate without species: the constructor of an array
+/// is still read, and must be an object or undefined.
+fn speciesCreate(it: *Interp, o: *Object, n: f64) Err!*Object {
+    if (o.class == .array) {
+        const ctor = try it.get(o, .{ .str = "constructor" });
+        if (ctor != .undefined and ctor != .object) return it.throwError(.type_error, "the constructor of an array is not an object", .{});
+    }
+    return newArrayOfLength(it, n);
+}
+
 fn newArrayOfLength(it: *Interp, n: f64) Err!*Object {
     if (n > 4294967295.0) return it.throwError(.range_error, "invalid array length", .{});
     const o = try it.newArray(&.{});
@@ -159,7 +169,7 @@ fn toLocaleString(it: *Interp, c: *const Call) Err!Value {
 
 fn concat(it: *Interp, c: *const Call) Err!Value {
     const o = try it.toObject(c.this);
-    const a = try it.newArray(&.{});
+    const a = try speciesCreate(it, o, 0);
     var n: f64 = 0;
     var i: usize = 0;
     while (i <= c.args.len) : (i += 1) {
@@ -287,10 +297,8 @@ fn slice(it: *Interp, c: *const Call) Err!Value {
     const len = try lengthOf(it, o);
     var k = try relative(it, c.arg(0), len, 0);
     const final = try relative(it, c.arg(1), len, len);
-    const count = @max(final - k, 0);
-    const a = try newArrayOfLength(it, 0);
+    const a = try speciesCreate(it, o, @max(final - k, 0));
     var n: f64 = 0;
-    _ = count;
     while (k < final) : (k += 1) {
         try it.step(1);
         if (try hasAt(it, o, k)) try createAt(it, a, n, try getAt(it, o, k));
@@ -385,7 +393,7 @@ fn splice(it: *Interp, c: *const Call) Err!Value {
     }
     const items: f64 = @floatFromInt(insert.len);
     if (len + items - del > 9007199254740991.0) return it.throwError(.type_error, "array too long", .{});
-    const a = try newArrayOfLength(it, 0);
+    const a = try speciesCreate(it, o, del);
     var k: f64 = 0;
     while (k < del) : (k += 1) {
         try it.step(1);
@@ -490,8 +498,8 @@ fn iterate(it: *Interp, c: *const Call, comptime kind: Iterate) Err!Value {
     const f = try callbackArg(it, c);
     const this = c.arg(1);
     var out: ?*Object = null;
-    if (kind == .map) out = try newArrayOfLength(it, len);
-    if (kind == .filter) out = try newArrayOfLength(it, 0);
+    if (kind == .map) out = try speciesCreate(it, o, len);
+    if (kind == .filter) out = try speciesCreate(it, o, 0);
     var to: f64 = 0;
     var k: f64 = 0;
     while (k < len) : (k += 1) {

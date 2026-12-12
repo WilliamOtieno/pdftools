@@ -31,50 +31,63 @@ pub fn runScript(it: *Interp, script: ast.Script) Err!Value {
     const f = script.top;
     it.strict = f.strict;
     it.var_env = it.global_obj_env;
-    try globalDeclarations(it, f, false);
+    try globalDeclarations(it, f.vars, f.funcs, f.lex, it.global_env, false);
     const r = try execList(it, it.global_env, f.body);
     it.flow = .normal;
     return r orelse .undefined;
 }
 
-fn globalDeclarations(it: *Interp, f: *const ast.Func, from_eval: bool) Err!void {
+fn globalDeclarations(it: *Interp, vars: []const []const u8, funcs: []const *ast.Func, lex: []const ast.LexName, fenv: *Env, from_eval: bool) Err!void {
     const g = it.global;
+    const f: struct { vars: @TypeOf(vars), funcs: @TypeOf(funcs), lex: @TypeOf(lex) } = .{ .vars = vars, .funcs = funcs, .lex = lex };
     for (f.lex) |l| {
         if (it.global_env.find(l.name) != null) return it.throwError(.syntax_error, "redeclaration of '{s}'", .{l.name});
         if (try it.getOwn(g, Key.of(l.name))) |p| if (!p.attrs.configurable)
             return it.throwError(.syntax_error, "redeclaration of '{s}'", .{l.name});
     }
     for (f.vars) |n| if (it.global_env.find(n)) |_| return it.throwError(.syntax_error, "redeclaration of '{s}'", .{n});
+    // Every declaration is checked before any is made.
     for (f.funcs) |fd| {
         const name = fd.name.?;
-        const fo = try it.newClosure(fd, it.global_env, null);
-        const key = Key.of(name);
+        const cur = try it.getOwn(g, Key.of(name));
+        const ok = if (cur) |c|
+            c.attrs.configurable or (!c.attrs.accessor and c.attrs.writable and c.attrs.enumerable)
+        else
+            g.extensible;
+        if (!ok) return it.throwError(.type_error, "cannot declare global function '{s}'", .{name});
+    }
+    for (f.vars) |n| {
+        if (!g.extensible and !try it.hasOwn(g, Key.of(n))) return it.throwError(.type_error, "cannot declare global variable '{s}'", .{n});
+    }
+    for (f.funcs) |fd| {
+        const fo = try it.newClosure(fd, fenv, null);
+        const key = Key.of(fd.name.?);
         const cur = try it.getOwn(g, key);
         if (cur == null or cur.?.attrs.configurable) {
             _ = try it.defineOwn(g, key, Desc.data(.{ .object = fo }, .{ .writable = true, .enumerable = true, .configurable = from_eval }), true);
-        } else if (!cur.?.attrs.accessor and cur.?.attrs.writable and cur.?.attrs.enumerable) {
+        } else {
             _ = try it.defineOwn(g, key, .{ .value = .{ .object = fo } }, true);
-        } else return it.throwError(.type_error, "cannot declare global function '{s}'", .{name});
+        }
     }
     for (f.vars) |n| {
         const key = Key.of(n);
         if (try it.hasOwn(g, key)) continue;
-        if (!g.extensible) return it.throwError(.type_error, "cannot declare global variable '{s}'", .{n});
         _ = try it.defineOwn(g, key, Desc.data(.undefined, .{ .writable = true, .enumerable = true, .configurable = from_eval }), true);
     }
     for (f.lex) |l| _ = try it.global_env.add(it.a, .{ .name = l.name, .init = false, .mutable = l.kind != .const_, .lexical = true });
 }
 
-const Saved = struct { this: Value, strict: bool, var_env: *Env };
+const Saved = struct { this: Value, strict: bool, var_env: *Env, in_params: bool };
 
 fn save(it: *Interp) Saved {
-    return .{ .this = it.this_val, .strict = it.strict, .var_env = it.var_env };
+    return .{ .this = it.this_val, .strict = it.strict, .var_env = it.var_env, .in_params = it.in_params };
 }
 
 fn restore(it: *Interp, s: Saved) void {
     it.this_val = s.this;
     it.strict = s.strict;
     it.var_env = s.var_env;
+    it.in_params = s.in_params;
 }
 
 /// Call a script function (ES5 10.4.3 and the declaration binding
@@ -83,6 +96,7 @@ pub fn callScript(it: *Interp, fo: *Object, f: *const ast.Func, parent: *Env, th
     const saved = save(it);
     defer restore(it, saved);
     it.strict = f.strict;
+    it.in_params = false;
     if (f.kind == .arrow) {
         it.this_val = this;
     } else if (f.strict) {
@@ -118,6 +132,7 @@ pub fn callScript(it: *Interp, fo: *Object, f: *const ast.Func, parent: *Env, th
             _ = try env.add(it.a, .{ .name = "arguments", .value = .{ .object = ao }, .mutable = !f.strict });
         }
         var has_defaults = false;
+        it.in_params = true;
         for (f.params, 0..) |p, i| {
             var v = if (i < args.len) args[i] else .undefined;
             if (p.default) |d| {
@@ -130,6 +145,7 @@ pub fn callScript(it: *Interp, fo: *Object, f: *const ast.Func, parent: *Env, th
             const rest = if (args.len > f.params.len) args[f.params.len..] else &.{};
             try bindPattern(it, env, r, .{ .object = try it.newArray(rest) }, .init);
         }
+        it.in_params = false;
         if (has_defaults) {
             // Closures in parameter defaults do not see the body's vars.
             var_env = try it.a.create(Env);
@@ -248,23 +264,13 @@ pub fn evalCode(it: *Interp, env0: *Env, src: []const u8, direct: bool) Err!Valu
                 return it.throwError(.syntax_error, "redeclaration of '{s}'", .{name});
         }
     }
+    if (!f.strict and direct and it.in_params) {
+        // eval in parameter expressions may not declare `arguments`.
+        for (f.vars) |name| if (std.mem.eql(u8, name, "arguments"))
+            return it.throwError(.syntax_error, "eval in parameters cannot declare 'arguments'", .{});
+    }
     if (var_env.obj != null) {
-        try globalDeclarations(it, &.{
-            .name = null,
-            .params = &.{},
-            .body = &.{},
-            .strict = false,
-            .simple = true,
-            .param_names = &.{},
-            .vars = f.vars,
-            .funcs = f.funcs,
-            .lex = &.{},
-            .uses_args = false,
-            .has_eval = false,
-            .line = 0,
-            .src = "",
-            .length = 0,
-        }, true);
+        try globalDeclarations(it, f.vars, f.funcs, &.{}, lex_env, true);
     } else {
         for (f.funcs) |fd| {
             const v: Value = .{ .object = try it.newClosure(fd, lex_env, null) };
@@ -836,16 +842,19 @@ pub fn bindPattern(it: *Interp, env: *Env, pat: *const Pattern, v: Value, mode: 
                     _ = try iter.next(it);
                     continue;
                 };
+                const ref = try patLRef(it, env, elem.target, mode);
                 var x = (try iter.next(it)) orelse .undefined;
                 if (x == .undefined) if (elem.default) |d| {
                     x = try evalNamed(it, env, d, patternName(elem.target));
                 };
-                try bindPattern(it, env, elem.target, x, mode);
+                if (ref) |r| try putLRef(it, env, r, x) else try bindPattern(it, env, elem.target, x, mode);
             }
             if (arr.rest) |r| {
+                const ref = try patLRef(it, env, r, mode);
                 var rest: std.ArrayList(Value) = .empty;
                 while (try iter.next(it)) |x| try rest.append(it.a, x);
-                try bindPattern(it, env, r, .{ .object = try it.newArray(rest.items) }, mode);
+                const ra: Value = .{ .object = try it.newArray(rest.items) };
+                if (ref) |lr| try putLRef(it, env, lr, ra) else try bindPattern(it, env, r, ra, mode);
             }
         },
         .object => |o| {
@@ -855,13 +864,55 @@ pub fn bindPattern(it: *Interp, env: *Env, pat: *const Pattern, v: Value, mode: 
                     .name => |n| Key.of(n),
                     .computed => |e| try it.toKey(try evalExpr(it, env, e)),
                 };
+                const ref = try patLRef(it, env, p.target, mode);
                 var x = try it.getV(v, key);
                 if (x == .undefined) if (p.default) |d| {
                     x = try evalNamed(it, env, d, patternName(p.target));
                 };
-                try bindPattern(it, env, p.target, x, mode);
+                if (ref) |r| try putLRef(it, env, r, x) else try bindPattern(it, env, p.target, x, mode);
             }
         },
+    }
+}
+
+/// An assignment target evaluated before the value it gets.
+const LRef = union(enum) {
+    ident: struct { ref: Ref, name: []const u8 },
+    prop: struct { base: Value, key: Value },
+    other: *const Expr,
+};
+
+fn evalLRef(it: *Interp, env: *Env, target: *const Expr) Err!LRef {
+    return switch (target.data) {
+        .ident => |name| .{ .ident = .{ .ref = try resolve(it, env, name), .name = name } },
+        .member => |m| .{ .prop = .{ .base = try evalExpr(it, env, m.obj), .key = Value.str(m.name) } },
+        .index => |ix| blk: {
+            const base = try evalExpr(it, env, ix.obj);
+            break :blk .{ .prop = .{ .base = base, .key = try evalExpr(it, env, ix.key) } };
+        },
+        else => .{ .other = target },
+    };
+}
+
+/// The reference a destructuring assignment target makes before its
+/// value is read.
+fn patLRef(it: *Interp, env: *Env, pat: *const Pattern, mode: BindMode) Err!?LRef {
+    if (mode != .assign) return null;
+    return switch (pat.*) {
+        .expr => |e| try evalLRef(it, env, e),
+        .ident => |n| .{ .ident = .{ .ref = try resolve(it, env, n), .name = n } },
+        else => null,
+    };
+}
+
+fn putLRef(it: *Interp, env: *Env, ref: LRef, v: Value) Err!void {
+    switch (ref) {
+        .ident => |r| try putRef(it, r.ref, r.name, v),
+        .prop => |p| {
+            try checkCoercible(it, p.base, p.key);
+            try it.putV(p.base, try it.toKey(p.key), v, it.strict);
+        },
+        .other => |e| try assignTo(it, env, e, v),
     }
 }
 
@@ -1069,22 +1120,25 @@ fn evalAssign(it: *Interp, env: *Env, op: ?ast.BinOp, target: *const Expr, value
                 try putRef(it, ref, name, v);
                 return v;
             }
-            const v = try evalNamed(it, env, value, name);
+            const v = if (target.paren) try evalExpr(it, env, value) else try evalNamed(it, env, value, name);
             try putRef(it, ref, name, v);
             return v;
         },
         .member, .index => {
-            const base, const key = try evalMemberRef(it, env, target);
             if (op) |o| {
+                const base, const key = try evalMemberRef(it, env, target);
                 const old = try it.getV(base, key);
                 const r = try evalExpr(it, env, value);
                 const v = try binary(it, o, old, r);
                 try it.putV(base, key, v, it.strict);
                 return v;
             }
+            // The base and key are evaluated first, and checked and
+            // converted only when the value is stored.
+            const ref = try evalLRef(it, env, target);
             const v = try evalExpr(it, env, value);
             it.line = target.line;
-            try it.putV(base, key, v, it.strict);
+            try putLRef(it, env, ref, v);
             return v;
         },
         .pattern => |p| {

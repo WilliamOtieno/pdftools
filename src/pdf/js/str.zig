@@ -359,24 +359,37 @@ pub fn mapCase(cp: u21, upper: bool, out: *[3]u21) usize {
     return 1;
 }
 
-/// Whether `cp` has a case (changes under upper or lower mapping, or is
-/// a cased letter that maps to itself: approximated by the tables).
-pub fn isCased(cp: u21) bool {
-    var buf: [3]u21 = undefined;
-    if (mapCase(cp, true, &buf) != 1 or buf[0] != cp) return true;
-    if (mapCase(cp, false, &buf) != 1 or buf[0] != cp) return true;
-    return false;
+/// The value of hex digits (no sign, no prefix: std.fmt.parseInt takes
+/// "+1").
+pub fn hexValue(s: []const u8) ?u32 {
+    if (s.len == 0 or s.len > 8) return null;
+    var v: u32 = 0;
+    for (s) |c| v = v * 16 + (std.fmt.charToDigit(c, 16) catch return null);
+    return v;
 }
 
-/// Case-ignorable characters (approximation: combining marks, format
-/// characters, modifier letters and the word-internal punctuation).
+/// The Cased and Case_Ignorable properties (for the final sigma).
+pub fn isCased(cp: u21) bool {
+    return inTable(&unicode.cased, cp);
+}
+
 pub fn isCaseIgnorable(cp: u21) bool {
-    return switch (cp) {
-        '\'', '.', ':', '^', '`', 0xA8, 0xAD, 0xAF, 0xB4, 0xB7, 0xB8, 0x2018, 0x2019, 0x2024, 0x2027 => true,
-        0x300...0x36F, 0x483...0x489, 0x591...0x5BD, 0x610...0x61A, 0x64B...0x65F, 0x200B...0x200F, 0x2060...0x2064, 0xFE00...0xFE0F, 0xFE20...0xFE2F => true,
-        0x2B0...0x2FF => true,
-        else => false,
-    };
+    return inTable(&unicode.case_ignorable, cp);
+}
+
+/// Whether `cp` is in a sorted table of ranges.
+pub fn inTable(table: []const [2]u21, cp: u21) bool {
+    var lo: usize = 0;
+    var hi: usize = table.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (cp < table[mid][0]) {
+            hi = mid;
+        } else if (cp > table[mid][1]) {
+            lo = mid + 1;
+        } else return true;
+    }
+    return false;
 }
 
 /// String.prototype.toUpperCase / toLowerCase.

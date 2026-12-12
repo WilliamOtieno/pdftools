@@ -16,7 +16,7 @@ const unicode = @import("unicode.zig");
 
 /// Longest pattern compiled.
 pub const max_pattern = 1 << 15;
-const max_depth = 200;
+const max_depth = 256;
 const inf = std.math.maxInt(u32);
 
 pub const Flags = struct {

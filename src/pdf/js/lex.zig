@@ -696,19 +696,7 @@ fn isIdStartAscii(c: u8) bool {
     return std.ascii.isAlphabetic(c) or c == '_' or c == '$';
 }
 
-fn inTable(table: []const [2]u21, cp: u21) bool {
-    var lo: usize = 0;
-    var hi: usize = table.len;
-    while (lo < hi) {
-        const mid = (lo + hi) / 2;
-        if (cp < table[mid][0]) {
-            hi = mid;
-        } else if (cp > table[mid][1]) {
-            lo = mid + 1;
-        } else return true;
-    }
-    return false;
-}
+const inTable = ustr.inTable;
 
 pub fn isIdStart(cp: u21) bool {
     if (cp < 0x80) return cp < 0x80 and isIdStartAscii(@intCast(cp));

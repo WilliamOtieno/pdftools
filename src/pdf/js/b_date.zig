@@ -59,7 +59,7 @@ pub fn makeTime(h: f64, m: f64, s: f64, ms: f64) f64 {
 pub fn makeDay(y: f64, m: f64, d: f64) f64 {
     for ([_]f64{ y, m, d }) |x| if (!std.math.isFinite(x)) return std.math.nan(f64);
     const ym = @trunc(y) + @floor(@trunc(m) / 12);
-    if (@abs(ym) > 400_000 or @abs(d) > 1e9) return std.math.nan(f64);
+    if (@abs(ym) > 400_000) return std.math.nan(f64);
     const mn: u8 = @intFromFloat(@mod(@trunc(m), 12));
     const days = picture.civilDays(@intFromFloat(ym), mn + 1, 1);
     return @as(f64, @floatFromInt(days)) + @trunc(d) - 1;
@@ -351,7 +351,7 @@ fn parseLooseDate(s: []const u8) f64 {
 pub const Style = enum { full, date, time, iso, utc, locale_date, locale_time, locale };
 
 fn yearText(a: Allocator, y: i64) ![]const u8 {
-    if (y < 0) return std.fmt.allocPrint(a, "-{d:0>6}", .{@as(u64, @intCast(-y))});
+    if (y < 0) return std.fmt.allocPrint(a, "-{d:0>4}", .{@as(u64, @intCast(-y))});
     return std.fmt.allocPrint(a, "{d:0>4}", .{@as(u64, @intCast(y))});
 }
 

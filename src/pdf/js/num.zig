@@ -258,25 +258,29 @@ fn bigDigits(a: Allocator, n: Big) ![]u8 {
     return std.fmt.allocPrint(a, "{d}", .{n});
 }
 
+/// Whether x (> 0) >= 10^e.
+fn atLeastPow10(x: f64, e: i32) bool {
+    const m, const q = parts(x);
+    var num: Big = m;
+    var den: Big = 1;
+    if (q >= 0) num <<= @intCast(q) else den <<= @intCast(-q);
+    if (e >= 0) den *= pow10(@intCast(e)) else num *= pow10(@intCast(-e));
+    return num >= den;
+}
+
 /// `p` significant digits of x (> 0) rounded, and the exponent of the
-/// first digit.
+/// first digit: n and e with 10^(p-1) <= n < 10^p and n * 10^(e-p+1)
+/// nearest x (the larger on a tie).
 fn precisionDigits(a: Allocator, x: f64, p: u32) !struct { []u8, i32 } {
+    // e = floor(log10(x)) exactly.
     var e: i32 = @intFromFloat(@floor(std.math.log10(x)));
-    var tries: usize = 0;
-    while (tries < 4) : (tries += 1) {
-        const n = scaledRound(x, @as(i32, @intCast(p)) - 1 - e);
-        if (n >= pow10(p)) {
-            e += 1;
-            continue;
-        }
-        if (n < pow10(p - 1)) {
-            e -= 1;
-            continue;
-        }
-        return .{ try bigDigits(a, n), e };
+    while (!atLeastPow10(x, e)) e -= 1;
+    while (atLeastPow10(x, e + 1)) e += 1;
+    var n = scaledRound(x, @as(i32, @intCast(p)) - 1 - e);
+    if (n >= pow10(p)) {
+        n = pow10(p - 1);
+        e += 1;
     }
-    // The estimate settles in one step; this is not reached.
-    const n = scaledRound(x, @as(i32, @intCast(p)) - 1 - e);
     return .{ try bigDigits(a, n), e };
 }
 
@@ -408,6 +412,7 @@ test "exact number text" {
     defer arena.deinit();
     const a = arena.allocator();
     try std.testing.expectEqualStrings("3", try toPrecision(a, 2.5, 1));
+    try std.testing.expectEqualStrings("9.999999999999999e-22", try toPrecision(a, 1e-21, 16));
     try std.testing.expectEqualStrings("1.00e+21", try toPrecision(a, 1e21, 3));
     try std.testing.expectEqualStrings("0.000123", try toPrecision(a, 0.000123, 3));
     try std.testing.expectEqualStrings("1.3", try toFixedExact(a, 1.25, 1));

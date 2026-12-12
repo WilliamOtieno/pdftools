@@ -124,7 +124,7 @@ const Parser = struct {
                 't' => try out.append(p.it.a, '\t'),
                 'u' => {
                     if (p.i + 4 > p.s.len) return p.fail();
-                    const u = std.fmt.parseInt(u16, p.s[p.i .. p.i + 4], 16) catch return p.fail();
+                    const u: u16 = @intCast(ustr.hexValue(p.s[p.i .. p.i + 4]) orelse return p.fail());
                     for (p.s[p.i .. p.i + 4]) |h| if (!std.ascii.isHex(h)) return p.fail();
                     p.i += 4;
                     try ustr.appendUnit(p.it.a, &out, u);

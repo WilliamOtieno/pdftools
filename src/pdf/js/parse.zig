@@ -83,6 +83,8 @@ pub const Parser = struct {
     bc: *BlockCtx,
     /// Object literals with `{a = 1}` not yet used as a pattern.
     cover_init: u32 = 0,
+    /// What the last cover-only construct was.
+    cover_msg: []const u8 = "invalid shorthand property initializer",
 
     // Tokens
 
@@ -443,7 +445,7 @@ pub const Parser = struct {
             body[0] = s;
             return p.newStmt(line, .{ .block = .{ .body = body, .scope = scope } });
         }
-        return p.statement(&.{});
+        return p.notLabelledFunction(try p.statement(&.{}));
     }
 
     fn loopBody(p: *Parser) Error!*Stmt {
@@ -453,7 +455,15 @@ pub const Parser = struct {
             p.fc.loops -= 1;
             p.fc.breakable -= 1;
         }
-        return p.statement(&.{});
+        return p.notLabelledFunction(try p.statement(&.{}));
+    }
+
+    /// A labelled function is no body of if, with or a loop.
+    fn notLabelledFunction(p: *Parser, s: *Stmt) Error!*Stmt {
+        var x = s;
+        while (x.data == .labeled) x = x.data.labeled.body;
+        if (x != s and x.data == .func) return p.failAt(s.line, "syntax error: a labelled function as the body of a statement");
+        return s;
     }
 
     fn labelled(p: *Parser, outer: []const []const u8) Error!*Stmt {
@@ -841,7 +851,7 @@ pub const Parser = struct {
         _ = try p.expect(.lbrace, "{");
         const was_strict = p.fc.strict;
         const prologue = try p.directives();
-        if (prologue.strict and !params.simple) return p.fail("'use strict' in a function with non-simple parameters", .{});
+        if (prologue.use_strict and !params.simple) return p.fail("'use strict' in a function with non-simple parameters", .{});
         var body = prologue.stmts;
         var more = try p.statementList(.rbrace);
         try body.appendSlice(p.a, more.items);
@@ -905,7 +915,13 @@ pub const Parser = struct {
         return f;
     }
 
-    const Prologue = struct { stmts: std.ArrayList(*Stmt), strict: bool };
+    const Prologue = struct {
+        stmts: std.ArrayList(*Stmt),
+        /// Made strict here.
+        strict: bool,
+        /// Has a "use strict" directive.
+        use_strict: bool,
+    };
 
     /// The directive prologue of a body: "use strict" makes the code
     /// strict from here on.
@@ -913,6 +929,7 @@ pub const Parser = struct {
         var out: std.ArrayList(*Stmt) = .empty;
         var octal_before = false;
         var made_strict = false;
+        var use_strict = false;
         while (p.tok.tag == .str) {
             const t = p.tok;
             const raw = p.lx.src[t.start..t.end];
@@ -931,6 +948,7 @@ pub const Parser = struct {
                 if (octal_before) return p.failAt(t.line, "syntax error: an octal escape before 'use strict'");
                 if (!p.fc.strict) made_strict = true;
                 p.fc.strict = true;
+                use_strict = true;
             }
             if (t.octal) {
                 if (p.fc.strict) return p.failAt(t.line, "syntax error: octal escapes are not allowed in strict mode");
@@ -940,7 +958,7 @@ pub const Parser = struct {
             try p.semicolon();
             try out.append(p.a, try p.newStmt(t.line, .{ .expr = e }));
         }
-        return .{ .stmts = out, .strict = made_strict };
+        return .{ .stmts = out, .strict = made_strict, .use_strict = use_strict };
     }
 
     // Expressions
@@ -972,7 +990,7 @@ pub const Parser = struct {
 
     /// An object literal with `{a = 1}` used as a value is an error.
     fn checkCoverSince(p: *Parser, before: u32) Error!void {
-        if (p.cover_init > before) return p.fail("invalid shorthand property initializer", .{});
+        if (p.cover_init > before) return p.fail("{s}", .{p.cover_msg});
     }
 
     /// An assignment expression used as a value (not a pattern).
@@ -1563,6 +1581,7 @@ pub const Parser = struct {
         const t = p.tok;
         try p.advance();
         var props: std.ArrayList(ast.Prop) = .empty;
+        var protos: usize = 0;
         while (!try p.eat(.rbrace)) {
             const kt = p.tok;
             // get/set accessors (not `get: ...`, `get() {}`, `get,` ...).
@@ -1587,6 +1606,14 @@ pub const Parser = struct {
             if (try p.eat(.colon)) {
                 const v = try p.assignment(false);
                 try props.append(p.a, .{ .kind = .init, .key = key, .value = v });
+                if (key == .name and std.mem.eql(u8, key.name, "__proto__")) {
+                    protos += 1;
+                    // An error unless the literal is a pattern.
+                    if (protos == 2) {
+                        p.cover_init += 1;
+                        p.cover_msg = "duplicate __proto__ property";
+                    }
+                }
             } else if (p.tok.tag == .lparen) {
                 const f = try p.functionRest(kt.start, kt.line, keyName(key), .method, false);
                 try props.append(p.a, .{ .kind = .init, .key = key, .value = try p.newExpr(kt.line, .{ .func = f }), .method = true });
@@ -1601,6 +1628,7 @@ pub const Parser = struct {
                     try p.advance();
                     const def = try p.assignment(false);
                     p.cover_init += 1;
+                    p.cover_msg = "invalid shorthand property initializer";
                     const as = try p.newExpr(kt.line, .{ .assign = .{ .op = null, .target = ref, .value = def } });
                     try props.append(p.a, .{ .kind = .init, .key = key, .value = as, .shorthand = true });
                 } else try props.append(p.a, .{ .kind = .init, .key = key, .value = ref, .shorthand = true });
