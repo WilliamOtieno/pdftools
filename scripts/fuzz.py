@@ -14,7 +14,9 @@ revocation the DER of the fixture CRLs, OCSP responses and
 certificates, put in a DSS added to signed fixtures, for signatures
 (offline: --online is never used), --kind script the FormCalc and
 JavaScript in the XFA fixtures' scripts (rewrapped in a valid PDF), for
-fill and xfa import, --kind jpx the JPEG 2000 fixtures
+fill and xfa import, --kind acrojs the JavaScript of the AcroForm
+fixtures' field and document actions (tests/fixtures/acroform), for
+fill and pdftk fill_form, --kind jpx the JPEG 2000 fixtures
 (tests/fixtures/images/jpx), each mutant drawn by a small PDF at two
 sizes (full and reduced resolution) with one of several image
 dictionaries (/SMaskInData, /ColorSpace overrides, masks), for render,
@@ -108,6 +110,11 @@ KINDS = {
         ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf"],
         ["fields", "{in}"],
     ]),
+    "acrojs": (".pdf", [
+        ["fill", "{in}", "{acrojson}", "-o", "{out}/a.pdf"],
+        ["fill", "{in}", "{acrojson}", "--flatten", "-o", "{out}/a.pdf"],
+        ["pdftk", "{in}", "fill_form", "{acrojson}", "output", "{out}/p.pdf"],
+    ]),
     "pem": (".pem", [
         ["sign", "{plain}", "--cert", "{in}", "--key", "{key}", "-o", "{out}/s.pdf"],
         ["sign", "{plain}", "--cert", "{cert}", "--key", "{in}", "-o", "{out}/s.pdf"],
@@ -196,6 +203,35 @@ SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { ret
                  b"throw ", b"switch (1) { case 1: }", b"&lt;", b"&gt;", b"&amp;&amp;", b"||", b"&quot;",
                  b"1e308", b"-0", b"NaN", b"null", b"undefined", b"Infinity", b"\\u", b"\"", b"'", b"(", b")",
                  b"{", b"}", b";", b"\n", b"then", b"endif", b"do", b"endfor", b"foreach", b"in", b"step"]
+
+# AcroForm JavaScript: Acrobat's objects and the AForm functions.
+ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'this.getField("a.0")', b"event.value = ",
+                 b"event.value", b"event.rc = false;", b"event.change", b"event.willCommit", b"event.target.",
+                 b"event.source.", b".value = ", b".valueAsString", b'.setItems([["One", "1"], "Two", [3]])',
+                 b".currentValueIndices = [0, 1];", b".checkThisBox(0, true);", b".textColor = color.red;",
+                 b".display = display.hidden;", b".textSize = 1e9;", b'.fillColor = ["CMYK", 2, -1];',
+                 b'.setAction("Calculate", "event.value = 1");', b'.setAction("MouseUp", "x()");',
+                 b'this.addScript("s", "app.alert(1)");', b'this.info.title = "x";', b"this.calculateNow();",
+                 b'this.resetForm(["qty1"]);', b"this.resetForm();", b"this.calculate = false;",
+                 b'this.submitForm({cURL: "http://x"});', b'app.launchURL("http://x");', b"this.print();",
+                 b'app.alert("m", 1, 2);', b'app.response("q");', b'app.setTimeOut("f()", 1);',
+                 b'util.printf("%,0.2f|%x|%s", ', b'util.printd("dd mmmm yyyy", ', b'util.printx("(999) 999-9999", ',
+                 b'util.scand("mm/dd/yyyy", ', b'AFNumber_Format(2, 0, 3, 0, "$", true);',
+                 b'AFNumber_Keystroke(2, 1, 0, 0, "EUR", false);', b"AFPercent_Format(1e9, 0);",
+                 b'AFDate_FormatEx("dd mmm yyyy HH:MM");', b'AFDate_KeystrokeEx("yyyy-mm-dd");', b"AFTime_Format(3);",
+                 b"AFSpecial_Format(3);", b'AFSpecial_KeystrokeEx("999-AAA-OOO");',
+                 b'AFSimple_Calculate("AVG", ["qty1", "qty2", "nope"]);', b"AFRange_Validate(true, -1, false, 0);",
+                 b'AFParseDateEx("31 feb", "dd mmm")', b"AFMakeNumber(", b"AFMergeChange(event)",
+                 b'color.convert(["RGB", 1, 0, 0], "CMYK")', b"this.getNthFieldName(-1)", b"this.numFields",
+                 b"function f(n) { return f(n + 1) } f(0);", b"for (;;) {}", b"while (1) this.getField(\"a\").value += \"xx\";",
+                 b"new Array(4294967295)", b"var s = \"x\"; while (1) s += s;", b"try {", b"} catch (e) {}",
+                 b"throw ", b"\\\\", b"\\)", b"\\(", b"\\n", b"null", b"undefined", b"NaN", b"1e308", b"-0", b";", b"{", b"}"]
+
+# Form data filled into AcroForm JavaScript mutants (the fixtures' fields).
+ACRO_JSON = (b'{"qty1": "3", "price1": "12.5", "qty2": "-2", "price2": "1,000.25", "date": "2/29/2024", '
+             b'"longdate": "5 March 2024", "time": "14:30", "zip": "12345", "zip4": "123456789", "phone": "5551234567", '
+             b'"ssn": "123-45-6789", "rate": "0.075", "balance": "-1234.5", "age": "130", "code": "abc", '
+             b'"email": "x@y", "agree": true, "a": "5"}')
 
 NUM_RE = re.compile(rb"\d+")
 SCRIPT_RE = re.compile(rb"(<script[^>]*>)(.*?)(</script>)", re.S)
@@ -317,6 +353,61 @@ def mutate_script(rng, xdp, seeds):
             body = mutate(rng, body or b" ", [body or b" "], SCRIPT_TOKENS)
         xdp = xdp[:m.start()] + head + body + m.group(3) + xdp[m.end():]
     return xdp
+
+
+# A JavaScript action's script: a PDF literal string after /JS.
+JS_RE = re.compile(rb"(/JS \()((?:\\.|[^\\()])*)(\))", re.S)
+OBJ_RE = re.compile(rb"(?:^|\n)(\d+) 0 obj\b")
+
+
+def mutate_acrojs(rng, pdf, seeds):
+    """Mutate the scripts of an AcroForm fixture (uncompressed, scripts in
+    /JS literal strings), then rebuild its cross-reference table."""
+    for _ in range(rng.choice((1, 1, 2, 4))):
+        scripts = list(JS_RE.finditer(pdf))
+        if not scripts:
+            return mutate(rng, pdf, seeds, ACROJS_TOKENS)
+        m = rng.choice(scripts)
+        body = m.group(2)
+        op = rng.randrange(5)
+        if op == 0:  # another script's text
+            others = list(JS_RE.finditer(rng.choice(seeds)))
+            if others:
+                body = rng.choice(others).group(2)
+        elif op in (1, 2):  # tokens
+            body = bytearray(body)
+            for _ in range(rng.choice((1, 2, 5))):
+                pos = rng.randrange(len(body) + 1)
+                body[pos:pos] = rng.choice(ACROJS_TOKENS)
+            body = bytes(body)
+        else:  # bytes
+            body = mutate(rng, body or b" ", [body or b" "], ACROJS_TOKENS)
+        # Keep the string a string: escape what would end it.
+        body = re.sub(rb"(?<!\\)([()])", rb"\\\1", body)
+        if body.endswith(b"\\") and not body.endswith(b"\\\\"):
+            body += b" "
+        pdf = pdf[:m.start()] + m.group(1) + body + m.group(3) + pdf[m.end():]
+    return fix_xref(pdf)
+
+
+def fix_xref(pdf):
+    """The cross-reference table of a classic PDF made again for its objects."""
+    end = pdf.rfind(b"\nxref\n")
+    trailer = re.search(rb"trailer\s*(<<.*?>>)\s*startxref", pdf[end:], re.S) if end >= 0 else None
+    if not trailer:
+        return pdf
+    body = pdf[:end + 1]
+    offsets = {}
+    for m in OBJ_RE.finditer(body):
+        offsets[int(m.group(1))] = m.start(1)
+    size = max(offsets) + 1 if offsets else 1
+    out = bytearray(body)
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % size
+    for n in range(1, size):
+        out += (b"%010d 00000 n \n" % offsets[n]) if n in offsets else b"0000000000 65535 f \n"
+    out += b"trailer\n" + trailer.group(1) + b"\nstartxref\n%d\n%%%%EOF\n" % xref
+    return bytes(out)
 
 
 def xdp_of(pdf):
@@ -456,7 +547,7 @@ def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem,
     and (globals, (width, height)) for --kind jbig2."""
     exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
-            "script": (".pdf",), "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
+            "script": (".pdf",), "acrojs": (".pdf",), "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
     files = []
     for s in dirs:
         for root, _, names in os.walk(s):
@@ -485,6 +576,10 @@ def load_seeds(kind, binary, dirs, work):
             xdp = xdp_of(data)
             if xdp and SCRIPT_RE.search(xdp):
                 seeds.append((b"", xdp))
+        elif kind == "acrojs":
+            # The fixtures with JavaScript actions.
+            if JS_RE.search(data):
+                seeds.append((b"", data))
         elif kind == "revocation":
             if f.endswith(".pem"):
                 seeds += [(b"", d) for label, d in pem_parts(data) if label == b"CERTIFICATE"]
@@ -578,15 +673,15 @@ def main():
 
     ext, commands = KINDS[args.kind]
     fixed = {k: os.path.abspath(os.path.join(args.fixtures, v)) for k, v in FIXED.items()}
-    for name, body in (("xfajson", XFA_JSON), ("xfaxml", XFA_XML)):
-        fixed[name] = os.path.join(work, name.replace("xfa", "xfa.", 1))
+    for name, body in (("xfajson", XFA_JSON), ("xfaxml", XFA_XML), ("acrojson", ACRO_JSON)):
+        fixed[name] = os.path.join(work, {"xfajson": "xfa.json", "xfaxml": "xfa.xml", "acrojson": "acro.json"}[name])
         with open(fixed[name], "wb") as fh:
             fh.write(body)
     seeds = load_seeds(args.kind, binary, args.seeds or [args.fixtures], work)
     if not seeds:
         sys.exit("no seeds found")
     tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS,
-              "script": SCRIPT_TOKENS, "pem": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
+              "script": SCRIPT_TOKENS, "acrojs": ACROJS_TOKENS, "pem": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
     bases = dss_bases(args.fixtures) if args.kind == "revocation" else []
     raw = [d for _, d in seeds]
     print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
@@ -603,6 +698,8 @@ def main():
                 label, data = rng.choice(seeds)
                 if args.kind == "script":
                     data = wrap_xdp(mutate_script(rng, data, raw))
+                elif args.kind == "acrojs":
+                    data = mutate_acrojs(rng, data, raw)
                 else:
                     data = mutate(rng, data, raw, tokens)
                 if args.kind == "pem":
