@@ -14,20 +14,23 @@ pub const fields_usage =
 ;
 pub const fill_usage =
     \\usage: pdftools fill <in.pdf> <data.fdf|data.xfdf|data.json|-> [-o out.pdf] [--flatten]
-    \\         [--need-appearances] [--drop-xfa] [--password PW]
+    \\         [--need-appearances] [--drop-xfa] [--no-scripts] [--password PW]
     \\  data format is detected from content; JSON: {"name": "text" | true | false | ["a","b"]}
     \\  XFA forms: the values also go into the XFA form data; XFA-only fields are named as
     \\  'pdftools fields' lists them ([0] may be left out); --drop-xfa removes the XFA instead
+    \\  the XFA form's scripts then run (FormCalc and JavaScript, sandboxed): calculated fields
+    \\  are updated and validations checked, with notes on stderr; --no-scripts skips them
     \\  output defaults to stdout
 ;
 pub const fdf_usage = "usage: pdftools fdf <in.pdf> [-o out.fdf] [--xfdf] [--password PW]";
 pub const flatten_usage = "usage: pdftools flatten <in.pdf> [-o out.pdf] [--password PW]";
 pub const xfa_usage =
     \\usage: pdftools xfa export <in.pdf> [-o data.xml] [--xdp] [--password PW]
-    \\       pdftools xfa import <in.pdf> <data.xml|-> [-o out.pdf] [--password PW]
+    \\       pdftools xfa import <in.pdf> <data.xml|-> [-o out.pdf] [--no-scripts] [--password PW]
     \\  export writes the XFA form data (the datasets packet); --xdp writes all packets as XDP
     \\  import replaces the form data with a datasets packet, an XDP file or a data record
-    \\  (as Acrobat exports it), and sets the AcroForm fields of a hybrid form to match
+    \\  (as Acrobat exports it), runs the form's scripts (unless --no-scripts) and sets the
+    \\  AcroForm fields of a hybrid form to match
     \\  output defaults to stdout
 ;
 
@@ -83,10 +86,13 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
             opts.drop_xfa = true;
         } else if (common.eql(f, "--keep-xfa")) {
             // The XFA is kept (and filled) by default; accepted for older scripts.
+        } else if (common.eql(f, "--no-scripts")) {
+            opts.scripts = false;
         } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
             password = try a.value(ctx, f);
         } else return ctx.fail("fill: unknown option {s}", .{f});
     }
+    opts.now = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
     if (a.positional.items.len != 2) return ctx.fail("{s}", .{fill_usage});
     const in_path = a.positional.items[0];
     const data_path = a.positional.items[1];
@@ -105,6 +111,7 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
         if (xfa.isXfaOnly(doc) catch false) return ctx.fail("fill: {s}", .{xfa.describe(err)});
         ctx.warn("the XFA form data was not updated ({s}); XFA viewers show the old values", .{xfa.describe(err)});
     }
+    printNotes(ctx, report.notes);
     if (report.unknown.len > 0) {
         ctx.stderr.print("{s}: warning: {d} name(s) match no form field:", .{ ctx.prog, report.unknown.len }) catch {};
         for (report.unknown[0..@min(report.unknown.len, 10)]) |n| ctx.stderr.print(" '{s}'", .{n}) catch {};
@@ -113,6 +120,17 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
         ctx.stderr.flush() catch {};
     }
     try ctx.savePdf(doc, output, .{});
+}
+
+/// What the scripts of an XFA form reported, on stderr.
+fn printNotes(ctx: *Ctx, notes: []const xfa.Note) void {
+    for (notes) |n| switch (n.level) {
+        .info => {
+            ctx.stderr.print("{s}: note: {s}\n", .{ ctx.prog, n.text }) catch {};
+            ctx.stderr.flush() catch {};
+        },
+        .warning => ctx.warn("{s}", .{n.text}),
+    };
 }
 
 pub fn runFdf(ctx: *Ctx, args: []const []const u8) anyerror!void {
@@ -162,11 +180,14 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var password: ?[]const u8 = null;
     var output: []const u8 = "-";
     var whole = false;
+    var scripts = true;
     while (try a.nextFlag(ctx.arena)) |f| {
         if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--xdp")) {
             whole = true;
+        } else if (common.eql(f, "--no-scripts")) {
+            scripts = false;
         } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
             password = try a.value(ctx, f);
         } else return ctx.fail("xfa: unknown option {s}", .{f});
@@ -187,12 +208,14 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
         const data = try ctx.readInput(pos[2]);
         const doc = try ctx.openPdf(pos[1], password);
         defer doc.deinit();
-        _ = xfa.importXml(doc, ctx.gpa, data) catch |err| return switch (err) {
+        const now = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
+        const res = xfa.importXml(doc, ctx.gpa, data, .{ .scripts = scripts, .now = now }) catch |err| return switch (err) {
             error.NoXfa => ctx.fail("xfa: '{s}' has no XFA form", .{pos[1]}),
             error.InvalidXfa => ctx.fail("xfa: '{s}' is not XFA form data, or the form's XFA is damaged", .{pos[2]}),
             error.TooComplex, error.TooDeep => ctx.fail("xfa: the form or the data is nested too deeply or too large", .{}),
             else => ctx.fail("xfa: {s}", .{xfa.describe(err)}),
         };
+        printNotes(ctx, res.notes);
         return ctx.savePdf(doc, output, .{});
     }
     return ctx.fail("{s}", .{xfa_usage});
