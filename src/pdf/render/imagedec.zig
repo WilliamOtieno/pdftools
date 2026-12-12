@@ -412,9 +412,9 @@ fn decodeJpx(ctx: Ctx, d: *const Dict, data: []const u8, interpolate: bool, targ
         .gray => &color.ColorSpace.gray,
         .srgb => &color.ColorSpace.rgb,
         .cmyk => &color.ColorSpace.cmyk,
-        .icc, .unknown => byComponents(ncolor),
+        .icc, .unknown => jpxDefault(ncolor),
     };
-    if (cs.n > ncolor) cs = byComponents(ncolor);
+    if (cs.n > ncolor) cs = jpxDefault(ncolor);
     if (dict_cs) |c| if (c.n <= ncolor) {
         cs = c;
     };
@@ -494,6 +494,16 @@ fn alphaImage(gpa: Allocator, a: []const u8, w: u32, h: u32, fx: u32, fy: u32) A
         }
     }
     return .{ .width = ow, .height = oh, .pixels = pixels };
+}
+
+/// The device space for JPX colour channels: the first channel of two,
+/// the first three of five or more.
+fn jpxDefault(n: usize) *const color.ColorSpace {
+    return switch (n) {
+        0...2 => &color.ColorSpace.gray,
+        4 => &color.ColorSpace.cmyk,
+        else => &color.ColorSpace.rgb,
+    };
 }
 
 fn byComponents(n: usize) *const color.ColorSpace {

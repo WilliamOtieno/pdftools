@@ -217,6 +217,21 @@ test "JPXDecode: opacity with /SMaskInData, /Indexed over palette indices" {
     try expectColor(red, r.px(20, 70), 0);
 }
 
+test "JPXDecode: a palette mapping that loses a channel" {
+    const gpa = testing.allocator;
+    const pal = try readJpxFixture("palette.jp2");
+    defer gpa.free(pal);
+    // The second of three channels names a component that does not exist,
+    // leaving two channels in an sRGB image.
+    const cmap = std.mem.indexOf(u8, pal, "cmap").? + 4;
+    pal[cmap + 4] = 1;
+    const im = try jpxObject("/Width 37/Height 30", pal);
+    defer gpa.free(im);
+    var r = try renderPdf(.{ .content = "q 100 0 0 100 0 0 cm /Im Do Q", .resources = "<</XObject<</Im 5 0 R>>>>" }, &.{im}, .{});
+    defer r.deinit();
+    try testing.expectEqual(0, r.warnings);
+}
+
 test "axial shading" {
     var r = try renderPdf(.{
         .content = "/S sh",
