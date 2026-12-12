@@ -1,29 +1,45 @@
-//! JBIG2 decoder for JBIG2Decode image streams: ITU-T T.88 as embedded in
-//! PDF (ISO 32000-2 7.4.7), the usual compression of scanned black and
-//! white pages besides CCITT Group 4.
+//! JBIG2 decoder for JBIG2Decode image streams: ITU-T T.88 (with its
+//! amendment 2, the extended template) as embedded in PDF
+//! (ISO 32000-2 7.4.7), the usual compression of scanned black and white
+//! pages besides CCITT Group 4.
 //!
 //! A PDF stream holds the segments of one page in sequential order, without
 //! the file header and the end-of-page and end-of-file segments. The
 //! optional /JBIG2Globals stream holds segments shared by several pages
 //! (usually symbol dictionaries) and is decoded first. A complete JBIG2 file
 //! (with its header, sequential or random-access) is accepted as well; only
-//! its first page is decoded.
+//! its first page is decoded, and an end of page or end of file segment
+//! ends it.
 //!
-//! Supported: page information (unknown height and striping, the default
-//! pixel value, end of stripe); generic regions (arithmetic templates 0 to 3
-//! with adaptive template pixels and typical prediction, and MMR through
-//! the T.6 decoder of ccitt.zig; immediate regions of unknown length);
-//! generic refinement regions (templates 0 and 1, typical prediction);
-//! symbol dictionaries (arithmetic and Huffman, refinement and aggregate
-//! symbols, uncompressed and MMR collective bitmaps, exported subsets, input
-//! symbols from referred dictionaries, retained coding contexts); text
-//! regions (arithmetic and Huffman, all reference corners, transposed,
-//! refinement, the standard Huffman tables B.1 to B.15 and custom table
-//! segments); pattern dictionaries and halftone regions (gray-scale bit
-//! planes, skipping, any grid vector); intermediate regions; and the five
-//! combination operators. Colour palettes, extensions, profiles and other
-//! segment types are skipped by their length. Generic regions using the
-//! extended template (12 adaptive pixels, T.88 amendment 2) are left out.
+//! Every segment type that changes the page bitmap is decoded: page
+//! information (unknown height and striping, the default pixel value, end
+//! of stripe); generic regions (arithmetic templates 0 to 3 with adaptive
+//! template pixels, the extended template, typical prediction, and MMR
+//! through the T.6 decoder of ccitt.zig; immediate regions of unknown
+//! length); generic refinement regions (templates 0 and 1, typical
+//! prediction); symbol dictionaries (arithmetic and Huffman, refinement and
+//! aggregate symbols, uncompressed and MMR collective bitmaps, exported
+//! subsets, input symbols from referred dictionaries, retained coding
+//! contexts); text regions (arithmetic and Huffman, all reference corners,
+//! transposed, refinement, the standard Huffman tables B.1 to B.15 and
+//! custom table segments); pattern dictionaries and halftone regions
+//! (gray-scale bit planes, skipping, any grid vector); intermediate
+//! regions; and the five combination operators. The other types change no
+//! pixel and are skipped by their length: profiles (52) only name the
+//! restrictions of T.88 Annex F that the data keeps to, extensions (62)
+//! hold comments, and the remaining type numbers are reserved. Colour
+//! palettes (54) and the colour extension of regions (T.88 Amd.3) are left
+//! out: palettes are skipped by their length, coloured regions decode as
+//! plain ones.
+//!
+//! The extended template (EXTTEMPLATE, T.88 Amd.2): template 0 with twelve
+//! adaptive pixels around four fixed ones (Figure 3(b), Table 5). Only
+//! generic region segments have the flag; symbol dictionaries, pattern
+//! dictionaries and halftone regions keep four adaptive pixels. Its
+//! sixteen pixels make the context in raster order like template 0's, so
+//! the typical prediction context is 0x9B25 for both (Figure 8), and with
+//! all twelve at their nominal places it is template 0. Amd.2 calls the AT
+//! field 32 bytes long but lists 24 (two per pixel): 24 are read.
 //!
 //! The result is the page bitmap with 1 for black, as JBIG2 codes it. The
 //! PDF filter delivers the inverse (0 = black, the DeviceGray convention),
@@ -40,6 +56,7 @@
 //! segment; whatever is never decoded stays white.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const ccitt = @import("ccitt.zig");
 
@@ -67,6 +84,10 @@ pub const Image = struct {
         img.* = undefined;
     }
 };
+
+/// Damage seen (in segments or parts of them), for the tests: the fixtures
+/// have none.
+var damaged_segments: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {};
 
 /// Decodes the page in `data`, after the segments in `globals` (empty when
 /// there are none). Fails only when there is no page at all (InvalidData)
@@ -657,19 +678,40 @@ const Reader = struct {
 
 const GenericParams = struct {
     template: u2,
+    /// EXTTEMPLATE: template 0 with twelve adaptive pixels (T.88 Amd.2).
+    ext: bool = false,
     tpgdon: bool = false,
-    /// Adaptive template pixels: four for template 0, one otherwise.
-    at: [4][2]i32,
+    /// Adaptive template pixels: `atCount` of them.
+    at: [12][2]i32,
     /// Pixels to leave 0 without decoding them (halftone gray-scale planes).
     skip: ?*const Bitmap = null,
 };
 
-fn nominalAt(template: u2) [4][2]i32 {
-    return switch (template) {
+/// The number of adaptive template pixels.
+fn atCount(template: u2, ext: bool) usize {
+    return if (template != 0) 1 else if (ext) 12 else 4;
+}
+
+/// The nominal places of the adaptive template pixels (T.88 Table 5).
+/// Entries past `atCount` are unused (the four of template 0 serve the
+/// gray-scale planes of halftone regions, 6.6.5.2).
+fn nominalAt(template: u2, ext: bool) [12][2]i32 {
+    if (template == 0 and ext) return nominal_ext_at;
+    var at: [12][2]i32 = @splat(.{ 0, 0 });
+    at[0..4].* = switch (template) {
         0, 1 => .{ .{ 3, -1 }, .{ -3, -1 }, .{ 2, -2 }, .{ -2, -2 } },
         2, 3 => .{ .{ 2, -1 }, .{ -3, -1 }, .{ 2, -2 }, .{ -2, -2 } },
     };
+    return at;
 }
+
+/// A1 to A12 of the extended template (Amd.2 Figure 3(b)): the pixels of
+/// template 0 except the four fixed ones, (-1, 0), (-1, -1), (0, -1) and
+/// (1, -1).
+const nominal_ext_at = [12][2]i32{
+    .{ -2, 0 }, .{ 0, -2 }, .{ -2, -1 }, .{ -1, -2 }, .{ 1, -2 },  .{ 2, -1 },
+    .{ -3, 0 }, .{ -4, 0 }, .{ 2, -2 },  .{ 3, -1 },  .{ -2, -2 }, .{ -3, -1 },
+};
 
 fn genericStatsSize(template: u2) usize {
     return switch (template) {
@@ -679,16 +721,18 @@ fn genericStatsSize(template: u2) usize {
     };
 }
 
-/// The context of the typical prediction bit SLTP, per template.
+/// The context of the typical prediction bit SLTP, per template (the
+/// extended template's is template 0's).
 const sltp_context = [4]u32{ 0x9B25, 0x0795, 0x00E5, 0x0195 };
 
-/// Where each template's pixels go in the context, numbered as in
-/// jbig2dec (the numbering matters only for SLTP, whose context is shared
-/// with the pixel context of the same number). Pixels of the current row
-/// are x-1, x-2, ... from bit 0 up; rows y-1 and y-2 contribute `n`
-/// consecutive pixels from x+r leftwards, x+r at bit `s`. With the
-/// adaptive pixels at their nominal places they are part of these runs;
-/// otherwise they are fetched one by one into `at_bits`.
+/// Where each template's pixels go in the context: in raster order, the
+/// last pixel at bit 0, as in jbig2dec and T.88 Figures 8 to 11 (the
+/// numbering matters only for SLTP, whose context is shared with the pixel
+/// context of the same number). Pixels of the current row are x-1, x-2,
+/// ... from bit 0 up; rows y-1 and y-2 contribute `n` consecutive pixels
+/// from x+r leftwards, x+r at bit `s`. With the adaptive pixels at their
+/// nominal places they are part of these runs; otherwise they are fetched
+/// one by one into `at_bits` (A1 first).
 const Layout = struct {
     nc: u5,
     r1: u5,
@@ -700,7 +744,10 @@ const Layout = struct {
     at_bits: []const u5 = &.{},
 };
 
-fn layout(comptime template: u2, comptime nominal: bool) Layout {
+fn layout(comptime template: u2, comptime ext: bool, comptime nominal: bool) Layout {
+    // The extended template away from its nominal places: the fixed pixels
+    // (-1, 0) at bit 0 and (1, -1), (0, -1), (-1, -1) at bits 6 to 8.
+    if (ext and !nominal) return .{ .nc = 1, .r1 = 1, .n1 = 3, .s1 = 6, .at_bits = &.{ 1, 13, 9, 14, 12, 5, 2, 3, 11, 4, 15, 10 } };
     return switch (template) {
         0 => if (nominal)
             .{ .nc = 4, .r1 = 3, .n1 = 7, .s1 = 4, .r2 = 2, .n2 = 5, .s2 = 11 }
@@ -724,14 +771,18 @@ fn layout(comptime template: u2, comptime nominal: bool) Layout {
 /// Decodes a generic region with arithmetic coding into `bm`, which is all
 /// 0. `stats` has `genericStatsSize(template)` contexts.
 fn decodeGeneric(mq: *Mq, stats: []Cx, bm: *Bitmap, p: GenericParams) void {
-    const n_at: usize = if (p.template == 0) 4 else 1;
-    const nom = nominalAt(p.template);
+    const ext = p.ext and p.template == 0;
+    const n_at = atCount(p.template, ext);
+    const nom = nominalAt(p.template, ext);
     var nominal = true;
-    for (0..n_at) |i| {
-        if (p.at[i][0] != nom[i][0] or p.at[i][1] != nom[i][1]) nominal = false;
+    for (p.at[0..n_at], nom[0..n_at]) |a, b| {
+        if (a[0] != b[0] or a[1] != b[1]) nominal = false;
     }
+    // At their nominal places the extended template's pixels are template
+    // 0's, in the same context bits.
+    if (ext and !nominal) return genericRows(0, true, false, mq, stats, bm, p);
     switch (p.template) {
-        inline else => |t| if (nominal) genericRows(t, true, mq, stats, bm, p) else genericRows(t, false, mq, stats, bm, p),
+        inline else => |t| if (nominal) genericRows(t, false, true, mq, stats, bm, p) else genericRows(t, false, false, mq, stats, bm, p),
     }
 }
 
@@ -740,12 +791,18 @@ inline fn pixel(row: []const u8, x: usize, limit: usize) u32 {
     return (row[x >> 3] >> @intCast(7 - (x & 7))) & 1;
 }
 
-fn genericRows(comptime t: u2, comptime nominal: bool, mq: *Mq, stats: []Cx, bm: *Bitmap, p: GenericParams) void {
-    const lay = comptime layout(t, nominal);
+fn genericRows(comptime t: u2, comptime ext: bool, comptime nominal: bool, mq: *Mq, stats: []Cx, bm: *Bitmap, p: GenericParams) void {
+    const lay = comptime layout(t, ext, nominal);
     const mc: u32 = (1 << lay.nc) - 1;
     const m1: u32 = (1 << lay.n1) - 1;
     const m2: u32 = (1 << lay.n2) - 1;
     const w: usize = bm.width;
+    const wi: i64 = bm.width;
+    // The row of each adaptive pixel (empty outside the bitmap; rows not
+    // decoded yet are 0) and its column offset.
+    var at_row: [lay.at_bits.len][]const u8 = undefined;
+    var at_dx: [lay.at_bits.len]i64 = undefined;
+    for (&at_dx, 0..) |*dx, k| dx.* = p.at[k][0];
     var ltp: u1 = 0;
     for (0..bm.height) |y| {
         if (p.tpgdon) {
@@ -761,6 +818,7 @@ fn genericRows(comptime t: u2, comptime nominal: bool, mq: *Mq, stats: []Cx, bm:
         const lim2: usize = if (y >= 2) w else 0;
         const row1: []const u8 = if (y >= 1) bm.row(y - 1) else &.{};
         const row2: []const u8 = if (y >= 2) bm.row(y - 2) else &.{};
+        for (&at_row, 0..) |*ar, k| ar.* = refRow(bm, @as(i64, @intCast(y)) + p.at[k][1]);
         var c: u32 = 0;
         var w1: u32 = 0;
         var w2: u32 = 0;
@@ -775,9 +833,8 @@ fn genericRows(comptime t: u2, comptime nominal: bool, mq: *Mq, stats: []Cx, bm:
                 var cx: u32 = c | (w1 << lay.s1) | (w2 << lay.s2);
                 if (!nominal) {
                     const xi: i64 = @intCast(x);
-                    const yi: i64 = @intCast(y);
                     inline for (lay.at_bits, 0..) |b, k| {
-                        cx |= @as(u32, bm.get(xi + p.at[k][0], yi + p.at[k][1])) << b;
+                        cx |= refPixel(at_row[k], xi + at_dx[k], wi) << b;
                     }
                 }
                 bit = mq.decode(&stats[cx]);
@@ -918,7 +975,9 @@ const Kind = struct {
     const end_of_page = 49;
     const end_of_stripe = 50;
     const end_of_file = 51;
+    const profiles = 52;
     const tables = 53;
+    const extension = 62;
 };
 
 const Segment = struct {
@@ -1157,7 +1216,9 @@ const Decoder = struct {
             error.ImageTooLarge => return error.ImageTooLarge,
             error.LimitExceeded => d.stop = true,
             // A damaged segment: what it decoded is kept, decoding goes on.
-            error.InvalidData, error.EndOfData => {},
+            error.InvalidData, error.EndOfData => if (builtin.is_test) {
+                damaged_segments += 1;
+            },
         };
     }
 
@@ -1176,7 +1237,10 @@ const Decoder = struct {
             Kind.generic_intermediate, Kind.generic_immediate, Kind.generic_lossless => try d.genericRegion(s),
             Kind.refinement_intermediate, Kind.refinement_immediate, Kind.refinement_lossless => try d.refinementRegion(s),
             Kind.tables => try d.tableSegment(s),
-            // Profiles, colour palettes, extensions and unknown types.
+            // Profiles only name restrictions the data keeps to (T.88
+            // Annex F); the extensions T.88 defines are comments (7.4.15).
+            // Colour palettes and other types: skipped.
+            Kind.profiles, Kind.extension => {},
             else => {},
         }
     }
@@ -1258,19 +1322,21 @@ const Decoder = struct {
         const flags = try r.int(u8);
         const mmr = flags & 1 != 0;
         const template: u2 = @intCast((flags >> 1) & 3);
-        // The extended template (12 adaptive pixels) is not supported.
-        if (flags & 0x10 != 0) return error.InvalidData;
-        var at = nominalAt(template);
-        if (!mmr) try readAt(&r, at[0..if (template == 0) 4 else 1]);
+        // EXTTEMPLATE is used only with arithmetic template 0 (T.88 Amd.2,
+        // Table 2).
+        const ext = !mmr and template == 0 and flags & 0x10 != 0;
+        var at = nominalAt(template, ext);
+        if (!mmr) try readAt(&r, at[0..atCount(template, ext)]);
+        const data = r.rest();
         var height = info.height;
         if (s.rows) |rows| height = @min(height, rows);
         var bm = try d.newBitmap(d.regionAllocator(s), info.width, height);
         if (mmr) {
-            _ = try d.decodeMmr(r.rest(), &bm);
+            _ = try d.decodeMmr(data, &bm);
         } else {
             const st = try d.stats(genericStatsSize(template));
-            var mq: Mq = .init(r.rest());
-            decodeGeneric(&mq, st, &bm, .{ .template = template, .tpgdon = flags & 8 != 0, .at = at });
+            var mq: Mq = .init(data);
+            decodeGeneric(&mq, st, &bm, .{ .template = template, .ext = ext, .tpgdon = flags & 8 != 0, .at = at });
         }
         try d.regionDone(s, &bm, info);
     }
@@ -1407,6 +1473,7 @@ const Decoder = struct {
         const hflags: u16 = if (huff) try r.int(u16) else 0;
         if (p.refine and p.rtemplate == 0) try readAt(&r, &p.rat);
         p.instances = try r.int(u32);
+        const data = r.rest();
         p.symbols = try d.referredSymbols(s.refs);
         var bm = try d.newBitmap(d.regionAllocator(s), info.width, info.height);
         if (defpixel == 1) bm.fill(1);
@@ -1426,14 +1493,14 @@ const Decoder = struct {
                 p.tables.rdy = try pickTable((hflags >> 12) & 3, &.{ 14, 15, 0, 0 }, custom, &next);
                 p.tables.rsize = try pickTable((hflags >> 14) & 1, &.{ 1, 0 }, custom, &next);
             }
-            var br: BitReader = .{ .data = r.rest() };
+            var br: BitReader = .{ .data = data };
             const ids = try d.symbolIdTable(&br, p.symbols.len);
             br.alignByte();
             p.ids = .{ .table = &ids };
             d.decodeText(&p, &bm, .{ .bits = &br }, cx) catch |err| try keepPartial(err);
         } else {
             p.ids = .{ .arith = ceilLog2(p.symbols.len) };
-            var mq: Mq = .init(r.rest());
+            var mq: Mq = .init(data);
             d.decodeText(&p, &bm, .{ .mq = &mq }, cx) catch |err| try keepPartial(err);
         }
         try d.regionDone(s, &bm, info);
@@ -1604,8 +1671,8 @@ const Decoder = struct {
         const refagg = flags & 2 != 0;
         const template: u2 = @intCast((flags >> 10) & 3);
         const rtemplate: u1 = @intCast((flags >> 12) & 1);
-        var at = nominalAt(template);
-        if (!huff) try readAt(&r, at[0..if (template == 0) 4 else 1]);
+        var at = nominalAt(template, false);
+        if (!huff) try readAt(&r, at[0..atCount(template, false)]);
         var rat = nominal_rat;
         if (refagg and rtemplate == 0) try readAt(&r, &rat);
         const num_ex = try r.int(u32);
@@ -1718,7 +1785,7 @@ const Decoder = struct {
         if (flags & 1 != 0) {
             _ = try d.decodeMmr(r.rest(), &all);
         } else {
-            var at = nominalAt(template);
+            var at = nominalAt(template, false);
             at[0] = .{ -@as(i32, pw), 0 };
             const st = try d.stats(genericStatsSize(template));
             var mq: Mq = .init(r.rest());
@@ -1800,7 +1867,7 @@ const Decoder = struct {
                     j -= 1;
                     decodeGeneric(&mq, st, &planes[j], .{
                         .template = template,
-                        .at = nominalAt(template),
+                        .at = nominalAt(template, false),
                         .skip = if (skip) |*sk| sk else null,
                     });
                 }
@@ -1850,11 +1917,16 @@ fn isGeneric(kind: u6) bool {
 /// followed by the 4-byte row count. Without it the region runs to the end
 /// of the data.
 fn findRegionEnd(bytes: []const u8, start: usize) struct { data_end: usize, rows: ?u32 } {
-    // The marker is looked for after the region information and flags.
+    // The marker is looked for after the region information, the flags
+    // and the adaptive template pixels, whose bytes can look like it: an
+    // AT pixel at (-1, -84) is 0xFF 0xAC.
     if (bytes.len - start < 18) return .{ .data_end = bytes.len, .rows = null };
-    const mmr = bytes[start + 17] & 1 != 0;
+    const flags = bytes[start + 17];
+    const mmr = flags & 1 != 0;
+    const template: u2 = @intCast((flags >> 1) & 3);
+    const at_bytes: usize = if (mmr) 0 else 2 * atCount(template, flags & 0x10 != 0);
     const marker: [2]u8 = if (mmr) .{ 0x00, 0x00 } else .{ 0xFF, 0xAC };
-    var i = start + 18;
+    var i = start + 18 + at_bytes;
     while (i + 6 <= bytes.len) : (i += 1) {
         if (bytes[i] == marker[0] and bytes[i + 1] == marker[1]) {
             return .{ .data_end = i + 6, .rows = std.mem.readInt(u32, bytes[i + 2 ..][0..4], .big) };
@@ -1866,7 +1938,9 @@ fn findRegionEnd(bytes: []const u8, start: usize) struct { data_end: usize, rows
 /// Errors that end a damaged segment but keep what it decoded.
 fn keepPartial(err: SegError) SegError!void {
     switch (err) {
-        error.InvalidData, error.EndOfData => {},
+        error.InvalidData, error.EndOfData => if (builtin.is_test) {
+            damaged_segments += 1;
+        },
         else => return err,
     }
 }
@@ -1955,7 +2029,7 @@ const SymbolDecoder = struct {
     huff: bool,
     refagg: bool,
     template: u2,
-    at: [4][2]i32,
+    at: [12][2]i32,
     num_new: u32,
     /// Input symbols followed by the new symbols decoded so far.
     all: []Bitmap,
@@ -2320,7 +2394,7 @@ test "damaged data: what decodes stays, the rest is white" {
     const page = comptime testPageInfo(64, 64, 0);
     for (0..300) |i| {
         // A page, then a region header of a random type with random data.
-        const kinds = [_]u8{ 0, 4, 6, 7, 16, 20, 22, 23, 36, 38, 39, 40, 42, 43, 50, 53, 62 };
+        const kinds = [_]u8{ 0, 4, 6, 7, 16, 20, 22, 23, 36, 38, 39, 40, 42, 43, 50, 52, 53, 54, 62 };
         const n = rand.intRangeAtMost(usize, 0, buf.len - page.len - 11);
         @memcpy(buf[0..page.len], page);
         const seg = buf[page.len..];
@@ -2342,12 +2416,170 @@ test "damaged data: what decodes stays, the rest is white" {
     }
 }
 
+/// The extended template's sixteen pixels by context bit (T.88 Amd.2
+/// Figure 3(b) in raster order): the fixed ones and A1 to A12 at `at`.
+fn extTemplatePixels(at: [12][2]i32) [16][2]i32 {
+    return .{
+        .{ -1, 0 },  at[0], at[6],  at[7], at[9], at[5], .{ 1, -1 }, .{ 0, -1 },
+        .{ -1, -1 }, at[2], at[11], at[8], at[4], at[1], at[3],      at[10],
+    };
+}
+
+/// Decodes `bm` (all 0) with the extended template one pixel at a time,
+/// straight from `extTemplatePixels`.
+fn extTemplateReference(mq: *Mq, stats: []Cx, bm: *Bitmap, at: [12][2]i32, tpgdon: bool) void {
+    const pix = extTemplatePixels(at);
+    var ltp: u1 = 0;
+    for (0..bm.height) |y| {
+        const yi: i64 = @intCast(y);
+        if (tpgdon) {
+            ltp ^= mq.decode(&stats[0x9B25]);
+            if (ltp == 1) {
+                if (y > 0) @memcpy(bm.row(y), bm.row(y - 1));
+                continue;
+            }
+        }
+        for (0..bm.width) |x| {
+            const xi: i64 = @intCast(x);
+            var cx: u32 = 0;
+            for (pix, 0..) |p, b| cx |= @as(u32, bm.get(xi + p[0], yi + p[1])) << @intCast(b);
+            if (mq.decode(&stats[cx]) == 1) bm.row(y)[x >> 3] |= @as(u8, 0x80) >> @intCast(x & 7);
+        }
+    }
+}
+
+fn countOnes(data: []const u8) usize {
+    var n: usize = 0;
+    for (data) |b| n += @popCount(b);
+    return n;
+}
+
+test "the extended template at its nominal places is template 0" {
+    // Template 0's pixels by context bit, in raster order (T.88 Figure
+    // 3(a), with SLTP's context 0x9B25 of Figure 8 in the same numbering).
+    const template0 = [16][2]i32{
+        .{ -1, 0 },  .{ -2, 0 },  .{ -3, 0 },  .{ -4, 0 }, .{ 3, -1 }, .{ 2, -1 }, .{ 1, -1 },  .{ 0, -1 },
+        .{ -1, -1 }, .{ -2, -1 }, .{ -3, -1 }, .{ 2, -2 }, .{ 1, -2 }, .{ 0, -2 }, .{ -1, -2 }, .{ -2, -2 },
+    };
+    try testing.expectEqual(template0, extTemplatePixels(nominal_ext_at));
+}
+
+test "adaptive pixels fetched one by one give the same contexts" {
+    // Arbitrary data decodes to some bitmap; the paths must agree on it.
+    var prng: std.Random.DefaultPrng = .init(3);
+    const rand = prng.random();
+    const gpa = testing.allocator;
+    var data: [600]u8 = undefined;
+    const w = 37;
+    const h = 29;
+    var bufs: [3][(w + 7) / 8 * h]u8 = undefined;
+    const stats = try gpa.alloc(Cx, 1 << 16);
+    defer gpa.free(stats);
+    for (0..5) |k| for ([_]bool{ false, true }) |tpgdon| {
+        rand.bytes(&data);
+        // Templates 0 to 3 at their nominal places, then the extended one.
+        const ext = k == 4;
+        const template: u2 = if (ext) 0 else @intCast(k);
+        const p: GenericParams = .{ .template = template, .ext = ext, .tpgdon = tpgdon, .at = nominalAt(template, ext) };
+        var bms: [3]Bitmap = undefined;
+        for (&bms, &bufs, 0..) |*bm, *buf, pass| {
+            @memset(buf, 0);
+            bm.* = .{ .width = w, .height = h, .stride = (w + 7) / 8, .data = buf };
+            @memset(stats, 0);
+            var mq: Mq = .init(&data);
+            switch (template) {
+                inline else => |t| switch (pass) {
+                    0 => genericRows(t, false, true, &mq, stats, bm, p),
+                    1 => if (ext) genericRows(0, true, false, &mq, stats, bm, p) else genericRows(t, false, false, &mq, stats, bm, p),
+                    else => if (ext) extTemplateReference(&mq, stats, bm, p.at, tpgdon) else decodeGeneric(&mq, stats, bm, p),
+                },
+            }
+        }
+        const ones = countOnes(bms[0].data);
+        try testing.expect(ones > 50 and ones < w * h - 50);
+        try testing.expectEqualSlices(u8, bms[0].data, bms[1].data);
+        try testing.expectEqualSlices(u8, bms[0].data, bms[2].data);
+    };
+}
+
+test "the extended template with its adaptive pixels anywhere" {
+    var prng: std.Random.DefaultPrng = .init(4);
+    const rand = prng.random();
+    const gpa = testing.allocator;
+    var data: [800]u8 = undefined;
+    const w = 45;
+    const h = 40;
+    var bufs: [2][(w + 7) / 8 * h]u8 = undefined;
+    const stats = try gpa.alloc(Cx, 1 << 16);
+    defer gpa.free(stats);
+    for (0..40) |i| {
+        rand.bytes(&data);
+        // Places allowed by T.88 Figure 7 (y <= 0, x < 0 on the current
+        // row), near and far, and, every fourth round, anywhere (pixels
+        // not decoded yet count as 0).
+        var at: [12][2]i32 = undefined;
+        for (&at) |*a| {
+            const far = rand.boolean();
+            a[1] = if (far) rand.intRangeAtMost(i32, -128, 0) else rand.intRangeAtMost(i32, -3, 0);
+            a[0] = if (far) rand.intRangeAtMost(i32, -128, 127) else rand.intRangeAtMost(i32, -5, 5);
+            if (a[1] == 0 and a[0] >= 0) a[0] = -1 - a[0];
+            if (i % 4 == 3) a.* = .{ rand.intRangeAtMost(i32, -8, 8), rand.intRangeAtMost(i32, -4, 4) };
+        }
+        const tpgdon = i % 2 == 1;
+        var bms: [2]Bitmap = undefined;
+        for (&bms, &bufs, 0..) |*bm, *buf, pass| {
+            @memset(buf, 0);
+            bm.* = .{ .width = w, .height = h, .stride = (w + 7) / 8, .data = buf };
+            @memset(stats, 0);
+            var mq: Mq = .init(&data);
+            if (pass == 0) {
+                decodeGeneric(&mq, stats, bm, .{ .template = 0, .ext = true, .tpgdon = tpgdon, .at = at });
+            } else {
+                extTemplateReference(&mq, stats, bm, at, tpgdon);
+            }
+        }
+        try testing.expectEqualSlices(u8, bms[1].data, bms[0].data);
+    }
+}
+
+/// The offset of the data of the `n`th segment (from 0) of a page stream.
+fn segmentDataAt(page: []const u8, n: usize) !usize {
+    var d: Decoder = .{ .gpa = testing.allocator, .opts = .{}, .keep_arena = .init(testing.allocator), .temp_arena = .init(testing.allocator), .budget = 1 << 26 };
+    defer d.deinit();
+    var pos: usize = 0;
+    for (0..n) |_| {
+        const h = (try d.parseHeader(page, pos)) orelse return error.TestUnexpectedResult;
+        pos = h.data_start + h.length;
+    }
+    const h = (try d.parseHeader(page, pos)) orelse return error.TestUnexpectedResult;
+    return h.data_start;
+}
+
+test "EXTTEMPLATE means nothing to templates 1 to 3 and MMR" {
+    var dir = try openFixtures();
+    defer dir.close(testing.io);
+    for ([_][]const u8{ "generic-t1", "generic-t2", "generic-t3", "generic-mmr" }) |name| {
+        var f = try Fixture.load(dir, name);
+        defer f.deinit();
+        // The generic region flags: after the page information segment
+        // and the region information field.
+        f.page[try segmentDataAt(f.page, 1) + 17] |= 0x10;
+        var img = try f.decodeWith(f.page, f.globals);
+        defer img.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, f.bits, img.data);
+    }
+}
+
 // Fixtures: tests/fixtures/images/jbig2, made by
-// scripts/make_jbig2_fixtures.py (checked against jbig2dec there).
+// scripts/make_jbig2_fixtures.py (checked against jbig2dec or poppler
+// there, where they implement what a fixture holds, and always against
+// the page the encoder built).
 
 const fixture_dir = "tests/fixtures/images/jbig2";
 
 const fixtures = [_][]const u8{
+    "generic-ext",
+    "generic-ext-regions",
     "generic-lossless",
     "generic-mmr",
     "generic-mmr-noeofb",
@@ -2444,12 +2676,16 @@ test "fixtures decode exactly" {
     for (fixtures) |name| {
         var f = try Fixture.load(dir, name);
         defer f.deinit();
+        const damaged = damaged_segments;
         var img = try f.decodeWith(f.page, f.globals);
         defer img.deinit(testing.allocator);
-        errdefer std.debug.print("fixture {s}: {d}x{d}, expected {d}x{d}\n", .{ name, img.width, img.height, f.width, f.height });
+        errdefer std.debug.print("fixture {s}: {d}x{d}, expected {d}x{d}, damage seen {d} times\n", .{
+            name, img.width, img.height, f.width, f.height, damaged_segments - damaged,
+        });
         try testing.expectEqual(f.width, img.width);
         try testing.expectEqual(f.height, img.height);
         try testing.expectEqualSlices(u8, f.bits, img.data);
+        try testing.expectEqual(damaged, damaged_segments);
     }
 }
 
