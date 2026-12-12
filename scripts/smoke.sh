@@ -17,6 +17,8 @@ hybrid=$fx/xfa/hybrid.pdf
 dynamic=$fx/xfa/dynamic.pdf
 scripted=$fx/xfa/scripted.pdf
 scripted_hybrid=$fx/xfa/scripted-hybrid.pdf
+events=$fx/xfa/events.pdf
+events_hybrid=$fx/xfa/events-hybrid.pdf
 sign=$fx/sign
 # Fixture keys are stored as "TESTING KEY" PEM blocks (tests/fixtures/sign/make.sh).
 testkey() { sed 's/TESTING KEY-----/PRIVATE KEY-----/' "$sign/$1" > "$out/$1" && echo "$out/$1"; }
@@ -122,6 +124,30 @@ printf '{"form1[0].Page1[0].Qty1[0]": "2", "form1[0].Page1[0].Price1[0]": "10.25
 "$bin" fill "$scripted_hybrid" "$out/hyb.json" -o "$out/scripted_hybrid.pdf" 2> /dev/null
 total=$("$bin" fields "$out/scripted_hybrid.pdf" | tr -d '\r' | awk '/^FieldName: form1\[0\].Page1\[0\].Total\[0\]$/ { f = 1 } f && /^FieldValue:/ { print; exit }')
 expect "fill (hybrid XFA scripts)" "FieldValue: 25" "$total"
+
+# XFA events: values are entered as a user would (change, exit events),
+# records add rows, buttons are clicked, preSave runs before saving.
+printf '{"form1.Customer.Name": "ann", "form1.Items.Item[0].Qty": "2", "form1.Items.Item[0].Price": "1.5", "form1.Items.Item[2].Qty": "1", "form1.Items.Item[2].Price": "4"}' > "$out/events.json"
+"$bin" fill "$events" "$out/events.json" -o "$out/events1.pdf" 2> "$out/events1.err"
+events_data=$("$bin" xfa export "$out/events1.pdf")
+grep -q '<Name>ANN</Name>' <<< "$events_data" || fail "fill: change event not run"
+grep -q '<Greeting>Hello, ANN!</Greeting>' <<< "$events_data" || fail "fill: exit event not run"
+grep -q '<Total>7</Total>' <<< "$events_data" || fail "fill: rows for the values given not added"
+grep -q '<Saved>saved with 3 item(s)</Saved>' <<< "$events_data" || fail "fill: preSave event not run"
+grep -q 'added 2 subform instance' "$out/events1.err" || fail "fill: added rows not noted"
+echo "ok   fill (XFA events)"
+printf '{}' > "$out/none.json"
+"$bin" fill "$out/events1.pdf" "$out/none.json" --click form1.AddRow -o "$out/events2.pdf" 2> /dev/null
+expect "fill --click (add a row)" 4 "$("$bin" xfa export "$out/events2.pdf" | grep -o '<No>[0-9]*</No>' | wc -l | tr -d ' ')"
+"$bin" fill "$out/events2.pdf" "$out/none.json" --click 'form1.Items.Item[0].Remove' -o "$out/events3.pdf" 2> /dev/null
+expect "fill --click (remove a row)" "<No>1</No><No>2</No><No>3</No><Total>4</Total>" "$("$bin" xfa export "$out/events3.pdf" | grep -o '<No>[0-9]*</No>\|<Total>[0-9.]*</Total>' | tr -d '\n\r')"
+if "$bin" fill "$events" "$out/none.json" --click form1.NoSuchButton -o "$out/events4.pdf" 2> /dev/null; then fail "fill --click: unknown field accepted"; fi
+printf '{"form1[0].Page1[0].Name[0]": "bob"}' > "$out/events_hybrid.json"
+"$bin" fill "$events_hybrid" "$out/events_hybrid.json" --click form1.Page1.CopyName -o "$out/events_hybrid.pdf" 2> /dev/null
+expect "fill --click (hybrid)" "FieldValue: BOB FieldValue: bob" "$("$bin" fields "$out/events_hybrid.pdf" | tr -d '\r' | awk '/^FieldName: form1\[0\].Page1\[0\].(Shout|Copy)\[0\]$/ { f = 1; next } f && /^FieldValue:/ { printf "%s%s", sep, $0; sep = " "; f = 0 }')"
+"$bin" fill "$events_hybrid" "$out/none.json" --click form1.Page1.AddRow -o "$out/events_static.pdf" 2> "$out/events_static.err"
+grep -q 'cannot be added, removed or moved in a static form' "$out/events_static.err" || fail "fill --click: static form's rows changed"
+echo "ok   fill --click (static form)"
 
 # Signatures (made by pyHanko); a changed byte breaks one.
 "$bin" signatures "$sign/pyhanko-two.pdf" --trust "$sign/ca.pem" | tr -d '\r' > "$out/sigs.txt"
@@ -310,5 +336,16 @@ grep -q 'scripts set' <<< "$resp" || fail "serve fill: no script notes"
 curl -sf "$url/api/docs/$id/pdf" -o "$out/served_scripted.pdf"
 grep -q '<Total>10</Total>' <<< "$("$bin" xfa export "$out/served_scripted.pdf")" || fail "serve fill: XFA scripts not run"
 echo "ok   serve fill (XFA scripts)"
+
+# The editor lists an XFA form's fields and buttons, and clicks them.
+id=$(curl -sf --data-binary "@$events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: events upload returned no id"
+grep -q '"name":"form1\[0\].AddRow\[0\]","kind":"button"' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve: XFA buttons not listed"
+resp=$(curl -sf -H "$json" -d '{"op":"xfa_click","name":"form1.AddRow"}' "$url/api/docs/$id/ops")
+grep -q 'scripts added 1 and removed 0 subform instance' <<< "$resp" || fail "serve xfa_click: no row added"
+grep -q '"name":"form1\[0\].Items\[0\].Item\[1\].Qty\[0\]"' <<< "$resp" || fail "serve xfa_click: the new row is not listed"
+resp=$(curl -sf -H "$json" -d '{"op":"fill","values":{"form1.Customer.Name":"zed"}}' "$url/api/docs/$id/ops")
+grep -q '"value":"Hello, ZED!"' <<< "$resp" || fail "serve fill: XFA events not run"
+expect "serve xfa_click (unknown field)" 422 "$(status -H "$json" -d '{"op":"xfa_click","name":"form1.Nope"}' "$url/api/docs/$id/ops")"
 
 echo "all smoke tests passed"

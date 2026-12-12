@@ -30,11 +30,31 @@ Items.Item subform (Qty * Price = Amount), totals out of document order
 JavaScript script object (Money), initialize and form:ready events, a
 message box, calculations with override disabled, ignore and error, and
 scripts that fail: a syntax error, an unknown function, an endless loop
-(stopped by the step budget), Eval, Get and eval (refused).
+(stopped by the step budget), Get and eval (refused). Eval("1 + 1")
+gives 2.
 
 scripted-hybrid.pdf: a static form with scripts, its AcroForm fields
 named by SOM path: two order lines (Amount1 in FormCalc, Amount2 in
 JavaScript), Total, Tax, a greeting and a code with a format test.
+
+events.pdf: an XFA-only form with interactive events, laid out like
+dynamic.pdf.
+  Customer.Name     change (upper-cases what is typed through
+                    xfa.event.change) and exit (sets Greeting)
+  Customer.Code     maxChars 5, with a full event (a message)
+  Items.Item        repeating subform (occur min 1, max 10, initial 1):
+                    No (set by indexChange), Description, Qty, Price,
+                    Amount (calculated) and a Remove button whose click
+                    removes its row
+  AddRow            button: click adds a row (Items._Item.addInstance)
+  Rows              exit sets the number of rows (setInstances)
+  Count, Total      calculated (Items._Item.count, Sum)
+  Saved             set by a preSave event
+
+events-hybrid.pdf: a static form with events, its AcroForm fields named
+by SOM path: Name (exit sets Shout), a Copy button (click copies Name
+into Copy) and an AddRow button whose addInstance is refused (the rows
+of a static form are fixed).
 
 Usage: python3 scripts/make_xfa_fixtures.py [out-dir]
 """
@@ -431,6 +451,105 @@ SCRIPTED_HYBRID_DATASETS = """<xfa:datasets xmlns:xfa="http://www.xfa.org/schema
 </xfa:data>
 </xfa:datasets>"""
 
+BUTTON_UI = '<button highlight="inverted"/>'
+
+
+def button(name, caption, code, x="0mm", y="0mm", w="30mm", js=True):
+    # The caption's reserve spares PDF.js from measuring its text (which
+    # it cannot without the font).
+    return f"""<field name="{name}" x="{x}" y="{y}" w="{w}" h="8mm">
+   <ui>
+      {BUTTON_UI}
+   </ui>
+   <font typeface="Helvetica"/>
+   <border hand="right">
+      <edge stroke="raised"/>
+      <fill>
+         <color value="212,208,200"/>
+      </fill>
+   </border>
+   <bind match="none"/>
+   <caption reserve="{w}" placement="inline">
+      <para hAlign="center" vAlign="middle"/>
+      <value>
+         <text>{caption}</text>
+      </value>
+   </caption>{event("click", code, js=js)}
+</field>"""
+
+
+NAME_CHANGE_JS = "xfa.event.change = xfa.event.change.toUpperCase();"
+NAME_EXIT_JS = 'Greeting.rawValue = this.isNull ? null : "Hello, " + this.rawValue + "!";'
+ROWS_EXIT_JS = "if (!this.isNull) Items._Item.setInstances(Math.max(1, Math.min(10, this.rawValue)));"
+REMOVE_JS = "var m = Items._Item;\nif (m.count > m.min) m.removeInstance(this.parent.index);"
+SAVED_JS = 'this.rawValue = "saved with " + Count.rawValue + " item(s)";'
+
+EVENTS_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" locale="en_US" restoreState="auto">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+<subform name="Customer" layout="tb" w="8in">
+{sfield("Name", "Name", event("change", NAME_CHANGE_JS, js=True) + event("exit", NAME_EXIT_JS, js=True))}
+{sfield("Greeting", "Greeting")}
+{sfield("Code", "Code", value("text", ' maxChars="5"') + event("full", 'xfa.host.messageBox("Codes have five characters");', js=True))}
+</subform>
+<subform name="Items" layout="tb" w="8in">
+<subform name="Item" layout="lr-tb" w="8in">
+   <occur min="1" max="10" initial="1"/>{event("indexChange", "No.rawValue = this.index + 1;", js=True)}
+{sfield("No", "No", value("integer"), ui=NUMERIC, w="20mm")}
+{sfield("Description", "Item", w="60mm")}
+{sfield("Qty", "Qty", value("integer"), ui=NUMERIC, w="25mm")}
+{sfield("Price", "Price", value("decimal", ' fracDigits="2"'), ui=NUMERIC, w="30mm")}
+{sfield("Amount", "Amount", value("decimal", ' fracDigits="2"') + calc(AMOUNT_FC), ui=NUMERIC, w="30mm")}
+{button("Remove", "Remove", REMOVE_JS, w="20mm")}
+</subform>
+</subform>
+{button("AddRow", "Add row", "Items._Item.addInstance(true);")}
+{sfield("Rows", "Rows", value("integer") + event("exit", ROWS_EXIT_JS, js=True), ui=NUMERIC, w="50mm")}
+{sfield("Count", "Rows now", value("integer") + calc("Items._Item.count"), ui=NUMERIC, w="50mm")}
+{sfield("Total", "Total", value("decimal", ' fracDigits="2"') + calc("Sum(Items.Item[*].Amount)"), ui=NUMERIC, w="60mm")}
+{sfield("Saved", "Saved", event("preSave", SAVED_JS, js=True, ref="$host"))}
+<proto/>
+</subform>
+</template>"""
+
+EVENTS_HYBRID_FIELDS = [
+    # name, caption, template extra, x, y, w (buttons have no caption cell)
+    ("Name", "Name", event("exit", 'Shout.rawValue = this.isNull ? null : this.rawValue.toUpperCase();', js=True), 10, 20, 120),
+    ("Shout", "Shout", "", 10, 30, 120),
+    ("Copy", "Copy", "", 10, 40, 120),
+]
+
+
+def events_hybrid_template():
+    fields = [text_field(name, "%dmm" % x, "%dmm" % y, "%dmm" % w, caption, extra=extra) for name, caption, extra, x, y, w in EVENTS_HYBRID_FIELDS]
+    fields.append(button("CopyName", "Copy name", "Copy.rawValue = Name.rawValue;", x="10mm", y="52mm"))
+    fields.append(button("AddRow", "Add row", "_Row.addInstance();", x="45mm", y="52mm"))
+    body = "\n".join(fields)
+    return f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0static?>
+<subform name="form1" layout="tb" locale="en_US" restoreState="auto">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+<subform w="8in" h="10.5in" name="Page1">
+{body}
+<subform name="Row" x="10mm" y="64mm" w="120mm" h="8mm">
+   <occur min="1" max="3" initial="1"/>
+{text_field("A", "0mm", "0mm", "120mm", "Row")}
+</subform>
+</subform>
+<proto/>
+</subform>
+</template>"""
+
+
 PLEASE_WAIT = [
     "Please wait...",
     "",
@@ -685,8 +804,83 @@ def scripted_hybrid():
     p.write(os.path.join(OUT, "scripted-hybrid.pdf"), cat, "Scripted hybrid XFA form")
 
 
+def events():
+    p = Pdf()
+    cat = p.add()
+    pages = p.add()
+    page = p.add()
+    helv = p.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    content = "BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL\n" + "".join("%s Tj T*\n" % pstr(line) for line in PLEASE_WAIT) + "ET\n"
+    contents = p.add(p.stream(content))
+    p.set(page, "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> >> /Contents %d 0 R >>" % (pages, helv, contents))
+    p.set(pages, "<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % page)
+    xdp = '<?xml version="1.0" encoding="UTF-8"?>\n' + PREAMBLE + "\n" + CONFIG + "\n" + EVENTS_TEMPLATE + "\n" + POSTAMBLE + "\n"
+    xfa = p.add(p.stream(xdp))
+    af = p.add("<< /Fields [] /XFA %d 0 R >>" % xfa)
+    p.set(cat, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R /NeedsRendering true >>" % (pages, af))
+    p.write(os.path.join(OUT, "events.pdf"), cat, "XFA form with events")
+
+
+def events_hybrid():
+    p = Pdf()
+    cat = p.add()
+    pages = p.add()
+    page = p.add()
+    helv = p.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /Helv >>")
+    form1 = p.add()
+    page1 = p.add()
+    row = p.add()
+    kids = []
+    annots = []
+    content = ""
+
+    def appearance(r, body):
+        fw = r[2] - r[0]
+        fh = r[3] - r[1]
+        return p.add(p.stream(body % (fw - 1, fh - 1), "/Type /XObject /Subtype /Form /BBox [0 0 %g %g] /Resources << /Font << /Helv %d 0 R >> >>" % (fw, fh, helv)))
+
+    def text_widget(parent, name, r):
+        ap = appearance(r, "0.5 0.5 0.5 RG 0.5 0.5 %g %g re s\n/Tx BMC\nEMC\n")
+        k = p.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T %s /Parent %d 0 R /Rect [%s] /F 4 /P %d 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N %d 0 R >> >>" % (
+            pstr(name), parent, " ".join(str(v) for v in r), page, ap))
+        annots.append(k)
+        return k
+
+    for name, caption, _extra, x, y, w in EVENTS_HYBRID_FIELDS:
+        reserve = 25
+        kids.append(text_widget(page1, name + "[0]", rect(x + reserve, y, w - reserve, 8)))
+        lr = rect(x, y, reserve, 8)
+        content += "BT /Helv 10 Tf 0 g %g %g Td %s Tj ET\n" % (lr[0], lr[1] + 8, pstr(caption))
+    for name, caption, x in (("CopyName", "Copy name", 10), ("AddRow", "Add row", 45)):
+        r = rect(x, 52, 30, 8)
+        ap = appearance(r, "0.83 0.82 0.78 rg 0.5 0.5 %g %g re f\n")
+        k = p.add("<< /Type /Annot /Subtype /Widget /FT /Btn /T %s /Parent %d 0 R /Rect [%s] /F 4 /P %d 0 R /Ff 65536 /DA (/Helv 10 Tf 0 g) /MK << /CA %s >> /AP << /N %d 0 R >> >>" % (
+            pstr(name + "[0]"), page1, " ".join(str(v) for v in r), page, pstr(caption), ap))
+        kids.append(k)
+        annots.append(k)
+        content += "BT /Helv 10 Tf 0 g %g %g Td %s Tj ET\n" % (r[0] + 6, r[1] + 7, pstr(caption))
+    row_a = text_widget(row, "A[0]", rect(35, 64, 95, 8))
+    lr = rect(10, 64, 25, 8)
+    content += "BT /Helv 10 Tf 0 g %g %g Td (Row) Tj ET\n" % (lr[0], lr[1] + 8)
+    kids.append(row)
+    p.set(row, "<< /T (Row[0]) /Parent %d 0 R /Kids [%d 0 R] >>" % (page1, row_a))
+    p.set(form1, "<< /T (form1[0]) /Kids [%d 0 R] >>" % page1)
+    p.set(page1, "<< /T (Page1[0]) /Parent %d 0 R /Kids [%s] >>" % (form1, " ".join("%d 0 R" % k for k in kids)))
+    contents = p.add(p.stream(content))
+    p.set(page, "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Helv %d 0 R >> >> /Contents %d 0 R /Annots [%s] >>" % (
+        pages, helv, contents, " ".join("%d 0 R" % k for k in annots)))
+    p.set(pages, "<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % page)
+    packets = [("preamble", PREAMBLE), ("config", CONFIG), ("template", events_hybrid_template()), ("datasets", SCRIPTED_HYBRID_DATASETS), ("postamble", POSTAMBLE)]
+    xfa = " ".join("%s %d 0 R" % (pstr(name), p.add(p.stream(body))) for name, body in packets)
+    af = p.add("<< /Fields [%d 0 R] /DR << /Font << /Helv %d 0 R >> >> /DA (/Helv 0 Tf 0 g) /XFA [%s] >>" % (form1, helv, xfa))
+    p.set(cat, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R >>" % (pages, af))
+    p.write(os.path.join(OUT, "events-hybrid.pdf"), cat, "Hybrid XFA form with events")
+
+
 os.makedirs(OUT, exist_ok=True)
 hybrid()
 dynamic()
 scripted()
 scripted_hybrid()
+events()
+events_hybrid()

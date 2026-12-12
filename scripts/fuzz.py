@@ -13,8 +13,10 @@ certificates and keys for sign and signatures --trust, --kind
 revocation the DER of the fixture CRLs, OCSP responses and
 certificates, put in a DSS added to signed fixtures, for signatures
 (offline: --online is never used), --kind script the FormCalc and
-JavaScript in the XFA fixtures' scripts (rewrapped in a valid PDF), for
-fill and xfa import, --kind jpx the JPEG 2000 fixtures
+JavaScript in the XFA fixtures' scripts and the activities of their
+events (rewrapped in a valid PDF), for fill (also clicking buttons that
+add and remove subform instances) and xfa import, --kind jpx the JPEG
+2000 fixtures
 (tests/fixtures/images/jpx), each mutant drawn by a small PDF at two
 sizes (full and reduced resolution) with one of several image
 dictionaries (/SMaskInData, /ColorSpace overrides, masks), for render,
@@ -105,6 +107,8 @@ KINDS = {
     ]),
     "script": (".pdf", [
         ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.AddRow", "-o", "{out}/c.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Items.Item[1].Remove", "-o", "{out}/r.pdf"],
         ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf"],
         ["fields", "{in}"],
     ]),
@@ -195,7 +199,23 @@ SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { ret
                  b"var s = \"x\"; while (1) s += s;", b"Array(1e6).join(\"x\")", b"try {", b"} catch (e) {}",
                  b"throw ", b"switch (1) { case 1: }", b"&lt;", b"&gt;", b"&amp;&amp;", b"||", b"&quot;",
                  b"1e308", b"-0", b"NaN", b"null", b"undefined", b"Infinity", b"\\u", b"\"", b"'", b"(", b")",
-                 b"{", b"}", b";", b"\n", b"then", b"endif", b"do", b"endfor", b"foreach", b"in", b"step"]
+                 b"{", b"}", b";", b"\n", b"then", b"endif", b"do", b"endfor", b"foreach", b"in", b"step",
+                 b"_Item.addInstance(1);", b"_Item.removeInstance(0);", b"_Item.setInstances(9999);",
+                 b"_Item.moveInstance(0, 5);", b"_Item.insertInstance(0, 0);", b"_Item.count = -1;",
+                 b"_Item.occur.max = 0;", b"_Item.occur.min = 99;", b"while (1) _Item.addInstance();",
+                 b"this.parent.instanceManager.removeInstance(this.parent.index);", b"Items._Item.addInstance(true)",
+                 b"xfa.event.change = ", b"xfa.event.selStart = -5;", b"xfa.event.selEnd = 1e9;",
+                 b"xfa.event.newText", b"xfa.event.prevText", b"xfa.event.cancelAction = true;",
+                 b"this.execEvent(\"click\");", b"this.execEvent(\"enter\");", b"xfa.form.execInitialize();",
+                 b"xfa.form.recalculate(1);", b"xfa.host.resetData();", b"this.addItem(\"x\", \"y\");",
+                 b"this.clearItems();", b"this.setItems(\"a,b,c\", 2);", b"this.selectedIndex = 7;",
+                 b"this.border.fill.color.value = ", b"this.caption.value.text.value = ", b"this.presence = \"hidden\";",
+                 b"Eval(\"Eval(\\\"1\\\")\")", b"Eval(", b"$event.change"]
+
+# Event activities, for --kind script.
+ACTIVITIES = [b"click", b"change", b"enter", b"exit", b"full", b"initialize", b"indexChange", b"preSave",
+              b"postSave", b"docReady", b"ready", b"mouseDown", b"preOpen", b"validationState", b"calculate", b"x"]
+ACTIVITY_RE = re.compile(rb'activity="[^"]*"')
 
 NUM_RE = re.compile(rb"\d+")
 SCRIPT_RE = re.compile(rb"(<script[^>]*>)(.*?)(</script>)", re.S)
@@ -205,7 +225,9 @@ XFA_JSON = (b'{"form1.Order.Customer": "Acme", "form1.Order.FirstName": "Ada", "
             b'"form1.Order.Items.Item[0].Qty": "3", "form1.Order.Items.Item[0].Price": "1.5", '
             b'"form1.Order.Items.Item[1].Qty": "-2", "form1.Order.Insurance": "9", "form1.Order.OrderDate": "2024-02-29", '
             b'"form1[0].Page1[0].Name[0]": "Grace", "form1[0].Page1[0].Qty1[0]": "2", "form1[0].Page1[0].Price1[0]": "10.25", '
-            b'"form1[0].Page1[0].Code[0]": "AB-123", "form1.Applicant.FullName": "Bo", "form1.Items.Item[1].Quantity": "4"}')
+            b'"form1[0].Page1[0].Code[0]": "AB-123", "form1.Applicant.FullName": "Bo", "form1.Items.Item[1].Quantity": "4", '
+            b'"form1.Customer.Name": "ann", "form1.Customer.Code": "ABCDEFGH", "form1.Items.Item[3].Qty": "2", '
+            b'"form1.Items.Item[1].Price": "1.5", "form1.Rows": "4", "form1[0].Page1[0].Row[0].A[0]": "r"}')
 XFA_XML = (b'<?xml version="1.0"?>\n<form1><Order><FirstName>Ada</FirstName><Items><Item><Qty>2</Qty><Price>3</Price></Item>'
            b'</Items></Order><Page1><Qty1>1</Qty1><Price1>2</Price1></Page1></form1>')
 
@@ -291,7 +313,13 @@ def jpx_pdf(data, extra):
 
 
 def mutate_script(rng, xdp, seeds):
-    """Mutate the text of one or more scripts of an XDP document."""
+    """Mutate the text of one or more scripts of an XDP document, and
+    sometimes the activity of an event."""
+    if rng.random() < 0.25:
+        events = list(ACTIVITY_RE.finditer(xdp))
+        if events:
+            m = rng.choice(events)
+            xdp = xdp[:m.start()] + b'activity="%s"' % rng.choice(ACTIVITIES) + xdp[m.end():]
     for _ in range(rng.choice((1, 1, 2, 4))):
         scripts = list(SCRIPT_RE.finditer(xdp))
         if not scripts:
