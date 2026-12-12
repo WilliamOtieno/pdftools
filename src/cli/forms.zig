@@ -16,10 +16,14 @@ pub const fill_usage =
     \\usage: pdftools fill <in.pdf> <data.fdf|data.xfdf|data.json|-> [-o out.pdf] [--flatten]
     \\         [--need-appearances] [--drop-xfa] [--no-scripts] [--password PW]
     \\  data format is detected from content; JSON: {"name": "text" | true | false | ["a","b"]}
+    \\  the form's scripts run, sandboxed, with notes on stderr; --no-scripts skips them
+    \\  AcroForm JavaScript: the document's scripts first; each value goes through its
+    \\  field's keystroke and validate scripts (a value they reject is not set), then the
+    \\  calculations run in the form's order and format scripts set the text shown
     \\  XFA forms: the values also go into the XFA form data; XFA-only fields are named as
     \\  'pdftools fields' lists them ([0] may be left out); --drop-xfa removes the XFA instead
-    \\  the XFA form's scripts then run (FormCalc and JavaScript, sandboxed): calculated fields
-    \\  are updated and validations checked, with notes on stderr; --no-scripts skips them
+    \\  the XFA form's scripts run (FormCalc and JavaScript) in place of the AcroForm's:
+    \\  calculated fields are updated and validations checked
     \\  output defaults to stdout
 ;
 pub const fdf_usage = "usage: pdftools fdf <in.pdf> [-o out.fdf] [--xfdf] [--password PW]";
