@@ -401,8 +401,10 @@ const Ctx = struct {
     /// Index in the report of the signature being checked.
     index: usize = 0,
     pending: std.ArrayList(Pending) = .empty,
-    /// Public-key operations left for CRL and OCSP signatures.
+    /// Public-key operations left for CRL and OCSP signatures, and the
+    /// ones made.
     ops_left: usize = 512,
+    verified: revocation.Verified = .empty,
     sections: ?[]const Section = null,
     /// What is left of the /Contents bytes to check. Genuine signatures
     /// hold distinct strings of the file; dictionaries sharing one large
@@ -763,7 +765,7 @@ const Ctx = struct {
         const chain = try x509.buildChain(a, &p.cert, p.pool, c.opts.roots);
         var material = p.material;
         try material.merge(a, &c.dss);
-        var checker: revocation.Checker = .{ .a = a, .material = &material, .online = c.opts.online, .ops_left = &c.ops_left };
+        var checker: revocation.Checker = .{ .a = a, .material = &material, .online = c.opts.online, .ops_left = &c.ops_left, .verified = &c.verified };
         var verdicts: std.ArrayList(revocation.Verdict) = .empty;
         const n = if (chain.anchored) chain.certs.len - 1 else chain.certs.len;
         for (chain.certs[0..n], 0..) |*cert, i| {

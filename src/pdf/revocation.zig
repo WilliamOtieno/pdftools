@@ -739,12 +739,19 @@ const skew: i64 = 5 * 60;
 /// How long data without a nextUpdate counts as current.
 const no_next_update_window: i64 = 24 * 3600;
 
+/// Signature checks made, shared by a document's signatures: the same
+/// CRL or OCSP response often serves several. Keyed by the signed data
+/// and the signer's certificate.
+pub const Verified = std.AutoHashMapUnmanaged(VerifiedKey, bool);
+const VerifiedKey = struct { data: usize, len: usize, cert: usize };
+
 pub const Checker = struct {
     a: Allocator,
     material: *const Material,
     online: ?*Online = null,
     /// Public-key operations left for the whole document.
     ops_left: *usize,
+    verified: ?*Verified = null,
 
     const Found = struct {
         state: State,
@@ -839,11 +846,25 @@ pub const Checker = struct {
         return if (rank(new.state) > rank(old.state)) new else old;
     }
 
-    fn spend(c: *Checker) bool {
-        if (c.ops_left.* == 0) return false;
+    /// Whether `sig` over `data` verifies with `signer`'s key; null when
+    /// the budget of public-key operations is spent.
+    fn verify(c: *Checker, data: []const u8, alg: Element, sig: []const u8, signer: *const Certificate) Allocator.Error!?bool {
+        const key: VerifiedKey = .{ .data = @intFromPtr(data.ptr), .len = data.len, .cert = @intFromPtr(signer.der.ptr) };
+        if (c.verified) |v| if (v.get(key)) |ok| return ok;
+        if (c.ops_left.* == 0) return null;
         c.ops_left.* -= 1;
-        return true;
+        const ok = x509.verifySigned(data, alg, sig, signer.public_key);
+        if (c.verified) |v| try v.put(c.a, key, ok);
+        return ok;
     }
+
+    /// Whether `cert` was issued by `issuer`, as `verify`.
+    fn issuedBy(c: *Checker, cert: *const Certificate, issuer: *const Certificate) Allocator.Error!?bool {
+        if (!std.mem.eql(u8, cert.issuer, issuer.subject)) return false;
+        return c.verify(cert.tbs, cert.sig_alg, cert.signature, issuer);
+    }
+
+    const over_budget = "not checked: too many signatures to verify";
 
     /// Whether data issued at `this_update` (valid to `next_update`)
     /// says something about time `at`; null when it does, else why not.
@@ -921,8 +942,7 @@ pub const Checker = struct {
             .key_hash => |h| std.mem.eql(u8, h, HashAlg.sha1.digest(&.{issuer.publicKeyBits() catch ""}, &key_buf)),
         };
         if (issuer_is_responder) {
-            if (!c.spend()) return "not checked: too many signatures to verify";
-            if (x509.verifySigned(resp.tbs, resp.sig_alg, resp.signature, issuer.public_key)) return null;
+            if ((try c.verify(resp.tbs, resp.sig_alg, resp.signature, issuer)) orelse return over_budget) return null;
             return "its signature does not verify with the issuer's key";
         }
         // A delegated responder: its certificate must come with the
@@ -936,13 +956,11 @@ pub const Checker = struct {
             };
             if (!named or tried == 4) continue;
             tried += 1;
-            if (!c.spend()) return "not checked: too many signatures to verify";
-            if (!x509.verifySigned(resp.tbs, resp.sig_alg, resp.signature, rc.public_key)) continue;
+            if (!((try c.verify(resp.tbs, resp.sig_alg, resp.signature, rc)) orelse return over_budget)) continue;
             const who = try nameOf(a, rc.subject);
             if (!rc.hasKeyPurpose(x509.oids.kp_ocsp_signing))
                 return try std.fmt.allocPrint(a, "signed by '{s}', which is not an OCSP responder (no id-kp-OCSPSigning)", .{who});
-            if (!c.spend()) return "not checked: too many signatures to verify";
-            if (!rc.signedBy(issuer))
+            if (!((try c.issuedBy(rc, issuer)) orelse return over_budget))
                 return try std.fmt.allocPrint(a, "signed by '{s}', which '{s}' did not authorize", .{ who, try nameOf(a, issuer.subject) });
             if (!rc.validAt(resp.produced_at))
                 return try std.fmt.allocPrint(a, "the responder certificate of '{s}' was not valid when the response was made", .{who});
@@ -998,8 +1016,7 @@ pub const Checker = struct {
         const a = c.a;
         if (direct) {
             if (issuer.key_usage) |ku| if (ku & Certificate.key_usage_crl_sign == 0) return "the issuer's certificate does not allow CRL signing";
-            if (!c.spend()) return "not checked: too many signatures to verify";
-            if (x509.verifySigned(crl.tbs, crl.sig_alg, crl.signature, issuer.public_key)) return null;
+            if ((try c.verify(crl.tbs, crl.sig_alg, crl.signature, issuer)) orelse return over_budget) return null;
             return try std.fmt.allocPrint(a, "its signature does not verify with the key of '{s}'", .{try nameOf(a, issuer.subject)});
         }
         // Indirect: a CRL issuer certificate issued by `issuer`.
@@ -1007,11 +1024,9 @@ pub const Checker = struct {
         for (c.material.certs.items) |*ci| {
             if (!std.mem.eql(u8, ci.subject, crl.issuer) or tried == 4) continue;
             tried += 1;
-            if (!c.spend()) return "not checked: too many signatures to verify";
-            if (!x509.verifySigned(crl.tbs, crl.sig_alg, crl.signature, ci.public_key)) continue;
+            if (!((try c.verify(crl.tbs, crl.sig_alg, crl.signature, ci)) orelse return over_budget)) continue;
             if (ci.key_usage) |ku| if (ku & Certificate.key_usage_crl_sign == 0) return "the indirect CRL's issuer may not sign CRLs";
-            if (!c.spend()) return "not checked: too many signatures to verify";
-            if (ci.signedBy(issuer)) return null;
+            if ((try c.issuedBy(ci, issuer)) orelse return over_budget) return null;
             return try std.fmt.allocPrint(a, "an indirect CRL from '{s}', which '{s}' did not certify", .{ try nameOf(a, ci.subject), try nameOf(a, issuer.subject) });
         }
         return "an indirect CRL whose issuer's certificate is not available";
