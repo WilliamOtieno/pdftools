@@ -762,6 +762,8 @@ const OpReq = struct {
     size: ?std.json.Value = null,
     need_appearances: bool = false,
     flatten: bool = false,
+    /// fill: run the form's scripts (XFA, else AcroForm JavaScript).
+    scripts: bool = true,
     annotations: bool = false,
     to_page: ?u32 = null,
     field: ?FieldReq = null,
@@ -890,7 +892,7 @@ pub const op_docs = [_]OpDoc{
     .{ .name = "merge", .label = "Append document", .fields = "blob | doc | data" },
     .{ .name = "insert_blank", .label = "Insert blank page", .fields = "at?, size? [w, h] (default: the size of the neighbouring page)" },
     .{ .name = "set_info", .label = "Edit properties", .fields = "info: {Key: \"value\" | null}" },
-    .{ .name = "fill", .label = "Fill form", .fields = "values: {name: value} | [{name, value}], need_appearances?, flatten?" },
+    .{ .name = "fill", .label = "Fill form", .fields = "values: {name: value} | [{name, value}], need_appearances?, flatten?, scripts?" },
     .{ .name = "flatten", .label = "Flatten form", .fields = "annotations? (also draw annotations, images and signatures into the page content)" },
     .{ .name = "add_field", .label = "Add form field", .fields = "field: {type (text, checkbox, radio, combo, list, signature), page, rect, name?, group? (radio group to join), " ++
         "tooltip?, required?, read_only?, multiline?, password?, comb?, max_len?, multi_select?, editable?, options? ([\"a\", ...] or [{value, label}]), " ++
@@ -1116,7 +1118,7 @@ fn applyOne(c: *ApplyCtx, op: OpReq) !void {
         }
     } else if (eql(name, "fill")) {
         const values = try fieldValues(c, op.values orelse return c.fail("missing 'values'", .{}));
-        const report = try pdf.forms.setValues(doc, gpa, values, .{ .need_appearances = op.need_appearances, .flatten = op.flatten, .now = c.now() * 1000 });
+        const report = try pdf.forms.setValues(doc, gpa, values, .{ .need_appearances = op.need_appearances, .flatten = op.flatten, .scripts = op.scripts, .now = c.now() * 1000 });
         if (report.xfa_error) |err| {
             // An XFA-only form has nothing else to fill.
             if (pdf.xfa.isXfaOnly(doc) catch false) return c.fail("{s}", .{pdf.xfa.describe(err)});
