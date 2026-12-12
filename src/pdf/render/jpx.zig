@@ -47,9 +47,8 @@ const htj2k = @import("htj2k.zig");
 
 pub const Error = error{ InvalidJpx, Unsupported, ImageTooLarge } || Allocator.Error;
 
-/// Images with more components return error.Unsupported (the format allows
-/// 16384; PDF colour spaces have at most 32 plus an opacity channel).
-pub const max_components = 64;
+/// Components of a codestream (the format's limit; SIZ allows no more).
+pub const max_components = 16384;
 
 pub const Options = struct {
     /// Images whose decoded size (width × height) is larger return
@@ -94,11 +93,12 @@ pub const Image = struct {
     /// Colour channels at the start of every pixel, in colour space order:
     /// palettes are expanded, channel definitions applied and sYCC is
     /// converted to RGB. Without channel definitions every channel counts.
-    color_channels: u8,
+    color_channels: u16,
     /// An opacity channel follows the colour channels.
     alpha: Alpha = .none,
     /// Bits per sample (1-16), the same for every channel. Samples are
-    /// unsigned: signed components are offset by half their range.
+    /// unsigned: signed components are offset by half their range, and
+    /// components deeper than 16 bits are scaled to 16.
     bits: u5,
     /// Interleaved samples, rows top to bottom: one byte per sample when
     /// bits ≤ 8, two (big-endian) otherwise.
@@ -401,6 +401,8 @@ const Comp = struct {
 };
 
 const Siz = struct {
+    /// Capabilities (Rsiz): bit 15 marks Part 2 extensions.
+    rsiz: u16 = 0,
     x0: u32,
     y0: u32,
     x1: u32,
@@ -412,7 +414,15 @@ const Siz = struct {
     ntx: u32,
     nty: u32,
     comps: []Comp,
+
+    fn part2(s: Siz, bit: u16) bool {
+        return s.rsiz & 0x8000 != 0 and s.rsiz & bit != 0;
+    }
 };
+
+/// Part 2 capability bits of Rsiz (Table A.2).
+const cap_sso = 0x10;
+const cap_pq = 0x800;
 
 fn parseSiz(arena: Allocator, body: []const u8) Error!Siz {
     if (body.len < 36) return error.InvalidJpx;
@@ -427,8 +437,7 @@ fn parseSiz(arena: Allocator, body: []const u8) Error!Siz {
     const nc = be16(body, 34);
     if (x1 <= x0 or y1 <= y0 or tw == 0 or th == 0 or tx0 > x0 or ty0 > y0) return error.InvalidJpx;
     if (@as(u64, tx0) + tw <= x0 or @as(u64, ty0) + th <= y0) return error.InvalidJpx;
-    if (nc == 0 or body.len < 36 + 3 * @as(usize, nc)) return error.InvalidJpx;
-    if (nc > max_components) return error.Unsupported;
+    if (nc == 0 or nc > max_components or body.len < 36 + 3 * @as(usize, nc)) return error.InvalidJpx;
     const ntx = ceilDiv(x1 - tx0, tw);
     const nty = ceilDiv(y1 - ty0, th);
     // Isot is 16 bits and 65535 is reserved.
@@ -438,9 +447,8 @@ fn parseSiz(arena: Allocator, body: []const u8) Error!Siz {
         const s = body[36 + 3 * i];
         c.* = .{ .prec = (s & 0x7F) + 1, .signed = s & 0x80 != 0, .dx = body[37 + 3 * i], .dy = body[38 + 3 * i] };
         if (c.dx == 0 or c.dy == 0 or c.prec > 38) return error.InvalidJpx;
-        if (c.prec > 16) return error.Unsupported;
     }
-    return .{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1, .tx0 = tx0, .ty0 = ty0, .tw = tw, .th = th, .ntx = @intCast(ntx), .nty = @intCast(nty), .comps = comps };
+    return .{ .rsiz = be16(body, 0), .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1, .tx0 = tx0, .ty0 = ty0, .tw = tw, .th = th, .ntx = @intCast(ntx), .nty = @intCast(nty), .comps = comps };
 }
 
 /// Code-block style flags (SPcod).
@@ -455,54 +463,38 @@ const style_mixed = 128;
 
 /// Coding style of a tile-component (SPcod, SPcoc).
 const Style = struct {
+    /// Decomposition levels NL. With `decomp` set it is resolved from the
+    /// DFS (or the main header) once all headers are read.
     levels: u8 = 0,
+    /// The levels byte named a DFS (main header) or ADS (tile-part header)
+    /// marker segment: its index (Part 2 Table A.9), else 0.
+    decomp: u8 = 0,
     /// Code-block width and height exponents.
     xcb: u8 = 6,
     ycb: u8 = 6,
     cblk: u8 = 0,
+    /// Wavelet: 0 the 9/7, 1 the 5/3, 2-255 an ATK marker segment.
+    kernel: u8 = 1,
     reversible: bool = true,
+    /// Code-block anchor points (CBAP, Part 2 I.2).
+    zx: u1 = 0,
+    zy: u1 = 0,
+    /// Single sample overlap (Part 2 Table A.11), 0 when not used.
+    sso: u16 = 0,
+    custom_precincts: bool = false,
     /// Precinct size exponents per resolution: PPx | PPy << 4.
     precincts: [33]u8 = @splat(0xFF),
-};
+    /// The signalled precinct bytes, kept for `levels` resolved later.
+    raw: [33]u8 = @splat(0xFF),
+    nraw: u8 = 0,
 
-const Cod = struct {
-    order: u8 = 0,
-    layers: u16 = 1,
-    mct: bool = false,
-    sop: bool = false,
-    eph: bool = false,
-    style: Style = .{},
-};
-
-const Quant = struct {
-    /// 0 no quantisation, 1 scalar derived, 2 scalar expounded.
-    style: u8 = 0,
-    guard: u8 = 2,
-    n: u8 = 0,
-    exp: [97]u8 = @splat(0),
-    mant: [97]u16 = @splat(0),
-};
-
-const Poc = struct { rs: u8, cs: u16, lye: u16, re: u8, ce: u16, order: u8 };
-
-fn parseStyle(sp: []const u8, custom_precincts: bool) Error!Style {
-    if (sp.len < 5) return error.InvalidJpx;
-    if (sp[0] > 32 or sp[1] > 8 or sp[2] > 8 or sp[1] + sp[2] > 8) return error.InvalidJpx;
-    var s: Style = .{
-        .levels = sp[0],
-        .xcb = sp[1] + 2,
-        .ycb = sp[2] + 2,
-        .cblk = sp[3],
-    };
-    s.reversible = switch (sp[4]) {
-        0 => false,
-        1 => true,
-        else => return error.Unsupported, // Part 2 wavelet kernels
-    };
-    if (custom_precincts) {
-        if (sp.len < 5 + @as(usize, s.levels) + 1) return error.InvalidJpx;
+    /// Sets `levels` and the precinct sizes that go with them.
+    fn setLevels(s: *Style, levels: u8) void {
+        s.levels = @min(levels, 32);
+        s.precincts = @splat(0xFF);
+        if (!s.custom_precincts) return;
         for (0..@as(usize, s.levels) + 1) |r| {
-            var v = sp[5 + r];
+            var v: u8 = if (r < s.nraw) s.raw[r] else if (s.nraw > 0) s.raw[s.nraw - 1] else 0xFF;
             // Only the lowest resolution may have 1-sample precincts.
             if (r > 0) {
                 if (v & 0x0F == 0) v |= 0x01;
@@ -511,48 +503,596 @@ fn parseStyle(sp: []const u8, custom_precincts: bool) Error!Style {
             s.precincts[r] = v;
         }
     }
+};
+
+const Cod = struct {
+    order: u8 = 0,
+    layers: u16 = 1,
+    /// Multiple component transform (SGcod, Part 2 Table A.8): 1 the Part
+    /// 1 RCT or ICT, bits 1 and 2 the Part 2 transforms of the MCO stages.
+    mct: u8 = 0,
+    sop: bool = false,
+    eph: bool = false,
+    style: Style = .{},
+};
+
+const Quant = struct {
+    /// 0 no quantisation, 1 scalar derived, 2 scalar expounded; Part 2:
+    /// 3-5 with deadzone adjustments (C), 9 and 10 trellis coded (D).
+    style: u8 = 0,
+    guard: u8 = 2,
+    exp: []const u8 = &.{},
+    mant: []const u16 = &.{},
+    /// Deadzone adjustments num_nzb (C-1) per sub-band, or one for all.
+    nz: []const i16 = &.{},
+
+    fn derived(q: *const Quant) bool {
+        return q.style == 1 or q.style == 3 or q.style == 9;
+    }
+
+    fn tcq(q: *const Quant) bool {
+        return q.style == 9 or q.style == 10;
+    }
+};
+
+const Poc = struct { rs: u8, cs: u16, lye: u16, re: u8, ce: u16, order: u8 };
+
+/// SPcod or SPcoc after the levels byte has been looked at; `scod` is the
+/// Scod or Scoc byte.
+fn parseStyle(sp: []const u8, scod: u8, rsiz: u16) Error!Style {
+    if (sp.len < 5) return error.InvalidJpx;
+    if (sp[1] > 8 or sp[2] > 8 or sp[1] + sp[2] > 8) return error.InvalidJpx;
+    var s: Style = .{
+        .xcb = sp[1] + 2,
+        .ycb = sp[2] + 2,
+        .cblk = sp[3],
+        .kernel = sp[4],
+        .reversible = sp[4] != 0,
+        .zx = @intCast(scod >> 3 & 1),
+        .zy = @intCast(scod >> 4 & 1),
+        .custom_precincts = scod & 1 != 0,
+    };
+    var levels: u8 = 0;
+    if (sp[0] <= 32) {
+        levels = sp[0];
+    } else if (sp[0] >= 0x81) {
+        s.decomp = sp[0] & 0x7F;
+    } else return error.InvalidJpx;
+    var pos: usize = 5;
+    // The SSO field follows the transform when Rsiz says it may: the
+    // length decides, as encoders disagree about the capability bit.
+    const rest = sp.len - pos;
+    const want: usize = if (s.custom_precincts) @as(usize, levels) + 1 else 0;
+    const sso_bit = rsiz & 0x8000 != 0 and rsiz & cap_sso != 0;
+    if (rest >= 2 and (if (s.decomp != 0) sso_bit else rest >= want + 2 and (sso_bit or rest == want + 2))) {
+        s.sso = be16(sp, pos);
+        if (s.sso & 0x8000 == 0 and s.sso & 0x4000 == 0) s.sso = 0;
+        pos += 2;
+    }
+    if (s.custom_precincts) {
+        const n = @min(sp.len - pos, 33);
+        if (n == 0) return error.InvalidJpx;
+        @memcpy(s.raw[0..n], sp[pos..][0..n]);
+        s.nraw = @intCast(n);
+        if (s.decomp == 0 and n < want) return error.InvalidJpx;
+    }
+    s.setLevels(levels);
     return s;
 }
 
-fn parseCod(body: []const u8) Error!Cod {
+fn parseCod(body: []const u8, rsiz: u16) Error!Cod {
     if (body.len < 5) return error.InvalidJpx;
     const scod = body[0];
     const c: Cod = .{
         .order = body[1],
         .layers = be16(body, 2),
-        .mct = body[4] != 0,
+        .mct = body[4],
         .sop = scod & 2 != 0,
         .eph = scod & 4 != 0,
-        .style = try parseStyle(body[5..], scod & 1 != 0),
+        .style = try parseStyle(body[5..], scod, rsiz),
     };
     if (c.order > 4 or c.layers == 0) return error.InvalidJpx;
     return c;
 }
 
-fn parseQuant(body: []const u8) Error!Quant {
+/// QCD, QCC, QPD and QPC bodies from the Sqcx byte on.
+fn parseQuant(a: Allocator, body: []const u8) Error!Quant {
     if (body.len < 1) return error.InvalidJpx;
     var q: Quant = .{ .style = body[0] & 0x1F, .guard = body[0] >> 5 };
+    const v = body[1..];
     switch (q.style) {
         0 => {
-            const n = @min(body.len - 1, 97);
-            if (n == 0) return error.InvalidJpx;
-            for (0..n) |i| q.exp[i] = body[1 + i] >> 3;
-            q.n = @intCast(n);
+            if (v.len == 0) return error.InvalidJpx;
+            const exp = try a.alloc(u8, v.len);
+            for (exp, v) |*e, b| e.* = b >> 3;
+            q.exp = exp;
         },
-        1, 2 => {
-            const n = @min((body.len - 1) / 2, @as(usize, if (q.style == 1) 1 else 97));
+        1, 2, 9, 10 => {
+            const n = if (q.style == 1 or q.style == 9) @min(v.len / 2, 1) else v.len / 2;
             if (n == 0) return error.InvalidJpx;
+            const exp = try a.alloc(u8, n);
+            const mant = try a.alloc(u16, n);
             for (0..n) |i| {
-                const v = be16(body, 1 + 2 * i);
-                q.exp[i] = @intCast(v >> 11);
-                q.mant[i] = v & 0x7FF;
+                const w = be16(v, 2 * i);
+                exp[i] = @intCast(w >> 11);
+                mant[i] = w & 0x7FF;
             }
-            q.n = @intCast(n);
+            q.exp = exp;
+            q.mant = mant;
+        },
+        3, 5 => {
+            // num_nzb in the high half of each 32-bit value.
+            const n = if (q.style == 3) @min(v.len / 4, 1) else v.len / 4;
+            if (n == 0) return error.InvalidJpx;
+            const exp = try a.alloc(u8, n);
+            const mant = try a.alloc(u16, n);
+            const nz = try a.alloc(i16, n);
+            for (0..n) |i| {
+                nz[i] = @bitCast(be16(v, 4 * i));
+                const w = be16(v, 4 * i + 2);
+                exp[i] = @intCast(w >> 11);
+                mant[i] = w & 0x7FF;
+            }
+            q.exp = exp;
+            q.mant = mant;
+            q.nz = nz;
+        },
+        4 => {
+            // One num_nzb, then a step size per sub-band.
+            if (v.len < 4) return error.InvalidJpx;
+            const n = (v.len - 2) / 2;
+            const exp = try a.alloc(u8, n);
+            const mant = try a.alloc(u16, n);
+            const nz = try a.alloc(i16, 1);
+            nz[0] = @bitCast(be16(v, 0));
+            for (0..n) |i| {
+                const w = be16(v, 2 + 2 * i);
+                exp[i] = @intCast(w >> 11);
+                mant[i] = w & 0x7FF;
+            }
+            q.exp = exp;
+            q.mant = mant;
+            q.nz = nz;
         },
         else => return error.InvalidJpx,
     }
     return q;
 }
+
+// Part 2 marker segments (ISO/IEC 15444-2, A.3)
+
+/// One coefficient of a lifting step: the sample `d` positions away
+/// (always odd) weighted by `a` (`ai` in reversible kernels).
+const Tap = struct { d: i32, a: f64, ai: i64 = 0 };
+
+const KStep = struct {
+    taps: []const Tap,
+    /// Reversible steps: V -= floor((sum + beta) / 2^eps) (H-3).
+    eps: u6 = 0,
+    beta_i: i64 = 0,
+};
+
+/// A wavelet kernel: Part 1's two, or an ATK marker segment's (Part 2
+/// Annexes G and H) with whole-sample symmetric kernels unfolded to the
+/// arbitrary form (H.1.2).
+const Kernel = struct {
+    reversible: bool,
+    /// The first reconstruction step updates the odd-indexed samples.
+    minit: u1 = 0,
+    /// Whole-sample symmetric boundary extension, else constant (H.2.4).
+    ext_ws: bool = true,
+    /// Scaling of irreversible kernels (H-1, H-2).
+    k: f64 = 1,
+    /// Lifting steps in the order reconstruction applies them: the order
+    /// of the ATK marker segment, as Kakadu writes and OpenJPH reads it.
+    steps: []const KStep,
+    /// Lifting work per sample.
+    taps: u32 = 4,
+    /// The farthest tap.
+    reach: u32 = 1,
+};
+
+fn sym(comptime a: f64) [2]Tap {
+    const ai: i64 = if (@round(a) == a) @intFromFloat(a) else 0;
+    return .{ .{ .d = -1, .a = a, .ai = ai }, .{ .d = 1, .a = a, .ai = ai } };
+}
+
+const kernel_53: Kernel = .{
+    .reversible = true,
+    .steps = &.{
+        .{ .taps = &sym(1), .eps = 2, .beta_i = 2 },
+        .{ .taps = &sym(-1), .eps = 1, .beta_i = 1 },
+    },
+};
+
+const kernel_97: Kernel = .{
+    .reversible = false,
+    .k = 1.230174104914001,
+    .steps = &.{
+        .{ .taps = &sym(0.443506852043971) },
+        .{ .taps = &sym(0.882911075530934) },
+        .{ .taps = &sym(-0.052980118572961) },
+        .{ .taps = &sym(-1.586134342059924) },
+    },
+    .taps = 8,
+};
+
+/// A number of an ATK or MCT marker segment: 0 i8, 1 i16, 2 f32, 3 f64,
+/// 4 binary128 (read to f64 precision).
+fn readNum(b: []const u8, pos: usize, typ: u3) f64 {
+    switch (typ) {
+        0 => return @floatFromInt(@as(i8, @bitCast(b[pos]))),
+        1 => return @floatFromInt(@as(i16, @bitCast(be16(b, pos)))),
+        2 => return finite(@as(f32, @bitCast(be32(b, pos)))),
+        3 => return finite(@as(f64, @bitCast(be64(b, pos)))),
+        else => {
+            const hi = be64(b, pos);
+            const e: i32 = @intCast(hi >> 48 & 0x7FFF);
+            if (e == 0 or e == 0x7FFF) return 0;
+            const frac = @as(f64, @floatFromInt(hi & 0xFFFF_FFFF_FFFF)) / 0x1p48;
+            const v = std.math.ldexp(1 + frac, std.math.clamp(e - 16383, -1100, 1100));
+            return finite(if (hi >> 63 != 0) -v else v);
+        },
+    }
+}
+
+fn finite(v: anytype) f64 {
+    const f: f64 = @floatCast(v);
+    return if (std.math.isFinite(f)) f else 0;
+}
+
+fn be64(b: []const u8, i: usize) u64 {
+    return std.mem.readInt(u64, b[i..][0..8], .big);
+}
+
+const numSize = [5]usize{ 1, 2, 4, 8, 16 };
+
+const Atk = struct { index: u8, kernel: *const Kernel };
+
+/// ATK (A.3.5). Reversible kernels have Batk as wide as the coefficients
+/// in the 2002 text and 16 bits in OpenJPH: the length decides.
+fn parseAtk(a: Allocator, body: []const u8) Error!Atk {
+    if (body.len < 3) return error.InvalidJpx;
+    const satk = be16(body, 0);
+    const index: u8 = @truncate(satk);
+    const typ: u3 = @intCast(satk >> 8 & 7);
+    if (index < 2 or typ > 4) return error.InvalidJpx;
+    const ws = satk & 0x800 != 0;
+    const rev = satk & 0x1000 != 0;
+    const csize = numSize[typ];
+    var bsize = csize;
+    if (rev and csize != 2 and atkLength(body, csize, ws, rev, csize) != body.len and
+        atkLength(body, csize, ws, rev, 2) == body.len) bsize = 2;
+    if (atkLength(body, csize, ws, rev, bsize) > body.len) return error.InvalidJpx;
+
+    const k = try a.create(Kernel);
+    k.* = .{ .reversible = rev, .minit = @intCast(satk >> 13 & 1), .ext_ws = ws or satk & 0x4000 != 0, .steps = &.{}, .taps = 0 };
+    var pos: usize = 2;
+    if (!rev) {
+        k.k = readNum(body, pos, typ);
+        if (k.k == 0) k.k = 1;
+        pos += csize;
+    }
+    const n = body[pos];
+    pos += 1;
+    const steps = try a.alloc(KStep, n);
+    for (steps, 0..) |*st, j| {
+        const m: u1 = k.minit ^ @as(u1, @intCast(j & 1));
+        var off: i32 = 0;
+        if (!ws) {
+            off = @as(i8, @bitCast(body[pos]));
+            pos += 1;
+        }
+        st.* = .{ .taps = &.{} };
+        if (rev) {
+            st.eps = @intCast(@min(body[pos], 62));
+            pos += 1;
+            const beta: f64 = if (bsize == csize) readNum(body, pos, typ) else @floatFromInt(@as(i16, @bitCast(be16(body, pos))));
+            st.beta_i = @intFromFloat(std.math.clamp(@round(beta), -0x1p40, 0x1p40));
+            pos += bsize;
+        }
+        const l = body[pos];
+        pos += 1;
+        const taps = try a.alloc(Tap, if (ws) 2 * @as(usize, l) else l);
+        for (0..l) |i| {
+            var c = readNum(body, pos, typ);
+            pos += csize;
+            // Reversible kernels have integer coefficients (H.1).
+            if (rev) c = std.math.clamp(@round(c), -0x1p20, 0x1p20);
+            const ai: i64 = if (rev) @intFromFloat(c) else 0;
+            const ii: i32 = @intCast(i);
+            if (ws) {
+                taps[2 * i] = .{ .d = -(2 * ii + 1), .a = c, .ai = ai };
+                taps[2 * i + 1] = .{ .d = 2 * ii + 1, .a = c, .ai = ai };
+            } else {
+                // H-3: Vext(2n + 1 - m + 2(k + off)) for V(2n + m).
+                taps[i] = .{ .d = 1 - 2 * @as(i32, m) + 2 * (ii + off), .a = c, .ai = ai };
+            }
+        }
+        st.taps = taps;
+        k.taps += @intCast(taps.len);
+        for (taps) |tp| k.reach = @max(k.reach, @abs(tp.d));
+    }
+    k.steps = steps;
+    return .{ .index = index, .kernel = k };
+}
+
+fn atkLength(body: []const u8, csize: usize, ws: bool, rev: bool, bsize: usize) usize {
+    var pos: usize = 2;
+    if (!rev) pos += csize;
+    if (pos >= body.len) return std.math.maxInt(usize);
+    const n = body[pos];
+    pos += 1;
+    for (0..n) |_| {
+        if (!ws) pos += 1;
+        if (rev) pos += 1 + bsize;
+        if (pos >= body.len) return std.math.maxInt(usize);
+        pos += 1 + @as(usize, body[pos]) * csize;
+    }
+    return pos;
+}
+
+/// A string of 2-bit elements, most significant first (DFS, ADS).
+fn twoBits(a: Allocator, b: []const u8, pos: *usize, n: usize) Error![]u2 {
+    const bytes = (n + 3) / 4;
+    if (b.len - @min(pos.*, b.len) < bytes) return error.InvalidJpx;
+    const out = try a.alloc(u2, n);
+    for (out, 0..) |*v, i| v.* = @intCast(b[pos.* + i / 4] >> @intCast(6 - 2 * (i % 4)) & 3);
+    pos.* += bytes;
+    return out;
+}
+
+/// DFS (A.3.3): how each decomposition level splits (1 both ways, 2
+/// horizontally, 3 vertically).
+const Dfs = struct { index: u16, d: []const u2 };
+
+fn parseDfs(a: Allocator, body: []const u8) Error!Dfs {
+    if (body.len < 3) return error.InvalidJpx;
+    var pos: usize = 3;
+    return .{ .index = be16(body, 0), .d = try twoBits(a, body, &pos, body[2]) };
+}
+
+/// ADS (A.3.4): sub-levels per decomposition level and how the sub-bands
+/// split further.
+const Ads = struct { index: u8, theta: []const u2, ds: []const u2 };
+
+fn parseAds(a: Allocator, body: []const u8) Error!Ads {
+    if (body.len < 3) return error.InvalidJpx;
+    var pos: usize = 2;
+    const theta = try twoBits(a, body, &pos, body[1]);
+    if (pos >= body.len) return error.InvalidJpx;
+    const n = body[pos];
+    pos += 1;
+    return .{ .index = body[0], .theta = theta, .ds = try twoBits(a, body, &pos, n) };
+}
+
+/// An MCT array (A.3.7), its series put together.
+const Mct = struct {
+    /// Index (bits 0-7) and type (bits 8-9: dependency, decorrelation,
+    /// offset).
+    imct: u16,
+    next_z: u16 = 0,
+    values: std.ArrayList(f64) = .empty,
+};
+
+/// An MCC series (A.3.8): its bytes after Zmcc and Imcc, put together.
+const Mcc = struct {
+    index: u8,
+    next_z: u16 = 0,
+    bytes: std.ArrayList(u8) = .empty,
+};
+
+/// A component collection of an MCC marker segment.
+const Collection = struct {
+    /// 0 array-based dependency, 1 decorrelation, 3 wavelet-based.
+    kind: u8,
+    inputs: []const u16,
+    outputs: []const u16,
+    /// Array: matrix and offset MCT indices. Wavelet: kernel (0 9/7, 1
+    /// 5/3, else ATK), offset MCT index, levels, and the origin Omcc.
+    matrix: u8,
+    offset: u8,
+    reversible: bool,
+    levels: u8 = 0,
+    origin: u32 = 0,
+};
+
+fn parseCollections(a: Allocator, b: []const u8) Error![]Collection {
+    if (b.len < 2) return error.InvalidJpx;
+    const q = be16(b, 0);
+    var pos: usize = 2;
+    var list: std.ArrayList(Collection) = .empty;
+    for (0..q) |_| {
+        if (b.len - pos < 3) break;
+        const kind = b[pos] & 3;
+        pos += 1;
+        const inputs = try indexList(a, b, &pos);
+        if (b.len - pos < 2) break;
+        const outputs = try indexList(a, b, &pos);
+        if (b.len - pos < 3) break;
+        const t: u32 = @as(u32, b[pos]) << 16 | @as(u32, b[pos + 1]) << 8 | b[pos + 2];
+        pos += 3;
+        var c: Collection = .{
+            .kind = kind,
+            .inputs = inputs,
+            .outputs = outputs,
+            .matrix = @truncate(t),
+            .offset = @truncate(t >> 8),
+            .reversible = t >> 16 & 1 != 0,
+        };
+        if (kind == 3) {
+            if (b.len - pos < 4) break;
+            c.levels = @intCast(t >> 16 & 0x3F);
+            c.reversible = false;
+            c.origin = be32(b, pos);
+            pos += 4;
+        } else if (kind == 2) continue;
+        try list.append(a, c);
+    }
+    return list.items;
+}
+
+/// Nmcc or Mmcc and the indices after it.
+fn indexList(a: Allocator, b: []const u8, pos: *usize) Error![]u16 {
+    if (b.len - pos.* < 2) return error.InvalidJpx;
+    const v = be16(b, pos.*);
+    pos.* += 2;
+    const wide = v & 0x8000 != 0;
+    const n: usize = v & 0x7FFF;
+    const size: usize = if (wide) 2 else 1;
+    if (n == 0 or n > max_components or b.len - pos.* < n * size) return error.InvalidJpx;
+    const out = try a.alloc(u16, n);
+    for (out, 0..) |*o, i| o.* = if (wide) be16(b, pos.* + 2 * i) else b[pos.* + i];
+    pos.* += n * size;
+    return out;
+}
+
+const Depth = struct { prec: u8, signed: bool };
+
+fn depth(v: u8) Depth {
+    return .{ .prec = @min((v & 0x7F) + 1, 38), .signed = v & 0x80 != 0 };
+}
+
+/// CBD (A.3.6): the components after the multiple component transform.
+fn parseCbd(a: Allocator, body: []const u8, nc: usize) Error![]const Depth {
+    if (body.len < 3) return error.InvalidJpx;
+    const v = be16(body, 0);
+    const n: usize = v & 0x7FFF;
+    if (n == 0 or n > max_components) return error.InvalidJpx;
+    const out = try a.alloc(Depth, n);
+    _ = nc;
+    if (v & 0x8000 != 0) {
+        @memset(out, depth(body[2]));
+    } else {
+        if (body.len < 2 + n) return error.InvalidJpx;
+        for (out, 0..) |*o, i| o.* = depth(body[2 + i]);
+    }
+    return out;
+}
+
+/// NLT (A.3.10): a non-linearity for one component (or 65535: all).
+const Nlt = struct {
+    comp: u16,
+    out: Depth,
+    /// 0 none, 1 gamma, 2 LUT (Annex K); 3 binary complement to sign
+    /// magnitude as OpenJPH writes it.
+    typ: u8,
+    e: f64 = 1,
+    s: f64 = 1,
+    t: f64 = 0,
+    ga: f64 = 1,
+    gb: f64 = 0,
+    dmin: f64 = 0,
+    dmax: f64 = 1,
+    /// LUT values normalised to 0..1.
+    lut: []const f64 = &.{},
+};
+
+fn parseNlt(a: Allocator, body: []const u8) Error!Nlt {
+    if (body.len < 4) return error.InvalidJpx;
+    var n: Nlt = .{ .comp = be16(body, 0), .out = depth(body[2]), .typ = body[3] };
+    const p = body[4..];
+    switch (n.typ) {
+        0, 3 => {},
+        1 => {
+            if (p.len < 15) return error.InvalidJpx;
+            var v: [5]f64 = undefined;
+            for (&v, 0..) |*x, i| x.* = @as(f64, @floatFromInt(p[3 * i])) + @as(f64, @floatFromInt(be16(p, 3 * i + 1))) / 65535.0;
+            n.e = if (v[0] == 0) 1 else v[0];
+            n.s = if (v[1] == 0) 1 else v[1];
+            n.t = v[2];
+            n.ga = if (v[3] == 0) 1 else v[3];
+            n.gb = v[4];
+        },
+        2 => {
+            if (p.len < 11) return error.InvalidJpx;
+            const points = @as(usize, be16(p, 0)) + 1;
+            n.dmin = @as(f64, @floatFromInt(be32(p, 2))) / 4294967295.0;
+            n.dmax = @as(f64, @floatFromInt(be32(p, 6))) / 4294967295.0;
+            const pt = std.math.clamp(p[10], 1, 32);
+            const size: usize = if (pt <= 8) 1 else if (pt <= 16) 2 else 4;
+            if (p.len < 11 + points * size or points < 2 or n.dmax <= n.dmin) return error.InvalidJpx;
+            const scale: f64 = @floatFromInt((@as(u64, 1) << @intCast(pt)) - 1);
+            const lut = try a.alloc(f64, points);
+            for (lut, 0..) |*t, i| {
+                const raw: u32 = switch (size) {
+                    1 => p[11 + i],
+                    2 => be16(p, 11 + 2 * i),
+                    else => be32(p, 11 + 4 * i),
+                };
+                t.* = @min(@as(f64, @floatFromInt(raw)) / scale, 1);
+            }
+            n.lut = lut;
+        },
+        else => return error.InvalidJpx,
+    }
+    return n;
+}
+
+/// DCO (A.3.1): an offset per component.
+fn parseDco(a: Allocator, body: []const u8, nc: usize) Error![]const f64 {
+    if (body.len < 1) return error.InvalidJpx;
+    const typ = body[0];
+    if (typ > 3) return error.InvalidJpx;
+    const size = numSize[typ];
+    const out = try a.alloc(f64, nc);
+    @memset(out, 0);
+    for (out, 0..) |*o, i| {
+        const pos = 1 + i * size;
+        if (pos + size > body.len) break;
+        o.* = switch (typ) {
+            0 => @floatFromInt(body[pos]),
+            1 => @floatFromInt(@as(i16, @bitCast(be16(body, pos)))),
+            2 => finite(@as(f32, @bitCast(be32(body, pos)))),
+            else => finite(@as(f64, @bitCast(be64(body, pos)))),
+        };
+    }
+    return out;
+}
+
+/// VMS (A.3.2): visual masking (Annex E).
+const Vms = struct {
+    comp: u16,
+    minlevel: u8,
+    block_bounds: bool,
+    win: u8,
+    bits: u8,
+    alpha: f64,
+    beta: f64,
+};
+
+fn parseVms(body: []const u8) Error!Vms {
+    if (body.len < 7) return error.InvalidJpx;
+    return .{
+        .comp = be16(body, 0),
+        .minlevel = @min(body[2] & 0x7F, 33),
+        .block_bounds = body[2] & 0x80 != 0,
+        .win = @min(body[3], 8),
+        .bits = body[4],
+        .alpha = if (body[5] == 0) 1 else @as(f64, @floatFromInt(body[5])) / 128.0,
+        .beta = @as(f64, @floatFromInt(body[6])) / 128.0,
+    };
+}
+
+/// An arbitrary region of interest (A.2.5, Annex L).
+const Roi = struct {
+    comp: u16,
+    ellipse: bool,
+    shift: u8,
+    xa: u32,
+    ya: u32,
+    xb: u32,
+    yb: u32,
+};
+
+/// Quantisation for a resolution and precinct (QPD, QPC: A.3.11-12).
+const PrecQuant = struct {
+    /// Null for QPD (every component).
+    comp: ?u16,
+    res: u8,
+    prec: u16,
+    quant: *const Quant,
+};
 
 /// Coding parameters of the main header or of one tile.
 const Params = struct {
@@ -563,6 +1103,46 @@ const Params = struct {
     /// ROI shift per component; null where no RGN marker set one.
     rgn: []?u8 = &.{},
     pocs: std.ArrayList(Poc) = .empty,
+    // Part 2
+    atk: std.ArrayList(Atk) = .empty,
+    dfs: std.ArrayList(Dfs) = .empty,
+    ads: std.ArrayList(Ads) = .empty,
+    mct: std.ArrayList(Mct) = .empty,
+    mcc: std.ArrayList(Mcc) = .empty,
+    /// MCO stages (MCC indices); null without an MCO marker segment.
+    mco: ?[]const u8 = null,
+    cbd: ?[]const Depth = null,
+    nlt: std.ArrayList(Nlt) = .empty,
+    dco: ?[]const f64 = null,
+    vms: std.ArrayList(Vms) = .empty,
+    rois: std.ArrayList(Roi) = .empty,
+    pq: std.ArrayList(PrecQuant) = .empty,
+
+    fn kernel(p: *const Params, index: u8) ?*const Kernel {
+        var i = p.atk.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (p.atk.items[i].index == index) return p.atk.items[i].kernel;
+        }
+        return null;
+    }
+
+    fn array(p: *const Params, index: u8, kind: u2) ?[]const f64 {
+        for (p.mct.items) |m| {
+            if (m.imct & 0xFF == index and m.imct >> 8 & 3 == kind) return m.values.items;
+        }
+        return null;
+    }
+
+    fn collections(p: *const Params, a: Allocator, index: u8) Allocator.Error!?[]Collection {
+        for (p.mcc.items) |m| {
+            if (m.index == index) return parseCollections(a, m.bytes.items) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
+        }
+        return null;
+    }
 };
 
 const Part = struct {
@@ -615,6 +1195,13 @@ const Decoder = struct {
     /// Work done and allowed (roughly: samples visited by tier-1 passes).
     work: u64 = 0,
     budget: u64 = 0,
+    /// The image's output components (Part 2 J.2): one plane each.
+    outs: []Out = &.{},
+    /// Some output component has a non-linearity (Annex K).
+    nlt: bool = false,
+    /// Tiles overlapping by a sample (TSSO, I.4), and which neighbour
+    /// wins the shared samples (1: right or bottom).
+    tsso: ?struct { h: u1, v: u1 } = null,
     t1: T1 = .{},
     ht: htj2k.Scratch = .{},
     seg_buf: std.ArrayList(u8) = .empty,
@@ -667,7 +1254,7 @@ const Decoder = struct {
         switch (seg.marker) {
             0x52 => {
                 const c = try a.create(Cod);
-                c.* = try parseCod(body);
+                c.* = try parseCod(body, d.siz.rsiz);
                 p.cod = c;
             },
             0x53 => {
@@ -675,7 +1262,7 @@ const Decoder = struct {
                 const ci = d.compIndex(body, &pos) orelse return error.InvalidJpx;
                 if (body.len < pos + 1) return error.InvalidJpx;
                 const s = try a.create(Style);
-                s.* = try parseStyle(body[pos + 1 ..], body[pos] & 1 != 0);
+                s.* = try parseStyle(body[pos + 1 ..], body[pos], d.siz.rsiz);
                 if (p.coc.len == 0) {
                     p.coc = try a.alloc(?*Style, nc);
                     @memset(p.coc, null);
@@ -684,14 +1271,14 @@ const Decoder = struct {
             },
             0x5C => {
                 const q = try a.create(Quant);
-                q.* = try parseQuant(body);
+                q.* = try parseQuant(a, body);
                 p.qcd = q;
             },
             0x5D => {
                 var pos: usize = 0;
                 const ci = d.compIndex(body, &pos) orelse return error.InvalidJpx;
                 const q = try a.create(Quant);
-                q.* = try parseQuant(body[pos..]);
+                q.* = try parseQuant(a, body[pos..]);
                 if (p.qcc.len == 0) {
                     p.qcc = try a.alloc(?*Quant, nc);
                     @memset(p.qcc, null);
@@ -699,6 +1286,18 @@ const Decoder = struct {
                 p.qcc[ci] = q;
             },
             0x5E => {
+                // Arbitrary regions (Part 2 A.2.5) have a 16-bit Crgn
+                // when the segment is 20 bytes long.
+                if (body.len == 19 or body.len == 20) {
+                    const w: usize = body.len - 18;
+                    const comp: u16 = if (w == 2) be16(body, 0) else body[0];
+                    const srgn = body[w];
+                    if (srgn != 1 and srgn != 2) return error.InvalidJpx;
+                    if (comp != 65535 and comp >= nc) return error.InvalidJpx;
+                    const v = body[w + 1 ..];
+                    try p.rois.append(a, .{ .comp = comp, .ellipse = srgn == 2, .shift = v[0], .xa = be32(v, 1), .ya = be32(v, 5), .xb = be32(v, 9), .yb = be32(v, 13) });
+                    return;
+                }
                 var pos: usize = 0;
                 const ci = d.compIndex(body, &pos) orelse return error.InvalidJpx;
                 if (body.len < pos + 2 or body[pos] != 0) return error.InvalidJpx;
@@ -734,6 +1333,96 @@ const Decoder = struct {
                     d.have_ppm = true;
                 }
             },
+            // Part 2
+            0x5A, 0x5B => {
+                var pos: usize = 0;
+                var comp: ?u16 = null;
+                if (seg.marker == 0x5B) comp = @intCast(d.compIndex(body, &pos) orelse return error.InvalidJpx);
+                if (body.len < pos + 3) return error.InvalidJpx;
+                const pl = body[pos];
+                pos += 1;
+                var prec: u16 = body[pos];
+                pos += 1;
+                if (pl >= 128) {
+                    prec = be16(body, pos - 1);
+                    pos += 1;
+                }
+                const q = try a.create(Quant);
+                q.* = try parseQuant(a, body[@min(pos, body.len)..]);
+                try p.pq.append(a, .{ .comp = comp, .res = pl & 0x7F, .prec = prec, .quant = q });
+            },
+            0x70 => p.dco = try parseDco(a, body, nc),
+            0x71 => try p.vms.append(a, try parseVms(body)),
+            0x72 => if (p == &d.main) try p.dfs.append(a, try parseDfs(a, body)),
+            0x73 => try p.ads.append(a, try parseAds(a, body)),
+            0x74 => {
+                if (body.len < 4) return error.InvalidJpx;
+                const z = be16(body, 0);
+                const imct = be16(body, 2);
+                const typ: u2 = @intCast(imct >> 10 & 3);
+                var pos: usize = 4;
+                var m: *Mct = undefined;
+                if (z == 0) {
+                    if (body.len < 6) return error.InvalidJpx;
+                    pos = 6;
+                    // A later series with the same index replaces it.
+                    for (p.mct.items, 0..) |old, i| if (old.imct & 0x3FF == imct & 0x3FF) {
+                        _ = p.mct.orderedRemove(i);
+                        break;
+                    };
+                    try p.mct.append(a, .{ .imct = imct & 0x3FF });
+                    m = &p.mct.items[p.mct.items.len - 1];
+                } else {
+                    m = for (p.mct.items) |*old| {
+                        if (old.imct == imct & 0x3FF) break old;
+                    } else return error.InvalidJpx;
+                    if (z != m.next_z) return error.InvalidJpx;
+                }
+                m.next_z = z +% 1;
+                const size: usize = switch (typ) {
+                    0 => 2,
+                    1, 2 => 4,
+                    3 => 8,
+                };
+                while (pos + size <= body.len) : (pos += size) {
+                    try m.values.append(a, switch (typ) {
+                        0 => @floatFromInt(@as(i16, @bitCast(be16(body, pos)))),
+                        1 => @floatFromInt(@as(i32, @bitCast(be32(body, pos)))),
+                        2 => finite(@as(f32, @bitCast(be32(body, pos)))),
+                        3 => finite(@as(f64, @bitCast(be64(body, pos)))),
+                    });
+                }
+            },
+            0x75 => {
+                if (body.len < 3) return error.InvalidJpx;
+                const z = be16(body, 0);
+                const index = body[2];
+                if (z == 0) {
+                    // Ymcc, then Qmcc and the collections.
+                    if (body.len < 7) return error.InvalidJpx;
+                    for (p.mcc.items, 0..) |old, i| if (old.index == index) {
+                        _ = p.mcc.orderedRemove(i);
+                        break;
+                    };
+                    try p.mcc.append(a, .{ .index = index, .next_z = 1 });
+                    try p.mcc.items[p.mcc.items.len - 1].bytes.appendSlice(a, body[5..]);
+                } else {
+                    const m = for (p.mcc.items) |*old| {
+                        if (old.index == index) break old;
+                    } else return error.InvalidJpx;
+                    if (z != m.next_z) return error.InvalidJpx;
+                    m.next_z = z +% 1;
+                    try m.bytes.appendSlice(a, body[3..]);
+                }
+            },
+            0x76 => try p.nlt.append(a, try parseNlt(a, body)),
+            0x77 => if (body.len >= 1) {
+                p.mco = body[1..][0..@min(body[0], body.len - 1)];
+            },
+            0x78 => if (p == &d.main) {
+                p.cbd = try parseCbd(a, body, nc);
+            },
+            0x79 => try p.atk.append(a, try parseAtk(a, body)),
             else => {},
         }
     }
@@ -743,21 +1432,24 @@ const Decoder = struct {
     fn readTileParts(d: *Decoder) Error!void {
         const b = d.bytes;
         var pos = d.tiles_pos;
+        // Precinct-dependent quantisation (Part 2) widens TPsot and TNsot.
+        const lsot: u16 = if (d.siz.part2(cap_pq)) 12 else 10;
         while (pos + 12 <= b.len) {
-            if (b[pos] != 0xFF or b[pos + 1] != 0x90 or be16(b, pos + 2) != 10) {
+            const l = be16(b, pos + 2);
+            if (b[pos] != 0xFF or b[pos + 1] != 0x90 or (l != 10 and l != lsot) or pos + 2 + l > b.len) {
                 if (b[pos] == 0xFF and b[pos + 1] == 0xD9) break;
                 // Damaged: resume at the next plausible SOT.
-                pos = findSot(b, pos + 1) orelse break;
+                pos = findSot(b, pos + 1, lsot) orelse break;
                 continue;
             }
             const start = pos;
             const isot = be16(b, pos + 4);
             const psot = be32(b, pos + 6);
-            pos += 12;
+            pos += 2 + @as(usize, l);
             var end: usize = b.len;
             if (psot != 0) {
-                if (psot < 14) {
-                    pos = findSot(b, start + 1) orelse break;
+                if (psot < 4 + @as(u32, l)) {
+                    pos = findSot(b, start + 1, lsot) orelse break;
                     continue;
                 }
                 end = @min(b.len, start + @as(usize, psot));
@@ -816,9 +1508,80 @@ const Decoder = struct {
             if (h.params.coc.len > c) if (h.params.coc[c]) |s| return s;
             if (h.params.cod) |cod| return &cod.style;
         }
+        return d.mainStyle(c);
+    }
+
+    fn mainStyle(d: *const Decoder, c: usize) ?*const Style {
         if (d.main.coc.len > c) if (d.main.coc[c]) |s| return s;
         if (d.main.cod) |cod| return &cod.style;
         return null;
+    }
+
+    fn findDfs(d: *const Decoder, index: u16) ?*const Dfs {
+        var i = d.main.dfs.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (d.main.dfs.items[i].index == index) return &d.main.dfs.items[i];
+        }
+        return null;
+    }
+
+    /// Levels of main-header styles that name a DFS marker segment: the
+    /// COD's when it has them (as OpenJPH reads COCs), else the DFS's
+    /// length.
+    fn resolveMain(d: *Decoder) void {
+        var cod_levels: ?u8 = null;
+        if (d.main.cod) |c| {
+            if (c.style.decomp != 0) {
+                const f = d.findDfs(c.style.decomp);
+                c.style.setLevels(if (f) |x| @intCast(@min(x.d.len, 32)) else 0);
+            } else cod_levels = c.style.levels;
+        }
+        for (d.main.coc) |cc| {
+            const st = cc orelse continue;
+            if (st.decomp == 0) continue;
+            const f = d.findDfs(st.decomp);
+            st.setLevels(cod_levels orelse if (f) |x| @intCast(@min(x.d.len, 32)) else 0);
+        }
+    }
+
+    const Decomp = struct { style: *const Style, spec: DecompSpec, kernel: *const Kernel };
+
+    /// The style, decomposition (DFS and ADS, F.2.5) and wavelet kernel of
+    /// a tile-component. ADS styles take NL and the DFS from the main
+    /// header's style for the component.
+    fn decompFor(d: *const Decoder, a: Allocator, t: ?*const TileHeader, c: usize) Allocator.Error!?Decomp {
+        const style = d.styleFor(t, c) orelse return null;
+        const ms = d.mainStyle(c) orelse style;
+        var st = style;
+        var spec: DecompSpec = .{ .levels = style.levels };
+        if (ms.decomp != 0) if (d.findDfs(ms.decomp)) |f| {
+            spec.dfs = f.d;
+        };
+        if (style != ms and style.decomp != 0) {
+            spec.levels = ms.levels;
+            const ads = (if (t) |h| findAds(&h.params, style.decomp) else null) orelse findAds(&d.main, style.decomp);
+            if (ads) |x| {
+                spec.theta = x.theta;
+                spec.ds = x.ds;
+            }
+            if (style.levels != ms.levels) {
+                const copy = try a.create(Style);
+                copy.* = style.*;
+                copy.setLevels(ms.levels);
+                st = copy;
+            }
+        }
+        const kernel = d.kernelFor(t, st.kernel) orelse return null;
+        return .{ .style = st, .spec = spec, .kernel = kernel };
+    }
+
+    fn kernelFor(d: *const Decoder, t: ?*const TileHeader, index: u8) ?*const Kernel {
+        return switch (index) {
+            0 => &kernel_97,
+            1 => &kernel_53,
+            else => (if (t) |h| h.params.kernel(index) else null) orelse d.main.kernel(index),
+        };
     }
 
     fn quantFor(d: *const Decoder, t: ?*const TileHeader, c: usize) ?*const Quant {
@@ -836,18 +1599,50 @@ const Decoder = struct {
         return 0;
     }
 
+    /// Arbitrary regions of interest of a component: the tile's, or else
+    /// the main header's.
+    fn roisFor(d: *const Decoder, a: Allocator, t: ?*const TileHeader, c: usize) Allocator.Error![]const Roi {
+        var list: std.ArrayList(Roi) = .empty;
+        if (t) |h| for (h.params.rois.items) |r| {
+            if (r.comp == c or r.comp == 65535) try list.append(a, r);
+        };
+        if (list.items.len == 0) for (d.main.rois.items) |r| {
+            if (r.comp == c or r.comp == 65535) try list.append(a, r);
+        };
+        return list.items;
+    }
+
+    /// The VMS marker segment for a component, in the order of A.3.2.
+    fn vmsFor(d: *const Decoder, t: ?*const TileHeader, c: usize) ?Vms {
+        const lists = [2][]const Vms{ if (t) |h| h.params.vms.items else &.{}, d.main.vms.items };
+        for (lists) |l| {
+            for (l) |v| if (v.comp == c) return v;
+            for (l) |v| if (v.comp == 65535) return v;
+        }
+        return null;
+    }
+
+    /// The non-linearity for an output component, in the order of A.3.10.
+    fn nltFor(d: *const Decoder, t: ?*const TileHeader, n: usize) ?*const Nlt {
+        const lists = [2][]const Nlt{ if (t) |h| h.params.nlt.items else &.{}, d.main.nlt.items };
+        for (lists) |l| {
+            for (l) |*v| if (v.comp == n) return if (v.typ == 0) null else v;
+            for (l) |*v| if (v.comp == 65535) return if (v.typ == 0) null else v;
+        }
+        return null;
+    }
+
     /// Decoded size of the image at `reduce` levels down.
     fn reducedSize(d: *const Decoder, reduce: u32) [2]u64 {
         const s = d.siz;
         return .{ ceilShr(s.x1, reduce) - ceilShr(s.x0, reduce), ceilShr(s.y1, reduce) - ceilShr(s.y0, reduce) };
     }
 
-    fn compSize(d: *const Decoder, c: usize, reduce: u32) [2]u64 {
+    fn compSize(d: *const Decoder, dx: u8, dy: u8, reduce: u32) [2]u64 {
         const s = d.siz;
-        const comp = s.comps[c];
         return .{
-            ceilShr(ceilDiv(s.x1, comp.dx), reduce) - ceilShr(ceilDiv(s.x0, comp.dx), reduce),
-            ceilShr(ceilDiv(s.y1, comp.dy), reduce) - ceilShr(ceilDiv(s.y0, comp.dy), reduce),
+            ceilShr(ceilDiv(s.x1, dx), reduce) - ceilShr(ceilDiv(s.x0, dx), reduce),
+            ceilShr(ceilDiv(s.y1, dy), reduce) - ceilShr(ceilDiv(s.y0, dy), reduce),
         };
     }
 
@@ -858,35 +1653,91 @@ const Decoder = struct {
         while (r <= reduce) : (r += 1) {
             const sz = d.reducedSize(r);
             if (sz[0] == 0 or sz[1] == 0) return false;
-            for (0..d.siz.comps.len) |c| {
-                const cs = d.compSize(c, r);
+            for (d.siz.comps) |c| {
+                const cs = d.compSize(c.dx, c.dy, r);
+                if (cs[0] == 0 or cs[1] == 0) return false;
+            }
+            for (d.outs) |o| {
+                const cs = d.compSize(o.dx, o.dy, r);
                 if (cs[0] == 0 or cs[1] == 0) return false;
             }
         }
         return true;
     }
 
+    /// Samples of the codestream components and the output planes.
     fn samples(d: *const Decoder, reduce: u32) u64 {
         var n: u64 = 0;
-        for (0..d.siz.comps.len) |c| {
-            const sz = d.compSize(c, reduce);
+        for (d.siz.comps) |c| {
+            const sz = d.compSize(c.dx, c.dy, reduce);
             n += sz[0] * sz[1];
         }
+        if (d.main.cbd != null) for (d.outs) |o| {
+            const sz = d.compSize(o.dx, o.dy, reduce);
+            n += sz[0] * sz[1];
+        };
         return n;
     }
 
-    /// Picks the resolution and allocates the component planes.
-    fn setup(d: *Decoder) Error!void {
-        // Every tile-component must have the levels to drop.
-        var min_levels: u32 = 32;
-        for (0..d.siz.comps.len) |c| {
-            if (d.styleFor(null, c)) |s| min_levels = @min(min_levels, s.levels);
+    /// The output components: the codestream's, or with a CBD marker
+    /// segment the ones it lists, sampled like the codestream components
+    /// the main header's MCO stages make them from (J.2).
+    fn setOutputs(d: *Decoder) Error!void {
+        const a = d.arena;
+        const comps = d.siz.comps;
+        const cbd = d.main.cbd;
+        const n = if (cbd) |c| c.len else comps.len;
+        d.outs = try a.alloc(Out, n);
+        var geo = try a.alloc([2]u8, comps.len);
+        for (geo, comps) |*g, c| g.* = .{ c.dx, c.dy };
+        if (cbd != null) if (d.main.mco) |stages| for (stages) |idx| {
+            const colls = (d.main.collections(a, idx) catch continue) orelse continue;
+            var m: usize = 0;
+            for (colls) |cl| for (cl.outputs) |o| {
+                m = @max(m, @as(usize, o) + 1);
+            };
+            const next = try a.alloc([2]u8, m);
+            @memset(next, geo[0]);
+            for (colls) |cl| {
+                const g = if (cl.inputs[0] < geo.len) geo[cl.inputs[0]] else geo[0];
+                for (cl.outputs) |o| next[o] = g;
+            }
+            if (m > 0) geo = next;
+        };
+        for (d.outs, 0..) |*o, i| {
+            const g = geo[@min(i, geo.len - 1)];
+            const before: Depth = if (cbd) |c| c[i] else .{ .prec = comps[i].prec, .signed = comps[i].signed };
+            o.* = .{ .dx = g[0], .dy = g[1], .before = before, .depth = before };
+            if (d.nltFor(null, i)) |nl| {
+                o.depth = nl.out;
+                d.nlt = true;
+            }
         }
-        for (d.tiles) |t| {
+        if (d.main.nlt.items.len > 0) d.nlt = true;
+    }
+
+    /// Picks the resolution and allocates the output planes.
+    fn setup(d: *Decoder) Error!void {
+        d.resolveMain();
+        if (d.main.cod) |c| if (c.style.sso & 0x4000 != 0) {
+            d.tsso = .{ .h = @intCast(c.style.sso >> 12 & 1), .v = @intCast(c.style.sso >> 13 & 1) };
+        };
+        try d.setOutputs();
+        // Every tile-component must have the levels to drop, made by
+        // splits in both directions.
+        var min_levels: u32 = 32;
+        var checks: u32 = 0;
+        for (0..d.siz.comps.len) |c| {
+            if (try d.decompFor(d.arena, null, c)) |x| min_levels = @min(min_levels, hvLevels(x.spec));
+        }
+        tiles: for (d.tiles) |t| {
             const h = t orelse continue;
             if (h.parts.items.len == 0) continue;
+            if (h.params.cod == null and h.params.coc.len == 0) continue;
             for (0..d.siz.comps.len) |c| {
-                if (d.styleFor(h, c)) |s| min_levels = @min(min_levels, s.levels);
+                checks += 1;
+                if (checks > 1 << 20) break :tiles;
+                if (try d.decompFor(d.arena, h, c)) |x| min_levels = @min(min_levels, hvLevels(x.spec));
             }
         }
         // Components can have no samples at all, and lower resolutions
@@ -908,18 +1759,18 @@ const Decoder = struct {
             reduce += 1;
         }
         d.reduce = @intCast(reduce);
-        const nc = d.siz.comps.len;
-        d.planes = try d.gpa.alloc([]u16, nc);
+        const n = d.outs.len;
+        d.planes = try d.gpa.alloc([]u16, n);
         @memset(d.planes, &.{});
-        d.plane_w = try d.arena.alloc(u32, nc);
-        d.plane_h = try d.arena.alloc(u32, nc);
-        for (0..nc) |c| {
-            const sz = d.compSize(c, reduce);
-            d.plane_w[c] = @intCast(sz[0]);
-            d.plane_h[c] = @intCast(sz[1]);
-            d.planes[c] = try d.gpa.alloc(u16, sz[0] * sz[1]);
+        d.plane_w = try d.arena.alloc(u32, n);
+        d.plane_h = try d.arena.alloc(u32, n);
+        for (d.outs, 0..) |o, i| {
+            const sz = d.compSize(o.dx, o.dy, reduce);
+            d.plane_w[i] = @intCast(sz[0]);
+            d.plane_h[i] = @intCast(sz[1]);
+            d.planes[i] = try d.gpa.alloc(u16, sz[0] * sz[1]);
             // What a tile without data decodes to.
-            @memset(d.planes[c], @as(u16, 1) << @intCast(d.siz.comps[c].prec - 1));
+            @memset(d.planes[i], @as(u16, 1) << @intCast(@min(o.depth.prec, 16) - 1));
         }
     }
 
@@ -939,12 +1790,12 @@ const Decoder = struct {
     }
 };
 
-/// Offset of the next "FF 90 00 0A" after `from`.
-fn findSot(b: []const u8, from: usize) ?usize {
+/// Offset of the next "FF 90 00 0A" (or Lsot `l`) after `from`.
+fn findSot(b: []const u8, from: usize, l: u16) ?usize {
     var p = from;
     while (p + 4 <= b.len) : (p += 1) {
         p = std.mem.indexOfScalarPos(u8, b, p, 0xFF) orelse return null;
-        if (p + 4 <= b.len and b[p + 1] == 0x90 and b[p + 2] == 0 and b[p + 3] == 10) return p;
+        if (p + 4 <= b.len and b[p + 1] == 0x90 and b[p + 2] == 0 and (b[p + 3] == 10 or b[p + 3] == l)) return p;
     }
     return null;
 }
@@ -965,12 +1816,26 @@ const TileComp = struct {
     /// Resolutions decoded; the packets of the others are only parsed.
     dres: u32,
     res: []Res,
-    /// Coefficients at resolution dres - 1 (i32, or f32 bit patterns for
-    /// the 9/7 wavelet), w × h in the usual subband layout before the
-    /// inverse transform and in image order after it.
+    kernel: *const Kernel,
+    /// n_b of the lowest resolution's sub-band, times two.
+    nb2_ll: u16 = 0,
+    /// Arbitrary regions of interest (Part 2 Annex L) of the component,
+    /// and per coefficient of the full-resolution sub-band layout (w0
+    /// wide) the largest scaling value of the regions that need it.
+    rois: []const Roi = &.{},
+    roimap: []const u8 = &.{},
+    roimax: u8 = 0,
+    w0: u32 = 0,
+    vms: ?Vms = null,
+    /// Coefficients at resolution dres - 1, w × h in the sub-band layout
+    /// before the inverse transform and in image order after it: i32 or
+    /// f32 bit patterns for Part 1's kernels, and in `wide` i64 or f64 bit
+    /// patterns (deep components, other kernels, SSO).
     w: u32 = 0,
     h: u32 = 0,
+    wide: bool = false,
     coefs: []i32 = &.{},
+    coefs64: []i64 = &.{},
 };
 
 const Res = struct {
@@ -981,33 +1846,57 @@ const Res = struct {
     /// Precinct size exponents.
     ppx: u5,
     ppy: u5,
-    /// pw × ph precincts, the first one at (pgx, pgy) in precinct units.
+    /// pw × ph precincts, the first one at (pgx, pgy) in precinct units
+    /// counted from the anchor (zx, zy).
     pw: u32,
     ph: u32,
-    pgx: u32,
-    pgy: u32,
-    /// Code-block size exponents (in subband coordinates).
-    cbw: u5,
-    cbh: u5,
-    nbands: u8,
-    bands: [3]Band,
+    pgx: i64,
+    pgy: i64,
+    /// Horizontal and vertical decomposition levels below the
+    /// tile-component (F-1).
+    hd: u8,
+    vd: u8,
+    /// Sub-bands in packet order (F.2.4).
+    bands: []Band,
     prec: []PrecSlot,
+    /// Inverse transform steps that make this resolution, in order.
+    ops: []const SynthOp = &.{},
+};
+
+/// Quantisation of a sub-band, or of its part in a precinct (QPD, QPC).
+const BandQuant = struct {
+    /// Magnitude bit-planes Mb (without the ROI shift).
+    mb: u8 = 0,
+    /// Quantisation step (irreversible kernels).
+    step: f32 = 1,
+    /// Deadzone adjustment nz_b (Part 2 C-1).
+    nz: f32 = 0,
+    tcq: bool = false,
 };
 
 const Band = struct {
-    /// 0 LL, 1 HL, 2 LH, 3 HH.
+    /// Zero coding context table (Table D.1, F.1): 0 LL, 1 HL, 2 LH, 3 HH.
     orient: u2,
     x0: u32,
     y0: u32,
     x1: u32,
     y1: u32,
-    /// Where the subband starts in TileComp.coefs.
+    /// Where the sub-band starts in TileComp.coefs.
     xoff: u32,
     yoff: u32,
-    /// Magnitude bit-planes Mb (without the ROI shift).
-    mb: u8,
-    /// Quantisation step (9/7 only).
-    step: f32,
+    /// Precinct and code-block size exponents in this sub-band.
+    pcx: u5,
+    pcy: u5,
+    cbw: u5,
+    cbh: u5,
+    /// log2 of the sub-band gain and twice its decomposition level n_b
+    /// (F.2.4), and its index in the quantisation values.
+    gain: u8,
+    nb2: u16,
+    qi: u16,
+    quant: BandQuant,
+    px: Path,
+    py: Path,
 };
 
 const PrecSlot = struct {
@@ -1017,18 +1906,259 @@ const PrecSlot = struct {
 };
 
 const Precinct = struct {
-    bands: [3]PrecBand,
+    bands: []PrecBand,
 };
 
 const PrecBand = struct {
-    /// Code-blocks nx × ny, the first one at (cx0, cy0) in code-block units.
-    cx0: u32 = 0,
-    cy0: u32 = 0,
+    /// Code-blocks nx × ny, the first one at (cx0, cy0) in code-block units
+    /// counted from the anchor.
+    cx0: i64 = 0,
+    cy0: i64 = 0,
     nx: u32 = 0,
     ny: u32 = 0,
+    /// The precinct's part of the sub-band.
+    x0: u32 = 0,
+    y0: u32 = 0,
+    x1: u32 = 0,
+    y1: u32 = 0,
     incl: TagTree = .{},
     zbp: TagTree = .{},
     blocks: []Block = &.{},
+    quant: BandQuant = .{},
+};
+
+fn findPq(p: *const Params, c: usize, r: u32, prec: usize, component: bool) ?*const Quant {
+    for (p.pq.items) |e| {
+        if ((e.comp != null) != component) continue;
+        if (component and e.comp.? != c) continue;
+        if (e.res == r and e.prec == prec) return e.quant;
+    }
+    return null;
+}
+
+/// Mb, the step size and the deadzone of a sub-band (E.1, Part 2 C.1 and
+/// F.2.4): derived exponents follow the sub-band's decomposition level n_b,
+/// which can be a half with DFS and ADS.
+fn bandQuant(q: *const Quant, band: *const Band, prec: u8, nb2_ll: u16) BandQuant {
+    var bq: BandQuant = .{ .tcq = q.tcq() };
+    if (q.exp.len == 0) return bq;
+    var e2: i32 = undefined;
+    var mant: u16 = 0;
+    if (q.derived()) {
+        e2 = 2 * @as(i32, q.exp[0]) - nb2_ll + band.nb2;
+        if (q.mant.len > 0) mant = q.mant[0];
+    } else {
+        const i = @min(band.qi, q.exp.len - 1);
+        e2 = 2 * @as(i32, q.exp[i]);
+        if (q.mant.len > i) mant = q.mant[i];
+    }
+    e2 = @max(e2, 0);
+    bq.mb = @intCast(std.math.clamp(@as(i32, q.guard) + @divFloor(e2, 2) - 1, 0, 60));
+    const rb2 = 2 * (@as(i32, prec) + band.gain);
+    var step = std.math.ldexp(1.0 + @as(f32, @floatFromInt(mant)) / 2048.0, @divFloor(rb2 - e2, 2));
+    if (@mod(rb2 - e2, 2) != 0) step *= std.math.sqrt2;
+    bq.step = step;
+    if (q.nz.len > 0) bq.nz = @as(f32, @floatFromInt(q.nz[@min(band.qi, q.nz.len - 1)])) / 32768.0;
+    return bq;
+}
+
+// Part 2 decompositions (Annex F)
+
+/// Decomposition levels from the top that split both ways: the levels a
+/// reduced decode can drop.
+fn hvLevels(spec: DecompSpec) u32 {
+    var lev: u32 = 1;
+    while (lev <= spec.levels) : (lev += 1) {
+        if (spec.dfs.len > 0) {
+            const v = spec.dfs[@min(lev - 1, spec.dfs.len - 1)];
+            if (v != 1 and v != 0) return lev - 1;
+        }
+    }
+    return spec.levels;
+}
+
+fn findAds(p: *const Params, index: u8) ?*const Ads {
+    var i = p.ads.items.len;
+    while (i > 0) {
+        i -= 1;
+        if (p.ads.items[i].index == index) return &p.ads.items[i];
+    }
+    return null;
+}
+
+/// The halvings that take resolution coordinates to a sub-band's (B-15).
+const Path = struct {
+    n: u3 = 0,
+    bits: u8 = 0,
+
+    fn add(p: Path, high: bool) Path {
+        if (p.n == 7) return p;
+        return .{ .n = p.n + 1, .bits = p.bits | @as(u8, @intFromBool(high)) << p.n };
+    }
+
+    fn map(p: Path, v: i64) i64 {
+        var x = v;
+        for (0..p.n) |i| x = (x - (p.bits >> @intCast(i) & 1) + 1) >> 1;
+        return x;
+    }
+};
+
+const Split = enum(u2) { none, hv, h, v };
+
+/// A step of the inverse transform (F.3): the w × h region at (x, y)
+/// holds its low-pass part (sn_x columns, sn_y rows) before the high-pass
+/// part and is put together horizontally, vertically or both.
+const SynthOp = struct {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    sn_x: u32,
+    sn_y: u32,
+    cas_x: u1,
+    cas_y: u1,
+    /// The region's first sample in tile-component coordinates.
+    ax: u32,
+    ay: u32,
+    split: Split,
+    /// Decomposition level: 1 makes the full resolution.
+    lev: u8,
+};
+
+/// The decomposition of a tile-component: NL with the DFS and ADS strings
+/// (F.2.5).
+const DecompSpec = struct {
+    levels: u8,
+    dfs: []const u2 = &.{},
+    theta: []const u2 = &.{},
+    ds: []const u2 = &.{},
+};
+
+/// Builds the sub-band tree of F.2.5 one decomposition level at a time.
+const Decomposer = struct {
+    a: Allocator,
+    spec: DecompSpec,
+    is: usize = 0,
+    nodes: std.ArrayList(TNode) = .empty,
+
+    const TNode = struct {
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+        ox: u32,
+        oy: u32,
+        split: Split = .none,
+        first: u32 = 0,
+        orient: u2,
+        dx: u8,
+        dy: u8,
+        gain: u8,
+        nb2: u16,
+        /// Halvings since the resolution (low 0, high 1, first in bit 0).
+        px: Path = .{},
+        py: Path = .{},
+    };
+
+    fn count(how: Split) usize {
+        return switch (how) {
+            .none => 0,
+            .hv => 4,
+            .h, .v => 2,
+        };
+    }
+
+    fn splitOf(v: u2) Split {
+        return switch (v) {
+            0 => .none,
+            1 => .hv,
+            2 => .h,
+            3 => .v,
+        };
+    }
+
+    /// Adds the children of node `i` (F.1.4, Table F.2).
+    fn split(dc: *Decomposer, i: u32, how: Split, prime: bool) Allocator.Error!void {
+        const n = dc.nodes.items[i];
+        const lx0 = (n.x0 + 1) >> 1;
+        const lx1 = (n.x1 + 1) >> 1;
+        const ly0 = (n.y0 + 1) >> 1;
+        const ly1 = (n.y1 + 1) >> 1;
+        const wl = lx1 - lx0;
+        const hl = ly1 - ly0;
+        const first: u32 = @intCast(dc.nodes.items.len);
+        dc.nodes.items[i].split = how;
+        dc.nodes.items[i].first = first;
+        const k = count(how);
+        for (0..k) |j| {
+            const hh = switch (how) {
+                .hv => j & 1 != 0,
+                .h => j == 1,
+                else => false,
+            };
+            const vh = switch (how) {
+                .hv => j >= 2,
+                .v => j == 1,
+                else => false,
+            };
+            const hor = how != .v;
+            const ver = how != .h;
+            const bx: Path = if (prime) .{} else n.px;
+            const by: Path = if (prime) .{} else n.py;
+            var c: TNode = .{
+                .x0 = if (!hor) n.x0 else if (hh) n.x0 >> 1 else lx0,
+                .x1 = if (!hor) n.x1 else if (hh) n.x1 >> 1 else lx1,
+                .y0 = if (!ver) n.y0 else if (vh) n.y0 >> 1 else ly0,
+                .y1 = if (!ver) n.y1 else if (vh) n.y1 >> 1 else ly1,
+                .ox = n.ox + if (hh) wl else 0,
+                .oy = n.oy + if (vh) hl else 0,
+                .orient = n.orient,
+                .dx = n.dx + @intFromBool(hor),
+                .dy = n.dy + @intFromBool(ver),
+                .gain = n.gain + @as(u8, @intCast((j + 1) / 2)),
+                .nb2 = n.nb2 + @as(u16, if (how == .hv) 2 else 1),
+                .px = if (hor) bx.add(hh) else bx,
+                .py = if (ver) by.add(vh) else by,
+            };
+            // The primary orientation is the first sub-level's (F.1.6).
+            if (prime) c.orient = if (hh and vh) 3 else if (hh) 1 else if (vh) 2 else 0;
+            try dc.nodes.append(dc.a, c);
+        }
+    }
+
+    /// LEV_S below the resolution node: `cnt` sub-levels so far.
+    fn sub(dc: *Decomposer, i: u32, cnt: u8, max: u8) Allocator.Error!void {
+        if (cnt >= max) return;
+        var how: Split = .hv;
+        if (dc.spec.ds.len > 0) {
+            if (dc.is >= dc.spec.ds.len) return;
+            how = splitOf(dc.spec.ds[dc.is]);
+            dc.is += 1;
+        }
+        if (how == .none) return;
+        try dc.split(i, how, false);
+        // Children are visited last to first (F.13).
+        const first = dc.nodes.items[i].first;
+        var j = count(how);
+        while (j > 0) {
+            j -= 1;
+            try dc.sub(first + @as(u32, @intCast(j)), cnt + 1, max);
+        }
+    }
+
+    fn theta(dc: *const Decomposer, lev: usize) u8 {
+        const t = dc.spec.theta;
+        if (t.len == 0) return 1;
+        const v = t[@min(lev - 1, t.len - 1)];
+        return if (v == 0) 1 else v;
+    }
+
+    fn resolutionSplit(dc: *const Decomposer, lev: usize) Split {
+        const r = dc.spec.dfs;
+        if (r.len == 0) return .hv;
+        const v = r[@min(lev - 1, r.len - 1)];
+        return if (v == 0) .hv else splitOf(v);
+    }
 };
 
 const no_chunk = std.math.maxInt(u32);
@@ -1047,6 +2177,10 @@ const Block = struct {
     coder: Coder = .part1,
     /// HT placeholder passes / 3 (Part 15, B.1).
     p0: u8 = 0,
+    /// Arbitrary ROI (Part 2 L.1): the extra magnitude bit-planes
+    /// s_max - s_min, and s_min.
+    sblock: u8 = 0,
+    smin: u8 = 0,
 };
 
 const Coder = enum(u8) { part1, ht, unknown };
@@ -1188,6 +2322,7 @@ const Stop = error{Stop} || Allocator.Error;
 const Tile = struct {
     d: *Decoder,
     a: Allocator,
+    th: *const TileHeader,
     x0: u32,
     y0: u32,
     x1: u32,
@@ -1205,9 +2340,9 @@ const Tile = struct {
     pending: std.ArrayList(Pending) = .empty,
     blocks: usize = 0,
 
-    fn initComp(t: *Tile, tc: *TileComp, c: usize, style: *const Style, quant: *const Quant, roi: u8, nprec: *u64) (Allocator.Error || error{Skip})!void {
+    fn initComp(t: *Tile, tc: *TileComp, c: usize, style: *const Style, quant: *const Quant, roi: u8, spec: DecompSpec, kernel: *const Kernel, nprec: *u64) (Allocator.Error || error{Skip})!void {
         const comp = t.d.siz.comps[c];
-        const levels: u32 = style.levels;
+        const levels: u32 = spec.levels;
         tc.* = .{
             .x0 = @intCast(ceilDiv(t.x0, comp.dx)),
             .y0 = @intCast(ceilDiv(t.y0, comp.dy)),
@@ -1220,116 +2355,176 @@ const Tile = struct {
             .nres = levels + 1,
             .dres = levels + 1 - t.d.reduce,
             .res = try t.a.alloc(Res, levels + 1),
+            .kernel = kernel,
         };
+
+        // The sub-band tree, level by level (F.2.5).
+        var dc: Decomposer = .{ .a = t.a, .spec = spec };
+        try dc.nodes.append(t.a, .{ .x0 = tc.x0, .y0 = tc.y0, .x1 = tc.x1, .y1 = tc.y1, .ox = 0, .oy = 0, .orient = 0, .dx = 0, .dy = 0, .gain = 0, .nb2 = 0 });
+        const rnodes = try t.a.alloc(u32, levels + 1);
+        var rnode: u32 = 0;
+        for (1..levels + 1) |lev| {
+            rnodes[levels + 1 - lev] = rnode;
+            const ilast = dc.is;
+            const how = dc.resolutionSplit(lev);
+            try dc.split(rnode, how, true);
+            const first = dc.nodes.items[rnode].first;
+            const th = dc.theta(lev);
+            var j = Decomposer.count(how);
+            while (j > 1) {
+                j -= 1;
+                try dc.sub(first + @as(u32, @intCast(j)), 1, th);
+            }
+            if (dc.spec.ds.len > 0 and dc.is >= dc.spec.ds.len) dc.is = ilast;
+            rnode = first;
+            if (dc.nodes.items.len > 1 << 16) return error.Skip;
+        }
+        rnodes[0] = rnode;
+        const nodes = dc.nodes.items;
+        const nb2_ll = nodes[rnode].nb2;
+        tc.nb2_ll = nb2_ll;
+
+        var leaves: std.ArrayList(u32) = .empty;
+        var inner: std.ArrayList(u32) = .empty;
+        var qi: u16 = 0;
         for (tc.res, 0..) |*res, ri| {
             const r: u32 = @intCast(ri);
-            const shift = levels - r;
+            const rn = nodes[rnodes[r]];
             const pp = style.precincts[r];
             res.* = .{
-                .x0 = @intCast(ceilShr(tc.x0, shift)),
-                .y0 = @intCast(ceilShr(tc.y0, shift)),
-                .x1 = @intCast(ceilShr(tc.x1, shift)),
-                .y1 = @intCast(ceilShr(tc.y1, shift)),
+                .x0 = rn.x0,
+                .y0 = rn.y0,
+                .x1 = rn.x1,
+                .y1 = rn.y1,
                 .ppx = @intCast(pp & 15),
                 .ppy = @intCast(pp >> 4),
                 .pw = 0,
                 .ph = 0,
                 .pgx = 0,
                 .pgy = 0,
-                .cbw = undefined,
-                .cbh = undefined,
-                .nbands = if (r == 0) 1 else 3,
-                .bands = undefined,
+                .hd = rn.dx,
+                .vd = rn.dy,
+                .bands = &.{},
                 .prec = &.{},
             };
             if (res.x1 > res.x0 and res.y1 > res.y0) {
-                res.pgx = res.x0 >> res.ppx;
-                res.pgy = res.y0 >> res.ppy;
-                res.pw = @intCast(ceilShr(res.x1, res.ppx) - res.pgx);
-                res.ph = @intCast(ceilShr(res.y1, res.ppy) - res.pgy);
+                const zx: i64 = style.zx;
+                const zy: i64 = style.zy;
+                const gx0 = @divFloor(@as(i64, res.x0) - zx, @as(i64, 1) << res.ppx);
+                const gy0 = @divFloor(@as(i64, res.y0) - zy, @as(i64, 1) << res.ppy);
+                const gx1 = -@divFloor(-(@as(i64, res.x1) - zx), @as(i64, 1) << res.ppx);
+                const gy1 = -@divFloor(-(@as(i64, res.y1) - zy), @as(i64, 1) << res.ppy);
+                res.pgx = gx0;
+                res.pgy = gy0;
+                res.pw = @intCast(gx1 - gx0);
+                res.ph = @intCast(gy1 - gy0);
             }
             const n = @as(u64, res.pw) * res.ph;
             nprec.* += n;
             if (nprec.* > max_precincts) return error.Skip;
             t.d.work += n;
-            const cell_x: u5 = if (r == 0) res.ppx else res.ppx - 1;
-            const cell_y: u5 = if (r == 0) res.ppy else res.ppy - 1;
-            res.cbw = @intCast(@min(style.xcb, cell_x));
-            res.cbh = @intCast(@min(style.ycb, cell_y));
             res.prec = try t.a.alloc(PrecSlot, @intCast(n));
             @memset(res.prec, .{});
-            for (0..res.nbands) |bi| {
-                const orient: u2 = if (r == 0) 0 else @intCast(bi + 1);
-                const xob: u32 = orient & 1;
-                const yob: u32 = orient >> 1;
-                var band: Band = undefined;
-                band.orient = orient;
-                if (r == 0) {
-                    band.x0 = res.x0;
-                    band.y0 = res.y0;
-                    band.x1 = res.x1;
-                    band.y1 = res.y1;
-                    band.xoff = 0;
-                    band.yoff = 0;
-                } else {
-                    const nb = levels - r + 1;
-                    band.x0 = bandCoord(tc.x0, nb, xob);
-                    band.y0 = bandCoord(tc.y0, nb, yob);
-                    band.x1 = bandCoord(tc.x1, nb, xob);
-                    band.y1 = bandCoord(tc.y1, nb, yob);
-                    const low = tc.res[r - 1];
-                    band.xoff = if (xob == 1) low.x1 - low.x0 else 0;
-                    band.yoff = if (yob == 1) low.y1 - low.y0 else 0;
-                }
-                const qi: usize = if (r == 0) 0 else 1 + 3 * (r - 1) + bi;
-                var e: i32 = undefined;
-                var mant: u16 = 0;
-                const last = @as(usize, quant.n) - 1;
-                switch (quant.style) {
-                    1 => {
-                        // Derived: E-5, with nb = levels - r + 1 (levels for LL).
-                        e = @as(i32, quant.exp[0]) - (if (r == 0) 0 else @as(i32, @intCast(r)) - 1);
-                        mant = quant.mant[0];
-                    },
-                    else => {
-                        e = quant.exp[@min(qi, last)];
-                        mant = quant.mant[@min(qi, last)];
-                    },
-                }
-                e = @max(e, 0);
-                band.mb = @intCast(std.math.clamp(@as(i32, quant.guard) + e - 1, 0, 60));
-                const gain: i32 = switch (orient) {
-                    0 => 0,
-                    1, 2 => 1,
-                    3 => 2,
-                };
-                const rb = @as(i32, comp.prec) + gain;
-                band.step = std.math.ldexp(1.0 + @as(f32, @floatFromInt(mant)) / 2048.0, rb - e);
-                res.bands[bi] = band;
+
+            // The sub-bands, and the steps of the inverse transform.
+            leaves.clearRetainingCapacity();
+            inner.clearRetainingCapacity();
+            if (r == 0) {
+                try leaves.append(t.a, rnodes[0]);
+            } else {
+                const parent = nodes[rnodes[r]];
+                for (1..Decomposer.count(parent.split)) |j| try walk(t.a, nodes, parent.first + @as(u32, @intCast(j)), &leaves, &inner);
+                try inner.append(t.a, rnodes[r]);
             }
+            res.bands = try t.a.alloc(Band, leaves.items.len);
+            for (res.bands, leaves.items) |*band, li| {
+                const ln = nodes[li];
+                const pcx: u5 = @intCast(@max(@as(i32, res.ppx) - (@as(i32, ln.dx) - rn.dx), 0));
+                const pcy: u5 = @intCast(@max(@as(i32, res.ppy) - (@as(i32, ln.dy) - rn.dy), 0));
+                band.* = .{
+                    .orient = ln.orient,
+                    .x0 = ln.x0,
+                    .y0 = ln.y0,
+                    .x1 = ln.x1,
+                    .y1 = ln.y1,
+                    .xoff = ln.ox,
+                    .yoff = ln.oy,
+                    .pcx = pcx,
+                    .pcy = pcy,
+                    .cbw = @intCast(@min(style.xcb, pcx)),
+                    .cbh = @intCast(@min(style.ycb, pcy)),
+                    .gain = ln.gain,
+                    .nb2 = ln.nb2,
+                    .qi = qi,
+                    .quant = undefined,
+                    // The lowest resolution is its own sub-band.
+                    .px = if (r == 0) .{} else ln.px,
+                    .py = if (r == 0) .{} else ln.py,
+                };
+                band.quant = bandQuant(quant, band, comp.prec, nb2_ll);
+                qi +|= 1;
+            }
+            const ops = try t.a.alloc(SynthOp, inner.items.len);
+            for (ops, inner.items) |*op, ii| {
+                const in = nodes[ii];
+                const hor = in.split != .v;
+                const ver = in.split != .h;
+                op.* = .{
+                    .x = in.ox,
+                    .y = in.oy,
+                    .w = in.x1 - in.x0,
+                    .h = in.y1 - in.y0,
+                    .sn_x = if (hor) ((in.x1 + 1) >> 1) - ((in.x0 + 1) >> 1) else 0,
+                    .sn_y = if (ver) ((in.y1 + 1) >> 1) - ((in.y0 + 1) >> 1) else 0,
+                    .cas_x = @intCast(in.x0 & 1),
+                    .cas_y = @intCast(in.y0 & 1),
+                    .ax = in.x0,
+                    .ay = in.y0,
+                    .split = in.split,
+                    .lev = @intCast(levels - r + 1),
+                };
+            }
+            res.ops = ops;
         }
     }
 
+    /// The leaves under node `i` in packet order (F.2.4) and the split
+    /// nodes in the order the inverse transform needs them.
+    fn walk(a: Allocator, nodes: []const Decomposer.TNode, i: u32, leaves: *std.ArrayList(u32), inner: *std.ArrayList(u32)) Allocator.Error!void {
+        const n = nodes[i];
+        if (n.split == .none) return leaves.append(a, i);
+        for (0..Decomposer.count(n.split)) |j| try walk(a, nodes, n.first + @as(u32, @intCast(j)), leaves, inner);
+        try inner.append(a, i);
+    }
+
     /// Allocates a precinct's code-blocks and tag trees at its first packet.
-    fn newPrecinct(t: *Tile, res: *const Res, r: u32, pi: usize) Stop!*Precinct {
+    fn newPrecinct(t: *Tile, tc: *const TileComp, c: usize, res: *const Res, r: u32, pi: usize) Stop!*Precinct {
         const prec = try t.a.create(Precinct);
-        const i: u64 = pi % res.pw;
-        const j: u64 = pi / res.pw;
-        for (0..res.nbands) |bi| {
-            const band = &res.bands[bi];
-            const pb = &prec.bands[bi];
-            pb.* = .{};
-            const cell_x: u6 = if (r == 0) res.ppx else res.ppx - 1;
-            const cell_y: u6 = if (r == 0) res.ppy else res.ppy - 1;
-            const px0 = @max(band.x0, (res.pgx + i) << cell_x);
-            const px1 = @min(band.x1, (res.pgx + i + 1) << cell_x);
-            const py0 = @max(band.y0, (res.pgy + j) << cell_y);
-            const py1 = @min(band.y1, (res.pgy + j + 1) << cell_y);
+        prec.bands = try t.a.alloc(PrecBand, res.bands.len);
+        const i: i64 = @intCast(pi % res.pw);
+        const j: i64 = @intCast(pi / res.pw);
+        const zx: i64 = tc.style.zx;
+        const zy: i64 = tc.style.zy;
+        const pq = t.precQuant(c, r, pi);
+        for (res.bands, prec.bands) |*band, *pb| {
+            pb.* = .{ .quant = if (pq) |q| bandQuant(q, band, tc.comp.prec, tc.nb2_ll) else band.quant };
+            // The precinct's part of the sub-band (B.6, I.2.1), and the
+            // code-blocks, anchored at (zx, zy) too, that meet it.
+            const px0 = band.px.map(@max(@as(i64, res.x0), zx + (res.pgx + i) * (@as(i64, 1) << res.ppx)));
+            const px1 = band.px.map(@min(@as(i64, res.x1), zx + (res.pgx + i + 1) * (@as(i64, 1) << res.ppx)));
+            const py0 = band.py.map(@max(@as(i64, res.y0), zy + (res.pgy + j) * (@as(i64, 1) << res.ppy)));
+            const py1 = band.py.map(@min(@as(i64, res.y1), zy + (res.pgy + j + 1) * (@as(i64, 1) << res.ppy)));
             if (px0 >= px1 or py0 >= py1) continue;
-            pb.cx0 = @intCast(px0 >> res.cbw);
-            pb.cy0 = @intCast(py0 >> res.cbh);
-            pb.nx = @intCast(ceilShr(px1, res.cbw) - pb.cx0);
-            pb.ny = @intCast(ceilShr(py1, res.cbh) - pb.cy0);
+            pb.x0 = @intCast(px0);
+            pb.y0 = @intCast(py0);
+            pb.x1 = @intCast(px1);
+            pb.y1 = @intCast(py1);
+            const cw = @as(i64, 1) << band.cbw;
+            const ch = @as(i64, 1) << band.cbh;
+            pb.cx0 = @divFloor(px0 - zx, cw);
+            pb.cy0 = @divFloor(py0 - zy, ch);
+            pb.nx = @intCast(-@divFloor(zx - px1, cw) - pb.cx0);
+            pb.ny = @intCast(-@divFloor(zy - py1, ch) - pb.cy0);
             const n = @as(usize, pb.nx) * pb.ny;
             t.d.work += n;
             t.blocks += n;
@@ -1338,8 +2533,19 @@ const Tile = struct {
             pb.zbp = try .init(t.a, pb.nx, pb.ny);
             pb.blocks = try t.a.alloc(Block, n);
             @memset(pb.blocks, .{});
+            if (tc.roimap.len > 0) roiShifts(tc, band, pb);
         }
         return prec;
+    }
+
+    /// QPC or QPD quantisation for a precinct, in the order of A.3.11.
+    fn precQuant(t: *const Tile, c: usize, r: u32, p: usize) ?*const Quant {
+        const d = t.d;
+        const tp = &t.th.params;
+        if (findPq(tp, c, r, p, true) orelse findPq(tp, c, r, p, false)) |q| return q;
+        const from_tile = tp.qcd != null or (tp.qcc.len > c and tp.qcc[c] != null);
+        if (from_tile) return null;
+        return findPq(&d.main, c, r, p, true) orelse findPq(&d.main, c, r, p, false);
     }
 
     fn readPackets(t: *Tile) Allocator.Error!void {
@@ -1394,12 +2600,11 @@ const Tile = struct {
             const tc = &t.comps[c];
             for (pg.rs..@min(re, tc.nres)) |r| {
                 const res = &tc.res[r];
-                const levelno: u32 = tc.nres - 1 - @as(u32, @intCast(r));
                 for (0..res.ph) |j| for (0..res.pw) |i| {
                     t.d.work += 1;
                     try entries.append(gpa, .{
-                        .x = hitPos(res.x0, res.ppx, res.pgx, i, levelno, tc.comp.dx, t.x0),
-                        .y = hitPos(res.y0, res.ppy, res.pgy, j, levelno, tc.comp.dy, t.y0),
+                        .x = hitPos(res.x0, res.ppx, res.pgx, i, res.hd, tc.comp.dx, t.x0, tc.style.zx),
+                        .y = hitPos(res.y0, res.ppy, res.pgy, j, res.vd, tc.comp.dy, t.y0, tc.style.zy),
                         .c = @intCast(c),
                         .r = @intCast(r),
                         .p = @intCast(j * res.pw + i),
@@ -1449,11 +2654,11 @@ const Tile = struct {
         t.pending.clearRetainingCapacity();
         if (br.bit() != 0) {
             const prec = slot.p orelse blk: {
-                const np = try t.newPrecinct(res, @intCast(r), p);
+                const np = try t.newPrecinct(tc, c, res, @intCast(r), p);
                 slot.p = np;
                 break :blk np;
             };
-            try t.header(&br, tc, res, prec, l);
+            try t.header(&br, tc, prec, l);
         }
         br.finish();
         if (br.overrun) return error.Stop;
@@ -1476,14 +2681,14 @@ const Tile = struct {
 
     /// The code-block part of a non-empty packet header (B.10.3-7, and
     /// Part 15 Annex B for HT code-blocks).
-    fn header(t: *Tile, br: *Bits, tc: *const TileComp, res: *const Res, prec: *Precinct, l: u16) Stop!void {
+    fn header(t: *Tile, br: *Bits, tc: *const TileComp, prec: *Precinct, l: u16) Stop!void {
         const cblk = tc.style.cblk;
         const ht = cblk & style_ht != 0;
-        for (0..res.nbands) |bi| {
-            const pb = &prec.bands[bi];
-            const mb: u32 = @as(u32, res.bands[bi].mb) + tc.roi;
+        for (prec.bands) |*pb| {
+            const mb0: u32 = @as(u32, pb.quant.mb) + tc.roi;
             for (0..pb.ny) |j| for (0..pb.nx) |i| {
                 const blk = &pb.blocks[j * pb.nx + i];
+                const mb = mb0 + blk.sblock;
                 const included = if (blk.included)
                     br.bit() != 0
                 else
@@ -1494,9 +2699,9 @@ const Tile = struct {
                     var z: u32 = 0;
                     while (!pb.zbp.decode(br, @intCast(i), @intCast(j), z + 1)) {
                         z += 1;
-                        if (z > mb or br.overrun) return error.Stop;
+                        if (z > mb0 + tc.roimax or br.overrun) return error.Stop;
                     }
-                    if (z > mb) return error.Stop;
+                    if (z > mb) z = mb;
                     blk.numbps = @intCast(@min(mb - z, 255));
                     blk.included = true;
                     if (ht) blk.coder = .unknown;
@@ -1600,12 +2805,14 @@ fn bandCoord(v: u32, nb: u32, ob: u32) u32 {
 /// Reference grid coordinate at which the position-driven progressions
 /// reach precinct column (or row) i of a resolution: the tile's edge for a
 /// first precinct that does not start on a precinct boundary, else the
-/// precinct's start scaled back to the reference grid.
-fn hitPos(r0: u32, pp: u5, pg: u32, i: usize, levelno: u32, sub: u8, t0: u32) u64 {
+/// precinct's start scaled back to the reference grid (B.12, I.2.3-5).
+fn hitPos(r0: u32, pp: u5, pg: i64, i: usize, levels: u8, sub: u8, t0: u32, z: u1) u64 {
     const mask = (@as(u64, 1) << pp) - 1;
-    if (i == 0 and r0 & mask != 0) return t0;
-    const sh: u7 = @intCast(@as(u32, pp) + levelno);
-    const v = ((@as(u128, pg) + i) << sh) * sub;
+    if (i == 0 and (@as(u64, r0) -% z) & mask != 0) return t0;
+    const sh: u7 = @intCast(@as(u32, pp) + levels);
+    const k = pg + @as(i64, @intCast(i));
+    if (k < 0) return t0;
+    const v = ((@as(u128, @intCast(k)) << sh) * sub) + z;
     return @intCast(@min(v, std.math.maxInt(u64)));
 }
 
@@ -2019,7 +3226,7 @@ fn passKind(k: u32) enum { sig, ref, clean } {
 }
 
 /// Decodes a code-block and writes its dequantised coefficients.
-fn decodeBlock(d: *Decoder, tc: *TileComp, band: *const Band, blk: *const Block, x0: u32, y0: u32, x1: u32, y1: u32, data: []const u8, chunks: []const Chunk) Allocator.Error!void {
+fn decodeBlock(d: *Decoder, tc: *TileComp, band: *const Band, q: *const BandQuant, blk: *const Block, x0: u32, y0: u32, x1: u32, y1: u32, data: []const u8, chunks: []const Chunk) Allocator.Error!void {
     const w = x1 - x0;
     const h = y1 - y0;
     const numbps: u32 = blk.numbps;
@@ -2029,6 +3236,8 @@ fn decodeBlock(d: *Decoder, tc: *TileComp, band: *const Band, blk: *const Block,
     const drop: u6 = @intCast(numbps -| 61);
     const t1 = &d.t1;
     try t1.start(d.gpa, w, h, band.orient, tc.style.cblk & style_vsc != 0);
+    // Every bit-plane decoded (for trellis coded quantisation).
+    var complete = false;
     if (blk.coder == .ht) {
         if (!try decodeHt(d, blk, w, h, numbps, drop, tc.style.cblk & style_vsc != 0, data, chunks)) return;
     } else {
@@ -2037,6 +3246,7 @@ fn decodeBlock(d: *Decoder, tc: *TileComp, band: *const Band, blk: *const Block,
         var cblk = tc.style.cblk;
         if (cblk & style_ht != 0) cblk &= ~@as(u8, style_bypass | style_termall | style_ht | style_mixed);
         const passes = @min(blk.passes, 3 * (numbps - drop) - 2);
+        complete = drop == 0 and passes == 3 * numbps - 2;
         d.work += @as(u64, w) * h * passes;
         var k: u32 = 0;
         var ci = blk.first;
@@ -2069,31 +3279,93 @@ fn decodeBlock(d: *Decoder, tc: *TileComp, band: *const Band, blk: *const Block,
 
     const ox = band.xoff + (x0 - band.x0);
     const oy = band.yoff + (y0 - band.y0);
-    const step = band.step * 0.5;
-    const reversible = tc.style.reversible;
+    const reversible = tc.kernel.reversible;
     const roi: u7 = @intCast(@min(tc.roi, 37));
-    for (0..h) |y| {
-        const src = t1.data[y * w ..][0..w];
-        const dst = tc.coefs[(oy + y) * tc.w + ox ..][0..w];
-        if (roi == 0 and drop == 0) {
-            if (reversible) {
-                for (src, dst) |v, *o| o.* = @intCast(std.math.clamp(@divTrunc(v, 2), std.math.minInt(i32), std.math.maxInt(i32)));
-            } else {
-                for (src, dst) |v, *o| o.* = @bitCast(@as(f32, @floatFromInt(v)) * step);
-            }
-            continue;
+    const vals = t1.data[0 .. @as(usize, w) * h];
+    // ROI (Annex H): coefficients at or above 2^roi were shifted up.
+    if (roi != 0 or drop != 0) for (vals) |*v| {
+        var x: i128 = @as(i128, v.*) << drop;
+        if (roi != 0 and @abs(x) >= @as(u128, 1) << (roi + 1)) x = if (x < 0) -(-x >> roi) else x >> roi;
+        v.* = @intCast(std.math.clamp(x, std.math.minInt(i64), std.math.maxInt(i64)));
+    };
+    // Arbitrary ROI (Part 2 L.1): coefficients come down by their
+    // region's scaling value less the code-block's s_min.
+    if (tc.roimap.len > 0) for (0..h) |y| {
+        const row = tc.roimap[(oy + y) * @as(usize, tc.w0) + ox ..][0..w];
+        for (row, vals[y * w ..][0..w]) |m, *v| {
+            const k: u6 = @intCast(@min(m -| blk.smin, 62));
+            if (k != 0) v.* = if (v.* < 0) -(-v.* >> k) else v.* >> k;
         }
-        // ROI: coefficients at or above 2^roi were shifted up (Annex H).
-        for (src, dst) |v0, *o| {
-            var v: i128 = @as(i128, v0) << drop;
-            if (roi != 0 and @abs(v) >= @as(u128, 1) << (roi + 1)) v = if (v < 0) -(-v >> roi) else v >> roi;
-            o.* = if (reversible)
-                @intCast(std.math.clamp(@divTrunc(v, 2), std.math.minInt(i32), std.math.maxInt(i32)))
-            else
-                @bitCast(@as(f32, @floatFromInt(v)) * step);
+    };
+    if (q.tcq and !reversible) {
+        tcqBlock(vals, w, h, q.step, complete, tc.style.cblk & style_vsc != 0);
+    } else if (!reversible) {
+        // Values have one fractional bit: (|q| + r) * 2 (E-6, Part 2 C-3).
+        const half = q.step * 0.5;
+        const nz = q.nz * q.step;
+        for (vals) |*v| {
+            var f: f64 = @as(f64, @floatFromInt(v.*)) * half;
+            if (nz != 0 and v.* != 0) f = if (f > 0) f - nz else f + nz;
+            v.* = @bitCast(f);
+        }
+    } else {
+        for (vals) |*v| v.* = @divTrunc(v.*, 2);
+    }
+    for (0..h) |y| {
+        const src = vals[y * w ..][0..w];
+        const at = (oy + y) * tc.w + ox;
+        if (tc.wide) {
+            @memcpy(tc.coefs64[at..][0..w], src);
+        } else if (reversible) {
+            for (src, tc.coefs[at..][0..w]) |v, *o| o.* = @intCast(std.math.clamp(v, std.math.minInt(i32), std.math.maxInt(i32)));
+        } else {
+            for (src, tc.coefs[at..][0..w]) |v, *o| o.* = @bitCast(@as(f32, @floatCast(@as(f64, @bitCast(v)))));
         }
     }
 }
+
+/// Trellis coded quantisation (Part 2 D.4): `vals` hold indices with one
+/// fractional bit and become f64 bit patterns. The full dequantisation
+/// needs every bit-plane; otherwise the approximation of D.4.2.
+fn tcqBlock(vals: []i64, w: u32, h: u32, step: f32, complete: bool, vsc: bool) void {
+    _ = vsc;
+    if (!complete) {
+        // D.4.2: the index's least significant bit is dropped.
+        for (vals) |*v| {
+            const m = @abs(v.*) >> 1;
+            const f: f64 = if (v.* == 0) 0 else (@as(f64, @floatFromInt(m & ~@as(u64, 1))) + 0.5) * step;
+            v.* = @bitCast(if (v.* < 0) -f else f);
+        }
+        return;
+    }
+    // D.4.1 over the code-block in the scan order of D.1, with the step
+    // of D-1.
+    const delta: f64 = step * 0.5;
+    var state: u3 = 0;
+    var y0: u32 = 0;
+    while (y0 < h) : (y0 += 4) {
+        for (0..w) |x| {
+            var y = y0;
+            while (y < @min(y0 + 4, h)) : (y += 1) {
+                const v = &vals[y * w + x];
+                const m: i64 = @intCast(@abs(v.*) >> 1);
+                var qk: i64 = if (v.* < 0) -m else m;
+                const a1 = state & 2 != 0;
+                if (a1 and (qk == 1 or qk == -1)) qk = -qk;
+                // Union quantisers A0 and A1 (Figure D.2), in steps.
+                const r: i64 = if (qk == 0) 0 else if (a1) (if (qk > 0) 2 * qk else 2 * qk + 1) else (if (qk > 0) 2 * qk - 1 else 2 * qk);
+                const adj: f64 = if (@abs(qk) <= 2) 0.125 else 0;
+                var f: f64 = @floatFromInt(r);
+                if (r > 0) f -= adj else if (r < 0) f += adj;
+                v.* = @bitCast(f * delta);
+                state = tcq_next[state][@intCast(qk & 1)];
+            }
+        }
+    }
+}
+
+/// Table D.5: the next trellis state for an even and an odd index.
+const tcq_next = [8][2]u3{ .{ 0, 4 }, .{ 4, 0 }, .{ 1, 5 }, .{ 5, 1 }, .{ 6, 2 }, .{ 2, 6 }, .{ 7, 3 }, .{ 3, 7 } };
 
 /// Decodes an HT code-block into d.t1.data (Part 15): the last HT set
 /// with an HT cleanup segment, its bit-plane from the placeholder passes
@@ -2293,37 +3565,245 @@ fn Synthesis(comptime E: type) type {
             }
         }
 
-        /// Synthesises resolutions 1 .. dres-1 in place.
+        /// The inverse transform steps of resolutions 1 .. dres-1, in
+        /// place.
         fn run(c: []E, stride: usize, res: []const Res, dres: u32, xs: []E, xv: []V) void {
-            for (1..dres) |r| {
-                const rr = res[r];
-                const rl = res[r - 1];
-                const w: usize = rr.x1 - rr.x0;
-                const h: usize = rr.y1 - rr.y0;
-                if (w == 0 or h == 0) continue;
-                const cas_x: u1 = @intCast(rr.x0 & 1);
-                const cas_y: u1 = @intCast(rr.y0 & 1);
-                for (0..h) |y| row(c[y * stride ..][0..w], rl.x1 - rl.x0, cas_x, xs);
-                columns(c, stride, w, h, rl.y1 - rl.y0, cas_y, xv);
-            }
+            for (res[1..dres]) |rr| for (rr.ops) |op| {
+                if (op.w == 0 or op.h == 0) continue;
+                const base = @as(usize, op.y) * stride + op.x;
+                if (op.split != .v) for (0..op.h) |y| row(c[base + y * stride ..][0..op.w], op.sn_x, op.cas_x, xs);
+                if (op.split != .h) columns(c[base..], stride, op.w, op.h, op.sn_y, op.cas_y, xv);
+            };
         }
     };
 }
 
+/// Synthesis of i64 (reversible) or f64 samples with any kernel (Part 2
+/// Annexes G and H) and single sample overlap (Annex I.3).
+fn Wide(comptime T: type) type {
+    return struct {
+        const reversible = T == i64;
+
+        fn half(v: T) T {
+            return if (reversible) @divTrunc(v, 2) else v * 0.5;
+        }
+
+        /// The sample that extended index e of an n-sample signal stands
+        /// for (H.2.4): whole-sample symmetric, or constant per parity.
+        fn extIndex(ws: bool, e: isize, n: usize) usize {
+            const ni: isize = @intCast(n);
+            if (e >= 0 and e < ni) return @intCast(e);
+            if (ws) {
+                const period = 2 * (ni - 1);
+                var m = @mod(e, period);
+                if (m >= ni) m = period - m;
+                return @intCast(m);
+            }
+            if (e < 0) return if (@mod(e, 2) == 0) 0 else 1;
+            return if (@mod(e - (ni - 1), 2) == 0) n - 1 else n - 2;
+        }
+
+        /// PSEO(i, lo, hi) of F-4.
+        fn pseo(i: i64, lo: i64, hi: i64) i64 {
+            if (hi - lo <= 1) return lo;
+            const period = 2 * (hi - lo - 1);
+            const m = @mod(i - lo, period);
+            return lo + @min(m, period - m);
+        }
+
+        /// One line in sub-band order: `sn` low-pass samples, then the
+        /// high-pass ones; the first sample is at index start. With dc != 0
+        /// the SSO cells are dc samples wide. `x` has room for
+        /// v.len + 2 * reach samples and `y` for v.len.
+        fn line(k: *const Kernel, v: []T, sn_in: usize, start: u32, dc: u32, x: []T, y: []T) void {
+            const n = v.len;
+            if (n == 0) return;
+            const cas: u1 = @intCast(start & 1);
+            if (n == 1) {
+                if (cas == 1) v[0] = half(v[0]);
+                return;
+            }
+            const sn = @min(sn_in, n);
+            const lo: usize = cas;
+            const hi: usize = 1 - lo;
+            var j: usize = 0;
+            while (j < sn and lo + 2 * j < n) : (j += 1) y[lo + 2 * j] = v[j];
+            j = 0;
+            while (sn + j < n and hi + 2 * j < n) : (j += 1) y[hi + 2 * j] = v[sn + j];
+            filter(k, y[0..n], start, dc, x);
+            @memcpy(v, y[0..n]);
+        }
+
+        /// 1D_FILTR of Annexes G and H on interleaved samples.
+        fn filter(k: *const Kernel, v: []T, start: u32, dc: u32, ext: []T) void {
+            const n = v.len;
+            const cas: u1 = @intCast(start & 1);
+            if (!reversible) {
+                const kk: f64 = k.k;
+                for (v, 0..) |*s, i| s.* *= if ((i + cas) & 1 == 0) kk else 1 / kk;
+            }
+            if (dc != 0) return sso(k, v, start, dc);
+            const r = k.reach;
+            for (k.steps, 0..) |*st, j| {
+                const m: u1 = k.minit ^ @as(u1, @truncate(j));
+                @memcpy(ext[r..][0..n], v);
+                for (0..r) |q| {
+                    ext[r - 1 - q] = v[extIndex(k.ext_ws, -@as(isize, @intCast(q)) - 1, n)];
+                    ext[r + n + q] = v[extIndex(k.ext_ws, @intCast(n + q), n)];
+                }
+                var i: usize = m ^ cas;
+                while (i < n) : (i += 2) {
+                    const at: isize = @intCast(r + i);
+                    if (reversible) {
+                        var sum: i64 = 0;
+                        for (st.taps) |tp| sum +%= tp.ai *% ext[@intCast(at + tp.d)];
+                        v[i] -%= (sum +% st.beta_i) >> st.eps;
+                    } else {
+                        var sum: f64 = 0;
+                        for (st.taps) |tp| sum += tp.a * ext[@intCast(at + tp.d)];
+                        v[i] -= sum;
+                    }
+                }
+            }
+        }
+
+        /// 1D_FILTR_SSO (I.3.1.6): every sample is computed from its own
+        /// cell, extended symmetrically at the cell's edges. Samples on
+        /// the cell boundaries stay as they are (reversible), or undo the
+        /// gain B_s / B_s-2 that a constant signal gets at that step: the
+        /// factors I-38 and I-45 show (I-13 as printed divides by B_s at
+        /// every step, which the examples and the normalisation of G.2.1
+        /// contradict).
+        fn sso(k: *const Kernel, v: []T, start: u32, dc: u32) void {
+            const n = v.len;
+            const a0: i64 = start;
+            const a1: i64 = a0 + @as(i64, @intCast(n));
+            const ns = k.steps.len;
+            var bs: [256]f64 = undefined;
+            if (!reversible) {
+                var p2: f64 = 1;
+                var p1: f64 = 1;
+                for (0..ns) |s| {
+                    var sum: f64 = 0;
+                    for (k.steps[ns - 1 - s].taps) |tp| sum += tp.a;
+                    bs[s] = sum * p1 + p2;
+                    p2 = p1;
+                    p1 = bs[s];
+                }
+            }
+            const dci: i64 = dc;
+            for (k.steps, 0..) |*st, j| {
+                const m: u1 = k.minit ^ @as(u1, @truncate(j));
+                const s = ns - 1 - j;
+                var i: usize = m ^ @as(u1, @intCast(start & 1));
+                while (i < n) : (i += 2) {
+                    const abs = a0 + @as(i64, @intCast(i));
+                    if (@mod(abs, dci) == 0) {
+                        if (!reversible) {
+                            const f = bs[s] / (if (s >= 2) bs[s - 2] else 1);
+                            if (f != 0 and std.math.isFinite(f)) v[i] /= f;
+                        }
+                        continue;
+                    }
+                    const c0 = @divFloor(abs, dci) * dci;
+                    const lo = @max(a0, c0);
+                    const hi = @min(a1 - 1, c0 + dci) + 1;
+                    if (reversible) {
+                        var sum: i64 = 0;
+                        for (st.taps) |tp| sum +%= tp.ai *% v[@intCast(pseo(abs + tp.d, lo, hi) - a0)];
+                        v[i] -%= (sum +% st.beta_i) >> st.eps;
+                    } else {
+                        var sum: f64 = 0;
+                        for (st.taps) |tp| sum += tp.a * v[@intCast(pseo(abs + tp.d, lo, hi) - a0)];
+                        v[i] -= sum;
+                    }
+                }
+            }
+        }
+
+        /// SSO cell size at decomposition level lev (I.3.1.1).
+        fn cellSize(exp: u4, lev: u8) u32 {
+            const e = @as(i32, exp) - (@as(i32, lev) - 1);
+            return if (e <= 0) 1 else @as(u32, 1) << @intCast(e);
+        }
+
+        /// The inverse transform of a tile-component, in place.
+        fn run(a: Allocator, tc: *TileComp) Allocator.Error!void {
+            const c: []T = if (reversible) tc.coefs64 else floats64(tc.coefs64);
+            const stride: usize = tc.w;
+            const k = tc.kernel;
+            const maxn: usize = @max(tc.w, tc.h);
+            const x = try a.alloc(T, maxn + 2 * @as(usize, k.reach));
+            const y = try a.alloc(T, maxn);
+            const col = try a.alloc(T, maxn);
+            const sso_on = tc.style.sso & 0x8000 != 0;
+            const xc: u4 = @intCast(tc.style.sso & 15);
+            const yc: u4 = @intCast(tc.style.sso >> 4 & 15);
+            for (tc.res[1..tc.dres]) |rr| for (rr.ops) |op| {
+                if (op.w == 0 or op.h == 0) continue;
+                const base = @as(usize, op.y) * stride + op.x;
+                if (op.split != .v) {
+                    const dc: u32 = if (sso_on) cellSize(xc, op.lev) else 0;
+                    for (0..op.h) |r| line(k, c[base + r * stride ..][0..op.w], op.sn_x, op.ax, dc, x, y);
+                }
+                if (op.split != .h) {
+                    const dc: u32 = if (sso_on) cellSize(yc, op.lev) else 0;
+                    for (0..op.w) |q| {
+                        for (0..op.h) |r| col[r] = c[base + r * stride + q];
+                        line(k, col[0..op.h], op.sn_y, op.ay, dc, x, y);
+                        for (0..op.h) |r| c[base + r * stride + q] = col[r];
+                    }
+                }
+            };
+        }
+    };
+}
+
+/// Samples visited by the inverse transform of a tile-component, weighted
+/// by the kernel's taps, for the work budget.
+fn synthesisWork(tc: *const TileComp) u64 {
+    var n: u64 = 0;
+    for (tc.res[1..tc.dres]) |rr| for (rr.ops) |op| {
+        n += @as(u64, op.w) * op.h * (@as(u64, tc.kernel.taps) + tc.kernel.steps.len);
+    };
+    return n / 4;
+}
+
 // Tile decoding
+
+/// A tile's bounds on the reference grid (B-7 to B-10; with TSSO the tiles
+/// overlap by a sample, I-46 to I-49).
+fn tileBounds(d: *const Decoder, p: u64, q: u64) [4]u32 {
+    const s = d.siz;
+    var b: [4]u64 = .{
+        @max(s.tx0 + p * s.tw, s.x0),
+        @max(s.ty0 + q * s.th, s.y0),
+        @min(s.tx0 + (p + 1) * s.tw, s.x1),
+        @min(s.ty0 + (q + 1) * s.th, s.y1),
+    };
+    if (d.tsso) |o| {
+        b[0] = @max((s.tx0 + p * s.tw) -| (1 - @as(u64, o.h)), s.x0);
+        b[1] = @max((s.ty0 + q * s.th) -| (1 - @as(u64, o.v)), s.y0);
+        b[2] = @min(s.tx0 + (p + 1) * s.tw + o.h, s.x1);
+        b[3] = @min(s.ty0 + (q + 1) * s.th + o.v, s.y1);
+    }
+    return .{ @intCast(b[0]), @intCast(b[1]), @intCast(b[2]), @intCast(b[3]) };
+}
 
 fn decodeTile(d: *Decoder, a: Allocator, index: u32, h: *TileHeader) (Allocator.Error || error{Skip})!void {
     const s = d.siz;
     const cod = h.params.cod orelse d.main.cod orelse return error.Skip;
     const p: u64 = index % s.ntx;
     const q: u64 = index / s.ntx;
+    const tb = tileBounds(d, p, q);
     var t: Tile = .{
         .d = d,
         .a = a,
-        .x0 = @intCast(@max(s.tx0 + p * s.tw, s.x0)),
-        .y0 = @intCast(@max(s.ty0 + q * s.th, s.y0)),
-        .x1 = @intCast(@min(s.tx0 + (p + 1) * s.tw, s.x1)),
-        .y1 = @intCast(@min(s.ty0 + (q + 1) * s.th, s.y1)),
+        .th = h,
+        .x0 = tb[0],
+        .y0 = tb[1],
+        .x1 = tb[2],
+        .y1 = tb[3],
         .cod = cod,
         .comps = try a.alloc(TileComp, s.comps.len),
         .pocs = if (h.params.pocs.items.len > 0) h.params.pocs.items else d.main.pocs.items,
@@ -2336,10 +3816,13 @@ fn decodeTile(d: *Decoder, a: Allocator, index: u32, h: *TileHeader) (Allocator.
     if (t.x0 >= t.x1 or t.y0 >= t.y1) return error.Skip;
     var nprec: u64 = 0;
     for (t.comps, 0..) |*tc, c| {
-        const style = d.styleFor(h, c) orelse return error.Skip;
+        const dec = (try d.decompFor(a, h, c)) orelse return error.Skip;
         const quant = d.quantFor(h, c) orelse return error.Skip;
-        if (style.levels < d.reduce) return error.Skip;
-        try t.initComp(tc, c, style, quant, d.roiFor(h, c), &nprec);
+        if (dec.spec.levels < d.reduce) return error.Skip;
+        try t.initComp(tc, c, dec.style, quant, d.roiFor(h, c), dec.spec, dec.kernel, &nprec);
+        tc.rois = try d.roisFor(a, h, c);
+        tc.vms = d.vmsFor(h, c);
+        try roiMask(d, a, tc);
     }
 
     t.body = .{ .data = try concat(a, h.parts.items, false) };
@@ -2360,30 +3843,39 @@ fn decodeTile(d: *Decoder, a: Allocator, index: u32, h: *TileHeader) (Allocator.
         const top = tc.res[tc.dres - 1];
         tc.w = top.x1 - top.x0;
         tc.h = top.y1 - top.y0;
-        tc.coefs = try a.alloc(i32, @as(usize, tc.w) * tc.h);
-        @memset(tc.coefs, 0);
+        const n = @as(usize, tc.w) * tc.h;
+        tc.wide = wideCoefs(tc);
+        if (tc.wide) {
+            tc.coefs64 = try a.alloc(i64, n);
+            @memset(tc.coefs64, 0);
+        } else {
+            tc.coefs = try a.alloc(i32, n);
+            @memset(tc.coefs, 0);
+        }
+        const zx: i64 = tc.style.zx;
+        const zy: i64 = tc.style.zy;
         for (tc.res[0..tc.dres]) |*res| {
             for (res.prec) |slot| {
                 const prec = slot.p orelse continue;
-                for (0..res.nbands) |bi| {
-                    const band = &res.bands[bi];
-                    const pb = &prec.bands[bi];
+                for (res.bands, prec.bands) |*band, *pb| {
                     for (0..pb.ny) |j| for (0..pb.nx) |i| {
                         const blk = &pb.blocks[j * pb.nx + i];
                         if (blk.first == no_chunk) continue;
                         if (d.work > d.budget) break;
-                        const cx: u64 = pb.cx0 + i;
-                        const cy: u64 = pb.cy0 + j;
-                        const bx0: u32 = @intCast(@max(band.x0, cx << res.cbw));
-                        const bx1: u32 = @intCast(@min(band.x1, (cx + 1) << res.cbw));
-                        const by0: u32 = @intCast(@max(band.y0, cy << res.cbh));
-                        const by1: u32 = @intCast(@min(band.y1, (cy + 1) << res.cbh));
+                        // The code-block's part of the precinct (B.7, I.2.2).
+                        const cx = pb.cx0 + @as(i64, @intCast(i));
+                        const cy = pb.cy0 + @as(i64, @intCast(j));
+                        const bx0: u32 = @intCast(@max(pb.x0, zx + cx * (@as(i64, 1) << band.cbw)));
+                        const bx1: u32 = @intCast(@min(pb.x1, zx + (cx + 1) * (@as(i64, 1) << band.cbw)));
+                        const by0: u32 = @intCast(@max(pb.y0, zy + cy * (@as(i64, 1) << band.cbh)));
+                        const by1: u32 = @intCast(@min(pb.y1, zy + (cy + 1) * (@as(i64, 1) << band.cbh)));
                         if (bx0 >= bx1 or by0 >= by1) continue;
-                        try decodeBlock(d, tc, band, blk, bx0, by0, bx1, by1, data, t.chunks.items);
+                        try decodeBlock(d, tc, band, &pb.quant, blk, bx0, by0, bx1, by1, data, t.chunks.items);
                     };
                 }
             }
         }
+        if (tc.vms) |*v| try visualMasking(d, a, tc, v);
     }
 
     // Inverse wavelet transforms.
@@ -2392,19 +3884,370 @@ fn decodeTile(d: *Decoder, a: Allocator, index: u32, h: *TileHeader) (Allocator.
     const xs = try a.alloc(i32, maxdim + 8);
     const xv = try a.alloc(@Vector(lanes, i32), maxdim + 8);
     for (t.comps) |*tc| {
-        if (tc.style.reversible) {
+        if (tc.wide) {
+            d.work += synthesisWork(tc);
+            if (d.work > d.budget) return error.Skip;
+            if (tc.kernel.reversible) try Wide(i64).run(a, tc) else try Wide(f64).run(a, tc);
+        } else if (tc.kernel.reversible) {
             Synthesis(i32).run(tc.coefs, tc.w, tc.res, tc.dres, xs, xv);
         } else {
             Synthesis(f32).run(floats(tc.coefs), tc.w, tc.res, tc.dres, floats(xs), @ptrCast(xv));
         }
     }
 
-    // Component transform (Annex G).
-    if (cod.mct and t.comps.len >= 3) {
+    try components(d, a, &t, p, q);
+}
+
+/// Whether a tile-component needs i64 or f64 coefficients: kernels from
+/// ATK marker segments, SSO, and samples or coefficients too deep for i32
+/// and f32.
+fn wideCoefs(tc: *const TileComp) bool {
+    if (tc.kernel != &kernel_53 and tc.kernel != &kernel_97) return true;
+    if (tc.style.sso & 0x8000 != 0 or tc.comp.prec > 16) return true;
+    for (tc.res[0..tc.dres]) |res| for (res.bands) |b| {
+        if (@as(u32, b.quant.mb) + tc.roi > 28) return true;
+    };
+    return false;
+}
+
+fn floats(s: []i32) []f32 {
+    return @as([*]f32, @ptrCast(s.ptr))[0..s.len];
+}
+
+fn floats64(s: []i64) []f64 {
+    return @as([*]f64, @ptrCast(s.ptr))[0..s.len];
+}
+
+/// The tile-parts' data, or their PPM packet headers, as one buffer.
+fn concat(a: Allocator, parts: []const Part, ppm: bool) Allocator.Error![]const u8 {
+    if (parts.len == 1) return if (ppm) parts[0].ppm orelse &.{} else parts[0].data;
+    var out: std.ArrayList(u8) = .empty;
+    for (parts) |part| try out.appendSlice(a, if (ppm) part.ppm orelse &.{} else part.data);
+    return out.items;
+}
+
+// Part 2 regions of interest (Annex L) and visual masking (Annex E)
+
+/// The ROI masks of L.3 for a tile-component at full resolution: each
+/// region's mask on the reference grid (L-9, L-10), spread through the
+/// lifting steps of the decomposition in the order of analysis (L-11,
+/// L-13), then per coefficient the largest scaling value of the regions
+/// that need it.
+fn roiMask(d: *Decoder, a: Allocator, tc: *TileComp) (Allocator.Error || error{Skip})!void {
+    for (tc.rois) |r| tc.roimax = @max(tc.roimax, @min(r.shift, 37));
+    const w0: usize = tc.x1 - tc.x0;
+    const h0: usize = tc.y1 - tc.y0;
+    const n = w0 * h0;
+    if (tc.rois.len == 0 or n == 0 or n > 4 * d.opts.max_samples) return;
+    d.work += n * tc.rois.len * (@as(u64, tc.kernel.taps) + 4) / 2;
+    if (d.work > d.budget) return error.Skip;
+    const out = try a.alloc(u8, n);
+    @memset(out, 0);
+    const m = try a.alloc(u8, n);
+    const line = try a.alloc(u8, @max(w0, h0));
+    const tmp = try a.alloc(u8, @max(w0, h0));
+    const sso_on = tc.style.sso & 0x8000 != 0;
+    const xc: u4 = @intCast(tc.style.sso & 15);
+    const yc: u4 = @intCast(tc.style.sso >> 4 & 15);
+    for (tc.rois) |roi| {
+        for (0..h0) |y| for (0..w0) |x| {
+            const gx: i64 = @as(i64, tc.x0 + @as(u32, @intCast(x))) * tc.comp.dx;
+            const gy: i64 = @as(i64, tc.y0 + @as(u32, @intCast(y))) * tc.comp.dy;
+            const inside = if (roi.ellipse) blk: {
+                const ex = gx - roi.xa;
+                const ey = gy - roi.ya;
+                const xb: i128 = roi.xb;
+                const yb: i128 = roi.yb;
+                break :blk yb * yb * ex * ex + xb * xb * ey * ey <= xb * xb * yb * yb;
+            } else gx >= roi.xa and gx < @as(i64, roi.xa) + roi.xb and gy >= roi.ya and gy < @as(i64, roi.ya) + roi.yb;
+            m[y * w0 + x] = @intFromBool(inside);
+        };
+        var r = tc.nres;
+        while (r > 1) {
+            r -= 1;
+            const ops = tc.res[r].ops;
+            var i = ops.len;
+            while (i > 0) {
+                i -= 1;
+                const op = ops[i];
+                if (op.w == 0 or op.h == 0) continue;
+                const base = @as(usize, op.y) * w0 + op.x;
+                if (op.split != .h) {
+                    const dc: u32 = if (sso_on) Wide(i64).cellSize(yc, op.lev) else 0;
+                    for (0..op.w) |q| {
+                        for (0..op.h) |k| line[k] = m[base + k * w0 + q];
+                        spread(tc.kernel, line[0..op.h], op.sn_y, op.ay, dc, tmp);
+                        for (0..op.h) |k| m[base + k * w0 + q] = line[k];
+                    }
+                }
+                if (op.split != .v) {
+                    const dc: u32 = if (sso_on) Wide(i64).cellSize(xc, op.lev) else 0;
+                    for (0..op.h) |k| spread(tc.kernel, m[base + k * w0 ..][0..op.w], op.sn_x, op.ax, dc, tmp);
+                }
+            }
+        }
+        for (out, m) |*o, v| {
+            if (v != 0) o.* = @max(o.*, @min(roi.shift, 37));
+        }
+    }
+    tc.roimap = out;
+    tc.w0 = @intCast(w0);
+}
+
+/// One line of an ROI mask through the analysis lifting steps (L-11):
+/// a needed sample needs the samples its update reads. Then the low-pass
+/// samples go first, as in the sub-band layout.
+fn spread(k: *const Kernel, v: []u8, sn: usize, start: u32, dc: u32, tmp: []u8) void {
+    const n = v.len;
+    if (n < 2) return;
+    const cas: u1 = @intCast(start & 1);
+    const a0: i64 = start;
+    var j = k.steps.len;
+    while (j > 0) {
+        j -= 1;
+        const m: u1 = k.minit ^ @as(u1, @truncate(j));
+        var i: usize = m ^ cas;
+        while (i < n) : (i += 2) {
+            if (v[i] == 0) continue;
+            const abs = a0 + @as(i64, @intCast(i));
+            if (dc != 0) {
+                const dci: i64 = dc;
+                if (@mod(abs, dci) == 0) continue;
+                const c0 = @divFloor(abs, dci) * dci;
+                const lo = @max(a0, c0);
+                const hi = @min(a0 + @as(i64, @intCast(n)) - 1, c0 + dci) + 1;
+                for (k.steps[j].taps) |tp| v[@intCast(Wide(i64).pseo(abs + tp.d, lo, hi) - a0)] = 1;
+            } else {
+                for (k.steps[j].taps) |tp| v[Wide(i64).extIndex(k.ext_ws, @as(isize, @intCast(i)) + tp.d, n)] = 1;
+            }
+        }
+    }
+    // Deinterleave.
+    var lo: usize = 0;
+    var hi: usize = sn;
+    for (v, 0..) |x, i| {
+        if ((i + cas) & 1 == 0) {
+            if (lo < n) tmp[lo] = x;
+            lo += 1;
+        } else {
+            if (hi < n) tmp[hi] = x;
+            hi += 1;
+        }
+    }
+    @memcpy(v, tmp[0..n]);
+}
+
+/// s_max - s_min and s_min of each code-block in a precinct (L.1).
+fn roiShifts(tc: *const TileComp, band: *const Band, pb: *PrecBand) void {
+    const zx: i64 = tc.style.zx;
+    const zy: i64 = tc.style.zy;
+    for (0..pb.ny) |j| for (0..pb.nx) |i| {
+        const cx = pb.cx0 + @as(i64, @intCast(i));
+        const cy = pb.cy0 + @as(i64, @intCast(j));
+        const bx0: u32 = @intCast(@max(pb.x0, zx + cx * (@as(i64, 1) << band.cbw)));
+        const bx1: u32 = @intCast(@min(pb.x1, zx + (cx + 1) * (@as(i64, 1) << band.cbw)));
+        const by0: u32 = @intCast(@max(pb.y0, zy + cy * (@as(i64, 1) << band.cbh)));
+        const by1: u32 = @intCast(@min(pb.y1, zy + (cy + 1) * (@as(i64, 1) << band.cbh)));
+        if (bx0 >= bx1 or by0 >= by1) continue;
+        var lo: u8 = 255;
+        var hi: u8 = 0;
+        for (by0..by1) |y| {
+            const row = tc.roimap[(band.yoff + (y - band.y0)) * @as(usize, tc.w0) + band.xoff + (bx0 - band.x0) ..][0 .. bx1 - bx0];
+            for (row) |v| {
+                lo = @min(lo, v);
+                hi = @max(hi, v);
+            }
+        }
+        const blk = &pb.blocks[j * pb.nx + i];
+        blk.smin = lo;
+        blk.sblock = hi - lo;
+    };
+}
+
+/// Visual masking (E.3): E-4 in raster order over each sub-band of a
+/// resolution at or above minlevel, with the causal neighbourhood's
+/// x̂ values (E-5, E-6). Irreversible kernels only: reversible ones have
+/// no quantisation step to mask.
+fn visualMasking(d: *Decoder, a: Allocator, tc: *TileComp, v: *const Vms) (Allocator.Error || error{Skip})!void {
+    if (tc.kernel.reversible) return;
+    const coefs: []f64 = if (tc.wide) floats64(tc.coefs64) else &.{};
+    const narrow: []f32 = if (tc.wide) &.{} else floats(tc.coefs);
+    const an = std.math.pow(f64, 1000.0 / std.math.ldexp(@as(f64, 1), @as(i32, tc.comp.prec) - 1), v.beta);
+    const win: usize = v.win;
+    const inv_alpha = 1 / v.alpha;
+    for (tc.res[0..tc.dres], 0..) |*res, r| {
+        if (r < v.minlevel) continue;
+        for (res.bands) |*band| {
+            const bw: usize = band.x1 - band.x0;
+            const bh: usize = band.y1 - band.y0;
+            if (bw == 0 or bh == 0) continue;
+            d.work += bw * bh * (win * (2 * win + 1) + win + 4) / 4;
+            if (d.work > d.budget) return error.Skip;
+            const nb = try a.alloc(f64, bw * bh);
+            const g = std.math.ldexp(@as(f64, 1), band.gain);
+            const step: f64 = band.quant.step;
+            const mb: u32 = band.quant.mb;
+            const keep: u64 = if (v.bits >= mb) std.math.maxInt(u64) else ~((@as(u64, 1) << @intCast(@min(mb - v.bits, 63))) - 1);
+            const cw: i64 = @as(i64, 1) << band.cbw;
+            const ch: i64 = @as(i64, 1) << band.cbh;
+            for (0..bh) |y| for (0..bw) |x| {
+                // The causal neighbourhood, within the sub-band and, when
+                // asked, the code-block.
+                var xl = x -| win;
+                var xr = @min(x + win, bw - 1);
+                var yt = y -| win;
+                if (v.block_bounds) {
+                    const ax: i64 = @as(i64, band.x0) + @as(i64, @intCast(x)) - tc.style.zx;
+                    const ay: i64 = @as(i64, band.y0) + @as(i64, @intCast(y)) - tc.style.zy;
+                    const cx0 = @divFloor(ax, cw) * cw + tc.style.zx - band.x0;
+                    const cy0 = @divFloor(ay, ch) * ch + tc.style.zy - band.y0;
+                    xl = @max(xl, @as(usize, @intCast(@max(cx0, 0))));
+                    xr = @min(xr, @as(usize, @intCast(@max(cx0 + cw - 1, 0))));
+                    yt = @max(yt, @as(usize, @intCast(@max(cy0, 0))));
+                }
+                var sum: f64 = 0;
+                var phi: usize = 0;
+                for (yt..y) |yy| {
+                    for (nb[yy * bw + xl ..][0 .. xr - xl + 1]) |e| sum += e;
+                    phi += xr - xl + 1;
+                }
+                for (nb[y * bw + xl ..][0 .. x - xl]) |e| sum += e;
+                phi += x - xl;
+                const factor = 1 + (if (phi > 0) an * sum / @as(f64, @floatFromInt(phi)) else 0);
+                const at = (band.yoff + y) * tc.w + band.xoff + x;
+                const z: f64 = if (tc.wide) coefs[at] else narrow[at];
+                const mag = std.math.pow(f64, @abs(z) / g * factor, inv_alpha) * g;
+                const out = if (z < 0) -mag else mag;
+                if (tc.wide) coefs[at] = out else narrow[at] = @floatCast(out);
+                const qi: u64 = @intFromFloat(@min(@floor(@abs(z) / step), 0x1p62));
+                const qh: f64 = @floatFromInt(qi & keep);
+                const xh = std.math.pow(f64, qh * step / g * factor, inv_alpha) * g;
+                nb[y * bw + x] = std.math.pow(f64, xh / g, v.beta);
+            };
+        }
+    }
+}
+
+// Component transforms and output
+
+/// A tile's samples of a component during the component transforms, at
+/// (x0, y0) in the component's coordinates at the decoded resolution.
+const Samples = struct { v: []f64, x0: u32, y0: u32, w: u32, h: u32 };
+
+/// An output component of the image: a codestream component, or with
+/// Part 2 component transforms one that CBD describes (J.2).
+const Out = struct {
+    dx: u8,
+    dy: u8,
+    /// Depth after the component transform, and after the non-linearity
+    /// (Annex K).
+    before: Depth,
+    depth: Depth,
+};
+
+/// The part of the plane a tile writes: its own samples, less those a
+/// neighbour overlapping it under TSSO wins (I.4.3).
+const Window = struct { x0: u32, y0: u32, x1: u32, y1: u32 };
+
+fn window(d: *const Decoder, p: u64, q: u64, dx: u8, dy: u8) Window {
+    const r = d.reduce;
+    const tb = tileBounds(d, p, q);
+    var w: Window = .{
+        .x0 = @intCast(ceilShr(ceilDiv(tb[0], dx), r)),
+        .y0 = @intCast(ceilShr(ceilDiv(tb[1], dy), r)),
+        .x1 = @intCast(ceilShr(ceilDiv(tb[2], dx), r)),
+        .y1 = @intCast(ceilShr(ceilDiv(tb[3], dy), r)),
+    };
+    const o = d.tsso orelse return w;
+    if (o.h == 0 and p > 0) {
+        w.x0 = @max(w.x0, @as(u32, @intCast(ceilShr(ceilDiv(tileBounds(d, p - 1, q)[2], dx), r))));
+    } else if (o.h == 1 and p + 1 < d.siz.ntx) {
+        w.x1 = @min(w.x1, @as(u32, @intCast(ceilShr(ceilDiv(tileBounds(d, p + 1, q)[0], dx), r))));
+    }
+    if (o.v == 0 and q > 0) {
+        w.y0 = @max(w.y0, @as(u32, @intCast(ceilShr(ceilDiv(tileBounds(d, p, q - 1)[3], dy), r))));
+    } else if (o.v == 1 and q + 1 < d.siz.nty) {
+        w.y1 = @min(w.y1, @as(u32, @intCast(ceilShr(ceilDiv(tileBounds(d, p, q + 1)[1], dy), r))));
+    }
+    return w;
+}
+
+/// The component transforms (Part 1 Annex G, Part 2 Annex J), DC offsets
+/// (Part 2 Annex B) and non-linearities (Annex K) of a tile, into the
+/// output planes.
+fn components(d: *Decoder, a: Allocator, t: *Tile, p: u64, q: u64) (Allocator.Error || error{Skip})!void {
+    const h = t.th;
+    const cod = t.cod;
+    const mco: ?[]const u8 = if (cod.mct & 6 != 0) h.params.mco orelse d.main.mco else null;
+    const dco = h.params.dco orelse d.main.dco;
+    var simple = mco == null and dco == null and !d.nlt and d.outs.len == t.comps.len;
+    for (t.comps) |*tc| simple = simple and !tc.wide and tc.comp.prec <= 16;
+    if (simple) return simpleOutput(d, t, p, q);
+
+    var cur = try a.alloc(?Samples, t.comps.len);
+    for (t.comps, cur) |*tc, *o| o.* = try samplesOf(a, tc);
+    if (mco) |stages| {
+        var total: u64 = 0;
+        for (stages, 0..) |idx, k| {
+            const colls = (try h.params.collections(a, idx)) orelse (try d.main.collections(a, idx)) orelse continue;
+            cur = try mctStage(d, a, h, cur, colls, if (k + 1 == stages.len) d.outs.len else 0, &total);
+        }
+    } else if (cod.mct & 1 != 0 and t.comps.len >= 3) {
+        const c = t.comps[0..3];
+        const rev = c[0].kernel.reversible;
+        if (c[1].kernel.reversible == rev and c[2].kernel.reversible == rev) part1Mct(cur[0..3], rev);
+    }
+
+    for (d.outs, 0..) |out, n| {
+        const smp = (if (n < cur.len) cur[n] else null) orelse continue;
+        var off: f64 = 0;
+        if (mco == null and dco != null) {
+            if (n < dco.?.len) off = dco.?[n];
+        } else if (!out.before.signed) off = std.math.ldexp(@as(f64, 1), out.before.prec - 1);
+        const nlt = d.nltFor(h, n);
+        const w = window(d, p, q, out.dx, out.dy);
+        const plane = d.planes[n];
+        const pw = d.plane_w[n];
+        const px0: u32 = @intCast(ceilShr(ceilDiv(d.siz.x0, out.dx), d.reduce));
+        const py0: u32 = @intCast(ceilShr(ceilDiv(d.siz.y0, out.dy), d.reduce));
+        const x0 = @max(w.x0, smp.x0);
+        const y0 = @max(w.y0, smp.y0);
+        const x1 = @min(w.x1, smp.x0 + smp.w, px0 + pw);
+        const y1 = @min(w.y1, smp.y0 + smp.h, py0 + d.plane_h[n]);
+        if (x0 >= x1 or y0 >= y1 or x0 < px0 or y0 < py0) continue;
+        for (y0..y1) |y| {
+            const src = smp.v[(y - smp.y0) * smp.w ..];
+            const dst = plane[(y - py0) * pw ..];
+            for (x0..x1) |x| {
+                var v = src[x - smp.x0] + off;
+                if (nlt) |nl| v = nonLinear(nl, v, out.before, out.depth);
+                dst[x - px0] = toPlane(v, out.depth);
+            }
+        }
+    }
+}
+
+/// A sample at `depth` as the unsigned 16-bit value the planes hold.
+fn toPlane(v: f64, dep: Depth) u16 {
+    const p: u6 = @intCast(dep.prec);
+    const half = std.math.ldexp(@as(f64, 1), p - 1);
+    const lo: f64 = if (dep.signed) -half else 0;
+    const hi: f64 = (if (dep.signed) half else 2 * half) - 1;
+    const r = std.math.clamp(if (std.math.isNan(v)) 0 else @round(v), lo, hi);
+    var u: u64 = @intFromFloat(if (dep.signed) r + half else r);
+    if (p > 16) u = @min((u + (@as(u64, 1) << (p - 17))) >> (p - 16), 0xFFFF);
+    return @intCast(u);
+}
+
+/// Part 1's DC level shift and component transforms, straight from the
+/// coefficients: the usual case.
+fn simpleOutput(d: *Decoder, t: *Tile, p: u64, q: u64) void {
+    const s = d.siz;
+    if (t.cod.mct & 1 != 0 and t.comps.len >= 3) {
         const c = t.comps[0..3];
         const same = c[1].w == c[0].w and c[2].w == c[0].w and c[1].h == c[0].h and c[2].h == c[0].h and
-            c[1].style.reversible == c[0].style.reversible and c[2].style.reversible == c[0].style.reversible;
-        if (same and c[0].style.reversible) {
+            c[1].kernel.reversible == c[0].kernel.reversible and c[2].kernel.reversible == c[0].kernel.reversible;
+        if (same and c[0].kernel.reversible) {
             for (c[0].coefs, c[1].coefs, c[2].coefs) |*y, *u, *v| {
                 const g = y.* -% ((u.* +% v.*) >> 2);
                 y.* = v.* +% g;
@@ -2422,8 +4265,6 @@ fn decodeTile(d: *Decoder, a: Allocator, index: u32, h: *TileHeader) (Allocator.
             }
         }
     }
-
-    // DC level shift, clipping and the component planes.
     for (t.comps, 0..) |*tc, ci| {
         const comp = tc.comp;
         const prec: u5 = @intCast(comp.prec);
@@ -2435,12 +4276,18 @@ fn decodeTile(d: *Decoder, a: Allocator, index: u32, h: *TileHeader) (Allocator.
         const top = tc.res[tc.dres - 1];
         const px0: u32 = @intCast(ceilShr(ceilDiv(s.x0, comp.dx), d.reduce));
         const py0: u32 = @intCast(ceilShr(ceilDiv(s.y0, comp.dy), d.reduce));
+        const w = window(d, p, q, comp.dx, comp.dy);
+        const x0 = @max(w.x0, top.x0);
+        const y0 = @max(w.y0, top.y0);
+        const x1 = @min(w.x1, top.x1);
+        const y1 = @min(w.y1, top.y1);
+        if (x0 >= x1 or y0 >= y1) continue;
         const pw = d.plane_w[ci];
         const plane = d.planes[ci];
-        for (0..tc.h) |y| {
-            const dst = plane[(top.y0 - py0 + y) * pw + (top.x0 - px0) ..][0..tc.w];
-            const src = tc.coefs[y * tc.w ..][0..tc.w];
-            if (tc.style.reversible) {
+        for (y0..y1) |y| {
+            const dst = plane[(y - py0) * pw + (x0 - px0) ..][0 .. x1 - x0];
+            const src = tc.coefs[(y - top.y0) * tc.w + (x0 - top.x0) ..][0 .. x1 - x0];
+            if (tc.kernel.reversible) {
                 for (src, dst) |v, *o| o.* = @intCast(std.math.clamp(v +| shift, lo, hi) + offset);
             } else {
                 for (floats(src), dst) |f, *o| {
@@ -2452,21 +4299,263 @@ fn decodeTile(d: *Decoder, a: Allocator, index: u32, h: *TileHeader) (Allocator.
     }
 }
 
-fn floats(s: []i32) []f32 {
-    return @as([*]f32, @ptrCast(s.ptr))[0..s.len];
+fn samplesOf(a: Allocator, tc: *const TileComp) Allocator.Error!Samples {
+    const top = tc.res[tc.dres - 1];
+    const v = try a.alloc(f64, @as(usize, tc.w) * tc.h);
+    if (tc.wide and tc.kernel.reversible) {
+        for (v, tc.coefs64) |*o, x| o.* = @floatFromInt(x);
+    } else if (tc.wide) {
+        for (v, floats64(tc.coefs64)) |*o, x| o.* = x;
+    } else if (tc.kernel.reversible) {
+        for (v, tc.coefs) |*o, x| o.* = @floatFromInt(x);
+    } else {
+        for (v, floats(tc.coefs)) |*o, x| o.* = x;
+    }
+    return .{ .v = v, .x0 = top.x0, .y0 = top.y0, .w = tc.w, .h = tc.h };
 }
 
-/// The tile-parts' data, or their PPM packet headers, as one buffer.
-fn concat(a: Allocator, parts: []const Part, ppm: bool) Allocator.Error![]const u8 {
-    if (parts.len == 1) return if (ppm) parts[0].ppm orelse &.{} else parts[0].data;
-    var out: std.ArrayList(u8) = .empty;
-    for (parts) |part| try out.appendSlice(a, if (ppm) part.ppm orelse &.{} else part.data);
-    return out.items;
+fn int(v: f64) i64 {
+    return std.math.lossyCast(i64, @round(v));
+}
+
+/// Part 1's RCT or ICT (G.2, G.3) on f64 samples.
+fn part1Mct(c: []?Samples, reversible: bool) void {
+    const y = c[0] orelse return;
+    const u = c[1] orelse return;
+    const v = c[2] orelse return;
+    if (u.v.len != y.v.len or v.v.len != y.v.len) return;
+    for (y.v, u.v, v.v) |*a, *b, *e| {
+        if (reversible) {
+            const g = int(a.*) -% (int(b.*) +% int(e.*) >> 2);
+            a.* = @floatFromInt(int(e.*) +% g);
+            e.* = @floatFromInt(int(b.*) +% g);
+            b.* = @floatFromInt(g);
+        } else {
+            const r = a.* + 1.402 * e.*;
+            const g = a.* - 0.34413 * b.* - 0.71414 * e.*;
+            const bl = a.* + 1.772 * b.*;
+            a.* = r;
+            b.* = g;
+            e.* = bl;
+        }
+    }
+}
+
+/// One stage of the multiple component transform (J.2.2): the component
+/// collections of an MCC marker segment, from intermediate components
+/// `cur` to the next ones. Null components are zero (J.2.3.1).
+fn mctStage(d: *Decoder, a: Allocator, h: *const TileHeader, cur: []const ?Samples, colls: []const Collection, min_out: usize, total: *u64) (Allocator.Error || error{Skip})![]?Samples {
+    var n: usize = min_out;
+    for (colls) |cl| for (cl.outputs) |o| {
+        n = @max(n, @as(usize, o) + 1);
+    };
+    const next = try a.alloc(?Samples, n);
+    @memset(next, null);
+    for (colls) |*cl| {
+        const g: Samples = for (cl.inputs) |i| {
+            if (i < cur.len) if (cur[i]) |sm| break sm;
+        } else continue;
+        const len = g.v.len;
+        total.* += len * cl.outputs.len;
+        if (total.* > 2 * d.opts.max_samples) return error.Skip;
+        d.work += len * cl.inputs.len * cl.outputs.len / 4;
+        if (d.work > d.budget) return error.Skip;
+        var zeros: []const f64 = &.{};
+        const ins = try a.alloc([]const f64, cl.inputs.len);
+        for (cl.inputs, ins) |i, *in| {
+            const ok = i < cur.len and cur[i] != null and cur[i].?.w == g.w and cur[i].?.h == g.h;
+            if (ok) {
+                in.* = cur[i].?.v;
+            } else {
+                if (zeros.len == 0) {
+                    const z = try a.alloc(f64, len);
+                    @memset(z, 0);
+                    zeros = z;
+                }
+                in.* = zeros;
+            }
+        }
+        const outs = try a.alloc([]f64, cl.outputs.len);
+        for (outs) |*o| o.* = try a.alloc(f64, len);
+        switch (cl.kind) {
+            3 => try waveletMct(d, a, h, cl, ins, outs),
+            else => try arrayMct(d, a, h, cl, ins, outs),
+        }
+        for (cl.outputs, outs) |o, v| next[o] = .{ .v = v, .x0 = g.x0, .y0 = g.y0, .w = g.w, .h = g.h };
+    }
+    return next;
+}
+
+/// The array-based transforms of J.3.1: decorrelation and dependency,
+/// irreversible and reversible.
+fn arrayMct(d: *const Decoder, a: Allocator, h: *const TileHeader, cl: *const Collection, ins: []const []const f64, outs: [][]f64) Allocator.Error!void {
+    const nin = ins.len;
+    const nout = outs.len;
+    const kind: u2 = if (cl.kind == 0) 0 else 1;
+    const t: []const f64 = if (cl.matrix == 0) &.{} else h.params.array(cl.matrix, kind) orelse d.main.array(cl.matrix, kind) orelse &.{};
+    const off: []const f64 = if (cl.offset == 0) &.{} else h.params.array(cl.offset, 2) orelse d.main.array(cl.offset, 2) orelse &.{};
+    const at = struct {
+        fn f(s: []const f64, i: usize) f64 {
+            return if (i < s.len) s[i] else 0;
+        }
+    }.f;
+    const len = if (nin > 0) ins[0].len else 0;
+    const n = @min(nin, nout);
+    const pv = try a.alloc(i64, n + 1);
+    const wv = try a.alloc(f64, nout);
+    for (0..len) |x| {
+        if (cl.kind == 1 and !cl.reversible) {
+            // J-2: W = T C + o; the identity without an array.
+            for (0..nout) |i| {
+                var sum = at(off, i);
+                if (cl.matrix == 0) {
+                    if (i < nin) sum += ins[i][x];
+                } else for (0..nin) |j| {
+                    sum += at(t, i * nin + j) * ins[j][x];
+                }
+                wv[i] = sum;
+            }
+        } else if (cl.kind == 1) {
+            // J-4 to J-6: N + 1 single element steps; N = M.
+            for (0..n) |i| pv[i] = int(ins[i][x]);
+            if (cl.matrix != 0 and n > 0) {
+                for (0..n + 1) |l| {
+                    const col = if (l < n) n - 1 - l else n - 1;
+                    const td = int(at(t, l * n + col));
+                    if (td == 0) continue;
+                    var sum: i64 = 0;
+                    for (0..n) |i| {
+                        if (i != col) sum +%= int(at(t, l * n + i)) *% pv[i];
+                    }
+                    const fl = @divFloor(2 *% sum +% td, 2 *% td);
+                    if (l < n) {
+                        pv[col] = pv[col] -% fl;
+                    } else {
+                        pv[col] = std.math.sign(td) *% (pv[col] -% fl);
+                    }
+                }
+            }
+            for (0..nout) |i| wv[i] = (if (i < n) @as(f64, @floatFromInt(pv[i])) else 0) + at(off, i);
+        } else if (!cl.reversible) {
+            // J-11, J-12: W_j = sum t_ji W_i + C_j + o_j.
+            for (0..nout) |j| {
+                var sum = (if (j < nin) ins[j][x] else 0) + at(off, j);
+                if (cl.matrix != 0) for (0..j) |i| {
+                    sum += at(t, j * (j - 1) / 2 + i) * wv[i];
+                };
+                wv[j] = sum;
+            }
+        } else {
+            // J-14, J-15, with t_jj scaling the partial sums.
+            for (0..nout) |j| {
+                const y = (if (j < nin) int(ins[j][x]) else 0) +% int(at(off, j));
+                if (j == 0 or cl.matrix == 0) {
+                    pv[@min(j, n)] = y;
+                    wv[j] = @floatFromInt(y);
+                    continue;
+                }
+                const row = j * (j + 1) / 2 - 1;
+                const tjj = int(at(t, row + j));
+                var sum: i64 = @divFloor(tjj, 2);
+                for (0..j) |i| sum +%= int(at(t, row + i)) *% int(wv[i]);
+                const v = (if (tjj != 0) @divFloor(sum, tjj) else 0) +% y;
+                wv[j] = @floatFromInt(v);
+            }
+        }
+        for (outs, wv) |o, v| o[x] = v;
+    }
+}
+
+/// The wavelet-based transform of J.3.2: at each sample position the
+/// collection's components are the sub-bands of a one-dimensional
+/// decomposition over [Omcc, Omcc + M).
+fn waveletMct(d: *Decoder, a: Allocator, h: *const TileHeader, cl: *const Collection, ins: []const []const f64, outs: [][]f64) (Allocator.Error || error{Skip})!void {
+    const m = outs.len;
+    if (ins.len != m or m == 0) return error.Skip;
+    const k: *const Kernel = switch (cl.matrix) {
+        0 => &kernel_97,
+        1 => &kernel_53,
+        else => h.params.kernel(cl.matrix) orelse d.main.kernel(cl.matrix) orelse return error.Skip,
+    };
+    const off: []const f64 = if (cl.offset == 0) &.{} else h.params.array(cl.offset, 2) orelse d.main.array(cl.offset, 2) orelse &.{};
+    const levels: u6 = @intCast(@min(cl.levels, 32));
+    const o0: u64 = cl.origin;
+    const o1: u64 = o0 + m;
+    const len = ins[0].len;
+    d.work += len * m * (@as(u64, k.taps) + 1) / 4;
+    if (d.work > d.budget) return error.Skip;
+    const x = try a.alloc(i64, m + 2 * @as(usize, k.reach));
+    const y = try a.alloc(i64, m);
+    const v = try a.alloc(i64, m);
+    for (0..len) |px| {
+        for (v, ins) |*e, in| e.* = if (k.reversible) int(in[px]) else @bitCast(in[px]);
+        // The low-pass part grows level by level, the high-pass bands
+        // following it in the order of J.3.2.1.
+        var lev: u6 = levels;
+        var nl: usize = ceilShr(o1, lev) - ceilShr(o0, lev);
+        while (lev > 0) : (lev -= 1) {
+            const first = ceilShr(o0, lev - 1);
+            const n: usize = ceilShr(o1, lev - 1) - first;
+            const sig = v[0..n];
+            if (k.reversible) {
+                Wide(i64).line(k, sig, nl, @intCast(first), 0, x, y);
+            } else {
+                Wide(f64).line(k, floats64(sig), nl, @intCast(first), 0, floats64(x), floats64(y));
+            }
+            nl = n;
+        }
+        for (outs, v, 0..) |o, e, j| o[px] = (if (k.reversible) @as(f64, @floatFromInt(e)) else @as(f64, @bitCast(e))) + (if (j < off.len) off[j] else 0);
+    }
+}
+
+/// The reverse non-linearity of Annex K for a sample of depth `by`, giving
+/// one of depth `bz`.
+fn nonLinear(n: *const Nlt, v: f64, by: Depth, bz: Depth) f64 {
+    const ly = std.math.ldexp(@as(f64, 1), by.prec);
+    const lz = std.math.ldexp(@as(f64, 1), bz.prec);
+    switch (n.typ) {
+        1 => {
+            // K-2 on normalised values (K-3).
+            const fy = if (by.signed) ly / 2 - 1 else ly - 1;
+            const fz = if (bz.signed) lz / 2 - 1 else lz - 1;
+            const yv = v / fy;
+            const z = if (yv > n.t)
+                std.math.pow(f64, (yv + n.gb) / n.ga, 1 / n.e)
+            else if (yv < -n.t)
+                -std.math.pow(f64, (-yv + n.gb) / n.ga, 1 / n.e)
+            else
+                yv / n.s;
+            return z * fz;
+        },
+        2, 4 => {
+            // K-6 to K-9.
+            const ynorm = std.math.clamp((if (by.signed) v + ly / 2 else v) / (ly - 1), n.dmin, n.dmax);
+            const pts = n.lut.len;
+            const delta = (n.dmax - n.dmin) / @as(f64, @floatFromInt(pts - 1));
+            const kf = @floor((ynorm - n.dmin) / delta);
+            const k: usize = @intFromFloat(std.math.clamp(kf, 0, @as(f64, @floatFromInt(pts - 2))));
+            const dk = n.dmin + @as(f64, @floatFromInt(k)) * delta;
+            const z = n.lut[k] + (ynorm - dk) / delta * (n.lut[k + 1] - n.lut[k]);
+            var out = if (bz.signed) z * (lz - 1) - lz / 2 else z * (lz - 1);
+            if (n.typ == 4 and bz.signed) {
+                out = @round(out);
+                if (out < 0) out = -out - lz / 2 - 1;
+            }
+            return out;
+        },
+        3 => {
+            // Two's complement to sign-magnitude ordering and back.
+            if (by.signed and v < 0) return -@round(v) - ly / 2 - 1;
+            return v;
+        },
+        else => return v,
+    }
 }
 
 // Output
 
-/// A channel of the output: a component, or a palette column indexed by one.
+/// A channel of the output: an output component, or a palette column
+/// indexed by one.
 const Source = struct {
     comp: usize,
     /// Palette column values, already unsigned and at most 16 bits.
@@ -2478,17 +4567,15 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
     const size = d.reducedSize(d.reduce);
     const width: u32 = @intCast(size[0]);
     const height: u32 = @intCast(size[1]);
-    const comps = d.siz.comps;
+    const outs = d.outs;
     const a = d.arena;
 
     // Channels: the components, or what the component mapping box makes
     // of them through the palette.
-    var srcs: [max_components]Source = undefined;
-    var nsrc: usize = 0;
+    var srcs: std.ArrayList(Source) = .empty;
     if (if (d.opts.palette) jp2.cmap else null) |cmap| {
         for (cmap) |e| {
-            if (nsrc == max_components) break;
-            if (e.comp >= comps.len) continue;
+            if (e.comp >= outs.len) continue;
             if (e.palette) {
                 const pal = jp2.palette orelse continue;
                 if (e.column >= pal.columns) continue;
@@ -2499,29 +4586,26 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
                     if (pal.signed[e.column]) raw ^= @as(u64, 1) << @intCast(bits - 1);
                     v.* = @intCast(if (bits > 16) raw >> @intCast(bits - 16) else raw);
                 }
-                srcs[nsrc] = .{ .comp = e.comp, .lut = lut, .prec = @min(bits, 16) };
+                try srcs.append(a, .{ .comp = e.comp, .lut = lut, .prec = @min(bits, 16) });
             } else {
-                srcs[nsrc] = .{ .comp = e.comp, .prec = comps[e.comp].prec };
+                try srcs.append(a, .{ .comp = e.comp, .prec = @min(outs[e.comp].depth.prec, 16) });
             }
-            nsrc += 1;
         }
     }
-    if (nsrc == 0) {
-        for (comps, 0..) |c, i| srcs[i] = .{ .comp = i, .prec = c.prec };
-        nsrc = comps.len;
+    if (srcs.items.len == 0) {
+        for (outs, 0..) |o, i| try srcs.append(a, .{ .comp = i, .prec = @min(o.depth.prec, 16) });
     }
+    const nsrc = srcs.items.len;
 
     // Channel definitions: colour channels by association, and opacity.
-    var sel: [max_components]usize = undefined;
-    var ncolor: usize = 0;
+    var sel: std.ArrayList(usize) = .empty;
     var alpha: Alpha = .none;
     var alpha_src: usize = 0;
     if (jp2.cdef) |cdef| {
         for (1..nsrc + 1) |assoc| {
             for (cdef) |e| {
                 if (e.typ == 0 and e.assoc == assoc and e.channel < nsrc) {
-                    sel[ncolor] = e.channel;
-                    ncolor += 1;
+                    try sel.append(a, e.channel);
                     break;
                 }
             }
@@ -2534,18 +4618,18 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
             }
         }
     }
-    if (ncolor == 0) {
+    if (sel.items.len == 0) {
         for (0..nsrc) |i| {
             if (alpha != .none and i == alpha_src) continue;
-            sel[ncolor] = i;
-            ncolor += 1;
+            try sel.append(a, i);
         }
     }
-    if (ncolor == 0) return error.InvalidJpx;
-    // A channel definition box may name a channel twice.
-    if (ncolor == max_components) alpha = .none;
-    const nout = ncolor + @intFromBool(alpha != .none);
-    if (alpha != .none) sel[ncolor] = alpha_src;
+    const ncolor = sel.items.len;
+    if (ncolor == 0 or ncolor > max_components) return error.InvalidJpx;
+    if (alpha != .none) try sel.append(a, alpha_src);
+    const nout = sel.items.len;
+    const ch = sel.items;
+    const src = srcs.items;
 
     var space: Space = .unknown;
     var sycc = false;
@@ -2565,7 +4649,7 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
     }
 
     var bits: u8 = 1;
-    for (sel[0..nout]) |si| bits = @max(bits, srcs[si].prec);
+    for (ch) |si| bits = @max(bits, src[si].prec);
     const wide = bits > 8;
     const out_max: u32 = (@as(u32, 1) << @intCast(bits)) - 1;
     const total = @as(usize, width) * height * nout;
@@ -2576,9 +4660,9 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
     const x0r = ceilShr(d.siz.x0, d.reduce);
     const y0r = ceilShr(d.siz.y0, d.reduce);
     const xmaps = try a.alloc([]u32, nout);
-    for (xmaps, sel[0..nout]) |*m, si| {
-        const c = srcs[si].comp;
-        const dx = comps[c].dx;
+    for (xmaps, ch) |*m, si| {
+        const c = src[si].comp;
+        const dx = outs[c].dx;
         const cx0 = ceilShr(ceilDiv(d.siz.x0, dx), d.reduce);
         m.* = try a.alloc(u32, width);
         for (m.*, 0..) |*v, x| {
@@ -2589,9 +4673,9 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
     const row = try a.alloc(u32, @as(usize, width) * nout);
     for (0..height) |y| {
         for (0..nout) |o| {
-            const s = srcs[sel[o]];
+            const s = src[ch[o]];
             const c = s.comp;
-            const dy = comps[c].dy;
+            const dy = outs[c].dy;
             const cy0 = ceilShr(ceilDiv(d.siz.y0, dy), d.reduce);
             const cy: usize = @intCast(std.math.clamp(@as(i64, @intCast((y0r + y) / dy)) - @as(i64, @intCast(cy0)), 0, d.plane_h[c] - 1));
             const prow = d.planes[c][cy * d.plane_w[c] ..][0..d.plane_w[c]];
@@ -2602,10 +4686,10 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
                 for (0..width) |x| row[x * nout + o] = prow[xm[x]];
             }
         }
-        if (sycc) yccToRgb(row, nout, srcs[sel[0]].prec, srcs[sel[1]].prec, srcs[sel[2]].prec);
+        if (sycc) yccToRgb(row, nout, src[ch[0]].prec, src[ch[1]].prec, src[ch[2]].prec);
         const out = data[y * width * nout * @as(usize, if (wide) 2 else 1) ..];
         for (0..nout) |o| {
-            const p = if (sycc and o < 3) srcs[sel[0]].prec else srcs[sel[o]].prec;
+            const p = if (sycc and o < 3) src[ch[0]].prec else src[ch[o]].prec;
             const in_max: u32 = (@as(u32, 1) << @intCast(p)) - 1;
             var x: usize = o;
             while (x < row.len) : (x += nout) {
@@ -2850,7 +4934,7 @@ test "reduced decoding and the sample limit" {
     try testing.expectError(error.ImageTooLarge, decode(gpa, bytes, .{ .max_pixels = 4 }));
 }
 
-test "unsupported features" {
+test "deep components and damaged styles" {
     const gpa = testing.allocator;
     var dir = try openFixtureDir();
     defer dir.close(testing.io);
@@ -2858,12 +4942,14 @@ test "unsupported features" {
     defer gpa.free(bytes);
     const copy = try gpa.dupe(u8, bytes);
     defer gpa.free(copy);
-    // Components deeper than 16 bits.
+    // Components deeper than 16 bits come out as 16-bit samples.
     @memcpy(copy, bytes);
     const siz = 4;
     try testing.expectEqual(0x51, copy[siz - 1]);
     copy[siz + 2 + 36] = 19;
-    try testing.expectError(error.Unsupported, decode(gpa, copy, .{}));
+    var deep = try decode(gpa, copy, .{});
+    defer deep.deinit(gpa);
+    try testing.expectEqual(16, deep.bits);
     // Part 1 code-blocks read as HT code-blocks, alone or mixed: nonsense,
     // decoded as far as it goes.
     for ([_]u8{ style_ht, style_ht | style_mixed }) |style| {
