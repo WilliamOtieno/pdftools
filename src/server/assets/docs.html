@@ -39,6 +39,7 @@
           </ul>
         </li>
         <li><a href="#text">Text extraction</a></li>
+        <li><a href="#rendering">Rendering and colour</a></li>
         <li><a href="#signatures">Digital signatures</a>
           <ul>
             <li><a href="#revocation">Revocation</a></li>
@@ -353,6 +354,46 @@ pdftools xfa import in.pdf data.xml -o out.pdf</pre>
         </table>
         <p>The CJK tables are compiled in (about 110 KB, from Adobe's BSD-licensed cmap-resources and
           mapping-resources-pdf) and are decompressed only when a document uses them.</p>
+      </section>
+
+      <section id="rendering">
+        <h2>Rendering and colour</h2>
+        <p><code>pdftools render</code>, the <code>convert</code> syntax and
+          <code>GET /api/docs/:id/render</code> draw pages to sRGB PNG images. Colours that the document
+          describes with ICC profiles are colour managed, as in Ghostscript, pdftoppm and other viewers that
+          use Little CMS:</p>
+        <table class="ref wrap">
+          <thead><tr><th>In the PDF</th><th>Rendering</th></tr></thead>
+          <tbody>
+            <tr><td><code>/ICCBased</code> colour spaces (fills, strokes, images, shadings, and the base or
+              alternate of Indexed, Separation and DeviceN spaces)</td><td>through the embedded profile:
+              ICC versions 2 and 4, matrix/TRC and gray TRC profiles, lut8, lut16 and lutAtoB tables, 1 to 15
+              channels; <code>/Range</code> is applied. A profile that is damaged, unsupported or doesn't
+              match <code>/N</code> is replaced by <code>/Alternate</code>, or by the device space with
+              <code>/N</code> components</td></tr>
+            <tr><td><code>/DefaultGray</code>, <code>/DefaultRGB</code>, <code>/DefaultCMYK</code> in the
+              resources</td><td>replace DeviceGray, DeviceRGB and DeviceCMYK (<code>g</code>, <code>rg</code>,
+              <code>k</code>, <code>/DeviceRGB cs</code>, images and inline images) wherever those resources
+              apply</td></tr>
+            <tr><td>an output intent (<code>/OutputIntents</code> of the page or the catalog, PDF/X first, with
+              a <code>/DestOutputProfile</code>)</td><td>its profile interprets the device space of the same
+              kind, usually DeviceCMYK; DeviceRGB and DeviceGray are not proofed through a CMYK profile.
+              Ghostscript does the same with <code>-dUsePDFX3Profile</code>; pdftoppm ignores output
+              intents</td></tr>
+            <tr><td>rendering intents: the <code>ri</code> operator, <code>/RI</code> in an ExtGState,
+              <code>/Intent</code> of an image</td><td>select the profile's perceptual, colorimetric or
+              saturation table; relative colorimetric (the default) and the others use black point
+              compensation, absolute colorimetric keeps the media white</td></tr>
+            <tr><td>a JPEG image with an embedded (APP2) profile</td><td>the image's <code>/ColorSpace</code>
+              wins, as in Ghostscript and pdftoppm; the embedded profile is ignored</td></tr>
+          </tbody>
+        </table>
+        <p>Without any of these, DeviceCMYK is converted with a fixed table close to the default of
+          Ghostscript and pdftoppm, and DeviceRGB is taken to be sRGB. CalGray, CalRGB
+          and Lab spaces are converted from their white point and parameters. Images in ICC spaces go
+          through a precomputed table per profile and intent (per-channel curves and a matrix for
+          matrix/TRC profiles, a 33&sup3; or 17&#8308; grid for tables), so colour management costs little
+          time; profiles that describe sRGB itself are recognised and skipped.</p>
       </section>
 
       <section id="signatures">

@@ -24,9 +24,14 @@ is the same thing.
 Renderers (anti-aliasing on everywhere, otherwise every edge differs):
   pdftools  render IN.pdf --dpi N [--pages RANGE] -o DIR/pdftools-%d.png
   gs        -sDEVICE=png16m -rN -dTextAlphaBits=4 -dGraphicsAlphaBits=4
-            -dUseCropBox
+            -dUseCropBox -dUsePDFX3Profile
   pdftoppm  -r N -png -cropbox (files are named pp-1.png, or pp-01.png for
             10+ pages)
+
+-dUsePDFX3Profile makes gs convert DeviceCMYK through the profile of a PDF/X
+output intent, as pdftools does (gs also proofs DeviceRGB and DeviceGray
+through it, pdftools doesn't; pdftoppm ignores output intents). Files
+without an output intent are not affected.
 
 The references render the CropBox, as viewers do. Left to their defaults
 they don't agree: gs keeps the MediaBox size but clips to the CropBox and
@@ -429,7 +434,7 @@ def render(tool, pdftools, pdf, outdir, dpi, pages, mediabox=False):
         pattern = re.compile(r"pdftools-(\d+)\.png$")
     elif tool == "gs":
         cmd = ["gs", "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", "-sstdout=%stderr", "-sDEVICE=png16m", "-r%d" % dpi,
-               "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4"] + ([] if mediabox else ["-dUseCropBox"])
+               "-dTextAlphaBits=4", "-dGraphicsAlphaBits=4", "-dUsePDFX3Profile"] + ([] if mediabox else ["-dUseCropBox"])
         if pages:
             cmd.append("-sPageList=" + ",".join("%d-%d" % r if r[0] != r[1] else str(r[0]) for r in runs(pages)))
         cmds = [cmd + ["-sOutputFile=" + os.path.join(outdir, "gs-%d.png"), pdf]]

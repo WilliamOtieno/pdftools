@@ -305,3 +305,98 @@ test "page too large" {
     defer r.deinit();
     try testing.expectError(error.PageTooLarge, r.renderPage(0));
 }
+
+// ICC colour management
+
+/// A version 2 gray display profile whose kTRC is `curve` (a curv or para
+/// element), as a PDF stream object with dictionary entries `dict`.
+fn grayProfile(gpa: Allocator, curve: []const u8, dict: []const u8) ![]u8 {
+    var p: std.ArrayList(u8) = .empty;
+    defer p.deinit(gpa);
+    try p.appendNTimes(gpa, 0, 144);
+    try p.appendSlice(gpa, curve);
+    while (p.items.len % 4 != 0) try p.append(gpa, 0);
+    const b = p.items;
+    std.mem.writeInt(u32, b[0..4], @intCast(b.len), .big);
+    b[8] = 2;
+    @memcpy(b[12..24], "mntrGRAYXYZ ");
+    @memcpy(b[36..40], "acsp");
+    std.mem.writeInt(u32, b[128..132], 1, .big);
+    @memcpy(b[132..136], "kTRC");
+    std.mem.writeInt(u32, b[136..140], 144, .big);
+    std.mem.writeInt(u32, b[140..144], @intCast(curve.len), .big);
+    return std.fmt.allocPrint(gpa, "<<{s}/Length L>>\nstream\n{s}\nendstream", .{ dict, b });
+}
+
+/// curv gamma 1.8 (u8Fixed8 0x01CD): 0.5 -> Y 0.2865 -> sRGB 146.
+const gamma18 = "curv\x00\x00\x00\x00\x00\x00\x00\x01\x01\xcd\x00\x00";
+/// para type 2, Y = (X + 0.00024)^1 + 0.04 (a raised black): relative
+/// colorimetric with black point compensation draws 0 as black, absolute
+/// as Y 0.04 (57).
+const raised_black = "para\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x10\x00\x00\x0a\x3d";
+
+test "ICCBased colour, broken profile falls back to /Alternate" {
+    const gpa = testing.allocator;
+    const prof = try grayProfile(gpa, gamma18, "/N 1");
+    defer gpa.free(prof);
+    var r = try renderPdf(.{
+        .content = "/P cs 0.5 sc 0 0 50 100 re f /B cs 1 0 0 sc 50 0 50 100 re f",
+        .resources = "<</ColorSpace<</P[/ICCBased 5 0 R]/B[/ICCBased 6 0 R]>>>>",
+    }, &.{ prof, "<</N 3/Alternate/DeviceRGB/Length L>>\nstream\nnot a profile\nendstream" }, .{});
+    defer r.deinit();
+    try expectColor(.{ 146, 146, 146 }, r.px(25, 50), 1);
+    try expectColor(red, r.px(75, 50), 0);
+}
+
+test "DefaultGray applies to device gray, also in images" {
+    const gpa = testing.allocator;
+    const prof = try grayProfile(gpa, gamma18, "/N 1");
+    defer gpa.free(prof);
+    var r = try renderPdf(.{
+        .content = "0.5 g 0 0 50 50 re f q 50 0 0 50 50 0 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \x80 EI Q /F Do",
+        .resources = "<</ColorSpace<</DefaultGray[/ICCBased 5 0 R]>>/XObject<</F 6 0 R>>>>",
+    }, &.{
+        prof,
+        // A form with resources of its own: its DeviceGray stays plain.
+        "<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Resources<<>>/Length L>>\nstream\n0.5 g 0 50 100 50 re f\nendstream",
+    }, .{});
+    defer r.deinit();
+    try expectColor(.{ 146, 146, 146 }, r.px(25, 75), 1);
+    try expectColor(.{ 146, 146, 146 }, r.px(75, 75), 1);
+    try expectColor(.{ 128, 128, 128 }, r.px(50, 25), 1);
+}
+
+test "output intent profile converts the matching device space" {
+    const gpa = testing.allocator;
+    const prof = try grayProfile(gpa, gamma18, "/N 1");
+    defer gpa.free(prof);
+    var r = try renderPdf(.{
+        .content = "0.5 g 0 0 50 100 re f 0.5 0.5 0.5 rg 50 0 50 100 re f",
+        .extra = "/OutputIntents[<</Type/OutputIntent/S/GTS_PDFA1/DestOutputProfile 5 0 R>>]",
+    }, &.{prof}, .{});
+    defer r.deinit();
+    try expectColor(.{ 146, 146, 146 }, r.px(25, 50), 1);
+    try expectColor(.{ 128, 128, 128 }, r.px(75, 50), 0);
+}
+
+test "rendering intent from ri, ExtGState /RI and image /Intent" {
+    const gpa = testing.allocator;
+    const prof = try grayProfile(gpa, raised_black, "/N 1");
+    defer gpa.free(prof);
+    var r = try renderPdf(.{
+        .content = "/P cs 0 sc 0 0 25 50 re f /AbsoluteColorimetric ri 25 0 25 50 re f /R gs 50 0 25 50 re f " ++
+            "/A gs 75 0 25 50 re f /RelativeColorimetric ri q 50 0 0 50 0 50 cm /I1 Do Q q 50 0 0 50 50 50 cm /I2 Do Q",
+        .resources = "<</ColorSpace<</P[/ICCBased 5 0 R]>>/ExtGState<</R<</RI/RelativeColorimetric>>/A<</RI/AbsoluteColorimetric>>>>/XObject<</I1 6 0 R/I2 7 0 R>>>>",
+    }, &.{
+        prof,
+        "<</Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace[/ICCBased 5 0 R]/BitsPerComponent 8/Intent/AbsoluteColorimetric/Length L>>\nstream\n\x00\nendstream",
+        "<</Type/XObject/Subtype/Image/Width 1/Height 1/ColorSpace[/ICCBased 5 0 R]/BitsPerComponent 8/Length L>>\nstream\n\x00\nendstream",
+    }, .{});
+    defer r.deinit();
+    try expectColor(black, r.px(12, 75), 1);
+    try expectColor(.{ 57, 57, 57 }, r.px(37, 75), 1);
+    try expectColor(black, r.px(62, 75), 1);
+    try expectColor(.{ 57, 57, 57 }, r.px(87, 75), 1);
+    try expectColor(.{ 57, 57, 57 }, r.px(25, 25), 1);
+    try expectColor(black, r.px(75, 25), 1);
+}
