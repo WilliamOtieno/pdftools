@@ -17,13 +17,16 @@ images          5     pdftoppm  8         8
 scan            *     *         5         4
 scan            1     pdftoppm  9         6
 report          *     *         5         4
-# JPX and JBIG2 are drawn as gray boxes.
-images          6     *         -         -
 # JPEG 2000 the references get wrong: poppler draws 4:2:0 components blank
 # and reads /SMaskInData opacity as colour; Ghostscript draws /Indexed over
 # JPX blank and gets 12-bit palettes and 5-bit samples wrong.
 jpx             3     pdftoppm  -         -
 jpx             4     gs        -         -
+# JBIG2 images drawn 1:1: gs 10.08 matches almost exactly (mean 0.13),
+# gs 10.06 on the CI runners differs more (1.41 on page 1); pdftoppm
+# smooths the edges.
+jbig2           *     gs        2.5       1.5
+jbig2           *     pdftoppm  6         4
 # Knockout groups: gs implements them, pdftools and poppler don't.
 transparency    5     gs        12        9
 # pdftoppm ignores /UserUnit.

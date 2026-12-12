@@ -14,11 +14,13 @@ revocation the DER of the fixture CRLs, OCSP responses and
 certificates, put in a DSS added to signed fixtures, for signatures
 (offline: --online is never used), --kind script the FormCalc and
 JavaScript in the XFA fixtures' scripts (rewrapped in a valid PDF), for
-fill and xfa import, and --kind jpx the JPEG 2000 fixtures
+fill and xfa import, --kind jpx the JPEG 2000 fixtures
 (tests/fixtures/images/jpx), each mutant drawn by a small PDF at two
 sizes (full and reduced resolution) with one of several image
-dictionaries (/SMaskInData, /ColorSpace overrides, masks), for render.
-Build the binary
+dictionaries (/SMaskInData, /ColorSpace overrides, masks), for render,
+and --kind jbig2 the JBIG2 streams of the fixtures (NAME.jb2 with
+globals NAME.glob.jb2 if present), each mutant wrapped in a one-page PDF
+for render. Build the binary
 with runtime safety first, so out-of-bounds access and integer overflow
 panic instead of being undefined:
 
@@ -116,6 +118,9 @@ KINDS = {
         ["render", "{in}", "-o", "{out}/r.png", "--dpi", "20"],
         ["render", "{in}", "-o", "{out}/r.png", "--dpi", "150"],
     ]),
+    "jbig2": (".pdf", [
+        ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "10"],
+    ]),
     "revocation": (".pdf", [
         ["signatures", "{in}", "--no-system-trust", "--trust", "{ca}"],
         ["signatures", "{in}", "--json"],
@@ -168,6 +173,15 @@ JPX_TOKENS = [b"\xff\x4f", b"\xff\x51", b"\xff\x52\x00\x0c", b"\xff\x53\x00\x09"
 JPX_DICTS = [b"", b"/SMaskInData 1", b"/SMaskInData 2", b"/ColorSpace /DeviceRGB", b"/ColorSpace /DeviceCMYK",
              b"/ColorSpace /DeviceGray /Decode [1 0]", b"/ColorSpace [/Indexed /DeviceRGB 1 <000000FFFFFF>]",
              b"/Mask [0 10 0 10 0 10]", b"/SMaskInData 1 /SMask 6 0 R"]
+
+# JBIG2 segment fragments: headers of each segment type, region and page
+# fields, huge sizes, and the end marker of a region of unknown length.
+JBIG2_TOKENS = [b"\x00\x00\x00\x00\x30\x00\x01\x00\x00\x00\x13", b"\x00\x00\x00\x01\x26\x00\x01\xff\xff\xff\xff",
+                b"\x00\x00\x00\x02\x00\x21\x01\x01", b"\x00\x00\x00\x03\x06\xe0\x00\x00\x00\x05\x01\x02\x03\x04\x05",
+                b"\x00\x00\x00\x04\x10\x00\x01", b"\x00\x00\x00\x05\x16\x20\x04\x01", b"\x00\x00\x00\x06\x2a\x20\x05\x01",
+                b"\x00\x00\x00\x07\x35\x00\x01", b"\x00\x00\x00\x08\x32\x00\x01\x00\x00\x00\x04",
+                b"\xff\xac", b"\xff\xff\xff\xff", b"\x7f\xff\xff\xff", b"\x80\x00\x00\x00", b"\x00\x00\x00\x00",
+                b"\x00\x01\x00\x00", b"\x00\x00\x10\x00", b"\xff", b"\x00", b"\x01", b"\x80", b"\x7f"]
 
 # Script text: FormCalc and JavaScript (XML-escaped, as in the template).
 SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { return f(n + 1) } f(0);",
@@ -354,6 +368,60 @@ def to_pem(label, der):
     return b"-----BEGIN " + label + b"-----\n" + b"\n".join(lines) + b"\n-----END " + label + b"-----\n"
 
 
+def jbig2_size(data):
+    """Width and height of the first page information segment, or None."""
+    pos = 0
+    if data[:8] == b"\x97JB2\r\n\x1a\n":
+        pos = 9 if len(data) > 8 and data[8] & 2 else 13
+    while pos + 11 <= len(data):
+        number = int.from_bytes(data[pos:pos + 4], "big")
+        flags, count = data[pos + 4], data[pos + 5] >> 5
+        pos += 6
+        if count > 4:
+            return None
+        pos += count * (1 if number <= 256 else 2 if number <= 65536 else 4)
+        pos += 4 if flags & 0x40 else 1
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        pos += 4
+        if flags & 0x3F == 48 and pos + 8 <= len(data):
+            return int.from_bytes(data[pos:pos + 4], "big"), int.from_bytes(data[pos + 4:pos + 8], "big")
+        if length == 0xFFFFFFFF:
+            return None
+        pos += length
+    return None
+
+
+def jbig2_pdf(rng, globals_, page, size):
+    """A one-page PDF drawing the JBIG2 stream `page` as an image, sometimes
+    as an image mask or with a /Decode array."""
+    w, h = size
+    if rng.randrange(10) == 0:
+        w, h = max(1, w + rng.randrange(-8, 9)), max(1, h + rng.randrange(-8, 9))
+    image = b"/Type/XObject/Subtype/Image/Width %d/Height %d/Filter/JBIG2Decode" % (w, h)
+    image += rng.choice((b"/ColorSpace/DeviceGray/BitsPerComponent 1", b"/ImageMask true",
+                         b"/ColorSpace/DeviceGray/BitsPerComponent 1/Decode[1 0]"))
+    content = b"q 200 0 0 200 0 0 cm 0 0 1 rg /Im Do Q"
+    objs = [b"<</Type/Catalog/Pages 2 0 R>>",
+            b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Resources<</XObject<</Im 5 0 R>>>>/Contents 4 0 R>>",
+            b"<</Length %d>>stream\n" % len(content) + content + b"\nendstream"]
+    if globals_:
+        image += b"/DecodeParms<</JBIG2Globals 6 0 R>>"
+    objs.append(b"<<" + image + b"/Length %d>>stream\n" % len(page) + page + b"\nendstream")
+    if globals_:
+        objs.append(b"<</Length %d>>stream\n" % len(globals_) + globals_ + b"\nendstream")
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    out += b"".join(b"%010d 00000 n \n" % off for off in offsets)
+    out += b"trailer\n<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
 def dss_update(base, item):
     """`base` (a classic-xref PDF whose catalog is object 1, with the
     Approval field 6, and objects up to 7) with an incremental update
@@ -385,13 +453,27 @@ def dss_bases(fixtures):
 
 
 def load_seeds(kind, binary, dirs, work):
-    """Seeds as (label, bytes); the label is the PEM label for --kind pem."""
+    """Seeds as (label, bytes); the label is the PEM label for --kind pem,
+    and (globals, (width, height)) for --kind jbig2."""
     exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
-            "script": (".pdf",), "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "revocation": (".crl", ".der", ".pem")}[kind]
+            "script": (".pdf",), "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
     files = []
     for s in dirs:
         for root, _, names in os.walk(s):
             files += [os.path.join(root, f) for f in names if f.lower().endswith(exts)]
+    if kind == "jbig2":
+        seeds = []
+        for f in sorted(files):
+            if f.endswith(".glob.jb2"):
+                continue
+            with open(f, "rb") as fh:
+                data = fh.read()
+            globals_ = b""
+            if os.path.exists(f[:-4] + ".glob.jb2"):
+                with open(f[:-4] + ".glob.jb2", "rb") as fh:
+                    globals_ = fh.read()
+            seeds.append(((globals_, jbig2_size(data) or (64, 64)), data))
+        return seeds
     seeds = []
     for i, f in enumerate(sorted(files)):
         with open(f, "rb") as fh:
@@ -504,7 +586,7 @@ def main():
     if not seeds:
         sys.exit("no seeds found")
     tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS,
-              "script": SCRIPT_TOKENS, "pem": DER_TOKENS, "jpx": JPX_TOKENS, "revocation": DER_TOKENS}[args.kind]
+              "script": SCRIPT_TOKENS, "pem": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
     bases = dss_bases(args.fixtures) if args.kind == "revocation" else []
     raw = [d for _, d in seeds]
     print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
@@ -527,6 +609,11 @@ def main():
                     data = to_pem(label, data)
                 elif args.kind == "jpx":
                     data = jpx_pdf(data, rng.choice(JPX_DICTS))
+                elif args.kind == "jbig2":
+                    globals_, size = label
+                    if globals_ and rng.randrange(4) == 0:
+                        globals_ = mutate(rng, globals_, raw, tokens)
+                    data = jbig2_pdf(rng, globals_, data, size)
                 elif args.kind == "revocation":
                     data = dss_update(rng.choice(bases), data)
                 with open(path, "wb") as fh:

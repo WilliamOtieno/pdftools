@@ -50,6 +50,10 @@ pub const Result = struct {
     /// Padding bits at the end of a row are white.
     data: []u8,
     rows: u32,
+    /// Bit offset in the input just past the decoded data, including an
+    /// EOFB code that directly follows the last of `Params.rows` rows (for
+    /// JBIG2, whose MMR bitmaps are packed one after another).
+    end: u64,
 };
 
 /// Widest image accepted, which keeps all column arithmetic far from
@@ -123,13 +127,18 @@ pub fn decode(gpa: Allocator, data: []const u8, params: Params) Error!Result {
         }
     }
 
+    if (params.rows != 0 and rows == params.rows and d.k < 0 and d.br.peek(24) == eofb) d.br.consume(24);
+    const end = d.br.position();
     if (params.rows != 0) {
         const missing: usize = @intCast((params.rows - rows) * row_bytes);
         @memset(out.addManyAsSliceAssumeCapacity(missing), if (params.black_is_1) 0x00 else 0xFF);
     }
     const n_rows: u32 = if (params.rows != 0) params.rows else @intCast(rows);
-    return .{ .data = try out.toOwnedSlice(gpa), .rows = n_rows };
+    return .{ .data = try out.toOwnedSlice(gpa), .rows = n_rows, .end = end };
 }
+
+/// The end-of-facsimile-block code of Group 4: two EOL codes.
+const eofb = 0x001001;
 
 /// Copies of the line width stored after a line's changing elements, so the
 /// b1/b2 search on the reference line never runs off its end.
@@ -769,6 +778,23 @@ test "hand-made streams" {
         .{ .k = -1, .columns = 16, .encoded_byte_align = true },
         &.{ 0xE7, 0xFF, 0xFC, 0x00 },
     );
+}
+
+test "the end of the data, past an EOFB after the last row" {
+    const gpa = testing.allocator;
+    // Two rows of 13 bits, EOFB (24 bits), then other data.
+    const data = bitString("001 1000 11 1 111 " ++ eol ++ eol ++ "1111111");
+    var res = try decode(gpa, data, .{ .k = -1, .columns = 8, .rows = 2 });
+    gpa.free(res.data);
+    try testing.expectEqual(@as(u64, 37), res.end);
+    // Without Rows the decoder stops at the EOFB, having read it.
+    res = try decode(gpa, data, .{ .k = -1, .columns = 8 });
+    gpa.free(res.data);
+    try testing.expectEqual(@as(u64, 37), res.end);
+    // No EOFB: the end of the last row.
+    res = try decode(gpa, bitString("001 1000 11 1 111 1111"), .{ .k = -1, .columns = 8, .rows = 2 });
+    gpa.free(res.data);
+    try testing.expectEqual(@as(u64, 13), res.end);
 }
 
 test "parameter checks" {

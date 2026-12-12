@@ -9,11 +9,11 @@
 //! The renderer is pure Zig: an exact-area anti-aliasing rasterizer
 //! (raster.zig), a stroker (stroke.zig), premultiplied RGBA compositing
 //! with the PDF blend modes (canvas.zig), and decoders for fonts (Type 1,
-//! CFF, TrueType/OpenType, Type 3), images (all PDF filters, JPEG, CCITT)
-//! and shadings, and ICC colour management (icc.zig): ICCBased spaces,
-//! Default* spaces, output intents and rendering intents, to sRGB. Fonts
-//! that are not embedded are substituted by the PDF.js standard fonts the
-//! caller passes in `Options.std_fonts`.
+//! CFF, TrueType/OpenType, Type 3), images (all PDF filters, JPEG, CCITT,
+//! JBIG2) and shadings, and ICC colour management (icc.zig): ICCBased
+//! spaces, Default* spaces, output intents and rendering intents, to sRGB.
+//! Fonts that are not embedded are substituted by the PDF.js standard
+//! fonts the caller passes in `Options.std_fonts`.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
@@ -30,6 +30,7 @@ pub const imagedec = @import("imagedec.zig");
 pub const jpeg = @import("jpeg.zig");
 pub const ccitt = @import("ccitt.zig");
 pub const jpx = @import("jpx.zig");
+pub const jbig2 = @import("jbig2.zig");
 pub const font = @import("font.zig");
 pub const cmap = @import("cmap.zig");
 pub const encnames = @import("encnames.zig");
@@ -114,6 +115,7 @@ test {
     _ = jpeg;
     _ = ccitt;
     _ = jpx;
+    _ = jbig2;
     _ = font;
     _ = cmap;
     _ = encnames;
