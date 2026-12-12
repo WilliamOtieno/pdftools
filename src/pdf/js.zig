@@ -6669,10 +6669,16 @@ test "host objects" {
                 }
             }.f,
             .get = struct {
-                fn f(ctx: *anyopaque, _: Allocator, obj: Ref, name: []const u8) sandbox.Error!?HValue {
+                fn f(ctx: *anyopaque, a: Allocator, obj: Ref, name: []const u8) sandbox.Error!?HValue {
                     if (std.mem.eql(u8, name, "rawValue")) return .{ .number = me(ctx).raw };
                     if (std.mem.eql(u8, name, "double")) return .{ .method = .{ .obj = obj, .name = "double" } };
-                    if (std.mem.eql(u8, name, "nodes")) return .{ .list = &.{ obj, obj } };
+                    if (std.mem.eql(u8, name, "nodes")) {
+                        // From the allocator: a slice of a literal holding
+                        // `obj` would point into this stack frame.
+                        const list = try a.alloc(Ref, 2);
+                        @memset(list, obj);
+                        return .{ .list = list };
+                    }
                     return null;
                 }
             }.f,
