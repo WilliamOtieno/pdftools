@@ -225,11 +225,17 @@ expect "pdfjam nup" 5 "$(pages "$out/nup.pdf")"
 "$bin" "$letter" background "$out/scaled.pdf" output "$out/signed.pdf"
 expect "pdftk background" 1 "$(pages "$out/signed.pdf")"
 
-# Web server
-port=$((20000 + RANDOM % 20000))
-"$bin" serve --port "$port" --quiet > "$out/serve.log" 2>&1 &
+# Web server, on a free port that it picks and prints.
+"$bin" serve --host 127.0.0.1 --port 0 --quiet > "$out/serve.log" 2>&1 &
 server=$!
 trap 'kill $server 2>/dev/null || true' EXIT
+port=
+for _ in $(seq 1 100); do
+	port=$(tr -d '\r' < "$out/serve.log" | sed -n 's|.*running at http://[^ ]*:\([0-9][0-9]*\)/.*|\1|p')
+	[ -n "$port" ] && break
+	sleep 0.1
+done
+[ -n "$port" ] || fail "serve: no port in '$(cat "$out/serve.log")'"
 url="http://127.0.0.1:$port"
 status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
 for _ in $(seq 1 100); do
@@ -252,7 +258,96 @@ id=$(curl -sf --data-binary "@$sign/pyhanko-rsa.pdf" "$url/api/docs?name=signed.
 sigjson=$(curl -sf "$url/api/docs/$id/signatures")
 grep -q '"integrity":{"status":"ok"' <<< "$sigjson" || fail "serve: signatures"
 grep -q '"revocation":{"status":"unknown","message":"not checked (no revocation data; use --online)"' <<< "$sigjson" || fail "serve: signatures revocation"
+grep -q '^{"version":1,"edited":false,"rewritten":false,"decrypted":false,"online":false,"signatures":\[' <<< "$sigjson" || fail "serve: signatures state"
+grep -q '"ltv":{"dss":false,"vri":false}' <<< "$sigjson" || fail "serve: signatures LTV"
+# Online: the test certificates name no OCSP responder or CRL, so nothing is fetched.
+sigjson=$(curl -sf "$url/api/docs/$id/signatures?online=1")
+grep -q '"online":true' <<< "$sigjson" || fail "serve: signatures online"
+grep -q '"message":"not checked (no revocation data in the document or from the CAs)"' <<< "$sigjson" || fail "serve: signatures online revocation"
 echo "ok   serve signatures"
+
+# Signing in the editor. Keys and certificates go as base64 in JSON.
+b64() { base64 < "$1" | tr -d '\r\n'; }
+sign_body() { # file key cert [more JSON members]
+	printf '{"key":"%s","cert":"%s"%s}' "$(b64 "$2")" "$(b64 "$3")" "${4:-}" > "$1"
+}
+sign_req() { # id body-file; the reply goes to $out/sign-reply.json
+	curl -s -o "$out/sign-reply.json" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary "@$2" "$url/api/docs/$1/sign"
+}
+reply_code() { sed -n 's/.*"code":"\([^"]*\)".*/\1/p' "$out/sign-reply.json"; }
+rsa_key=$(testkey signer-rsa.key)
+sid=$(curl -sf --data-binary "@$sign/unsigned.pdf" "$url/api/docs?name=unsigned.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$sid" ] || fail "serve sign: upload returned no id"
+grep -q '"signatures":{"fields":1,"signed":0,"timestamps":0}' <<< "$(curl -sf "$url/api/docs/$sid")" || fail "serve sign: signature counts"
+expect "serve unsigned report" '{"version":1,"edited":false,"rewritten":false,"decrypted":false,"online":false,"signatures":[{"field":"Approval","page":0,"visible":true,"signed":false}]}' \
+	"$(curl -sf "$url/api/docs/$sid/signatures")"
+# Refusals, each with its code; the document stays as it was.
+printf '{"cert":"%s"}' "$(b64 "$sign/signer-rsa.pem")" > "$out/sign-nokey.json"
+expect "serve sign without a key" "400 MissingKey" "$(sign_req "$sid" "$out/sign-nokey.json") $(reply_code)"
+sign_body "$out/sign-mismatch.json" "$(testkey signer-ec.key)" "$sign/signer-rsa.pem"
+expect "serve sign with another key" "422 KeyDoesNotMatchCertificate" "$(sign_req "$sid" "$out/sign-mismatch.json") $(reply_code)"
+sign_body "$out/sign-encrypted.json" "$(testkey encrypted.key)" "$sign/signer-rsa.pem"
+expect "serve sign encrypted key" "422 EncryptedKey" "$(sign_req "$sid" "$out/sign-encrypted.json") $(reply_code)"
+sign_body "$out/sign-p12.json" "$sign/signer.p12" "$sign/signer-rsa.pem"
+expect "serve sign PKCS#12" "422 Pkcs12NotSupported" "$(sign_req "$sid" "$out/sign-p12.json") $(reply_code)"
+sign_body "$out/sign-old.json" "$rsa_key" "$sign/signer-rsa.pem" ',"version":99'
+expect "serve sign version conflict" "409 VersionConflict" "$(sign_req "$sid" "$out/sign-old.json") $(reply_code)"
+sign_body "$out/sign-ftp.json" "$rsa_key" "$sign/signer-rsa.pem" ',"tsa":"ftp://127.0.0.1/"'
+expect "serve sign TSA URL" "422 BadTsaUrl" "$(sign_req "$sid" "$out/sign-ftp.json") $(reply_code)"
+sign_body "$out/sign-tsa.json" "$rsa_key" "$sign/signer-rsa.pem" ',"tsa":"http://127.0.0.1:1/","tsa_user":"u","tsa_password":"tsa-secret-pw"'
+expect "serve sign TSA down" "502 TimeStampFailed" "$(sign_req "$sid" "$out/sign-tsa.json") $(reply_code)"
+grep -q '"version":1,' <<< "$(curl -sf "$url/api/docs/$sid")" || fail "serve sign: a refused request changed the document"
+# Sign the empty field, as the editor does.
+sign_body "$out/sign-ok.json" "$rsa_key" "$sign/signer-rsa.pem" ',"field":"Approval","reason":"Smoke","location":"Here","ltv":true,"version":1'
+expect "serve sign Approval" 200 "$(sign_req "$sid" "$out/sign-ok.json")"
+reply=$(cat "$out/sign-reply.json")
+grep -q '"signedField":"Approval"' <<< "$reply" || fail "serve sign: no signedField"
+grep -q '"signatures":{"fields":1,"signed":1,"timestamps":0}' <<< "$reply" || fail "serve sign: counts not updated"
+grep -q 'no revocation data could be fetched' <<< "$reply" || fail "serve sign --ltv: no note"
+grep -q '"undoLabel":"Digital signature"' <<< "$reply" || fail "serve sign: not an undo step"
+report=$(curl -sf "$url/api/docs/$sid/signatures")
+grep -q '^{"version":2,"edited":true,"rewritten":false,' <<< "$report" || fail "serve sign: report state"
+grep -q '"integrity":{"status":"ok"' <<< "$report" || fail "serve sign: integrity"
+grep -q '"wholeFile":true' <<< "$report" || fail "serve sign: coverage"
+grep -q '"reason":"Smoke","location":"Here"' <<< "$report" || fail "serve sign: reason and location"
+sign_body "$out/sign-again.json" "$rsa_key" "$sign/signer-rsa.pem" ',"field":"Approval"'
+expect "serve sign twice" "409 FieldAlreadySigned" "$(sign_req "$sid" "$out/sign-again.json") $(reply_code)"
+# An edit is appended: the signature stays valid and lists it.
+resp=$(curl -sf -H 'Content-Type: application/json' -d '{"op":"rotate","pages":[0],"angle":90}' "$url/api/docs/$sid/ops")
+grep -q 'added as an incremental update' <<< "$resp" || fail "serve sign: edit not incremental"
+report=$(curl -sf "$url/api/docs/$sid/signatures")
+grep -q '"broken":false' <<< "$report" || fail "serve sign: the edit broke the signature"
+grep -q '"laterUpdates":1,"laterChanges":\["1 page"\]' <<< "$report" || fail "serve sign: later changes"
+curl -sf "$url/api/docs/$sid/pdf" -o "$out/served-signed.pdf"
+expect "serve signed download" "1 signature field(s), 1 signed, 0 broken" \
+	"$("$bin" signatures "$out/served-signed.pdf" --trust "$sign/ca.pem" | tr -d '\r' | tail -n 1)"
+# Undo both: the file as opened.
+for _ in 1 2; do curl -sf -X POST "$url/api/docs/$sid/undo" > /dev/null; done
+curl -sf "$url/api/docs/$sid/pdf" -o "$out/served-unsigned.pdf"
+expect "serve sign undo" "$(cksum < "$sign/unsigned.pdf")" "$(cksum < "$out/served-unsigned.pdf")"
+# A new invisible signature, with an EC key and its intermediate.
+lid=$(curl -sf --data-binary "@$letter" "$url/api/docs?name=letter.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+sign_body "$out/sign-new.json" "$(testkey signer-ec.key)" "$sign/signer-ec.pem" ",\"chain\":\"$(b64 "$sign/intermediate.pem")\",\"page\":0"
+expect "serve sign new field" 200 "$(sign_req "$lid" "$out/sign-new.json")"
+grep -q '"signedField":"Signature1"' "$out/sign-reply.json" || fail "serve sign: new field name"
+grep -q '"chain":\["O=pdftools tests, CN=Grace Hopper","O=pdftools tests, CN=pdftools Test Intermediate"' <<< "$(curl -sf "$url/api/docs/$lid/signatures")" || fail "serve sign: chain"
+# A damaged signed file can only be rewritten: the edit warns, undo restores.
+{ cat "$sign/pyhanko-rsa.pdf"; printf 'startxref\n999999999\n%%%%EOF\n'; } > "$out/damaged-signed.pdf"
+did=$(curl -sf --data-binary "@$out/damaged-signed.pdf" "$url/api/docs?name=damaged.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+resp=$(curl -sf -H 'Content-Type: application/json' -d '{"op":"rotate","pages":[0],"angle":90}' "$url/api/docs/$did/ops")
+grep -q '"warnings":\["the document.s cross-reference data is damaged' <<< "$resp" || fail "serve sign: no rewrite warning"
+grep -q '"rewritten":true' <<< "$(curl -sf "$url/api/docs/$did/signatures")" || fail "serve sign: rewritten not reported"
+curl -sf -X POST "$url/api/docs/$did/undo" > /dev/null
+grep -q '"rewritten":false.*"broken":false' <<< "$(curl -sf "$url/api/docs/$did/signatures")" || fail "serve sign: undo did not restore"
+# An encrypted signed file is reported as opened, so not checked online.
+eid=$(curl -sf --data-binary "@$sign/pyhanko-encrypted.pdf" "$url/api/docs?name=enc.pdf&password=secret" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+grep -q '"decrypted":true' <<< "$(curl -sf "$url/api/docs/$eid/signatures")" || fail "serve sign: decrypted not reported"
+expect "serve online on encrypted" 409 "$(status "$url/api/docs/$eid/signatures?online=1")"
+# Nothing of the keys or the TSA password reaches the log.
+for secret in 'PRIVATE KEY' 'LS0tLS1CRUdJTi' 'tsa-secret-pw' "$(b64 "$rsa_key" | cut -c 40-80)"; do
+	if grep -q -- "$secret" "$out/serve.log"; then fail "serve sign: '$secret' in the log"; fi
+done
+echo "ok   serve sign"
 
 # Page content: list objects, retype a line, delete one, undo both.
 cid=$(curl -sf --data-binary "@$content" "$url/api/docs?name=edit.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -310,5 +405,11 @@ grep -q 'scripts set' <<< "$resp" || fail "serve fill: no script notes"
 curl -sf "$url/api/docs/$id/pdf" -o "$out/served_scripted.pdf"
 grep -q '<Total>10</Total>' <<< "$("$bin" xfa export "$out/served_scripted.pdf")" || fail "serve fill: XFA scripts not run"
 echo "ok   serve fill (XFA scripts)"
+
+# The editor's signature report logic, when node is there.
+if command -v node > /dev/null; then
+	node --test tests/js/sigreport.test.mjs > "$out/node-tests.txt" 2>&1 || { cat "$out/node-tests.txt"; fail "node tests"; }
+	echo "ok   node tests ($(tr -d '\r' < "$out/node-tests.txt" | sed -n 's/^[^ ]* pass \([0-9][0-9]*\)$/\1/p') passed)"
+fi
 
 echo "all smoke tests passed"
