@@ -22,6 +22,7 @@ pub const canvas = @import("canvas.zig");
 pub const png = @import("png.zig");
 pub const function = @import("function.zig");
 pub const color = @import("color.zig");
+pub const icc = @import("icc.zig");
 pub const shading = @import("shading.zig");
 pub const imagedec = @import("imagedec.zig");
 pub const jpeg = @import("jpeg.zig");
@@ -104,6 +105,7 @@ test {
     _ = png;
     _ = function;
     _ = color;
+    _ = icc;
     _ = shading;
     _ = imagedec;
     _ = jpeg;
