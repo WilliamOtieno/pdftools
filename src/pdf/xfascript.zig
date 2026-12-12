@@ -79,13 +79,103 @@ pub const ValueType = enum { text, decimal, float, integer, date, time, date_tim
 /// A named script object (`<variables><script name=...>`).
 pub const ScriptObject = struct { name: []const u8, script: Script };
 
+/// The events of XFA 3.3 (`<event activity=...>`), with `ready` split by
+/// its `ref` into form:ready and layout:ready, and what calculate and
+/// validate scripts run as.
+pub const Activity = enum {
+    initialize,
+    form_ready,
+    layout_ready,
+    click,
+    change,
+    enter,
+    exit,
+    full,
+    mouse_down,
+    mouse_enter,
+    mouse_exit,
+    mouse_up,
+    pre_open,
+    post_open,
+    index_change,
+    validation_state,
+    doc_ready,
+    doc_close,
+    pre_save,
+    post_save,
+    pre_print,
+    post_print,
+    pre_submit,
+    post_submit,
+    pre_sign,
+    post_sign,
+    pre_execute,
+    post_execute,
+    calculate,
+    validate,
+
+    const names = [_][]const u8{
+        "initialize",  "ready",           "ready",      "click",     "change",   "enter",      "exit",
+        "full",        "mouseDown",       "mouseEnter", "mouseExit", "mouseUp",  "preOpen",    "postOpen",
+        "indexChange", "validationState", "docReady",   "docClose",  "preSave",  "postSave",   "prePrint",
+        "postPrint",   "preSubmit",       "postSubmit", "preSign",   "postSign", "preExecute", "postExecute",
+        "calculate",   "validate",
+    };
+
+    /// The name scripts see in `xfa.event.name`.
+    pub fn name(e: Activity) []const u8 {
+        return names[@backingInt(e)];
+    }
+
+    /// The name in notes.
+    pub fn text(e: Activity) []const u8 {
+        return switch (e) {
+            .layout_ready => "layout:ready",
+            else => e.name(),
+        };
+    }
+
+    /// The activity of an `<event>` with this `ref`; null for what no
+    /// node does.
+    fn of(activity: []const u8, ref: []const u8) ?Activity {
+        if (eql(activity, "ready")) {
+            if (eql(ref, "$form")) return .form_ready;
+            if (eql(ref, "$layout")) return .layout_ready;
+            return null;
+        }
+        for (names, 0..) |n, i| if (eql(n, activity)) {
+            const e: Activity = @fromBackingInt(@intCast(i));
+            if (e == .calculate or e == .validate or e == .form_ready or e == .layout_ready) return null;
+            return e;
+        };
+        return null;
+    }
+
+    /// An event of a node of the form (not of the form as a whole):
+    /// its `ref` may name another node to listen to.
+    fn ofNode(e: Activity) bool {
+        if (e == .form_ready or e == .layout_ready) return false;
+        return @backingInt(e) <= @backingInt(Activity.validation_state);
+    }
+};
+
+/// An `<event>` of a template node: its script, and whether it also has
+/// an action scripts cannot do (submit, execute, signData).
+pub const EventScript = struct {
+    activity: Activity,
+    script: ?Script = null,
+    action: bool = false,
+    /// The node listened to, when not the event's own (a SOM expression
+    /// from the event's node).
+    ref: ?[]const u8 = null,
+};
+
 /// What a template node has for scripts; null on nodes without any.
 pub const Props = struct {
     calculate: ?Script = null,
     override: Override = .error_,
     validate: ?Validate = null,
-    initialize: std.ArrayList(Script) = .empty,
-    ready: std.ArrayList(Script) = .empty,
+    events: std.ArrayList(EventScript) = .empty,
     objects: std.ArrayList(ScriptObject) = .empty,
     value_type: ?ValueType = null,
     frac_digits: i32 = 2,
@@ -166,15 +256,15 @@ pub fn property(a: Allocator, t: *TNode, c: *const xml.Node) !bool {
         return true;
     }
     if (eql(local, "event")) {
-        const s = c.child("script") orelse return true;
-        const script = (try readScript(a, s)) orelse return true;
-        const activity = c.attr("activity") orelse "";
-        const ref = c.attr("ref") orelse "$";
-        if (eql(activity, "initialize")) {
-            try (try propsOf(a, t)).initialize.append(a, script);
-        } else if (eql(activity, "ready") and eql(ref, "$form")) {
-            try (try propsOf(a, t)).ready.append(a, script);
-        }
+        // The default activity is click (XFA 3.3).
+        const ref = std.mem.trim(u8, c.attr("ref") orelse "$", " \t\r\n");
+        const activity = Activity.of(c.attr("activity") orelse "click", ref) orelse return true;
+        var e: EventScript = .{ .activity = activity };
+        if (activity.ofNode() and !(ref.len == 0 or eql(ref, "$"))) e.ref = ref;
+        if (c.child("script")) |s| e.script = try readScript(a, s);
+        e.action = c.child("submit") != null or c.child("execute") != null or c.child("signData") != null;
+        if (e.script == null and !e.action) return true;
+        try (try propsOf(a, t)).events.append(a, e);
         return true;
     }
     if (eql(local, "variables")) {
@@ -229,9 +319,25 @@ pub fn nodeAttrs(a: Allocator, t: *TNode, el: *const xml.Node) !void {
 /// (the template's depth is bounded by xml.max_depth).
 pub fn hasScripts(t: *const TNode) bool {
     if (t.props) |p| {
-        if (p.calculate != null or p.validate != null or p.initialize.items.len > 0 or p.ready.items.len > 0) return true;
+        if (p.calculate != null or p.validate != null) return true;
+        for (p.events.items) |e| if (e.script != null) return true;
     }
+    for (t.members) |m| if (hasScripts(m)) return true;
     for (t.children.items) |c| if (hasScripts(c)) return true;
+    return false;
+}
+
+/// Whether node `t` has a script for its own `activity`.
+pub fn hasEvent(t: *const TNode, activity: Activity) bool {
+    const p = t.props orelse return false;
+    for (p.events.items) |e| if (e.activity == activity and e.script != null and e.ref == null) return true;
+    return false;
+}
+
+/// Whether node `t` listens to another node's events.
+fn listens(t: *const TNode) bool {
+    const p = t.props orelse return false;
+    for (p.events.items) |e| if (e.ref != null) return true;
     return false;
 }
 
@@ -255,6 +361,8 @@ pub const FNode = struct {
     children: std.ArrayList(*FNode) = .empty,
     inst: ?*xfa.Inst = null,
     data: ?*xfa.DNode = null,
+    /// The data scope of the children of a container.
+    scope: ?*xfa.DNode = null,
     som: []const u8,
     /// Index among the siblings of the same name (of the same class when
     /// unnamed).
@@ -265,16 +373,30 @@ pub const FNode = struct {
     value: []const u8 = "",
     /// The value before scripts ran.
     original: []const u8 = "",
-    /// The value this fill gave the field.
+    /// The value this fill gave the field, and the one it had before.
     user: ?[]const u8 = null,
+    prev: []const u8 = "",
     presence: ?[]const u8 = null,
     access: ?[]const u8 = null,
     mandatory: ?Test = null,
     /// A calculation of this node was overridden or replaced (noted once).
     override_noted: bool = false,
+    /// Taken out of the form (a removed subform instance and its fields).
+    detached: bool = false,
+    /// The items of a choice list once scripts changed them.
+    items: ?*Items = null,
+    /// Why its validation failed (errorText).
+    error_text: ?[]const u8 = null,
 
     fn holdsValue(n: *const FNode) bool {
         return n.t.holdsValue();
+    }
+
+    /// A radio button of an exclusion group: its value is derived from
+    /// the group's.
+    fn isMember(n: *const FNode) bool {
+        const p = n.parent orelse return false;
+        return p.t.kind == .excl_group;
     }
 
     fn name(n: *const FNode) ?[]const u8 {
@@ -306,10 +428,17 @@ pub const FNode = struct {
     }
 };
 
-/// Add a node for template node `t` under `parent` (null: the root).
-pub fn addNode(a: Allocator, parent: ?*FNode, t: *const TNode, som: []const u8, inst: ?*xfa.Inst, data: ?*xfa.DNode) !*FNode {
+/// The items of a choice list: display texts and save values.
+pub const Items = struct {
+    display: std.ArrayList([]const u8) = .empty,
+    save: std.ArrayList([]const u8) = .empty,
+};
+
+/// Add a node for template node `t` under `parent` (null: the root);
+/// `scope` is the data scope of a container's children.
+pub fn addNode(a: Allocator, parent: ?*FNode, t: *const TNode, som: []const u8, inst: ?*xfa.Inst, data: ?*xfa.DNode, scope: ?*xfa.DNode) !*FNode {
     const n = try a.create(FNode);
-    n.* = .{ .t = t, .parent = parent, .inst = inst, .data = data, .som = som, .index = somIndex(som) };
+    n.* = .{ .t = t, .parent = parent, .inst = inst, .data = data, .scope = scope, .som = som, .index = somIndex(som) };
     if (parent) |p| try p.children.append(a, n);
     return n;
 }
@@ -320,9 +449,10 @@ fn somIndex(som: []const u8) usize {
     return std.fmt.parseInt(usize, som[open + 1 .. som.len - 1], 10) catch 0;
 }
 
-/// Record the value this fill gives a field.
-pub fn userValue(a: Allocator, n: *FNode, text: []const u8) !void {
+/// Record the value this fill gives a field, and the one it had.
+pub fn userValue(a: Allocator, n: *FNode, text: []const u8, prev: []const u8) !void {
     n.user = try a.dupe(u8, text);
+    n.prev = try a.dupe(u8, prev);
 }
 
 // Notes
@@ -338,6 +468,9 @@ pub const Options = struct {
     /// The time scripts see, in milliseconds since 1970 (UTC).
     now: i64 = 0,
     limits: sandbox.Limits = .{},
+    /// A button (or other field) to click once the values given are
+    /// entered, by SOM path, as the editor does.
+    click: ?[]const u8 = null,
 };
 
 pub const Result = struct {
@@ -345,25 +478,16 @@ pub const Result = struct {
     /// Fields whose values the scripts changed (already in the data when
     /// they are bound to it).
     changed: []const *FNode = &.{},
+    /// Subform instances the scripts added and removed.
+    added: usize = 0,
+    removed: usize = 0,
+    /// The field to click was found.
+    clicked: bool = false,
 };
 
 // Running
 
-const Event = enum {
-    initialize,
-    ready,
-    calculate,
-    validate,
-
-    fn text(e: Event) []const u8 {
-        return switch (e) {
-            .initialize => "initialize",
-            .ready => "ready",
-            .calculate => "calculate",
-            .validate => "validate",
-        };
-    }
-};
+const Event = Activity;
 
 const Compiled = union(enum) {
     fc: formcalc.Script,
@@ -377,12 +501,45 @@ const ref_form: u8 = 0;
 const ref_data: u8 = 1;
 const ref_pseudo: u8 = 2;
 const ref_manager: u8 = 3;
+/// The occur object of an instance manager.
+const ref_occur: u8 = 4;
+/// A presentation property of a node (border, font, caption ...).
+const ref_prop: u8 = 5;
 
 const NameIndex = std.StringHashMapUnmanaged(std.ArrayList(*FNode));
 
 /// The instance manager of a subform: the instances of `t` under
-/// `parent`.
-const Manager = struct { parent: *FNode, t: *const TNode };
+/// `parent`, and its occurrence limits (which scripts may change).
+const Manager = struct {
+    parent: *FNode,
+    t: *const TNode,
+    min: usize,
+    max: ?usize,
+    initial: usize,
+    /// Its instances' data groups are kept (it has more than min).
+    persisted: bool = false,
+};
+
+/// A presentation property: its owner and path (`border.fill.color`).
+const Prop = struct { owner: *FNode, path: []const u8 };
+
+/// Most runs nested in one another (a script running another's event).
+const max_nesting = 8;
+
+/// What `xfa.event` holds while an event runs.
+const EventCtx = struct {
+    change: []const u8 = "",
+    prev_text: []const u8 = "",
+    full_text: []const u8 = "",
+    sel_start: f64 = 0,
+    sel_end: f64 = 0,
+    commit_key: f64 = 0,
+    cancel: bool = false,
+    target: ?*FNode = null,
+};
+
+/// Work queued while a script runs, done once it has finished.
+const Pending = struct { node: *FNode, what: enum { initialize, index_change } };
 
 const Runner = struct {
     f: *xfa.Form,
@@ -391,12 +548,17 @@ const Runner = struct {
     a: Allocator,
     root: *FNode,
     order: []const *FNode,
+    /// The form changed shape since `order` was made.
+    order_dirty: bool = false,
     budget: sandbox.Budget,
     d: Diag = .{},
     now: i64,
     this: *FNode,
     lang: Lang = .formcalc,
     event: Event = .initialize,
+    ev: EventCtx = .{},
+    /// Runs in progress (a script running another's event).
+    depth: u8 = 0,
     pseudo: [@backingInt(Pseudo.template) + 1]u8 = @splat(0),
     notes: std.ArrayList(Note) = .empty,
     noted: std.StringHashMapUnmanaged(void) = .empty,
@@ -411,8 +573,23 @@ const Runner = struct {
     bound: std.AutoHashMapUnmanaged(*const xfa.DNode, *FNode) = .empty,
     /// A value changed during the current pass.
     changed: bool = false,
+    /// A value or the shape of the form changed since calculations last
+    /// ran.
+    dirty: bool = true,
+    calculating: bool = false,
+    /// After the save (postSave): changes are not kept.
+    saved: bool = false,
     value_bytes: usize = 0,
     stopped: bool = false,
+    pending: std.ArrayList(Pending) = .empty,
+    draining: bool = false,
+    /// Nodes with events listening to other nodes, and those events.
+    listeners: std.ArrayList(*FNode) = .empty,
+    listened: std.EnumSet(Activity) = .empty,
+    /// Presentation properties scripts set, by owner and path.
+    attrs: std.StringHashMapUnmanaged([]const u8) = .empty,
+    added: usize = 0,
+    removed: usize = 0,
     /// Memory for what a host call hands a script: the running script's
     /// own (limited) arena, else `a`.
     tmp: Allocator,
@@ -422,7 +599,7 @@ const Runner = struct {
     }
 
     /// Note something once (scripts run again on every pass).
-    fn note(r: *Runner, level: Note.Level, comptime fmt: []const u8, args: anytype) !void {
+    fn note(r: *Runner, level: Note.Level, comptime fmt: []const u8, args: anytype) sandbox.Error!void {
         if (r.notes.items.len >= max_notes) {
             r.dropped_notes += 1;
             return;
@@ -436,7 +613,13 @@ const Runner = struct {
 
     // Values
 
-    fn load(r: *Runner, n: *FNode) ![]const u8 {
+    fn load(r: *Runner, n: *FNode) sandbox.Error![]const u8 {
+        if (n.isMember()) {
+            // A radio button is on when its group has its on value.
+            const on = if (n.t.items.len > 0) n.t.items[0] else "";
+            const gv = try r.load(n.parent.?);
+            return if (on.len > 0 and eql(gv, on)) on else "";
+        }
         if (n.loaded) return n.value;
         n.loaded = true;
         if (n.inst) |inst| {
@@ -449,11 +632,19 @@ const Runner = struct {
 
     /// Set a node's value text; notes whether it changed.
     fn setText(r: *Runner, n: *FNode, text: []const u8) sandbox.Error!void {
+        if (n.isMember()) {
+            const on = if (n.t.items.len > 0) n.t.items[0] else "";
+            const group = n.parent.?;
+            if (on.len > 0 and eql(text, on)) return r.setText(group, on);
+            if (eql(try r.load(group), on)) return r.setText(group, "");
+            return;
+        }
         const old = try r.load(n);
         if (eql(old, text)) return;
         try r.account(text.len);
         n.value = try r.a.dupe(u8, text);
         r.changed = true;
+        r.dirty = true;
     }
 
     /// Count bytes kept for the rest of the fill against max_value_bytes.
@@ -464,7 +655,7 @@ const Runner = struct {
 
     /// The value scripts see: null when empty, a number for numeric
     /// fields, else text.
-    fn typed(r: *Runner, n: *FNode) !HValue {
+    fn typed(r: *Runner, n: *FNode) sandbox.Error!HValue {
         const v = try r.load(n);
         if (v.len == 0) return .null;
         switch (valueType(n.t)) {
@@ -521,7 +712,7 @@ const Runner = struct {
         return picture.numberText(a, x);
     }
 
-    fn formatted(r: *Runner, a: Allocator, n: *FNode) ![]const u8 {
+    fn formatted(r: *Runner, a: Allocator, n: *FNode) sandbox.Error![]const u8 {
         const v = try r.load(n);
         const pic = (if (n.t.props) |p| p.picture else null) orelse return v;
         if (v.len == 0) return v;
@@ -534,7 +725,7 @@ const Runner = struct {
 
     // Running scripts
 
-    fn compile(r: *Runner, n: *const FNode, s: *const Script, event: Event) !?Compiled {
+    fn compile(r: *Runner, n: *const FNode, s: *const Script, event: Event) sandbox.Error!?Compiled {
         if (r.compiled.get(s)) |c| return c;
         var d: Diag = .{};
         const c: ?Compiled = switch (s.lang) {
@@ -552,7 +743,7 @@ const Runner = struct {
         return c;
     }
 
-    fn scriptError(r: *Runner, n: *const FNode, event: Event, msg: []const u8, line: u32) !void {
+    fn scriptError(r: *Runner, n: *const FNode, event: Event, msg: []const u8, line: u32) sandbox.Error!void {
         const gop = try r.reported.getOrPut(r.a, .{ n, event });
         if (gop.found_existing) return;
         if (line > 0) {
@@ -562,10 +753,28 @@ const Runner = struct {
 
     /// Run a script of `n`; null when it failed (noted). A calculation's
     /// result becomes the node's value; a validation's is the verdict.
-    fn exec(r: *Runner, n: *FNode, s: *const Script, event: Event) !?bool {
-        if (r.stopped) return null;
+    /// A script may run another's (execEvent): the run in progress is
+    /// set aside and taken up again.
+    fn exec(r: *Runner, n: *FNode, s: *const Script, event: Event) sandbox.Error!?bool {
+        if (r.stopped or n.detached) return null;
         if (r.budget.exhausted()) return r.halt("the form's scripts used up their step budget");
+        if (r.depth >= max_nesting) {
+            try r.scriptError(n, event, "scripts run one another too deeply", 0);
+            return null;
+        }
         const c = (try r.compile(n, s, event)) orelse return null;
+        const saved_this = r.this;
+        const saved_lang = r.lang;
+        const saved_event = r.event;
+        const saved_d = r.d;
+        const saved_tmp = r.tmp;
+        defer {
+            r.this = saved_this;
+            r.lang = saved_lang;
+            r.event = saved_event;
+            r.d = saved_d;
+            r.tmp = saved_tmp;
+        }
         r.this = n;
         r.lang = s.lang;
         r.event = event;
@@ -577,8 +786,9 @@ const Runner = struct {
         defer arena.deinit();
         const a = arena.allocator();
         r.tmp = a;
-        defer r.tmp = r.a;
-        r.budget.begin();
+        if (r.depth == 0) r.budget.begin();
+        r.depth += 1;
+        defer r.depth -= 1;
         const result = switch (c) {
             .fc => |x| formcalc.run(a, x, r.host(), &r.budget, &r.d),
             .js => |x| js.run(a, x, r.host(), &r.budget, &r.d),
@@ -614,12 +824,12 @@ const Runner = struct {
                 .string => |str| !(str.len == 0 or eql(str, "0") or eql(str, "false")),
                 else => true,
             },
-            .initialize, .ready => return true,
+            else => return true,
         }
     }
 
     /// Stop running scripts, noting why.
-    fn halt(r: *Runner, why: []const u8) !?bool {
+    fn halt(r: *Runner, why: []const u8) sandbox.Error!?bool {
         if (!r.stopped) try r.note(.warning, "scripts stopped: {s}", .{why});
         r.stopped = true;
         return null;
@@ -629,27 +839,121 @@ const Runner = struct {
         return n.t.props;
     }
 
-    fn runAll(r: *Runner) !Result {
-        // Initialize and form:ready events.
-        for ([_]Event{ .initialize, .ready }) |event| {
-            for (r.order) |n| {
-                const p = props(n) orelse continue;
-                const list = if (event == .initialize) p.initialize.items else p.ready.items;
-                for (list) |*s| _ = try r.exec(n, s, event);
+    /// Run the scripts node `n` has for an event. Calculations are brought
+    /// up to date first (except for initialize events, which come before
+    /// them), so that the scripts see current values.
+    fn fire(r: *Runner, n: *FNode, activity: Activity) sandbox.Error!void {
+        if (n.detached or r.stopped) return;
+        var any = false;
+        if (props(n)) |p| for (p.events.items) |*e| if (e.activity == activity and e.ref == null) {
+            try r.runEvent(n, e, &any);
+        };
+        // Nodes listening to this one's events.
+        if (r.listened.contains(activity)) {
+            var i: usize = 0;
+            while (i < r.listeners.items.len) : (i += 1) {
+                const l = r.listeners.items[i];
+                if (l.detached) continue;
+                for (props(l).?.events.items) |*e| if (e.activity == activity) if (e.ref) |ref| {
+                    if (!try r.listensTo(l, ref, n)) continue;
+                    const saved = r.ev.target;
+                    defer r.ev.target = saved;
+                    r.ev.target = n;
+                    try r.runEvent(l, e, &any);
+                };
             }
         }
-        // Values given by the fill stand over what those scripts set.
-        for (r.order) |n| if (n.user) |u| if (!eql(try r.load(n), u)) {
-            n.value = u;
-            r.changed = true;
-        };
+        if (any and r.depth == 0) try r.drain();
+    }
 
-        // Calculations, until the values settle.
+    fn runEvent(r: *Runner, n: *FNode, e: *const EventScript, any: *bool) sandbox.Error!void {
+        if (!any.* and e.activity != .initialize and e.script != null and r.depth == 0) try r.ensureCalculated();
+        any.* = true;
+        if (e.script) |*s| _ = try r.exec(n, s, e.activity);
+        if (e.action) try r.note(.info, "{s} ({s}): submitting, running a web service or signing is not done while filling", .{ n.som, e.activity.text() });
+    }
+
+    /// Whether the event `ref` of node `l` names node `n`.
+    fn listensTo(r: *Runner, l: *FNode, ref: []const u8, n: *FNode) sandbox.Error!bool {
+        const saved = r.this;
+        defer r.this = saved;
+        r.this = l;
+        const refs = r.resolveSom(l, ref) catch |e| switch (e) {
+            error.ScriptError => return false,
+            else => |x| return x,
+        };
+        for (refs) |x| if (asForm(x) == n) return true;
+        return false;
+    }
+
+    /// Whether events of `activity` on `n` may run any script.
+    fn wants(r: *Runner, n: *const FNode, activity: Activity) bool {
+        return hasEvent(n.t, activity) or r.listened.contains(activity);
+    }
+
+    /// Note the nodes listening to other nodes' events.
+    fn addListener(r: *Runner, n: *FNode) !void {
+        if (!listens(n.t)) return;
+        try r.listeners.append(r.a, n);
+        for (props(n).?.events.items) |e| if (e.ref != null) r.listened.insert(e.activity);
+    }
+
+    /// Run `activity` on every node, in document order.
+    fn fireAll(r: *Runner, activity: Activity) sandbox.Error!void {
+        try r.refreshOrder();
+        for (r.order) |n| try r.fire(n, activity);
+    }
+
+    /// Do what scripts queued: initialize new instances, tell instances
+    /// their index changed.
+    fn drain(r: *Runner) sandbox.Error!void {
+        if (r.draining) return;
+        r.draining = true;
+        defer r.draining = false;
+        var i: usize = 0;
+        while (i < r.pending.items.len and !r.stopped) : (i += 1) {
+            const p = r.pending.items[i];
+            if (p.node.detached) continue;
+            switch (p.what) {
+                .initialize => {
+                    var stack: std.ArrayList(*FNode) = .empty;
+                    try stack.append(r.a, p.node);
+                    while (stack.pop()) |x| {
+                        try r.fire(x, .initialize);
+                        var k = x.children.items.len;
+                        while (k > 0) {
+                            k -= 1;
+                            try stack.append(r.a, x.children.items[k]);
+                        }
+                    }
+                },
+                .index_change => try r.fire(p.node, .index_change),
+            }
+        }
+        r.pending.clearRetainingCapacity();
+    }
+
+    /// The nodes in document order, made again when the form changed
+    /// shape.
+    fn refreshOrder(r: *Runner) sandbox.Error!void {
+        if (!r.order_dirty) return;
+        r.order_dirty = false;
+        r.order = try documentOrder(r.a, r.root);
+    }
+
+    /// Calculations, pass after pass until no value changes (at most
+    /// max_passes).
+    fn calculate(r: *Runner) sandbox.Error!void {
+        if (r.calculating or r.stopped) return;
+        r.calculating = true;
+        defer r.calculating = false;
         var settled = false;
         var pass: usize = 0;
         while (pass < max_passes and !r.stopped) : (pass += 1) {
             r.changed = false;
+            try r.refreshOrder();
             for (r.order) |n| {
+                if (n.detached) continue;
                 const p = props(n) orelse continue;
                 // Scripts are compiled once, keyed by their address in the template.
                 const calc: *const Script = if (p.calculate) |*c| c else continue;
@@ -663,53 +967,151 @@ const Runner = struct {
                 }
                 _ = try r.exec(n, calc, .calculate);
             }
+            try r.drain();
             if (!r.changed) {
                 settled = true;
                 break;
             }
         }
+        r.dirty = false;
         if (!settled and !r.stopped) try r.note(.warning, "calculations did not settle after {d} passes", .{max_passes});
+    }
 
-        // Validations.
-        for (r.order) |n| {
-            if (r.stopped) break;
-            const p = props(n) orelse continue;
-            const val: *const Validate = if (p.validate) |*v| v else continue;
-            if (!n.holdsValue()) continue;
-            const v = try r.load(n);
-            const label = n.som;
-            const null_test = n.mandatory orelse val.null_test;
-            if (v.len == 0) {
-                if (null_test != .disabled) {
-                    try r.validationFailed(label, null_test, val.msg_null orelse "a value is required");
-                }
-                continue;
+    fn ensureCalculated(r: *Runner) sandbox.Error!void {
+        if (r.dirty) try r.calculate();
+    }
+
+    /// Enter the value the fill gives field `n`, as a user would: enter,
+    /// preOpen (drop-down lists), change (when the value differs; its
+    /// script may change what is entered through xfa.event.change),
+    /// postOpen, full (past maxChars), click (check boxes and radio
+    /// buttons) and exit.
+    fn enterValue(r: *Runner, n: *FNode, given: []const u8) sandbox.Error!void {
+        const dropdown = n.t.kind == .field and n.t.ui == .choice and !n.t.list_box;
+        const prev = try r.load(n);
+        _ = try r.entryEvent(n, .enter, .{});
+        if (dropdown) _ = try r.entryEvent(n, .pre_open, .{});
+        var text = given;
+        if (!eql(prev, given)) {
+            if (r.wants(n, .change)) {
+                const ctx: EventCtx = .{ .change = given, .prev_text = prev, .full_text = given, .sel_end = @floatFromInt(utf16Len(prev)) };
+                text = try r.entryEvent(n, .change, ctx) orelse given;
             }
-            if (val.picture) |pic| if (val.format_test != .disabled) {
-                const input: picture.Value = switch (valueType(n.t)) {
-                    .decimal, .float, .integer => if (number(v)) |x| .{ .number = x } else .{ .text = v },
-                    else => .{ .text = v },
-                };
-                if ((try picture.format(r.a, pic, input, picture.locale(null))) == null) {
-                    try r.validationFailed(label, val.format_test, val.msg_format orelse try std.fmt.allocPrint(r.a, "the value does not fit the pattern {s}", .{pic}));
-                    continue;
-                }
-            };
-            if (val.script) |*s| if (val.script_test != .disabled) {
-                const ok = (try r.exec(n, s, .validate)) orelse continue;
-                if (!ok) {
-                    try r.validationFailed(label, val.script_test, val.msg_script orelse "the value is not valid");
-                }
+            r.setText(n, text) catch |e| switch (e) {
+                error.ScriptError => _ = try r.halt(r.d.message),
+                else => |x| return x,
             };
         }
+        // What the data holds: the value given (a changed one is written
+        // with the scripts' other changes).
+        n.original = given;
+        n.user = text;
+        if (dropdown) _ = try r.entryEvent(n, .post_open, .{});
+        if (n.t.max_chars) |mc| if (utf16Len(text) > mc) {
+            _ = try r.entryEvent(n, .full, .{ .change = text, .full_text = text, .prev_text = prev });
+        };
+        if (n.t.kind == .excl_group) {
+            for (n.children.items) |m| if (m.isMember() and text.len > 0 and m.t.items.len > 0 and eql(m.t.items[0], text)) {
+                _ = try r.entryEvent(m, .click, .{});
+            };
+            _ = try r.entryEvent(n, .click, .{});
+        } else if (n.t.ui == .check) _ = try r.entryEvent(n, .click, .{});
+        _ = try r.entryEvent(n, .exit, .{ .commit_key = 3 });
+    }
+
+    /// Fire an event of a field being entered, with `ctx` in xfa.event;
+    /// for change, the text entered after the scripts had their say.
+    fn entryEvent(r: *Runner, n: *FNode, activity: Activity, ctx: EventCtx) sandbox.Error!?[]const u8 {
+        if (!r.wants(n, activity)) return null;
+        const saved = r.ev;
+        defer r.ev = saved;
+        r.ev = ctx;
+        r.ev.target = n;
+        try r.fire(n, activity);
+        if (activity != .change) return null;
+        return try r.newText(r.a);
+    }
+
+    /// prevText with the selection replaced by change.
+    fn newText(r: *Runner, a: Allocator) sandbox.Error![]const u8 {
+        const p = r.ev.prev_text;
+        const n16 = utf16Len(p);
+        const s = clampIndex(r.ev.sel_start, n16);
+        const e = @max(s, clampIndex(r.ev.sel_end, n16));
+        return std.mem.concat(a, u8, &.{ p[0..utf16Offset(p, s)], r.ev.change, p[utf16Offset(p, e)..] });
+    }
+
+    /// Click field `n` (a button), as the editor does: mouseEnter, enter,
+    /// mouseDown, mouseUp, click, exit, mouseExit.
+    fn clickField(r: *Runner, n: *FNode) sandbox.Error!void {
+        for ([_]Activity{ .mouse_enter, .enter, .mouse_down, .mouse_up, .click, .exit, .mouse_exit }) |act| {
+            _ = try r.entryEvent(n, act, .{ .commit_key = if (act == .exit) 1 else 0 });
+        }
+    }
+
+    fn findSom(r: *Runner, som: []const u8) sandbox.Error!?*FNode {
+        var want: std.ArrayList(u8) = .empty;
+        var it = std.mem.splitScalar(u8, som, '.');
+        var first = true;
+        while (it.next()) |st| {
+            if (!first) try want.append(r.a, '.');
+            first = false;
+            try want.appendSlice(r.a, st);
+            if (std.mem.indexOfScalar(u8, st, '[') == null) try want.appendSlice(r.a, "[0]");
+        }
+        try r.refreshOrder();
+        for (r.order) |n| if (eql(n.som, want.items)) return n;
+        return null;
+    }
+
+    fn runAll(r: *Runner, click: ?[]const u8) !Result {
+        var res: Result = .{};
+        // Fields given a value show the one they had until it is entered.
+        for (r.order) |n| if (n.user != null) {
+            n.loaded = true;
+            n.value = n.prev;
+            n.original = n.prev;
+        };
+        // Opening the form: initialize, calculate, form:ready,
+        // layout:ready and docReady.
+        try r.fireAll(.initialize);
+        try r.calculate();
+        for ([_]Activity{ .form_ready, .layout_ready, .doc_ready }) |act| try r.fireAll(act);
+
+        // The values given are entered, field by field in document order.
+        try r.refreshOrder();
+        for (r.order) |n| if (n.user) |u| if (!n.detached and !r.stopped) try r.enterValue(n, u);
+
+        // A click.
+        if (click) |som| if (try r.findSom(som)) |n| {
+            res.clicked = true;
+            try r.clickField(n);
+        };
+
+        // Calculations, until the values settle; then validations.
+        try r.ensureCalculated();
+        try r.validateAll();
+
+        // Saving: preSave may still change values.
+        try r.fireAll(.pre_save);
+        try r.ensureCalculated();
 
         // What changed.
         var changed: std.ArrayList(*FNode) = .empty;
+        try r.refreshOrder();
         for (r.order) |n| {
-            if (!n.loaded or !n.holdsValue()) continue;
+            if (n.detached or !n.loaded or !n.holdsValue()) continue;
             if (eql(n.value, n.original)) continue;
             try changed.append(r.a, n);
         }
+        // postSave: what it changes is not saved.
+        var kept: std.ArrayList([]const u8) = .empty;
+        for (r.order) |n| try kept.append(r.a, n.value);
+        const order = r.order;
+        r.saved = true;
+        try r.fireAll(.post_save);
+        for (order, kept.items) |n, v| n.value = v;
+
         if (changed.items.len > 0) {
             var names: std.ArrayList(u8) = .empty;
             for (changed.items, 0..) |n, i| {
@@ -722,11 +1124,72 @@ const Runner = struct {
             }
             try r.notes.insert(r.a, 0, .{ .level = .info, .text = try std.fmt.allocPrint(r.a, "scripts set {d} field(s): {s}", .{ changed.items.len, names.items }) });
         }
+        if (r.added > 0 or r.removed > 0) {
+            try r.notes.insert(r.a, 0, .{ .level = .info, .text = try std.fmt.allocPrint(r.a, "scripts added {d} and removed {d} subform instance(s)", .{ r.added, r.removed }) });
+        }
         if (r.dropped_notes > 0) try r.notes.append(r.a, .{ .level = .info, .text = try std.fmt.allocPrint(r.a, "{d} more note(s) from scripts not shown", .{r.dropped_notes}) });
-        return .{ .notes = r.notes.items, .changed = changed.items };
+        res.notes = r.notes.items;
+        res.changed = changed.items;
+        res.added = r.added;
+        res.removed = r.removed;
+        return res;
     }
 
-    fn validationFailed(r: *Runner, label: []const u8, level: Test, msg: []const u8) !void {
+    /// Validations (`<validate>` null, format and script tests), then the
+    /// validationState events of the fields that failed.
+    fn validateAll(r: *Runner) sandbox.Error!void {
+        try r.refreshOrder();
+        var failed: std.ArrayList(*FNode) = .empty;
+        for (r.order) |n| {
+            if (r.stopped) break;
+            if (try r.validateNode(n)) |msg| {
+                n.error_text = msg;
+                try failed.append(r.a, n);
+            }
+        }
+        for (failed.items) |n| try r.fire(n, .validation_state);
+    }
+
+    /// Validate one node; the message when it fails.
+    fn validateNode(r: *Runner, n: *FNode) sandbox.Error!?[]const u8 {
+        if (n.detached or !n.holdsValue() or n.isMember()) return null;
+        const val: ?*const Validate = if (props(n)) |p| (if (p.validate) |*v| v else null) else null;
+        if (val == null and n.mandatory == null) return null;
+        const v = try r.load(n);
+        const label = n.som;
+        const null_test = n.mandatory orelse val.?.null_test;
+        if (v.len == 0) {
+            if (null_test != .disabled) {
+                const msg = (if (val) |x| x.msg_null else null) orelse "a value is required";
+                try r.validationFailed(label, null_test, msg);
+                return msg;
+            }
+            return null;
+        }
+        const x = val orelse return null;
+        if (x.picture) |pic| if (x.format_test != .disabled) {
+            const input: picture.Value = switch (valueType(n.t)) {
+                .decimal, .float, .integer => if (number(v)) |y| .{ .number = y } else .{ .text = v },
+                else => .{ .text = v },
+            };
+            if ((try picture.format(r.a, pic, input, picture.locale(null))) == null) {
+                const msg = x.msg_format orelse try std.fmt.allocPrint(r.a, "the value does not fit the pattern {s}", .{pic});
+                try r.validationFailed(label, x.format_test, msg);
+                return msg;
+            }
+        };
+        if (x.script) |*sc| if (x.script_test != .disabled) {
+            const ok = (try r.exec(n, sc, .validate)) orelse return null;
+            if (!ok) {
+                const msg = x.msg_script orelse "the value is not valid";
+                try r.validationFailed(label, x.script_test, msg);
+                return msg;
+            }
+        };
+        return null;
+    }
+
+    fn validationFailed(r: *Runner, label: []const u8, level: Test, msg: []const u8) sandbox.Error!void {
         try r.note(.warning, "{s}: validation {s}: {s}", .{ label, if (level == .error_) "error" else "warning", msg });
     }
 
@@ -734,7 +1197,7 @@ const Runner = struct {
 
     /// Children of `n` called `name`, looking through unnamed containers
     /// (an index per node, built once).
-    fn childrenNamed(r: *Runner, n: *const FNode, name: []const u8, out: *std.ArrayList(*FNode)) !void {
+    fn childrenNamed(r: *Runner, n: *const FNode, name: []const u8, out: *std.ArrayList(*FNode)) sandbox.Error!void {
         const gop = try r.names.getOrPut(r.a, n);
         if (!gop.found_existing) {
             gop.value_ptr.* = .empty;
@@ -756,7 +1219,7 @@ const Runner = struct {
 
     /// Pick from candidates by index; with none given, the one that
     /// contains the script's node, else the first.
-    fn pick(r: *Runner, cands: []const *FNode, index: sandbox.Index) ![]const Ref {
+    fn pick(r: *Runner, cands: []const *FNode, index: sandbox.Index) sandbox.Error![]const Ref {
         if (cands.len == 0) return &.{};
         var chosen: ?*FNode = null;
         switch (index) {
@@ -839,7 +1302,7 @@ const Runner = struct {
         return null;
     }
 
-    fn scriptObject(r: *Runner, n: *const FNode, name: []const u8) !?HValue {
+    fn scriptObject(r: *Runner, n: *const FNode, name: []const u8) sandbox.Error!?HValue {
         const p = props(n) orelse return null;
         for (p.objects.items) |*o| if (eql(o.name, name)) {
             if (r.lang != .javascript or o.script.lang != .javascript) return r.fail("script objects are supported in JavaScript only");
@@ -849,7 +1312,7 @@ const Runner = struct {
     }
 
     /// The instance manager of subform `name` in scope from `from`.
-    fn manager(r: *Runner, from: *FNode, name: []const u8) !?*Manager {
+    fn manager(r: *Runner, from: *FNode, name: []const u8) sandbox.Error!?*Manager {
         var anc: ?*FNode = from;
         while (anc) |n| : (anc = n.parent) {
             try r.budget.step(1 + n.t.children.items.len);
@@ -857,7 +1320,8 @@ const Runner = struct {
                 const key = .{ found[0], found[1] };
                 if (r.managers.get(key)) |m| return m;
                 const m = try r.a.create(Manager);
-                m.* = .{ .parent = found[0], .t = found[1] };
+                const t = found[1];
+                m.* = .{ .parent = found[0], .t = t, .min = t.min, .max = t.max, .initial = t.initial };
                 try r.managers.put(r.a, key, m);
                 return m;
             }
@@ -874,27 +1338,25 @@ const Runner = struct {
         return null;
     }
 
-    fn instances(r: *Runner, m: *const Manager) ![]*FNode {
+    /// The instances of a manager: the children of its parent made from
+    /// its template subform.
+    fn instances(r: *Runner, m: *const Manager) sandbox.Error![]*FNode {
         try r.budget.step(m.parent.children.items.len);
         var out: std.ArrayList(*FNode) = .empty;
-        try collectInstances(r.tmp, m.parent, m.t, &out, 0);
+        for (m.parent.children.items) |c| if (c.t == m.t) try out.append(r.tmp, c);
         return out.items;
-    }
-
-    fn collectInstances(a: Allocator, n: *FNode, t: *const TNode, out: *std.ArrayList(*FNode), depth: usize) !void {
-        if (depth > xml.max_depth) return;
-        for (n.children.items) |c| {
-            if (c.t == t) {
-                try out.append(a, c);
-            } else if (c.transparent()) try collectInstances(a, c, t, out, depth + 1);
-        }
     }
 
     /// One step from a form node.
     fn stepForm(r: *Runner, n: *FNode, s: sandbox.Step) sandbox.Error![]const Ref {
         var cands: std.ArrayList(*FNode) = .empty;
         switch (s.kind) {
-            .name => try r.childrenNamed(n, s.name, &cands),
+            .name => {
+                try r.childrenNamed(n, s.name, &cands);
+                if (cands.items.len == 0 and s.name.len > 1 and s.name[0] == '_') {
+                    if (try r.manager(n, s.name[1..])) |m| return r.tmp.dupe(Ref, &.{managerRef(m)});
+                }
+            },
             .class => {
                 try r.budget.step(n.children.items.len);
                 for (n.children.items) |c| if (eql(c.className(), s.name)) try cands.append(r.tmp, c);
@@ -1065,22 +1527,48 @@ const Runner = struct {
         try r.budget.step(1);
         if (asForm(obj)) |n| return r.getForm(n, name);
         if (asData(obj)) |d| return r.getData(d, name);
-        if (obj.kind == ref_manager) {
-            const m: *Manager = @ptrCast(@alignCast(obj.ptr));
-            if (eql(name, "count")) return .{ .number = @floatFromInt((try r.instances(m)).len) };
-            if (eql(name, "min")) return .{ .number = @floatFromInt(m.t.min) };
-            if (eql(name, "max")) return .{ .number = if (m.t.max) |x| @floatFromInt(x) else -1 };
-            if (eql(name, "name")) return .{ .string = try std.mem.concat(r.tmp, u8, &.{ "_", m.t.name orelse "" }) };
-            for ([_][]const u8{ "addInstance", "removeInstance", "setInstances", "moveInstance", "insertInstance" }) |meth| {
-                if (eql(name, meth)) return .{ .method = .{ .obj = obj, .name = meth } };
-            }
-            return null;
+        switch (obj.kind) {
+            ref_manager => return r.getManager(asManager(obj), name),
+            ref_occur => {
+                const m = asManager(obj);
+                if (eql(name, "min")) return .{ .number = @floatFromInt(m.min) };
+                if (eql(name, "max")) return .{ .number = if (m.max) |x| @floatFromInt(x) else -1 };
+                if (eql(name, "initial")) return .{ .number = @floatFromInt(m.initial) };
+                if (eql(name, "className")) return .{ .string = "occur" };
+                if (eql(name, "parent")) return .{ .ref = managerRef(m) };
+                return null;
+            },
+            ref_prop => return r.getProp(@ptrCast(@alignCast(obj.ptr)), name),
+            else => {},
         }
         if (r.asPseudo(obj)) |p| return r.getPseudo(p, name);
         return null;
     }
 
-    const form_methods = [_][]const u8{ "resolveNode", "resolveNodes", "execCalculate", "execValidate", "execInitialize", "execEvent", "boundItem", "getDisplayItem", "getSaveItem", "isPropertySpecified", "clearItems", "addItem", "deleteItem", "setItems", "getItemState", "setItemState" };
+    const manager_methods = [_][]const u8{ "addInstance", "removeInstance", "setInstances", "moveInstance", "insertInstance" };
+
+    fn getManager(r: *Runner, m: *Manager, name: []const u8) sandbox.Error!?HValue {
+        if (eql(name, "count")) return .{ .number = @floatFromInt(try r.instanceCount(m)) };
+        if (eql(name, "min")) return .{ .number = @floatFromInt(m.min) };
+        if (eql(name, "max")) return .{ .number = if (m.max) |x| @floatFromInt(x) else -1 };
+        if (eql(name, "occur")) return .{ .ref = .{ .ptr = m, .kind = ref_occur } };
+        if (eql(name, "name")) return .{ .string = try std.mem.concat(r.tmp, u8, &.{ "_", m.t.name orelse "" }) };
+        if (eql(name, "className")) return .{ .string = "instanceManager" };
+        if (eql(name, "parent")) return .{ .ref = formRef(m.parent) };
+        for (manager_methods) |meth| if (eql(name, meth)) return .{ .method = .{ .obj = managerRef(m), .name = meth } };
+        return null;
+    }
+
+    const form_methods = [_][]const u8{
+        "resolveNode",    "resolveNodes", "execCalculate",       "execValidate",   "execInitialize", "execEvent",  "boundItem",
+        "getDisplayItem", "getSaveItem",  "isPropertySpecified", "clearItems",     "addItem",        "deleteItem", "setItems",
+        "getItemState",   "setItemState", "getElement",          "clearErrorList",
+    };
+
+    /// Presentation properties that are objects (`this.border.fill ...`).
+    const prop_roots = [_][]const u8{ "border", "font", "caption", "margin", "para", "ui", "assist", "traversal", "keep", "breakBefore", "breakAfter", "overflow", "bookend", "desc", "extras", "bind", "format", "validate", "calculate", "picture", "value" };
+    /// Presentation properties that are text (layout, colours).
+    const prop_scalars = [_][]const u8{ "fillColor", "borderColor", "borderWidth", "fontColor", "h", "w", "x", "y", "minH", "minW", "maxH", "maxW", "hAlign", "vAlign", "layout", "locale", "anchorType", "colSpan", "relevant", "rotate", "columnWidths", "validationMessage", "formatMessage", "mandatoryMessage", "use", "usehref", "id" };
 
     fn getForm(r: *Runner, n: *FNode, name: []const u8) sandbox.Error!?HValue {
         if (eql(name, "rawValue")) return if (n.holdsValue()) try r.typed(n) else .null;
@@ -1108,8 +1596,11 @@ const Runner = struct {
             }
             return .{ .list = try r.tmp.dupe(Ref, &.{formRef(n)}) };
         }
-        if (eql(name, "instanceManager")) {
-            if (n.parent) |p| if (n.t.name) |nm| if (try r.manager(p, nm)) |m| return .{ .ref = .{ .ptr = m, .kind = ref_manager } };
+        if (eql(name, "instanceManager") or eql(name, "occur")) {
+            if (n.parent) |p| if (n.t.name) |nm| if (try r.manager(p, nm)) |m| {
+                if (eql(name, "occur")) return .{ .ref = .{ .ptr = m, .kind = ref_occur } };
+                return .{ .ref = managerRef(m) };
+            };
             return .null;
         }
         if (eql(name, "presence")) return .{ .string = n.presence orelse (if (props(n)) |p| p.presence else null) orelse "visible" };
@@ -1122,7 +1613,12 @@ const Runner = struct {
                 .error_ => "error",
             } };
         }
-        if (eql(name, "length") and n.t.kind == .field and n.t.ui == .choice) return .{ .number = @floatFromInt(n.t.items.len) };
+        if (eql(name, "errorText")) return .{ .string = n.error_text orelse "" };
+        if (eql(name, "toolTip")) return .{ .string = try r.attr(n, "assist.toolTip.value") };
+        if (n.t.kind == .field and n.t.ui == .choice) {
+            if (eql(name, "length")) return .{ .number = @floatFromInt(displayItems(n).len) };
+            if (eql(name, "selectedIndex")) return .{ .number = try r.selectedIndex(n) };
+        }
         for (form_methods) |m| if (eql(name, m)) return .{ .method = .{ .obj = formRef(n), .name = m } };
         // A child.
         var cands: std.ArrayList(*FNode) = .empty;
@@ -1131,9 +1627,151 @@ const Runner = struct {
             const refs = try r.pick(cands.items, .none);
             if (refs.len > 0) return .{ .ref = refs[0] };
         }
-        if (name.len > 1 and name[0] == '_') if (try r.manager(n, name[1..])) |m| return .{ .ref = .{ .ptr = m, .kind = ref_manager } };
+        if (name.len > 1 and name[0] == '_') if (try r.manager(n, name[1..])) |m| return .{ .ref = managerRef(m) };
         if (try r.scriptObject(n, name)) |so| return so;
+        for (prop_roots) |p| if (eql(name, p)) return .{ .ref = try r.propRef(n, name) };
+        for (prop_scalars) |p| if (eql(name, p)) return .{ .string = try r.attr(n, name) };
         return null;
+    }
+
+    // Presentation properties: kept for the rest of the fill (nothing
+    // here draws the form), with the template's values where they matter.
+
+    fn propRef(r: *Runner, owner: *FNode, path: []const u8) sandbox.Error!Ref {
+        const p = try r.tmp.create(Prop);
+        p.* = .{ .owner = owner, .path = path };
+        return .{ .ptr = p, .kind = ref_prop };
+    }
+
+    fn attrKey(r: *Runner, a: Allocator, owner: *const FNode, path: []const u8) sandbox.Error![]const u8 {
+        _ = r;
+        return std.fmt.allocPrint(a, "{x}:{s}", .{ @intFromPtr(owner), path });
+    }
+
+    /// The text of a presentation property.
+    fn attr(r: *Runner, owner: *FNode, path: []const u8) sandbox.Error![]const u8 {
+        if (r.attrs.get(try r.attrKey(r.tmp, owner, path))) |v| return v;
+        if (eql(path, "assist.toolTip.value")) return owner.t.tooltip orelse "";
+        if (eql(path, "caption.value.text.value")) return owner.t.caption orelse "";
+        if (std.mem.endsWith(u8, path, "presence") or eql(path, "relevant")) return if (eql(path, "relevant")) "" else "visible";
+        const p = props(owner);
+        if (p) |pp| if (pp.validate) |v| {
+            if (eql(path, "validationMessage")) return v.msg_script orelse "";
+            if (eql(path, "formatMessage")) return v.msg_format orelse "";
+            if (eql(path, "mandatoryMessage")) return v.msg_null orelse "";
+        };
+        return "";
+    }
+
+    fn setAttr(r: *Runner, owner: *FNode, path: []const u8, v: HValue) sandbox.Error!void {
+        const text = switch (v) {
+            .string => |s| s,
+            .number => |x| try picture.numberText(r.tmp, x),
+            .boolean => |b| if (b) "1" else "0",
+            .null, .undefined => "",
+            else => return r.fail("a property takes text"),
+        };
+        try r.account(text.len + path.len + 32);
+        try r.attrs.put(r.a, try r.attrKey(r.a, owner, path), try r.a.dupe(u8, text));
+    }
+
+    /// Steps under a presentation property that are objects, not text.
+    fn propObject(parent_path: []const u8, name: []const u8) bool {
+        const last = if (std.mem.lastIndexOfScalar(u8, parent_path, '.')) |i| parent_path[i + 1 ..] else parent_path;
+        if (eql(name, "value")) return eql(last, "caption") or eql(last, "items");
+        if (eql(name, "text")) return eql(last, "value");
+        const objects = [_][]const u8{ "fill", "color", "edge", "corner", "border", "font", "caption", "margin", "para", "ui", "oneOfChild", "assist", "toolTip", "speak", "linear", "radial", "pattern", "stipple", "solid", "checkButton", "textEdit", "choiceList", "numericEdit", "dateTimeEdit", "button", "imageEdit", "signature", "passwordEdit", "barcode", "comb", "picture", "message", "script", "extras", "desc", "traversal", "keep", "items", "exData", "decimal", "float", "integer", "date", "time", "dateTime", "boolean", "image" };
+        for (objects) |o| if (eql(name, o)) return true;
+        return false;
+    }
+
+    fn getProp(r: *Runner, p: *Prop, name: []const u8) sandbox.Error!?HValue {
+        if (eql(name, "className")) {
+            const last = if (std.mem.lastIndexOfScalar(u8, p.path, '.')) |i| p.path[i + 1 ..] else p.path;
+            return .{ .string = last };
+        }
+        if (eql(name, "parent")) return .{ .ref = formRef(p.owner) };
+        if (eql(name, "getElement") or eql(name, "isPropertySpecified") or eql(name, "setElement")) return .{ .method = .{ .obj = .{ .ptr = p, .kind = ref_prop }, .name = name } };
+        if (eql(name, "nodes")) return .{ .list = &.{} };
+        const path = try std.mem.concat(r.tmp, u8, &.{ p.path, ".", name });
+        if (path.len > 512) return r.fail("property path too long");
+        if (propObject(p.path, name)) return .{ .ref = try r.propRef(p.owner, path) };
+        return .{ .string = try r.attr(p.owner, path) };
+    }
+
+    // Choice lists
+
+    fn displayItems(n: *const FNode) []const []const u8 {
+        if (n.items) |it| return it.display.items;
+        return n.t.items;
+    }
+
+    /// The save value of item `i` (its display text without one).
+    fn saveItem(n: *const FNode, i: usize) []const u8 {
+        const save = if (n.items) |it| it.save.items else n.t.save;
+        if (i < save.len) return save[i];
+        return displayItems(n)[i];
+    }
+
+    fn itemsOf(r: *Runner, n: *FNode) sandbox.Error!*Items {
+        if (n.items) |it| return it;
+        const it = try r.a.create(Items);
+        it.* = .{};
+        try it.display.appendSlice(r.a, n.t.items);
+        try it.save.appendSlice(r.a, n.t.save);
+        n.items = it;
+        return it;
+    }
+
+    fn addItem(r: *Runner, n: *FNode, display: []const u8, save: ?[]const u8) sandbox.Error!void {
+        const it = try r.itemsOf(n);
+        if (it.display.items.len >= 100_000) return r.fail("too many list items");
+        try r.account(display.len + (if (save) |s| s.len else 0) + 32);
+        if (save != null or it.save.items.len > 0) {
+            // Save values for the items before, as their display texts.
+            while (it.save.items.len < it.display.items.len) try it.save.append(r.a, it.display.items[it.save.items.len]);
+            try it.save.append(r.a, try r.a.dupe(u8, save orelse display));
+        }
+        try it.display.append(r.a, try r.a.dupe(u8, display));
+    }
+
+    fn itemSelected(r: *Runner, n: *FNode, i: usize) sandbox.Error!bool {
+        const v = try r.load(n);
+        const save = saveItem(n, i);
+        var it = std.mem.splitScalar(u8, v, '\n');
+        while (it.next()) |x| if (eql(x, save) or eql(x, displayItems(n)[i])) return true;
+        return false;
+    }
+
+    fn selectedIndex(r: *Runner, n: *FNode) sandbox.Error!f64 {
+        for (0..displayItems(n).len) |i| if (try r.itemSelected(n, i)) return @floatFromInt(i);
+        return -1;
+    }
+
+    fn setItemState(r: *Runner, n: *FNode, i: usize, on: bool) sandbox.Error!void {
+        const save = saveItem(n, i);
+        if (!n.t.multi_select) {
+            if (on) return r.setText(n, save);
+            if (try r.itemSelected(n, i)) try r.setText(n, "");
+            return;
+        }
+        var out: std.ArrayList(u8) = .empty;
+        var found = false;
+        var it = std.mem.splitScalar(u8, try r.load(n), '\n');
+        while (it.next()) |x| {
+            if (x.len == 0) continue;
+            if (eql(x, save) or eql(x, displayItems(n)[i])) {
+                found = true;
+                if (!on) continue;
+            }
+            if (out.items.len > 0) try out.append(r.tmp, '\n');
+            try out.appendSlice(r.tmp, x);
+        }
+        if (on and !found) {
+            if (out.items.len > 0) try out.append(r.tmp, '\n');
+            try out.appendSlice(r.tmp, save);
+        }
+        try r.setText(n, out.items);
     }
 
     fn getData(r: *Runner, d: *xfa.DNode, name: []const u8) sandbox.Error!?HValue {
@@ -1181,13 +1819,21 @@ const Runner = struct {
                 }
             },
             .event => {
-                if (eql(name, "name")) return .{ .string = r.event.text() };
-                if (eql(name, "target")) return .{ .ref = formRef(r.this) };
-                for ([_][]const u8{ "change", "newText", "prevText", "fullText", "newContentType", "prevContentType", "soapFaultCode", "soapFaultString" }) |s| {
+                const ev = &r.ev;
+                if (eql(name, "name")) return .{ .string = r.event.name() };
+                if (eql(name, "target")) return .{ .ref = formRef(ev.target orelse r.this) };
+                if (eql(name, "change")) return .{ .string = ev.change };
+                if (eql(name, "prevText")) return .{ .string = ev.prev_text };
+                if (eql(name, "fullText")) return .{ .string = if (r.event == .change) try r.newText(r.tmp) else ev.full_text };
+                if (eql(name, "newText")) return .{ .string = if (r.event == .change) try r.newText(r.tmp) else ev.full_text };
+                if (eql(name, "selStart")) return .{ .number = ev.sel_start };
+                if (eql(name, "selEnd")) return .{ .number = ev.sel_end };
+                if (eql(name, "commitKey")) return .{ .number = ev.commit_key };
+                if (eql(name, "cancelAction")) return .{ .boolean = ev.cancel };
+                for ([_][]const u8{ "newContentType", "prevContentType", "soapFaultCode", "soapFaultString" }) |s| {
                     if (eql(name, s)) return .{ .string = "" };
                 }
-                for ([_][]const u8{ "commitKey", "selEnd", "selStart" }) |s| if (eql(name, s)) return .{ .number = 0 };
-                for ([_][]const u8{ "keyDown", "modifier", "shift", "reenter", "cancelAction" }) |s| if (eql(name, s)) return .{ .boolean = false };
+                for ([_][]const u8{ "keyDown", "modifier", "shift", "reenter" }) |s| if (eql(name, s)) return .{ .boolean = false };
             },
             .layout => {
                 for ([_][]const u8{ "page", "pageCount", "absPage", "absPageCount", "absPageCountInBatch", "pageSpan", "sheet", "sheetCount", "sheetInBatch", "sheetCountInBatch", "h", "w", "x", "y", "relayout", "pageContent" }) |m| {
@@ -1243,6 +1889,24 @@ const Runner = struct {
                 n.mandatory = testLevel(s, .disabled);
                 return true;
             }
+            if (eql(name, "selectedIndex") and n.t.kind == .field and n.t.ui == .choice) {
+                const x = argNumber(&.{v}, 0) orelse return r.fail("selectedIndex takes a number");
+                if (x < 0) {
+                    try r.setText(n, "");
+                    return true;
+                }
+                const i = r.itemIndex(n, x) orelse return r.fail("no such list item");
+                try r.setText(n, saveItem(n, i));
+                return true;
+            }
+            if (eql(name, "toolTip")) {
+                try r.setAttr(n, "assist.toolTip.value", v);
+                return true;
+            }
+            for (prop_scalars) |p| if (eql(name, p)) {
+                try r.setAttr(n, name, v);
+                return true;
+            };
             return false;
         }
         if (asData(obj)) |d| {
@@ -1257,8 +1921,55 @@ const Runner = struct {
             try r.writeData(d, text);
             return true;
         }
-        if (obj.kind == ref_manager and eql(name, "count")) return r.fail("changing the number of subform instances is not supported");
-        if (r.asPseudo(obj)) |p| if (p == .event) return true;
+        switch (obj.kind) {
+            ref_manager => {
+                if (!eql(name, "count")) return false;
+                const x = argNumber(&.{v}, 0) orelse return r.fail("count takes a number");
+                try r.setInstances(asManager(obj), x);
+                return true;
+            },
+            ref_occur => {
+                const m = asManager(obj);
+                const x = argNumber(&.{v}, 0) orelse return r.fail("occur values are numbers");
+                if (!(x >= -1 and x <= 1e6)) return r.fail("not an occurrence count");
+                if (eql(name, "max")) {
+                    m.max = if (x < 0) null else @intFromFloat(x);
+                } else if (x < 0) {
+                    return r.fail("not an occurrence count");
+                } else if (eql(name, "min")) {
+                    m.min = @intFromFloat(x);
+                } else if (eql(name, "initial")) {
+                    m.initial = @intFromFloat(x);
+                } else return false;
+                return true;
+            },
+            ref_prop => {
+                const p: *Prop = @ptrCast(@alignCast(obj.ptr));
+                if (propObject(p.path, name)) return r.fail("not a property that takes a value");
+                const path = try std.mem.concat(r.tmp, u8, &.{ p.path, ".", name });
+                if (path.len > 512) return r.fail("property path too long");
+                try r.setAttr(p.owner, path, v);
+                return true;
+            },
+            else => {},
+        }
+        if (r.asPseudo(obj)) |p| if (p == .event) {
+            if (eql(name, "change")) {
+                const s = try argText(a, &.{v}, 0);
+                try r.account(s.len);
+                r.ev.change = try r.a.dupe(u8, s);
+            } else if (eql(name, "selStart") or eql(name, "selEnd")) {
+                const x = argNumber(&.{v}, 0) orelse 0;
+                if (eql(name, "selStart")) r.ev.sel_start = x else r.ev.sel_end = x;
+            } else if (eql(name, "cancelAction")) {
+                r.ev.cancel = switch (v) {
+                    .boolean => |b| b,
+                    .number => |x| x != 0,
+                    else => false,
+                };
+            }
+            return true;
+        };
         return false;
     }
 
@@ -1266,6 +1977,8 @@ const Runner = struct {
     /// (it goes into the data with the others), else the data itself.
     fn writeData(r: *Runner, d: *xfa.DNode, text: []const u8) sandbox.Error!void {
         if (r.bound.get(d)) |n| return r.setText(n, text);
+        // After the save, changes to the data are not kept.
+        if (r.saved) return;
         try r.account(text.len + 64);
         r.f.setValue(d, .{ .one = try r.a.dupe(u8, text) }) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
@@ -1274,7 +1987,7 @@ const Runner = struct {
     }
 
     /// The text of a data value, as the field bound to it has it now.
-    fn dataValue(r: *Runner, d: *xfa.DNode) ![]const u8 {
+    fn dataValue(r: *Runner, d: *xfa.DNode) sandbox.Error![]const u8 {
         if (r.bound.get(d)) |n| return r.load(n);
         return dataText(r.tmp, d);
     }
@@ -1284,6 +1997,10 @@ const Runner = struct {
         if (asData(obj)) |d| {
             const t = try r.dataValue(d);
             return if (t.len == 0) .null else .{ .string = t };
+        }
+        if (obj.kind == ref_prop) {
+            const p: *Prop = @ptrCast(@alignCast(obj.ptr));
+            return .{ .string = try r.attr(p.owner, p.path) };
         }
         return null;
     }
@@ -1308,6 +2025,41 @@ const Runner = struct {
         };
     }
 
+    /// A number argument (also given as text or a boolean); null when
+    /// missing or not a number.
+    fn argNumber(args: []const HValue, i: usize) ?f64 {
+        if (i >= args.len) return null;
+        const x: f64 = switch (args[i]) {
+            .number => |x| x,
+            .boolean => |b| if (b) 1 else 0,
+            .string => |s| number(s) orelse return null,
+            else => return null,
+        };
+        return if (std.math.isFinite(x)) x else null;
+    }
+
+    fn argBool(args: []const HValue, i: usize, default: bool) bool {
+        if (i >= args.len) return default;
+        return switch (args[i]) {
+            .boolean => |b| b,
+            .number => |x| x != 0 and !std.math.isNan(x),
+            .string => |s| !(s.len == 0 or eql(s, "0") or eql(s, "false")),
+            .undefined, .null => default,
+            else => true,
+        };
+    }
+
+    /// An index into a list of `len` things, from a number.
+    fn indexIn(x: f64, len: usize) ?usize {
+        if (!(x >= 0 and x < @as(f64, @floatFromInt(len)))) return null;
+        return @intFromFloat(@floor(x));
+    }
+
+    fn itemIndex(r: *Runner, n: *const FNode, x: f64) ?usize {
+        _ = r;
+        return indexIn(x, displayItems(n).len);
+    }
+
     fn call(r: *Runner, a: Allocator, obj: Ref, name: []const u8, args: []const HValue) sandbox.Error!?HValue {
         try r.budget.step(1);
         if (eql(name, "resolveNode") or eql(name, "resolveNodes")) {
@@ -1317,38 +2069,24 @@ const Runner = struct {
             if (eql(name, "resolveNodes")) return .{ .list = refs };
             return if (refs.len > 0) .{ .ref = refs[0] } else .null;
         }
-        if (asForm(obj)) |n| {
-            if (eql(name, "boundItem")) {
-                const display = try argText(a, args, 0);
-                for (n.t.items, 0..) |item, i| if (eql(item, display)) return .{ .string = if (i < n.t.save.len) n.t.save[i] else item };
-                return .{ .string = display };
-            }
-            if (eql(name, "getDisplayItem") or eql(name, "getSaveItem")) {
-                const x = if (args.len > 0 and args[0] == .number) args[0].number else 0;
-                if (!(x >= 0 and x < 1e9)) return .null;
-                const i: usize = @intFromFloat(x);
-                const list = if (eql(name, "getSaveItem") and n.t.save.len > 0) n.t.save else n.t.items;
-                return if (i < list.len) .{ .string = list[i] } else .null;
-            }
-            if (eql(name, "isPropertySpecified")) return .{ .boolean = false };
-            if (std.mem.startsWith(u8, name, "exec")) return .{ .boolean = true };
-            for (form_methods) |m| if (eql(name, m)) return r.fail("changing the items of a list is not supported");
-            return null;
-        }
-        if (obj.kind == ref_manager) return r.fail("changing the number of subform instances is not supported");
-        if (r.asPseudo(obj)) |p| switch (p) {
-            .host => {
-                if (eql(name, "messageBox")) {
-                    const msg = try argText(a, args, 0);
-                    try r.note(.info, "{s} ({s}): message: {s}", .{ r.this.som, r.event.text(), msg });
-                    return .{ .number = 1 };
+        if (asForm(obj)) |n| return r.callForm(a, n, name, args);
+        switch (obj.kind) {
+            ref_manager => return r.callManager(asManager(obj), name, args),
+            ref_prop => {
+                const p: *Prop = @ptrCast(@alignCast(obj.ptr));
+                if (eql(name, "getElement")) {
+                    const el = try argText(a, args, 0);
+                    if (el.len == 0 or el.len > 64) return .null;
+                    const k = argNumber(args, 1) orelse 0;
+                    const path = try std.fmt.allocPrint(r.tmp, "{s}.{s}[{d}]", .{ p.path, el, @as(u32, @intFromFloat(@min(@max(k, 0), 1000))) });
+                    return .{ .ref = try r.propRef(p.owner, path) };
                 }
-                if (eql(name, "response")) return .null;
-                if (eql(name, "getFocus")) return .null;
-                if (eql(name, "resetData") or eql(name, "importData") or eql(name, "exportData") or eql(name, "print") or eql(name, "gotoURL"))
-                    return r.fail("this host function is not available while filling");
-                return .undefined;
+                return .{ .boolean = false };
             },
+            else => {},
+        }
+        if (r.asPseudo(obj)) |p| switch (p) {
+            .host => return r.callHost(a, name, args),
             .layout => {
                 if (eql(name, "pageCount") or eql(name, "absPageCount") or eql(name, "sheetCount") or eql(name, "absPageCountInBatch") or eql(name, "sheetCountInBatch")) return .{ .number = 1 };
                 if (eql(name, "page") or eql(name, "sheet") or eql(name, "pageSpan")) return .{ .number = 1 };
@@ -1356,10 +2094,476 @@ const Runner = struct {
                 if (eql(name, "relayout")) return .undefined;
                 return .{ .number = 0 };
             },
-            .form => return .{ .boolean = true },
+            .form => {
+                if (eql(name, "recalculate") or eql(name, "execCalculate")) {
+                    r.dirty = true;
+                    try r.calculate();
+                    return .{ .boolean = true };
+                }
+                if (eql(name, "execValidate")) return .{ .boolean = try r.validateTree(r.root) };
+                if (eql(name, "execInitialize")) {
+                    try r.initializeTree(r.root);
+                    return .{ .boolean = true };
+                }
+                if (eql(name, "remerge")) return r.fail("merging the form with its data again is not supported while filling");
+                return .{ .boolean = true };
+            },
             else => return null,
         };
         return null;
+    }
+
+    fn callForm(r: *Runner, a: Allocator, n: *FNode, name: []const u8, args: []const HValue) sandbox.Error!?HValue {
+        const choice = n.t.kind == .field and n.t.ui == .choice;
+        if (eql(name, "boundItem")) {
+            const display = try argText(a, args, 0);
+            for (displayItems(n), 0..) |item, i| if (eql(item, display)) return .{ .string = saveItem(n, i) };
+            return .{ .string = display };
+        }
+        if (eql(name, "getDisplayItem") or eql(name, "getSaveItem")) {
+            const i = indexIn(argNumber(args, 0) orelse return .null, displayItems(n).len) orelse return .null;
+            return .{ .string = if (eql(name, "getSaveItem")) saveItem(n, i) else displayItems(n)[i] };
+        }
+        if (eql(name, "getItemState")) {
+            const i = indexIn(argNumber(args, 0) orelse return .{ .boolean = false }, displayItems(n).len) orelse return .{ .boolean = false };
+            return .{ .boolean = try r.itemSelected(n, i) };
+        }
+        if (eql(name, "setItemState")) {
+            if (!choice) return r.fail("setItemState is a method of choice lists");
+            const i = indexIn(argNumber(args, 0) orelse return r.fail("setItemState takes an item index"), displayItems(n).len) orelse return r.fail("no such list item");
+            try r.setItemState(n, i, argBool(args, 1, true));
+            return .undefined;
+        }
+        if (eql(name, "addItem")) {
+            if (!choice) return r.fail("addItem is a method of choice lists");
+            const display = try argText(a, args, 0);
+            const save: ?[]const u8 = if (args.len > 1 and args[1] != .undefined and args[1] != .null) try argText(a, args, 1) else null;
+            try r.addItem(n, display, save);
+            return .undefined;
+        }
+        if (eql(name, "clearItems")) {
+            if (!choice) return r.fail("clearItems is a method of choice lists");
+            const it = try r.itemsOf(n);
+            it.display.clearRetainingCapacity();
+            it.save.clearRetainingCapacity();
+            return .undefined;
+        }
+        if (eql(name, "deleteItem")) {
+            if (!choice) return r.fail("deleteItem is a method of choice lists");
+            const i = indexIn(argNumber(args, 0) orelse return .{ .boolean = false }, displayItems(n).len) orelse return .{ .boolean = false };
+            const it = try r.itemsOf(n);
+            _ = it.display.orderedRemove(i);
+            if (i < it.save.items.len) _ = it.save.orderedRemove(i);
+            return .{ .boolean = true };
+        }
+        if (eql(name, "setItems")) {
+            if (!choice) return r.fail("setItems is a method of choice lists");
+            const text = try argText(a, args, 0);
+            const per: usize = if (argNumber(args, 1)) |x| (if (x >= 2) 2 else 1) else 1;
+            const it = try r.itemsOf(n);
+            it.display.clearRetainingCapacity();
+            it.save.clearRetainingCapacity();
+            var parts = std.mem.splitScalar(u8, text, ',');
+            while (parts.next()) |d| {
+                const save = if (per == 2) parts.next() else null;
+                try r.addItem(n, d, save);
+            }
+            return .{ .boolean = true };
+        }
+        if (eql(name, "isPropertySpecified")) return .{ .boolean = false };
+        if (eql(name, "getElement")) {
+            const el = try argText(a, args, 0);
+            if (el.len == 0 or el.len > 64) return .null;
+            return .{ .ref = try r.propRef(n, try r.a.dupe(u8, el)) };
+        }
+        if (eql(name, "clearErrorList")) return .undefined;
+        if (eql(name, "execCalculate")) {
+            try r.calculateTree(n);
+            return .{ .boolean = true };
+        }
+        if (eql(name, "execValidate")) return .{ .boolean = try r.validateTree(n) };
+        if (eql(name, "execInitialize")) {
+            try r.initializeTree(n);
+            return .{ .boolean = true };
+        }
+        if (eql(name, "execEvent")) {
+            const which = try argText(a, args, 0);
+            if (eql(which, "calculate")) {
+                try r.calculateTree(n);
+            } else if (eql(which, "validate")) {
+                _ = try r.validateTree(n);
+            } else {
+                const act = Activity.of(which, "$") orelse Activity.of(which, "$host") orelse
+                    (if (eql(which, "ready")) Activity.form_ready else return r.fail("unknown event"));
+                try r.fire(n, act);
+            }
+            return .undefined;
+        }
+        return null;
+    }
+
+    fn callHost(r: *Runner, a: Allocator, name: []const u8, args: []const HValue) sandbox.Error!?HValue {
+        if (eql(name, "messageBox")) {
+            const msg = try argText(a, args, 0);
+            try r.note(.info, "{s} ({s}): message: {s}", .{ r.this.som, r.event.text(), msg });
+            // No one to answer: OK, or Yes to a question.
+            const buttons = argNumber(args, 3) orelse 0;
+            return .{ .number = if (buttons == 2 or buttons == 3) 4 else 1 };
+        }
+        if (eql(name, "response")) {
+            const q = try argText(a, args, 0);
+            try r.note(.info, "{s} ({s}): question: {s}", .{ r.this.som, r.event.text(), q });
+            if (args.len > 2 and args[2] != .undefined and args[2] != .null) return .{ .string = try argText(a, args, 2) };
+            return .null;
+        }
+        if (eql(name, "getFocus")) return .null;
+        if (eql(name, "resetData")) {
+            try r.resetData(a, args);
+            return .undefined;
+        }
+        if (eql(name, "print") or eql(name, "gotoURL")) {
+            try r.note(.info, "{s} ({s}): {s} is not done while filling", .{ r.this.som, r.event.text(), name });
+            return .undefined;
+        }
+        if (eql(name, "importData") or eql(name, "exportData"))
+            return r.fail("importing and exporting data is not available while filling");
+        return .undefined;
+    }
+
+    /// xfa.host.resetData: the fields named (a comma-separated list of SOM
+    /// expressions), or all of them, get their default values back.
+    fn resetData(r: *Runner, a: Allocator, args: []const HValue) sandbox.Error!void {
+        const list = std.mem.trim(u8, try argText(a, args, 0), " \t\r\n");
+        var roots: std.ArrayList(*FNode) = .empty;
+        if (list.len == 0) {
+            try roots.append(r.tmp, r.root);
+        } else {
+            var it = std.mem.splitScalar(u8, list, ',');
+            while (it.next()) |som| for (try r.resolveSom(r.root, som)) |ref| if (asForm(ref)) |n| try roots.append(r.tmp, n);
+        }
+        for (roots.items) |top| {
+            var stack: std.ArrayList(*FNode) = .empty;
+            try stack.append(r.tmp, top);
+            while (stack.pop()) |n| {
+                try r.budget.step(1);
+                if (n.holdsValue() and !n.isMember()) {
+                    try r.setText(n, n.t.default orelse "");
+                    n.user = null;
+                }
+                try stack.appendSlice(r.tmp, n.children.items);
+            }
+        }
+    }
+
+    /// execCalculate: the calculations of `top` and below, once.
+    fn calculateTree(r: *Runner, top: *FNode) sandbox.Error!void {
+        var stack: std.ArrayList(*FNode) = .empty;
+        try stack.append(r.tmp, top);
+        while (stack.pop()) |n| {
+            try r.budget.step(1);
+            var i = n.children.items.len;
+            while (i > 0) {
+                i -= 1;
+                try stack.append(r.tmp, n.children.items[i]);
+            }
+            const p = props(n) orelse continue;
+            const calc: *const Script = if (p.calculate) |*c| c else continue;
+            // A calculation asking for itself.
+            if (n == r.this and r.event == .calculate) continue;
+            if (p.override == .disabled) continue;
+            _ = try r.exec(n, calc, .calculate);
+        }
+    }
+
+    /// execValidate: whether `top` and what is below pass their
+    /// validations.
+    fn validateTree(r: *Runner, top: *FNode) sandbox.Error!bool {
+        var ok = true;
+        var stack: std.ArrayList(*FNode) = .empty;
+        try stack.append(r.tmp, top);
+        while (stack.pop()) |n| {
+            try r.budget.step(1);
+            var i = n.children.items.len;
+            while (i > 0) {
+                i -= 1;
+                try stack.append(r.tmp, n.children.items[i]);
+            }
+            if (n == r.this and r.event == .validate) continue;
+            if (try r.validateNode(n)) |msg| {
+                n.error_text = msg;
+                ok = false;
+            }
+        }
+        return ok;
+    }
+
+    /// execInitialize: the initialize events of `top` and below.
+    fn initializeTree(r: *Runner, top: *FNode) sandbox.Error!void {
+        var stack: std.ArrayList(*FNode) = .empty;
+        try stack.append(r.tmp, top);
+        while (stack.pop()) |n| {
+            try r.budget.step(1);
+            var i = n.children.items.len;
+            while (i > 0) {
+                i -= 1;
+                try stack.append(r.tmp, n.children.items[i]);
+            }
+            if (n == r.this and r.event == .initialize) continue;
+            try r.fire(n, .initialize);
+        }
+    }
+
+    // Instance managers
+
+    fn callManager(r: *Runner, m: *Manager, name: []const u8, args: []const HValue) sandbox.Error!?HValue {
+        if (eql(name, "addInstance")) return .{ .ref = formRef(try r.addInstance(m, argBool(args, 0, false), null)) };
+        if (eql(name, "insertInstance")) {
+            const x = argNumber(args, 0) orelse return r.fail("insertInstance takes an index");
+            const i = indexIn(x, (try r.instanceCount(m)) + 1) orelse return r.managerError(m, "there is no place {d} to insert an instance", .{x});
+            return .{ .ref = formRef(try r.addInstance(m, argBool(args, 1, false), i)) };
+        }
+        if (eql(name, "removeInstance")) {
+            try r.removeInstance(m, argNumber(args, 0) orelse return r.fail("removeInstance takes an index"));
+            return .undefined;
+        }
+        if (eql(name, "setInstances")) {
+            try r.setInstances(m, argNumber(args, 0) orelse return r.fail("setInstances takes a number"));
+            return .undefined;
+        }
+        if (eql(name, "moveInstance")) {
+            const from = argNumber(args, 0) orelse return r.fail("moveInstance takes two indexes");
+            const to = argNumber(args, 1) orelse return r.fail("moveInstance takes two indexes");
+            try r.moveInstance(m, from, to);
+            return .undefined;
+        }
+        return null;
+    }
+
+    fn managerError(r: *Runner, m: *const Manager, comptime fmt: []const u8, args: anytype) sandbox.Error {
+        r.d.message = std.fmt.allocPrint(r.tmp, "_{s}: " ++ fmt, .{m.t.name orelse ""} ++ args) catch "the instance manager refused";
+        return error.ScriptError;
+    }
+
+    /// Instances may change: in an XFA-only form, before it is saved.
+    fn mutable(r: *Runner, m: *const Manager) sandbox.Error!void {
+        if (!r.f.dynamic) return r.managerError(m, "subform instances cannot be added, removed or moved in a static form (its AcroForm fields are fixed)", .{});
+        if (r.saved) return r.managerError(m, "subform instances cannot change once the form is saved", .{});
+    }
+
+    /// Add an instance (at `at`, else after the last one).
+    fn addInstance(r: *Runner, m: *Manager, merge: bool, at: ?usize) sandbox.Error!*FNode {
+        try r.mutable(m);
+        const count = try r.instanceCount(m);
+        if (m.max) |mx| if (count >= mx) return r.managerError(m, "there may be no more than {d} instance(s) (occur max)", .{mx});
+        const k = @min(at orelse count, count);
+        const scope = m.parent.scope orelse r.f.data;
+        try r.budget.step(1 + m.t.children.items.len);
+        const node = r.f.newInstance(m.parent, m.t, scope, count, merge) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => r.managerError(m, "the form would grow too large", .{}),
+        };
+        const pos = if (count == 0)
+            r.templatePosition(m)
+        else if (k < count)
+            r.instanceAt(m, k).?
+        else
+            r.instanceAt(m, count - 1).? + 1;
+        node.parent = m.parent;
+        try m.parent.children.insert(r.a, pos, node);
+        r.added += 1;
+        if (k < count) try r.orderData(try r.instances(m));
+        try r.reshaped(m, node);
+        try r.bindTree(node);
+        try r.pending.append(r.a, .{ .node = node, .what = .initialize });
+        return node;
+    }
+
+    /// How many instances a manager has.
+    fn instanceCount(r: *Runner, m: *const Manager) sandbox.Error!usize {
+        try r.budget.step(m.parent.children.items.len);
+        var n: usize = 0;
+        for (m.parent.children.items) |c| n += @intFromBool(c.t == m.t);
+        return n;
+    }
+
+    /// Where instance `k` is among its parent's children.
+    fn instanceAt(r: *Runner, m: *const Manager, k: usize) ?usize {
+        _ = r;
+        var n: usize = 0;
+        for (m.parent.children.items, 0..) |c, pos| if (c.t == m.t) {
+            if (n == k) return pos;
+            n += 1;
+        };
+        return null;
+    }
+
+    fn removeInstance(r: *Runner, m: *Manager, x: f64) sandbox.Error!void {
+        try r.mutable(m);
+        const count = try r.instanceCount(m);
+        const i = indexIn(x, count) orelse return r.managerError(m, "there is no instance {d}", .{x});
+        if (count <= m.min) return r.managerError(m, "there must be at least {d} instance(s) (occur min)", .{m.min});
+        const node = m.parent.children.orderedRemove(r.instanceAt(m, i).?);
+        try r.detach(node);
+        if (node.data) |d| if (d != m.parent.scope and (m.t.match == .once or m.t.match == .data_ref)) {
+            r.f.removeData(d) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => r.managerError(m, "the data could not be changed", .{}),
+            };
+        };
+        r.removed += 1;
+        try r.reshaped(m, null);
+    }
+
+    fn setInstances(r: *Runner, m: *Manager, x: f64) sandbox.Error!void {
+        try r.mutable(m);
+        if (!(x >= 0 and x <= xfa.max_added)) return r.managerError(m, "cannot have {d} instance(s)", .{x});
+        const n: usize = @intFromFloat(@floor(x));
+        if (n < m.min) return r.managerError(m, "there must be at least {d} instance(s) (occur min)", .{m.min});
+        if (m.max) |mx| if (n > mx) return r.managerError(m, "there may be no more than {d} instance(s) (occur max)", .{mx});
+        var count = try r.instanceCount(m);
+        while (count < n) : (count += 1) _ = try r.addInstance(m, true, null);
+        while (count > n) : (count -= 1) try r.removeInstance(m, @floatFromInt(count - 1));
+    }
+
+    fn moveInstance(r: *Runner, m: *Manager, from_x: f64, to_x: f64) sandbox.Error!void {
+        try r.mutable(m);
+        const list = try r.instances(m);
+        const from = indexIn(from_x, list.len) orelse return r.managerError(m, "there is no instance {d}", .{from_x});
+        const to = indexIn(to_x, list.len) orelse return r.managerError(m, "there is no instance {d}", .{to_x});
+        if (from == to) return;
+        var now: std.ArrayList(*FNode) = .empty;
+        try now.appendSlice(r.tmp, list);
+        const node = now.orderedRemove(from);
+        try now.insert(r.tmp, to, node);
+        // The instances are next to one another among the children.
+        const base = indexOfNode(m.parent.children.items, list[0]).?;
+        for (now.items, 0..) |x, j| m.parent.children.items[base + j] = x;
+        try r.orderData(now.items);
+        try r.reshaped(m, null);
+    }
+
+    /// Where the first instance of a manager without instances goes among
+    /// its parent's children: before those of later template children.
+    fn templatePosition(r: *Runner, m: *const Manager) usize {
+        _ = r;
+        const kids = m.parent.t.children.items;
+        var ti: usize = kids.len;
+        for (kids, 0..) |c, i| if (c == m.t) {
+            ti = i;
+            break;
+        };
+        for (m.parent.children.items, 0..) |c, pos| {
+            var ci: usize = kids.len;
+            for (kids, 0..) |k, i| if (k == c.t) {
+                ci = i;
+                break;
+            };
+            if (ci > ti) return pos;
+        }
+        return m.parent.children.items.len;
+    }
+
+    /// Put the data groups of instances in their order.
+    fn orderData(r: *Runner, list: []const *FNode) sandbox.Error!void {
+        var groups: std.ArrayList(*xfa.DNode) = .empty;
+        for (list) |x| {
+            const d = x.data orelse return;
+            try groups.append(r.tmp, d);
+        }
+        r.f.orderGroups(groups.items) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => r.fail("the data could not be changed"),
+        };
+    }
+
+    /// After instances of `m` were added, removed or moved: their indexes
+    /// and SOM paths, the name indexes and document order, the data
+    /// groups to keep; indexChange for the instances whose index changed
+    /// and for a new one.
+    fn reshaped(r: *Runner, m: *Manager, added: ?*FNode) sandbox.Error!void {
+        try r.budget.step(m.parent.children.items.len);
+        var count: usize = 0;
+        var idx: usize = 0;
+        for (m.parent.children.items) |c| {
+            if (c.t.kind != m.t.kind or !eqlOpt(c.t.name, m.t.name)) continue;
+            defer idx += 1;
+            if (c.t != m.t) continue;
+            count += 1;
+            if (c.index == idx and c != added) continue;
+            c.index = idx;
+            try r.renumber(c);
+            try r.pending.append(r.a, .{ .node = c, .what = .index_change });
+        }
+        var it = r.names.valueIterator();
+        while (it.next()) |index| index.* = .empty;
+        r.names.clearRetainingCapacity();
+        r.order_dirty = true;
+        r.dirty = true;
+        r.changed = true;
+        // The data keeps the instances past the minimum (the form is no
+        // longer merged as one without data).
+        if (count > m.min) {
+            if (!m.persisted) {
+                m.persisted = true;
+                for (m.parent.children.items) |c| if (c.t == m.t) if (c.data) |d| if (d != m.parent.scope) try r.f.persist.append(r.f.a, d);
+            } else if (added) |x| if (x.data) |d| if (d != m.parent.scope) try r.f.persist.append(r.f.a, d);
+        }
+        if (r.f.record) |rec| _ = r.f.materialize(rec) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => r.fail("the data could not be changed"),
+        };
+        r.f.changed = true;
+    }
+
+    /// The SOM paths of instance `x` (with its new index) and its subtree.
+    fn renumber(r: *Runner, x: *FNode) sandbox.Error!void {
+        var stack: std.ArrayList(*FNode) = .empty;
+        try stack.append(r.tmp, x);
+        while (stack.pop()) |n| {
+            try r.budget.step(1);
+            const seg = n.t.name orelse switch (n.t.kind) {
+                .subform => "#subform",
+                .subform_set => "#subformSet",
+                .area => "#area",
+                .page_set => "#pageSet",
+                .page_area => "#pageArea",
+                .excl_group => "#exclGroup",
+                .field => "#field",
+            };
+            const parent = n.parent orelse continue;
+            n.som = try std.fmt.allocPrint(r.a, "{s}.{s}[{d}]", .{ parent.som, seg, n.index });
+            try r.account(n.som.len);
+            try stack.appendSlice(r.tmp, n.children.items);
+        }
+    }
+
+    /// Mark a removed subtree, and unbind its data.
+    fn detach(r: *Runner, top: *FNode) sandbox.Error!void {
+        var stack: std.ArrayList(*FNode) = .empty;
+        try stack.append(r.tmp, top);
+        while (stack.pop()) |n| {
+            try r.budget.step(1);
+            n.detached = true;
+            if (n.data) |d| if (r.bound.get(d)) |b| if (b == n) {
+                _ = r.bound.remove(d);
+            };
+            try stack.appendSlice(r.tmp, n.children.items);
+        }
+    }
+
+    /// Bind the data of the fields of a new subtree.
+    fn bindTree(r: *Runner, top: *FNode) sandbox.Error!void {
+        var stack: std.ArrayList(*FNode) = .empty;
+        try stack.append(r.tmp, top);
+        while (stack.pop()) |n| {
+            try r.budget.step(1);
+            if (n.holdsValue() and !n.isMember()) if (n.data) |d| {
+                const gop = try r.bound.getOrPut(r.a, d);
+                if (!gop.found_existing) gop.value_ptr.* = n;
+            };
+            try r.addListener(n);
+            try stack.appendSlice(r.tmp, n.children.items);
+        }
     }
 
     const vtable: sandbox.Host.VTable = .{
@@ -1441,6 +2645,84 @@ fn asForm(r: Ref) ?*FNode {
 
 fn asData(r: Ref) ?*xfa.DNode {
     return if (r.kind == ref_data) @ptrCast(@alignCast(r.ptr)) else null;
+}
+
+fn managerRef(m: *Manager) Ref {
+    return .{ .ptr = m, .kind = ref_manager };
+}
+
+/// The manager of a manager or occur reference.
+fn asManager(r: Ref) *Manager {
+    return @ptrCast(@alignCast(r.ptr));
+}
+
+fn indexOfNode(items: []const *FNode, n: *const FNode) ?usize {
+    for (items, 0..) |x, i| if (x == n) return i;
+    return null;
+}
+
+fn eqlOpt(x: ?[]const u8, y: ?[]const u8) bool {
+    if (x == null or y == null) return x == null and y == null;
+    return eql(x.?, y.?);
+}
+
+/// The nodes under `root` (taken out ones aside) in document order.
+fn documentOrder(a: Allocator, root: *FNode) ![]const *FNode {
+    var order: std.ArrayList(*FNode) = .empty;
+    var stack: std.ArrayList(*FNode) = .empty;
+    try stack.append(a, root);
+    while (stack.pop()) |n| {
+        if (n.detached) continue;
+        try order.append(a, n);
+        var i = n.children.items.len;
+        while (i > 0) {
+            i -= 1;
+            try stack.append(a, n.children.items[i]);
+        }
+    }
+    return order.items;
+}
+
+/// One UTF-8 sequence at `s[i]`: its length in bytes and in UTF-16
+/// units (a stray byte counts as one of each).
+fn utf8Step(s: []const u8, i: usize) struct { usize, usize } {
+    const n = std.unicode.utf8ByteSequenceLength(s[i]) catch return .{ 1, 1 };
+    if (i + n > s.len) return .{ 1, 1 };
+    return .{ n, if (n == 4) 2 else 1 };
+}
+
+/// The length of UTF-8 text in UTF-16 units (what selStart and selEnd
+/// count).
+fn utf16Len(s: []const u8) usize {
+    var i: usize = 0;
+    var units: usize = 0;
+    while (i < s.len) {
+        const st = utf8Step(s, i);
+        i += st[0];
+        units += st[1];
+    }
+    return units;
+}
+
+/// The byte offset of UTF-16 unit `k` of UTF-8 text (inside a surrogate
+/// pair, the character's start).
+fn utf16Offset(s: []const u8, k: usize) usize {
+    var i: usize = 0;
+    var units: usize = 0;
+    while (i < s.len) {
+        const st = utf8Step(s, i);
+        if (units + st[1] > k) break;
+        units += st[1];
+        i += st[0];
+    }
+    return i;
+}
+
+/// A selection index from a script, within 0..len.
+fn clampIndex(x: f64, len: usize) usize {
+    if (!(x > 0)) return 0;
+    if (x >= @as(f64, @floatFromInt(len))) return len;
+    return @intFromFloat(@floor(x));
 }
 
 /// Longest note, in bytes.
@@ -1538,33 +2820,25 @@ fn parseStep(s: []const u8, i: *usize, kind: sandbox.Step.Kind) error{ScriptErro
 /// (`root`). `a` lives as long as the fill; each script run gets memory
 /// of its own from `gpa`.
 pub fn run(f: *xfa.Form, gpa: Allocator, a: Allocator, root: *FNode, opts: Options) !Result {
-    var order: std.ArrayList(*FNode) = .empty;
-    var stack: std.ArrayList(*FNode) = .empty;
-    try stack.append(a, root);
-    while (stack.pop()) |n| {
-        try order.append(a, n);
-        var i = n.children.items.len;
-        while (i > 0) {
-            i -= 1;
-            try stack.append(a, n.children.items[i]);
-        }
-    }
     var r: Runner = .{
         .f = f,
         .gpa = gpa,
         .a = a,
         .root = root,
-        .order = order.items,
+        .order = try documentOrder(a, root),
         .budget = .{ .limits = opts.limits },
         .now = opts.now,
         .this = root,
         .tmp = a,
     };
-    for (r.order) |n| if (n.holdsValue()) if (n.data) |d| {
-        const gop = try r.bound.getOrPut(a, d);
-        if (!gop.found_existing) gop.value_ptr.* = n;
-    };
-    const res = try r.runAll();
+    for (r.order) |n| {
+        try r.addListener(n);
+        if (n.holdsValue() and !n.isMember()) if (n.data) |d| {
+            const gop = try r.bound.getOrPut(a, d);
+            if (!gop.found_existing) gop.value_ptr.* = n;
+        };
+    }
+    const res = try r.runAll(opts.click);
     // The new values go into the data.
     for (res.changed) |n| {
         const d = n.data orelse continue;
@@ -1942,4 +3216,225 @@ test "note text is valid UTF-8, one line, bounded" {
     try testing.expectEqualStrings("a b \u{fffd}\u{fffd}\u{fffd} é \u{fffd}", try cleanText(a, "a\nb \xed\xa0\x80 é \xff"));
     const long = try cleanText(a, &(@as([1000]u8, @splat('x'))));
     try testing.expectEqual(@as(usize, max_note + 3), long.len);
+}
+
+/// Like fillTest, for a hybrid (static) form: one with AcroForm fields.
+fn fillStatic(template: []const u8, entries: []const [2][]const u8, opts: xfa.ScriptOptions) !Filled {
+    const gpa = testing.allocator;
+    const doc = try testDoc(gpa, template);
+    errdefer doc.deinit();
+    const a = doc.allocator();
+    const af = (try doc.getDict(try doc.catalog(), "AcroForm")).?;
+    const widget = try doc.add(try Object.newDict(a));
+    const fields = try Object.newArray(a, &.{.{ .ref = widget }});
+    try af.put(a, "Fields", fields);
+    var list: std.ArrayList(xfa.Entry) = .empty;
+    for (entries) |e| try list.append(a, .{ .value = .{ .name = e[0], .value = e[1] } });
+    const res = try xfa.fill(doc, gpa, list.items, opts);
+    const data = try xfa.exportXml(doc, gpa, false);
+    return .{ .doc = doc, .res = res, .data = data };
+}
+
+test "instance managers add, insert, move and remove instances" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var t = try fillTest(
+        \\<subform name="form1">
+        \\ <subform name="Row"><occur min="1" max="4"/><field name="A"/></subform>
+        \\ <field name="N"><calculate><script>_Row.count</script></calculate></field>
+        \\ <field name="Idx"><calculate><script contentType="application/x-javascript">
+        \\  var s = ""; for (var i = 0; i &lt; _Row.count; i++) s += form1.resolveNode("Row[" + i + "]").index; s</script></calculate></field>
+        \\ <field name="Go"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">
+        \\  var r = form1._Row.addInstance(false); r.A.rawValue = "b";
+        \\  form1.Row.instanceManager.addInstance(false).A.rawValue = "c";
+        \\  _Row.insertInstance(0).A.rawValue = "z";
+        \\  _Row.moveInstance(0, 3);
+        \\  _Row.removeInstance(1);
+        \\  _Row.addInstance(); _Row.addInstance();
+        \\ </script></event></field>
+        \\</subform>
+    , &.{.{ "form1.Row.A", "a" }}, .{ .click = "form1.Go" });
+    defer t.deinit();
+    try testing.expect(t.res.clicked);
+    try testing.expectEqualStrings("a,c,z", try t.values(arena.allocator(), "A"));
+    try expectValue(&t, "N", "4");
+    try expectValue(&t, "Idx", "0123");
+    try testing.expect(t.hasNote("_Row: there may be no more than 4 instance(s) (occur max)"));
+    try testing.expectEqual(@as(usize, 4), t.res.script_added);
+    try testing.expectEqual(@as(usize, 1), t.res.script_removed);
+}
+
+test "instance managers: occur, setInstances, minimum and new instances' scripts" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var t = try fillTest(
+        \\<subform name="form1">
+        \\ <subform name="Row"><occur min="1" max="-1" initial="2"/>
+        \\  <field name="A"><event activity="initialize"><script contentType="application/x-javascript">this.rawValue = "row" + this.parent.index</script></event></field>
+        \\  <subform name="Sub"><event activity="indexChange"><script contentType="application/x-javascript">Log.rawValue = (Log.rawValue || "") + this.parent.index + ";"</script></event></subform>
+        \\ </subform>
+        \\ <field name="Log"/>
+        \\ <field name="Go"><event activity="initialize"><script contentType="application/x-javascript">
+        \\  _Row.occur.max = 5;
+        \\  _Row.setInstances(4);
+        \\  _Row.count = 3;
+        \\  try { _Row.setInstances(0); } catch (e) { Info.rawValue = "min " + _Row.min + " max " + _Row.occur.max; }
+        \\ </script></event></field>
+        \\ <field name="Info"/>
+        \\</subform>
+    , &.{}, .{});
+    defer t.deinit();
+    try testing.expectEqualStrings("row0,row1,row2", try t.values(arena.allocator(), "A"));
+    try expectValue(&t, "Info", "min 1 max 5");
+}
+
+test "static forms keep their instances" {
+    var t = try fillStatic(
+        \\<subform name="form1">
+        \\ <subform name="Row"><occur min="1" max="3" initial="2"/><field name="A"/></subform>
+        \\ <field name="N"><calculate><script>_Row.count</script></calculate></field>
+        \\ <field name="Max"><calculate><script contentType="application/x-javascript">form1.Row.instanceManager.occur.max</script></calculate></field>
+        \\ <field name="Add"><event activity="initialize"><script contentType="application/x-javascript">_Row.addInstance()</script></event></field>
+        \\</subform>
+    , &.{.{ "form1.Row[2].A", "x" }}, .{});
+    defer t.deinit();
+    try expectValue(&t, "N", "2");
+    try expectValue(&t, "Max", "3");
+    try testing.expect(t.hasNote("in a static form"));
+    try testing.expectEqual(@as(usize, 1), t.res.unknown.len);
+    try testing.expectEqual(@as(usize, 0), t.res.added);
+}
+
+test "values for more records than instances add instances" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const template =
+        \\<subform name="form1">
+        \\ <subform name="Item"><occur min="1" max="-1"/><field name="Qty"/>
+        \\  <subform name="Part"><occur min="0" max="2" initial="0"/><field name="P"/></subform></subform>
+        \\ <field name="Total"><calculate><script>Sum(Item[*].Qty)</script></calculate></field>
+        \\</subform>
+    ;
+    const entries = [_][2][]const u8{
+        .{ "form1.Item[0].Qty", "1" },
+        .{ "form1.Item[2].Qty", "5" },
+        .{ "form1.Item[1].Part[1].P", "p" },
+        .{ "form1.Item[1].Part[2].P", "beyond max" },
+        .{ "form1.Item[9].Nothing", "no such field" },
+    };
+    var t = try fillTest(template, &entries, .{});
+    defer t.deinit();
+    try expectValue(&t, "Total", "6");
+    try testing.expectEqualStrings("1,5", try t.values(arena.allocator(), "Qty"));
+    try testing.expectEqualStrings("p", try t.values(arena.allocator(), "P"));
+    try testing.expectEqual(@as(usize, 4), t.res.added);
+    try testing.expectEqual(@as(usize, 2), t.res.unknown.len);
+    try testing.expect(t.hasNote("added 4 subform instance(s)"));
+
+    // Without scripts too.
+    var u = try fillTest(template, &entries, .{ .scripts = false });
+    defer u.deinit();
+    try testing.expectEqualStrings("1,5", try u.values(arena.allocator(), "Qty"));
+    try testing.expectEqual(@as(usize, 4), u.res.added);
+}
+
+test "entering values: enter, change, exit, click and the event object" {
+    var t = try fillTest(
+        \\<subform name="form1">
+        \\ <field name="Name">
+        \\  <event activity="enter"><script contentType="application/x-javascript">Log.rawValue += "enter;"</script></event>
+        \\  <event activity="change"><script contentType="application/x-javascript">
+        \\   Log.rawValue += "change:" + xfa.event.prevText + "-" + xfa.event.newText + "/" + xfa.event.selEnd + ";";
+        \\   xfa.event.change = xfa.event.change.toUpperCase();</script></event>
+        \\  <event activity="exit"><script contentType="application/x-javascript">Log.rawValue += "exit:" + xfa.event.commitKey + ":" + this.rawValue + ";"</script></event>
+        \\ </field>
+        \\ <field name="Same"><event activity="change"><script contentType="application/x-javascript">Log.rawValue += "same;"</script></event></field>
+        \\ <field name="Short"><value><text maxChars="2"/></value>
+        \\  <event activity="full"><script contentType="application/x-javascript">Log.rawValue += "full;"</script></event>
+        \\  <event activity="change"><script>$event.change = Substr($event.change, 1, 2)</script></event></field>
+        \\ <field name="Agree"><ui><checkButton/></ui><items><integer>1</integer><integer>0</integer></items>
+        \\  <event activity="click"><script contentType="application/x-javascript">Log.rawValue += "click:" + this.rawValue + ";"</script></event></field>
+        \\ <exclGroup name="G">
+        \\  <field name="Yes"><ui><checkButton shape="round"/></ui><items><text>y</text></items>
+        \\   <event activity="click"><script contentType="application/x-javascript">Log.rawValue += "yes:" + G.rawValue + this.rawValue + ";"</script></event></field>
+        \\  <field name="No"><ui><checkButton shape="round"/></ui><items><text>n</text></items></field>
+        \\ </exclGroup>
+        \\ <field name="Log"><value><text>:</text></value></field>
+        \\ <field name="Flip"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">G.No.rawValue = "n"</script></event></field>
+        \\ <field name="Heard"><event activity="exit" ref="Name"><script contentType="application/x-javascript">this.rawValue = xfa.event.target.name + " " + xfa.event.target.rawValue</script></event>
+        \\  <event activity="click" ref="$form.form1.Flip"><script>$ = Concat($, "+flip")</script></event></field>
+        \\</subform>
+    , &.{ .{ "form1.Name", "ann" }, .{ "form1.Same", "" }, .{ "form1.Short", "abcd" }, .{ "form1.Agree", "1" }, .{ "form1.G", "y" } }, .{ .click = "form1.Flip" });
+    defer t.deinit();
+    try expectValue(&t, "Name", "ANN");
+    try expectValue(&t, "Short", "ab");
+    try expectValue(&t, "Log", ":enter;change:-ann/0;exit:3:ANN;click:1;yes:yy;");
+    try expectValue(&t, "G", "n");
+    try expectValue(&t, "Heard", "Name ANN+flip");
+}
+
+test "form events: docReady, preSave and postSave" {
+    var t = try fillTest(
+        \\<subform name="form1">
+        \\ <event activity="docReady" ref="$host"><script contentType="application/x-javascript">Ready.rawValue = "ready"</script></event>
+        \\ <field name="Stamp">
+        \\  <event activity="preSave" ref="$host"><script contentType="application/x-javascript">this.rawValue = "saved " + Total.rawValue</script></event>
+        \\  <event activity="postSave" ref="$host"><script contentType="application/x-javascript">this.rawValue = "after"; xfa.host.messageBox("done")</script></event>
+        \\ </field>
+        \\ <field name="Total"><calculate><script>Ready == "ready"</script></calculate></field>
+        \\ <field name="Ready"/>
+        \\ <field name="Other"><event activity="prePrint" ref="$host"><script>$ = "printed"</script></event></field>
+        \\ <field name="Ext"><event activity="click" ref="Other"><script>$ = "other's click"</script></event></field>
+        \\</subform>
+    , &.{}, .{});
+    defer t.deinit();
+    try expectValue(&t, "Stamp", "saved 1");
+    try expectValue(&t, "Ready", "ready");
+    try testing.expect(t.value("Other") == null);
+    try testing.expect(t.value("Ext") == null);
+    try testing.expect(t.hasNote("message: done"));
+}
+
+test "list items, presentation properties and resetData" {
+    var t = try fillTest(
+        \\<subform name="form1">
+        \\ <field name="L"><ui><choiceList/></ui><items><text>One</text><text>Two</text></items><items save="1"><text>1</text><text>2</text></items>
+        \\  <event activity="initialize"><script contentType="application/x-javascript">
+        \\   this.addItem("Three", "3"); this.setItemState(2, true);
+        \\   Info.rawValue = this.length + ":" + this.boundItem("Two") + ":" + this.getDisplayItem(2) + ":" + this.selectedIndex;
+        \\  </script></event></field>
+        \\ <field name="M"><ui><choiceList/></ui><items><text>x</text></items>
+        \\  <event activity="initialize"><script contentType="application/x-javascript">
+        \\   this.clearItems(); this.setItems("p,q", 1); this.selectedIndex = 1;
+        \\  </script></event></field>
+        \\ <field name="Info"/>
+        \\ <field name="Styled"><assist><toolTip>Tip</toolTip></assist><event activity="initialize"><script contentType="application/x-javascript">
+        \\   this.border.fill.color.value = "255,0,0"; this.caption.value.text.value = "Hi"; this.presence = "hidden";
+        \\   this.fillColor = "1,2,3";
+        \\   this.rawValue = this.caption.value.text.value + this.border.fill.color.value + this.presence + this.assist.toolTip.value + this.fillColor;
+        \\  </script></event></field>
+        \\ <field name="R"><value><text>def</text></value></field>
+        \\ <field name="Reset"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">xfa.host.resetData("form1.R")</script></event></field>
+        \\</subform>
+    , &.{.{ "form1.R", "given" }}, .{ .click = "form1.Reset" });
+    defer t.deinit();
+    try expectValue(&t, "L", "3");
+    try expectValue(&t, "M", "q");
+    try expectValue(&t, "Info", "3:2:Three:2");
+    try expectValue(&t, "Styled", "Hi255,0,0hiddenTip1,2,3");
+    try expectValue(&t, "R", "def");
+}
+
+test "events and instance changes stay within limits" {
+    var t = try fillTest(
+        \\<subform name="form1">
+        \\ <subform name="Row"><occur min="0" max="-1" initial="0"/><field name="A"/></subform>
+        \\ <field name="Loop"><event activity="initialize"><script contentType="application/x-javascript">
+        \\  while (true) _Row.addInstance();</script></event></field>
+        \\ <field name="Rec"><event activity="enter"><script contentType="application/x-javascript">this.execEvent("enter")</script></event></field>
+        \\</subform>
+    , &.{.{ "form1.Rec", "x" }}, .{});
+    defer t.deinit();
+    try testing.expect(t.hasNote("script error in form1[0].Loop[0] (initialize"));
+    try testing.expect(t.hasNote("too deeply"));
 }
