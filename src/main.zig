@@ -43,6 +43,7 @@ pub const commands = [_]Command{
     .{ .name = "xfa", .summary = "Export or import XFA form data as XML", .usage = forms.xfa_usage, .run = forms.runXfa },
     .{ .name = "signatures", .aliases = &.{"verify"}, .summary = "List and verify digital signatures", .usage = sign.signatures_usage, .run = sign.runSignatures },
     .{ .name = "sign", .summary = "Digitally sign a PDF (PAdES, incremental update)", .usage = sign.sign_usage, .run = sign.runSign },
+    .{ .name = "timestamp", .summary = "Add a document time stamp from a time-stamping authority", .usage = sign.timestamp_usage, .run = sign.runTimestamp },
     .{ .name = "text", .summary = "Extract text", .usage = text.usage, .run = text.run },
     .{ .name = "content", .summary = "List and edit the text, paths and images of a page", .usage = content.usage, .run = content.run },
     .{ .name = "convert", .summary = "Convert images to PDF (ImageMagick-compatible)", .usage = convert.usage, .run = convert.run },

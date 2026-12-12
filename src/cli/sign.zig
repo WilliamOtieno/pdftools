@@ -1,4 +1,4 @@
-//! Digital signatures: `signatures` (verify) and `sign`.
+//! Digital signatures: `signatures` (verify), `sign` and `timestamp`.
 
 const std = @import("std");
 const pdf = @import("pdf");
@@ -9,15 +9,22 @@ const signature = pdf.signature;
 
 pub const signatures_usage =
     \\usage: pdftools signatures <in.pdf> [--json] [--trust roots.pem]... [--no-system-trust]
-    \\         [--password PW]
+    \\         [--online] [--password PW]
     \\  lists every signature field and checks each signature:
     \\    integrity    the signed bytes are unchanged and the signature verifies
     \\    coverage     what the signature covers; incremental updates made after it
     \\    certificate  the signer's certificate was valid at the signing time
     \\    trust        the certificate chains to a trusted root (the system's store
-    \\                 and --trust files); revocation is not checked
+    \\                 and --trust files)
+    \\    revocation   no certificate of the chain was revoked at the signing time (a
+    \\                 time stamp's time, else the time the signer claims), by the CRLs
+    \\                 and OCSP responses in the signature and the document's DSS
+    \\  --online     also ask the CAs: OCSP responders and CRLs (http) named in the
+    \\               certificates, and missing issuer certificates; this tells the CAs
+    \\               which certificates you check. Without it nothing uses the network
     \\  supported: adbe.pkcs7.detached, ETSI.CAdES.detached, adbe.pkcs7.sha1, ETSI.RFC3161
-    \\  exit status 1 when a signature is broken (integrity or byte range failed)
+    \\  exit status 1 when a signature is broken (integrity or byte range failed) or a
+    \\  certificate was revoked before the signing time
 ;
 
 pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
@@ -26,9 +33,12 @@ pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var json = false;
     var system = true;
     var trust: std.ArrayList([]const u8) = .empty;
+    var online = false;
     while (try a.nextFlag(ctx.arena)) |f| {
         if (common.eql(f, "--json")) {
             json = true;
+        } else if (common.eql(f, "--online")) {
+            online = true;
         } else if (common.eql(f, "--trust")) {
             try trust.append(ctx.arena, try a.value(ctx, f));
         } else if (common.eql(f, "--no-system-trust")) {
@@ -50,7 +60,12 @@ pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
     };
     defer roots.deinit(ctx.gpa);
 
-    const sigs = signature.verify(doc, ctx.arena, bytes, roots.options()) catch |err| {
+    var opts = roots.options();
+    opts.now = std.Io.Timestamp.now(ctx.io, .real).toSeconds();
+    var http: pdf.net.Http = .{ .gpa = ctx.gpa, .io = ctx.io };
+    var net_state: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = ctx.io };
+    if (online) opts.online = &net_state;
+    const sigs = signature.verify(doc, ctx.arena, bytes, opts) catch |err| {
         return ctx.fail("cannot read the signatures: {s}", .{@errorName(err)});
     };
     if (json) {
@@ -62,14 +77,21 @@ pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
     }
     try ctx.stdout.flush();
     var broken: usize = 0;
-    for (sigs) |*s| broken += @intFromBool(s.broken());
+    var revoked: usize = 0;
+    for (sigs) |*s| {
+        broken += @intFromBool(s.broken());
+        revoked += @intFromBool(!s.broken() and s.invalid());
+    }
+    if (broken > 0 and revoked > 0) return ctx.fail("{d} signature(s) do not match the document, and {d} were made with a revoked certificate", .{ broken, revoked });
     if (broken > 0) return ctx.fail("{d} signature(s) do not match the document", .{broken});
+    if (revoked > 0) return ctx.fail("{d} signature(s) were made with a certificate revoked before the signing time", .{revoked});
 }
 
 pub const sign_usage =
     \\usage: pdftools sign <in.pdf> --cert cert.pem --key key.pem [-o out.pdf] [--chain ca.pem]...
     \\         [--field NAME] [--page N] [--rect 'x y w h'] [--image sig.png]
     \\         [--name NAME] [--reason TEXT] [--location TEXT] [--contact TEXT] [--password PW]
+    \\         [--tsa URL [--tsa-user USER --tsa-password PW]] [--ltv]
     \\  adds a PAdES signature (ETSI.CAdES.detached, SHA-256) in an incremental update; the
     \\  original bytes and earlier signatures stay intact. Output defaults to stdout.
     \\  --field    an empty signature field to sign, or the name of a new field; without it the
@@ -84,6 +106,14 @@ pub const sign_usage =
     \\             --chain adds more certificates
     \\  --key      unencrypted PEM private key: RSA 2048-4096 bits (PKCS #1 or #8) or
     \\             EC P-256/P-384 (SEC1 or PKCS #8)
+    \\  --tsa      an RFC 3161 time-stamping authority (http: or https: URL): the signature
+    \\             gets a trusted time stamp (PAdES baseline T). The TSA sees a digest of the
+    \\             signature, nothing of the document; two requests are made (the first
+    \\             measures the token)
+    \\  --ltv      then add the chain's certificates and their revocation data, fetched from
+    \\             the CAs' OCSP responders and CRLs (http), to the document's DSS (PAdES
+    \\             baseline LT; with --tsa, the time-stamping authority's too); the CAs
+    \\             learn which certificates are checked
     \\  encrypted input is signed with its encryption kept (--password: user or owner password);
     \\  a document certified with no changes allowed (DocMDP P=1) is refused
 ;
@@ -98,8 +128,14 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var image_path: ?[]const u8 = null;
     var page: ?usize = null;
     var opts: pdf.sign.Options = .{ .cert = "", .key = undefined, .time = 0 };
+    var tsa: TsaArgs = .{};
+    var ltv = false;
     while (try a.nextFlag(ctx.arena)) |f| {
-        if (common.eql(f, "-o") or common.eql(f, "--output")) {
+        if (try tsa.flag(ctx, &a, f)) {
+            // taken
+        } else if (common.eql(f, "--ltv")) {
+            ltv = true;
+        } else if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--cert")) {
             cert_path = try a.value(ctx, f);
@@ -165,6 +201,9 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     opts.key = &key;
     if (image_path) |p| opts.image = try ctx.readInput(p);
     opts.time = std.Io.Timestamp.now(ctx.io, .real).toSeconds();
+    var http: pdf.net.Http = .{ .gpa = ctx.gpa, .io = ctx.io };
+    var client: pdf.tsp.Client = undefined;
+    if (try tsa.client(ctx, &http, &client)) opts.tsa = &client;
 
     const path = a.positional.items[0];
     const bytes = try ctx.readInput(path);
@@ -187,10 +226,131 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
         error.PageOutOfRange => ctx.fail("page {d} does not exist", .{(opts.page orelse 0) + 1}),
         error.DamagedDocument => ctx.fail("'{s}' is damaged (its cross-reference table had to be rebuilt), so it cannot be updated incrementally; rewrite it first with 'pdftools compress' and sign the result", .{path}),
         error.UnsupportedImageFormat, error.InvalidImage, error.ImageTooLarge => ctx.fail("cannot use the --image file: {s}", .{@errorName(err)}),
+        error.TimeStampFailed => ctx.fail("cannot time-stamp: {s}", .{client.problem()}),
+        error.TimeStampTooLarge => ctx.fail("the time-stamp token is larger than the size measured for it; try again", .{}),
         else => ctx.fail("cannot sign: {s}", .{@errorName(err)}),
     };
     defer ctx.gpa.free(signed.bytes);
+    if (ltv) {
+        var online: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = ctx.io };
+        if (try addLtv(ctx, signed.bytes, signed.field, password, &online, opts.time)) |with_dss| {
+            defer ctx.gpa.free(with_dss);
+            return ctx.writeOutput(output, with_dss);
+        }
+    }
     try ctx.writeOutput(output, signed.bytes);
+}
+
+/// The signed file with the validation data of field `field` in its DSS,
+/// or null (with a warning) when none could be fetched. Reports what was
+/// found for each certificate on stderr.
+fn addLtv(ctx: *Ctx, signed: []const u8, field: []const u8, password: ?[]const u8, online: *pdf.revocation.Online, now: i64) !?[]u8 {
+    const doc = try ctx.openPdfBytes(signed, "the signed file", password);
+    defer doc.deinit();
+    const a = ctx.arena;
+    const data = pdf.sign.validationData(doc, a, field, online, now) catch |err| {
+        return ctx.fail("cannot read the new signature: {s}", .{@errorName(err)});
+    };
+    for (data.verdicts.items) |v| {
+        const what = switch (v.state) {
+            .good, .revoked => try std.fmt.allocPrint(a, "{s} ({s})", .{ @tagName(v.state), v.method.?.text() }),
+            .unknown => try std.fmt.allocPrint(a, "no answer: {s}", .{v.note orelse "?"}),
+            .not_checked => try std.fmt.allocPrint(a, "not checked: {s}", .{v.note orelse "?"}),
+        };
+        try ctx.stderr.print("{f}: {f}\n", .{ signature.safe(v.name), signature.safe(what) });
+    }
+    if (data.empty()) {
+        ctx.warn("no revocation data could be fetched; the signature is written without a DSS", .{});
+        return null;
+    }
+    const out = pdf.sign.addValidationData(doc, ctx.gpa, field, &data) catch |err| {
+        return ctx.fail("cannot add the validation data: {s}", .{@errorName(err)});
+    };
+    try ctx.stderr.print("added {d} certificate(s), {d} OCSP response(s) and {d} CRL(s) to the DSS\n", .{ data.certs.items.len, data.ocsps.items.len, data.crls.items.len });
+    try ctx.stderr.flush();
+    return out.bytes;
+}
+
+/// --tsa, --tsa-user and --tsa-password.
+const TsaArgs = struct {
+    url: ?[]const u8 = null,
+    user: ?[]const u8 = null,
+    password: ?[]const u8 = null,
+
+    fn flag(t: *TsaArgs, ctx: *Ctx, a: *Args, f: []const u8) !bool {
+        if (common.eql(f, "--tsa")) {
+            t.url = try a.value(ctx, f);
+        } else if (common.eql(f, "--tsa-user")) {
+            t.user = try a.value(ctx, f);
+        } else if (common.eql(f, "--tsa-password")) {
+            t.password = try a.value(ctx, f);
+        } else return false;
+        return true;
+    }
+
+    /// Set up `client` when --tsa was given.
+    fn client(t: *const TsaArgs, ctx: *Ctx, http: *pdf.net.Http, out: *pdf.tsp.Client) !bool {
+        const url = t.url orelse {
+            if (t.user != null or t.password != null) return ctx.fail("--tsa-user and --tsa-password go with --tsa", .{});
+            return false;
+        };
+        if (!pdf.net.allowedUrl(url, true)) return ctx.fail("--tsa needs an http: or https: URL, got '{s}'", .{url});
+        if (t.password != null and t.user == null) return ctx.fail("--tsa-password needs --tsa-user", .{});
+        if (t.user) |u| if (std.mem.indexOfScalar(u8, u, ':') != null) return ctx.fail("--tsa-user may not contain ':'", .{});
+        out.* = .{ .fetcher = http.fetcher(), .io = ctx.io, .url = url, .user = t.user, .password = t.password };
+        return true;
+    }
+};
+
+pub const timestamp_usage =
+    \\usage: pdftools timestamp <in.pdf> --tsa URL [-o out.pdf] [--field NAME]
+    \\         [--tsa-user USER --tsa-password PW] [--password PW]
+    \\  adds a document time stamp (ETSI.RFC3161) from an RFC 3161 time-stamping authority
+    \\  (http: or https: URL) in an incremental update: it proves the whole file, signatures
+    \\  included, existed at that time. The TSA sees a digest, nothing of the document; two
+    \\  requests are made (the first measures the token). Output defaults to stdout.
+    \\  --field    name of the new invisible field (default TimestampN)
+;
+
+pub fn runTimestamp(ctx: *Ctx, args: []const []const u8) anyerror!void {
+    var a = Args.init(args);
+    var password: ?[]const u8 = null;
+    var output: []const u8 = "-";
+    var field: ?[]const u8 = null;
+    var tsa: TsaArgs = .{};
+    while (try a.nextFlag(ctx.arena)) |f| {
+        if (try tsa.flag(ctx, &a, f)) {
+            // taken
+        } else if (common.eql(f, "-o") or common.eql(f, "--output")) {
+            output = try a.value(ctx, f);
+        } else if (common.eql(f, "--field")) {
+            field = try a.value(ctx, f);
+        } else if (common.eql(f, "--password")) {
+            password = try a.value(ctx, f);
+        } else return ctx.fail("unknown option '{s}'\n{s}", .{ f, timestamp_usage });
+    }
+    if (a.positional.items.len != 1) return ctx.fail("{s}", .{timestamp_usage});
+    if (tsa.url == null) return ctx.fail("--tsa is required\n{s}", .{timestamp_usage});
+    var http: pdf.net.Http = .{ .gpa = ctx.gpa, .io = ctx.io };
+    var client: pdf.tsp.Client = undefined;
+    _ = try tsa.client(ctx, &http, &client);
+
+    const path = a.positional.items[0];
+    const bytes = try ctx.readInput(path);
+    const doc = try ctx.openPdfBytes(bytes, path, password);
+    defer doc.deinit();
+    const stamped = pdf.sign.timestamp(doc, ctx.gpa, .{ .tsa = &client, .field = field }) catch |err| return switch (err) {
+        error.TimeStampFailed => ctx.fail("cannot time-stamp: {s}", .{client.problem()}),
+        error.TimeStampTooLarge => ctx.fail("the time-stamp token is larger than the size measured for it; try again", .{}),
+        error.CertifiedNoChanges => ctx.fail("'{s}' is certified with no changes allowed (DocMDP P=1); a time stamp would invalidate the certification", .{path}),
+        error.InvalidFieldName => ctx.fail("invalid field name (it may not be empty or contain a period)", .{}),
+        error.DuplicateFieldName => ctx.fail("a field named '{s}' exists already", .{field orelse "?"}),
+        error.PageOutOfRange => ctx.fail("'{s}' has no pages", .{path}),
+        error.DamagedDocument => ctx.fail("'{s}' is damaged (its cross-reference table had to be rebuilt), so it cannot be updated incrementally; rewrite it first with 'pdftools compress'", .{path}),
+        else => ctx.fail("cannot time-stamp: {s}", .{@errorName(err)}),
+    };
+    defer ctx.gpa.free(stamped.bytes);
+    try ctx.writeOutput(output, stamped.bytes);
 }
 
 /// "x y w h", separated by spaces or commas; each a length.

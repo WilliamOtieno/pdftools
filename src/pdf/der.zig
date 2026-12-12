@@ -18,6 +18,7 @@ pub const tag = struct {
     pub const octet_string: u8 = 0x04;
     pub const null_: u8 = 0x05;
     pub const oid: u8 = 0x06;
+    pub const enumerated: u8 = 0x0A;
     pub const utf8_string: u8 = 0x0C;
     pub const printable_string: u8 = 0x13;
     pub const t61_string: u8 = 0x14;
@@ -300,6 +301,18 @@ pub fn unixTime(year: i64, month: u8, day: u8, hour: i64, minute: i64, second: i
     return days * 86400 + hour * 3600 + minute * 60 + second;
 }
 
+/// A GeneralizedTime ("YYYYMMDDHHMMSSZ") element.
+pub fn encodeTime(a: Allocator, t: i64) Allocator.Error![]u8 {
+    const s = try formatTime(a, t); // "YYYY-MM-DD HH:MM:SS UTC"
+    var digits_buf: [14]u8 = undefined;
+    var n: usize = 0;
+    for (s[0..19]) |c| if (std.ascii.isDigit(c)) {
+        digits_buf[n] = c;
+        n += 1;
+    };
+    return encode(a, tag.generalized_time, &.{ digits_buf[0..n], "Z" });
+}
+
 /// "YYYY-MM-DD HH:MM:SS UTC".
 pub fn formatTime(a: Allocator, t: i64) Allocator.Error![]const u8 {
     const days = @divFloor(t, 86400);
@@ -486,6 +499,9 @@ test "times" {
     try t.expectEqual(@as(i64, 1709208000), try parseTime(off));
     try t.expectEqualStrings("2024-02-29 12:00:00 UTC", try formatTime(arena.allocator(), 1709208000));
     try t.expectEqualStrings("1970-01-01 00:00:00 UTC", try formatTime(arena.allocator(), 0));
+    const enc = try encodeTime(arena.allocator(), 1709208000);
+    try t.expectEqualStrings("20240229120000Z", enc[2..]);
+    try t.expectEqual(@as(i64, 1709208000), try parseTime(try parse(enc)));
     const bad: Element = .{ .tag = tag.utc_time, .body = "49123123Z", .raw = "" };
     try t.expectError(error.InvalidDer, parseTime(bad));
 }

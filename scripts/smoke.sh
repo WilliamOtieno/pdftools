@@ -108,6 +108,24 @@ if "$bin" signatures "$out/tampered.pdf" > "$out/tampered.txt" 2>&1; then fail "
 grep -q '^  Integrity: *failed' <<< "$(tr -d '\r' < "$out/tampered.txt")" || fail "signatures: tampering not reported"
 echo "ok   signatures tampered"
 
+# Revocation data in the document (offline): good, revoked after the
+# time stamp (valid), revoked before it (invalid, exit status 1).
+"$bin" signatures "$sign/revocation-archival.pdf" --no-system-trust --trust "$sign/ca.pem" | tr -d '\r' > "$out/rev.txt"
+grep -q '^  Revocation: *ok - not revoked at 2026-11-01 10:00:00 UTC (signature time stamp)' "$out/rev.txt" || fail "revocation: good not reported"
+grep -q '^ *Revocable Signer: good (OCSP, from the document' "$out/rev.txt" || fail "revocation: certificate line"
+"$bin" signatures "$sign/revocation-dss.pdf" --no-system-trust --trust "$sign/ca.pem" | tr -d '\r' > "$out/rev-dss.txt"
+grep -q '^  Revocation: *ok - .*the signature stays valid' "$out/rev-dss.txt" || fail "revocation: DSS"
+if "$bin" signatures "$sign/revocation-revoked.pdf" --no-system-trust --trust "$sign/ca.pem" > "$out/rev-bad.txt" 2>&1; then
+	fail "revocation: a revoked certificate passed"
+fi
+grep -q '^  Revocation: *failed - .Revoked Signer. was revoked on 2026-06-01' <<< "$(tr -d '\r' < "$out/rev-bad.txt")" || fail "revocation: revoked not reported"
+json=$("$bin" signatures "$sign/revocation-revoked.pdf" --no-system-trust --trust "$sign/ca.pem" --json 2> /dev/null || true)
+for field in '"revoked": true' '"revocation": {' '"status": "failed"' '"timeTrusted": true' '"status": "revoked"' '"source": "document"' '"revokedAt": "2026-06-01T00:00:00Z"'; do
+	grep -qF "$field" <<< "$json" || fail "revocation JSON: $field missing"
+done
+expect "revocation not checked" 1 "$("$bin" signatures "$sign/pyhanko-rsa.pdf" --trust "$sign/ca.pem" | tr -d '\r' | grep -c '^  Revocation: *unknown - not checked (no revocation data; use --online)')"
+echo "ok   signatures revocation"
+
 # Without --field the only empty field (Approval) is signed; --page makes a new one.
 "$bin" sign "$sign/unsigned.pdf" --cert "$sign/signer-ec.pem" --chain "$sign/intermediate.pem" \
 	--key "$(testkey signer-ec.key)" --reason Smoke -o "$out/signed1.pdf"
@@ -206,7 +224,9 @@ expect "serve edit" 8 "$(pages "$out/served.pdf")"
 curl -sf "$url/api/docs/$id/render?page=0&dpi=50" -o "$out/served.png"
 expect "serve render" 89504e470d0a1a0a "$(od -An -tx1 -N8 "$out/served.png" | tr -d ' \r\n')"
 id=$(curl -sf --data-binary "@$sign/pyhanko-rsa.pdf" "$url/api/docs?name=signed.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-grep -q '"integrity":{"status":"ok"' <<< "$(curl -sf "$url/api/docs/$id/signatures")" || fail "serve: signatures"
+sigjson=$(curl -sf "$url/api/docs/$id/signatures")
+grep -q '"integrity":{"status":"ok"' <<< "$sigjson" || fail "serve: signatures"
+grep -q '"revocation":{"status":"unknown","message":"not checked (no revocation data; use --online)"' <<< "$sigjson" || fail "serve: signatures revocation"
 echo "ok   serve signatures"
 
 # Page content: list objects, retype a line, delete one, undo both.
