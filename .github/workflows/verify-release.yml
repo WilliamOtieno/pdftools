@@ -250,7 +250,12 @@ jobs:
             gh attestation verify "$name.$EXT" --repo "$GITHUB_REPOSITORY" --source-ref "refs/tags/$TAG" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" --deny-self-hosted-runners
           fi
-          if [ "$EXT" = zip ]; then unzip -q "$name.zip"; else tar -xzf "$name.tar.gz"; fi
+          if [ "$EXT" = zip ]; then
+            # The Windows runner images no longer include unzip.
+            pwsh -NoProfile -Command "\$ErrorActionPreference = 'Stop'; Expand-Archive -LiteralPath '$name.zip' -DestinationPath ."
+          else
+            tar -xzf "$name.tar.gz"
+          fi
           echo "BIN=$PWD/$name/pdftools" >> "$GITHUB_ENV"
       - run: bash scripts/smoke.sh "$BIN"
 
