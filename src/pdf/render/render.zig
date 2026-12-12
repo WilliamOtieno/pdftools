@@ -26,6 +26,7 @@ pub const shading = @import("shading.zig");
 pub const imagedec = @import("imagedec.zig");
 pub const jpeg = @import("jpeg.zig");
 pub const ccitt = @import("ccitt.zig");
+pub const jbig2 = @import("jbig2.zig");
 pub const font = @import("font.zig");
 pub const cmap = @import("cmap.zig");
 pub const encnames = @import("encnames.zig");
@@ -108,6 +109,7 @@ test {
     _ = imagedec;
     _ = jpeg;
     _ = ccitt;
+    _ = jbig2;
     _ = font;
     _ = cmap;
     _ = encnames;
