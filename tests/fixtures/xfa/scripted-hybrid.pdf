@@ -197,7 +197,7 @@ stream
 endstream
 endobj
 32 0 obj
-<<  /Length 6168 >>
+<<  /Length 6196 >>
 stream
 <template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0static?>
 <subform name="form1" layout="tb" locale="en_US" restoreState="auto">
@@ -374,7 +374,7 @@ stream
          <text>Code</text>
       </value>
    </caption>
-   <validate formatTest="error"><picture>text{AA-999}</picture><message><text name="formatTest">Codes look like AB-123</text></message></validate>
+   <validate formatTest="error"><picture>text{AA-999}</picture><message><text name="formatTest">Codes are two letters and three digits, like AB123</text></message></validate>
 </field>
 </subform>
 <proto/>
@@ -439,12 +439,12 @@ xref
 0000005471 00000 n 
 0000005647 00000 n 
 0000006044 00000 n 
-0000012266 00000 n 
-0000012448 00000 n 
-0000012510 00000 n 
-0000012699 00000 n 
+0000012294 00000 n 
+0000012476 00000 n 
+0000012538 00000 n 
+0000012727 00000 n 
 trailer
 << /Size 37 /Root 1 0 R /Info 36 0 R >>
 startxref
-12797
+12825
 %%EOF

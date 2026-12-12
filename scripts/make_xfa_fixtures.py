@@ -399,7 +399,7 @@ SCRIPTED_HYBRID_FIELDS = [
     ("Amount2", "Amount 2", value("decimal", ' fracDigits="2"') + calc("Qty2.rawValue * Price2.rawValue;", js=True), 130, 55, 60),
     ("Total", "Total", value("decimal", ' fracDigits="2"') + calc("Sum(Amount1, Amount2)"), 130, 70, 60),
     ("Tax", "Tax", value("decimal", ' fracDigits="2"') + calc("Math.round(Total.rawValue * 16) / 100;", js=True), 130, 80, 60),
-    ("Code", "Code", validate('formatTest="error"', ("formatTest", "Codes look like AB-123"), picture="text{AA-999}"), 10, 95, 80),
+    ("Code", "Code", validate('formatTest="error"', ("formatTest", "Codes are two letters and three digits, like AB123"), picture="text{AA-999}"), 10, 95, 80),
 ]
 
 
