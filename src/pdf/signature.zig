@@ -722,14 +722,14 @@ const Ctx = struct {
         var trusted = false;
         // A time stamp's time is trusted when it verifies and its
         // authority is trusted (a signature time stamp's check covers
-        // that).
+        // that when there are trusted roots).
         if (s.document_timestamp) {
             if (s.integrity.status == .ok) if (s.signing_time) |t| {
                 at = t;
                 source = "the time stamp's own time";
                 trusted = s.trust.status == .ok;
             };
-        } else if (s.timestamp) |ts| if (ts.check.status == .ok) {
+        } else if (s.timestamp) |ts| if (ts.check.status == .ok and c.opts.roots != null) {
             at = ts.time;
             source = "signature time stamp";
             trusted = true;
@@ -746,6 +746,12 @@ const Ctx = struct {
                 }
             }
         }
+        // A time stamp that verifies, from an authority that is not
+        // trusted, still beats the signer's claim.
+        if (at == null) if (s.timestamp) |ts| if (ts.check.status == .ok or ts.check.status == .warning) {
+            at = ts.time;
+            source = "signature time stamp from an untrusted authority";
+        };
         if (at == null) if (s.signing_time) |t| {
             at = t;
             source = s.signing_time_source orelse "claimed by the signer";
@@ -878,7 +884,7 @@ fn revocationSummary(a: Allocator, r: *const Revocation, online: bool) !Check {
         const what = try std.fmt.allocPrint(a, "'{s}' was revoked on {s} ({s})", .{ v.name, try der.formatTime(a, rt), if (v.reason) |re| re.text() else "no reason given" });
         if (rt <= t) return .{ .status = .failed, .message = try std.fmt.allocPrint(a, "{s}, before the signing time, {s}", .{ what, when }) };
         if (r.time_trusted) return .{ .status = .ok, .message = try std.fmt.allocPrint(a, "{s}, after the time-stamped signing time, {s}: the signature stays valid", .{ what, when }) };
-        return .{ .status = .warning, .message = try std.fmt.allocPrint(a, "{s}, after the signing time the signer claims, {s}; without a time stamp the signature may have been made after the revocation", .{ what, when }) };
+        return .{ .status = .warning, .message = try std.fmt.allocPrint(a, "{s}, after the signing time, {s}; as that time is not trusted, the signature may have been made after the revocation", .{ what, when }) };
     }
     if (good == r.certificates.len) return .{ .status = .ok, .message = try std.fmt.allocPrint(a, "not revoked at {s}", .{when}) };
     if (unchecked == r.certificates.len) return .{ .status = .unknown, .message = if (online) "not checked (no revocation data in the document or from the CAs)" else "not checked (no revocation data; use --online)" };
@@ -1601,6 +1607,17 @@ test "revocation data in the document" {
     try t.expect(dts[0].revocation.time_trusted);
     try t.expectEqualStrings("document time stamp", dts[0].revocation.time_source.?);
     try t.expectEqual(dts[1].signing_time.?, dts[0].revocation.time.?);
+    // A time stamp from an untrusted authority gives an untrusted time.
+    {
+        const tb = @import("keys.zig").readFixture(a, "revocation-dss.pdf").?;
+        const doc = try Document.open(t.allocator, tb, .{ .borrow = true });
+        defer doc.deinit();
+        const r = (try verify(doc, a, tb, .{}))[0].revocation;
+        try t.expectEqualStrings("signature time stamp from an untrusted authority", r.time_source.?);
+        try t.expect(!r.time_trusted);
+        try t.expectEqual(der.unixTime(2026, 3, 1, 12, 0, 0), r.time.?);
+        try t.expectEqual(Status.warning, r.check.status);
+    }
     // Not when its authority is not trusted.
     {
         const dts_bytes = @import("keys.zig").readFixture(a, "pyhanko-doctimestamp.pdf").?;
