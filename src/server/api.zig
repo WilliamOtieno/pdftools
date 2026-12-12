@@ -7,7 +7,8 @@
 //!   POST   /api/docs?name=&password=          open a PDF (raw request body)
 //!   GET    /api/docs/:id                      document info (pages, metadata, outline,
 //!                                             attachments, form fields, annotations)
-//!   DELETE /api/docs/:id                      close
+//!   DELETE /api/docs/:id                      close (an XFA form's docClose scripts run;
+//!                                             the reply has their `notes`)
 //!   GET    /api/docs/:id/pdf                  current PDF bytes (for PDF.js)
 //!   GET    /api/docs/:id/download?object_streams=1&name=
 //!   POST   /api/docs/:id/download             JSON {object_streams, name, encrypt:{...}}
@@ -20,6 +21,7 @@
 //!   GET    /api/docs/:id/render?page=N&dpi=D  the page as PNG (`annots=0`, `gray=1`)
 //!   GET    /api/docs/:id/signatures           signature fields and verification verdicts
 //!   GET    /api/docs/:id/attachments/:i       embedded file bytes
+//!   GET    /api/docs/:id/xfa?xdp=1            the XFA form data as XML (as `pdftools xfa export`)
 //!   POST   /api/blobs?name=                   upload a resource (image/PDF) for later ops
 //!
 //! Errors are `{"error": message, "code": ErrorName, "status": N}`.
@@ -77,8 +79,11 @@ pub fn handle(x: *Exchange) !void {
     if (n == 2) return switch (x.method) {
         .GET, .HEAD => sendInfo(x, sess, .ok, .{}),
         .DELETE => {
+            const notes = try closeForm(x, sess);
             _ = store.remove(&sess.id);
-            return x.sendJson(.ok, "{\"ok\":true}");
+            const o = try JsonOut.create(x.arena);
+            try o.jw.write(.{ .ok = true, .notes = notes });
+            return x.sendJson(.ok, o.bytes());
         },
         else => methodNotAllowed(x),
     };
@@ -99,6 +104,7 @@ pub fn handle(x: *Exchange) !void {
         if (eql(sub, "content")) return if (x.method == .GET) listContent(x, sess) else methodNotAllowed(x);
         if (eql(sub, "render")) return if (x.method == .GET) renderPage(x, sess) else methodNotAllowed(x);
         if (eql(sub, "signatures")) return if (x.method == .GET) signatures(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "xfa")) return if (x.method == .GET) exportXfa(x, sess) else methodNotAllowed(x);
     }
     if (n == 4 and eql(sub, "attachments")) {
         if (x.method != .GET) return methodNotAllowed(x);
@@ -228,6 +234,10 @@ fn baseName(path: []const u8) []const u8 {
 const Outcome = struct {
     notes: []const []const u8 = &.{},
     select: ?annots.Location = null,
+    /// What an XFA form's scripts asked the editor to do.
+    requests: []const pdf.xfa.Request = &.{},
+    /// A form script cancelled what the editor was about to do.
+    cancelled: bool = false,
 };
 
 fn sendInfo(x: *Exchange, sess: *Session, status: Status, out: Outcome) !void {
@@ -274,6 +284,16 @@ fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, out: Outcome) !void {
     if (out.select) |sel| {
         try jw.objectField("select");
         try jw.write(sel);
+    }
+    if (out.cancelled) {
+        try jw.objectField("cancelled");
+        try jw.write(true);
+    }
+    if (out.requests.len > 0) {
+        try jw.objectField("requests");
+        try jw.beginArray();
+        for (out.requests) |q| try jw.write(.{ .kind = @tagName(q.kind), .file = q.file, .xdp = q.xdp });
+        try jw.endArray();
     }
 
     const doc = sess.doc(x.gpa()) catch |err| {
@@ -706,6 +726,45 @@ fn renderPage(x: *Exchange, sess: *Session) !void {
     });
 }
 
+/// Run the docClose scripts of an XFA form being closed; what they
+/// reported. Nothing they change is kept.
+fn closeForm(x: *Exchange, sess: *Session) ![]const []const u8 {
+    sess.mutex.lockUncancelable(x.io());
+    defer sess.mutex.unlock(x.io());
+    const doc = sess.doc(x.gpa()) catch return &.{};
+    if (!pdf.xfa.hasScripts(doc, x.arena)) return &.{};
+    const now = std.Io.Timestamp.now(x.io(), .real).toSeconds();
+    const res = pdf.xfa.formEvent(doc, x.gpa(), .doc_close, .{ .now = now * 1000 }) catch return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    for (res.notes) |n| try out.append(x.arena, try x.arena.dupe(u8, n.text));
+    return out.items;
+}
+
+/// The XFA form data (with `xdp=1`, every packet as XDP), as a download.
+fn exportXfa(x: *Exchange, sess: *Session) !void {
+    const xdp = x.queryFlag("xdp");
+    var bytes: []const u8 = undefined;
+    var name: []const u8 = undefined;
+    {
+        sess.mutex.lockUncancelable(x.io());
+        defer sess.mutex.unlock(x.io());
+        const doc = sess.doc(x.gpa()) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
+        const out = pdf.xfa.exportXml(doc, x.gpa(), xdp) catch |err| return switch (err) {
+            error.NoXfa => x.sendError(.not_found, "NoXfa", "the document has no XFA form"),
+            error.OutOfMemory => error.OutOfMemory,
+            else => x.sendError(.unprocessable_entity, @errorName(err), pdf.xfa.describe(err)),
+        };
+        defer x.gpa().free(out);
+        bytes = try x.arena.dupe(u8, out);
+        const base = baseName(sess.name);
+        const stem = if (std.mem.lastIndexOfScalar(u8, base, '.')) |i| base[0..i] else base;
+        name = try std.mem.concat(x.arena, u8, &.{ stem, if (xdp) ".xdp" else ".xml" });
+    }
+    try x.send(.ok, "application/xml", bytes, &.{
+        .{ .name = "content-disposition", .value = try contentDisposition(x.arena, "attachment", name) },
+    });
+}
+
 fn getAttachment(x: *Exchange, sess: *Session, index: usize) !void {
     var data: []const u8 = undefined;
     var name: []const u8 = undefined;
@@ -779,6 +838,8 @@ const OpReq = struct {
     matrix: ?[6]f64 = null,
     text: ?[]const u8 = null,
     color: ?[3]f64 = null,
+    event: ?[]const u8 = null,
+    scripts: bool = true,
 };
 
 const FieldReq = struct {
@@ -825,6 +886,8 @@ const ApplyCtx = struct {
     sources: std.ArrayList(*pdf.Document) = .empty,
     notes: std.ArrayList([]const u8) = .empty,
     select: ?annots.Location = null,
+    requests: std.ArrayList(pdf.xfa.Request) = .empty,
+    cancelled: bool = false,
     /// Reason for BadRequest.
     message: []const u8 = "",
 
@@ -900,7 +963,9 @@ pub const op_docs = [_]OpDoc{
     .{ .name = "set_info", .label = "Edit properties", .fields = "info: {Key: \"value\" | null}" },
     .{ .name = "fill", .label = "Fill form", .fields = "values: {name: value} | [{name, value}] (a list of values selects several items of a list), need_appearances?, flatten?; " ++
         "an XFA form's scripts run: the fields' enter, change and exit events, then calculations, validations, preSave and postSave" },
-    .{ .name = "xfa_click", .label = "Click form button", .fields = "name (an XFA field's SOM path, as info.xfa lists it): runs its click event and then the form's calculations, validations, preSave and postSave" },
+    .{ .name = "xfa_click", .label = "Click form button", .fields = "name (an XFA field's SOM path, as info.xfa lists it): runs its click event and then the form's calculations, validations, preSave and postSave; a submit, execute or signData button runs preSubmit and postSubmit (preExecute, postExecute; preSign, postSign) and notes that it sent nothing" },
+    .{ .name = "xfa_event", .label = "Form event", .fields = "event: prePrint, postPrint, preSign or postSign: runs the XFA form's scripts for it, as a viewer does around printing and signing (docClose runs when the document is closed)" },
+    .{ .name = "xfa_import", .label = "Import form data", .fields = "blob | data | doc: XML form data (a datasets packet, an XDP file or a data record), as pdftools xfa import; scripts? (default true)" },
     .{ .name = "flatten", .label = "Flatten form", .fields = "annotations? (also draw annotations, images and signatures into the page content)" },
     .{ .name = "add_field", .label = "Add form field", .fields = "field: {type (text, checkbox, radio, combo, list, signature), page, rect, name?, group? (radio group to join), " ++
         "tooltip?, required?, read_only?, multiline?, password?, comb?, max_len?, multi_select?, editable?, options? ([\"a\", ...] or [{value, label}]), " ++
@@ -1023,7 +1088,7 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
             gpa.free(out);
             return err;
         };
-        outcome = .{ .notes = c.notes.items, .select = c.select };
+        outcome = .{ .notes = c.notes.items, .select = c.select, .requests = c.requests.items, .cancelled = c.cancelled };
     }
     return sendInfo(x, sess, .ok, outcome);
 }
@@ -1135,6 +1200,7 @@ fn applyOne(c: *ApplyCtx, op: OpReq) !void {
         c.note("filled {d} field(s)", .{report.filled});
         if (report.unknown.len > 0) c.note("unknown fields: {d}", .{report.unknown.len});
         for (report.notes) |n| c.note("{s}", .{n.text});
+        try c.requests.appendSlice(arena, report.requests);
     } else if (eql(name, "xfa_click")) {
         const field = op.name orelse return c.fail("missing 'name'", .{});
         const res = pdf.xfa.click(doc, gpa, field, .{ .now = c.now() * 1000 }) catch |err| switch (err) {
@@ -1143,6 +1209,31 @@ fn applyOne(c: *ApplyCtx, op: OpReq) !void {
         };
         if (!res.clicked) return c.fail("the XFA form has no field {s} with scripts to run", .{field});
         for (res.notes) |n| c.note("{s}", .{n.text});
+        try c.requests.appendSlice(arena, res.requests);
+    } else if (eql(name, "xfa_event")) {
+        const which = op.event orelse return c.fail("missing 'event'", .{});
+        const event = pdf.xfa.FormEvent.parse(which) orelse return c.fail("'event' must be prePrint, postPrint, preSign, postSign or docClose", .{});
+        if (!(pdf.xfa.hasXfa(doc) catch false)) return c.fail("the document has no XFA form", .{});
+        const res = pdf.xfa.formEvent(doc, gpa, event, .{ .now = c.now() * 1000 }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return c.fail("{s}", .{pdf.xfa.describe(err)}),
+        };
+        for (res.notes) |n| c.note("{s}", .{n.text});
+        if (res.cancelled) {
+            c.note("cancelled by the form's {s} script", .{which});
+            c.cancelled = true;
+        }
+        try c.requests.appendSlice(arena, res.requests);
+    } else if (eql(name, "xfa_import")) {
+        const bytes = try c.input(op, "xfa_import");
+        const res = pdf.xfa.importXml(doc, gpa, bytes, .{ .scripts = op.scripts, .now = c.now() * 1000 }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return c.fail("{s}", .{pdf.xfa.describe(err)}),
+        };
+        c.note("imported the form data", .{});
+        if (res.synced > 0) c.note("set {d} AcroForm field(s)", .{res.synced});
+        for (res.notes) |n| c.note("{s}", .{n.text});
+        try c.requests.appendSlice(arena, res.requests);
     } else if (eql(name, "flatten")) {
         if (op.annotations) {
             const n = try annots.flatten(doc, .{});

@@ -172,6 +172,7 @@ const svg = (body) =>
 export const icons = {
   open: svg(P('M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z')),
   download: svg(P('M12 4v11') + P('m7 10 5 5 5-5') + P('M5 20h14')),
+  print: svg(P('M7 9V3h10v6') + '<rect x="4" y="9" width="16" height="8" rx="1"/>' + P('M7 14h10v7H7z')),
   undo: svg(P('M9 14 4 9l5-5') + P('M4 9h10a6 6 0 0 1 0 12h-3')),
   redo: svg(P('m15 14 5-5-5-5') + P('M20 9H10a6 6 0 0 0 0 12h3')),
   select: svg(P('M5 3l14 8-6 2-3 6z')),
