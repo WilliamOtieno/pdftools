@@ -1,0 +1,453 @@
+//! Strings of the JavaScript interpreter. JavaScript strings are
+//! sequences of UTF-16 code units; the interpreter keeps them as CESU-8:
+//! each code unit as its own one to three byte UTF-8 style sequence, so
+//! a supplementary character is two three-byte surrogates. Then byte
+//! equality is string equality, concatenation is byte concatenation,
+//! byte order is code unit order, and ASCII text is itself. Text from and
+//! to the host is UTF-8 (WTF-8 for lone surrogates).
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+/// The items of `list`, its spare capacity given back when the
+/// allocator can (an arena can, for its last allocation).
+pub fn fit(comptime T: type, a: Allocator, list: *std.ArrayList(T)) []T {
+    const all = list.allocatedSlice();
+    if (all.len > list.items.len and a.resize(all, list.items.len)) list.capacity = list.items.len;
+    return list.items;
+}
+
+/// WhiteSpace of ECMAScript (not line terminators).
+pub fn isSpace(cp: u21) bool {
+    return switch (cp) {
+        9, 11, 12, 32, 0xA0, 0x1680, 0x2000...0x200A, 0x202F, 0x205F, 0x3000, 0xFEFF => true,
+        else => false,
+    };
+}
+
+pub fn isLineTerm(cp: u21) bool {
+    return cp == '\n' or cp == '\r' or cp == 0x2028 or cp == 0x2029;
+}
+
+/// White space or a line terminator (what trim and ToNumber skip).
+pub fn isTrim(cp: u21) bool {
+    return isSpace(cp) or isLineTerm(cp);
+}
+
+pub fn isAscii(s: []const u8) bool {
+    for (s) |c| if (c >= 0x80) return false;
+    return true;
+}
+
+/// The length of the sequence starting with `c` (1 for a continuation
+/// byte, which canonical strings never start a unit with).
+inline fn seqLen(c: u8) usize {
+    if (c < 0xC0) return 1;
+    if (c < 0xE0) return 2;
+    return 3;
+}
+
+/// Whether `s` is canonical CESU-8 already: one to three byte sequences,
+/// none overlong, surrogates allowed, nothing beyond the BMP.
+pub fn isCesu(s: []const u8) bool {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            i += 1;
+            continue;
+        }
+        if (c < 0xC2 or c >= 0xF0) return false;
+        if (c < 0xE0) {
+            if (i + 1 >= s.len or s[i + 1] & 0xC0 != 0x80) return false;
+            i += 2;
+            continue;
+        }
+        if (i + 2 >= s.len or s[i + 1] & 0xC0 != 0x80 or s[i + 2] & 0xC0 != 0x80) return false;
+        if (c == 0xE0 and s[i + 1] < 0xA0) return false;
+        i += 3;
+    }
+    return true;
+}
+
+/// Append the code unit `u` (one sequence).
+pub fn appendUnit(a: Allocator, out: *std.ArrayList(u8), u: u16) !void {
+    if (u < 0x80) {
+        try out.append(a, @intCast(u));
+    } else if (u < 0x800) {
+        try out.appendSlice(a, &.{ @intCast(0xC0 | (u >> 6)), @intCast(0x80 | (u & 0x3F)) });
+    } else {
+        try out.appendSlice(a, &.{ @intCast(0xE0 | (u >> 12)), @intCast(0x80 | ((u >> 6) & 0x3F)), @intCast(0x80 | (u & 0x3F)) });
+    }
+}
+
+/// Append the code point `cp` (as two surrogates beyond the BMP).
+pub fn appendCp(a: Allocator, out: *std.ArrayList(u8), cp: u21) !void {
+    if (cp >= 0x10000) {
+        const v = cp - 0x10000;
+        try appendUnit(a, out, @intCast(0xD800 + (v >> 10)));
+        try appendUnit(a, out, @intCast(0xDC00 + (v & 0x3FF)));
+    } else try appendUnit(a, out, @intCast(cp));
+}
+
+/// The code unit of the sequence at byte `i`, and the sequence length.
+pub inline fn unitAt(s: []const u8, i: usize) struct { u16, usize } {
+    const c = s[i];
+    if (c < 0x80) return .{ c, 1 };
+    if (c < 0xE0) {
+        if (i + 1 >= s.len) return .{ c, 1 };
+        return .{ (@as(u16, c & 0x1F) << 6) | (s[i + 1] & 0x3F), 2 };
+    }
+    if (i + 2 >= s.len) return .{ c, 1 };
+    return .{ (@as(u16, c & 0x0F) << 12) | (@as(u16, s[i + 1] & 0x3F) << 6) | (s[i + 2] & 0x3F), 3 };
+}
+
+/// The number of code units.
+pub fn length(s: []const u8) usize {
+    var n: usize = 0;
+    for (s) |c| {
+        if (c & 0xC0 != 0x80) n += 1;
+    }
+    return n;
+}
+
+/// The byte offset of code unit `k` (s.len past the end).
+pub fn offset(s: []const u8, k: usize) usize {
+    if (k >= s.len) return s.len;
+    var i: usize = 0;
+    var n: usize = 0;
+    while (i < s.len and n < k) {
+        i += seqLen(s[i]);
+        n += 1;
+    }
+    return @min(i, s.len);
+}
+
+/// Code units `from..to` (indices in units).
+pub fn slice(s: []const u8, from: usize, to: usize) []const u8 {
+    if (from >= to) return "";
+    const i = offset(s, from);
+    var j = i;
+    var n = from;
+    while (j < s.len and n < to) {
+        j += seqLen(s[j]);
+        n += 1;
+    }
+    return s[i..@min(j, s.len)];
+}
+
+/// The code point at byte `i` (a surrogate pair together) and its length
+/// in bytes.
+pub fn cpAt(s: []const u8, i: usize) struct { u21, usize } {
+    const u, const n = unitAt(s, i);
+    if (u >= 0xD800 and u < 0xDC00 and i + n < s.len) {
+        const v, const m = unitAt(s, i + n);
+        if (v >= 0xDC00 and v < 0xE000) return .{ 0x10000 + ((@as(u21, u) - 0xD800) << 10) + (v - 0xDC00), n + m };
+    }
+    return .{ u, n };
+}
+
+/// UTF-8 (lenient: an invalid byte stands for U+FFFD; WTF-8 surrogates
+/// are kept) to CESU-8. Returns `s` itself when it is already canonical.
+pub fn fromUtf8(a: Allocator, s: []const u8) ![]const u8 {
+    if (isCesu(s)) return s;
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacityPrecise(a, s.len + 8);
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c < 0x80) {
+            try out.append(a, c);
+            i += 1;
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(c) catch {
+            try appendUnit(a, &out, 0xFFFD);
+            i += 1;
+            continue;
+        };
+        if (i + n > s.len) {
+            try appendUnit(a, &out, 0xFFFD);
+            i += 1;
+            continue;
+        }
+        const cp: ?u21 = switch (n) {
+            2 => std.unicode.utf8Decode2(s[i..][0..2].*) catch null,
+            3 => decode3(s[i..][0..3].*),
+            4 => std.unicode.utf8Decode4(s[i..][0..4].*) catch null,
+            else => null,
+        };
+        if (cp) |x| {
+            try appendCp(a, &out, x);
+            i += n;
+        } else {
+            try appendUnit(a, &out, 0xFFFD);
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+/// A three byte sequence, surrogates allowed.
+fn decode3(b: [3]u8) ?u21 {
+    if ((b[1] & 0xC0) != 0x80 or (b[2] & 0xC0) != 0x80) return null;
+    const cp = (@as(u21, b[0] & 0x0F) << 12) | (@as(u21, b[1] & 0x3F) << 6) | (b[2] & 0x3F);
+    return if (cp < 0x800) null else cp;
+}
+
+/// CESU-8 to UTF-8: surrogate pairs become four byte sequences; a lone
+/// surrogate stays (WTF-8). Returns `s` itself when nothing changes.
+pub fn toUtf8(a: Allocator, s: []const u8) ![]const u8 {
+    if (std.mem.indexOfScalar(u8, s, 0xED) == null) return s;
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacityPrecise(a, s.len);
+    var i: usize = 0;
+    while (i < s.len) {
+        const cp, const n = cpAt(s, i);
+        if (cp >= 0x10000) {
+            var buf: [4]u8 = undefined;
+            _ = std.unicode.utf8Encode(cp, &buf) catch unreachable;
+            try out.appendSlice(a, &buf);
+        } else try out.appendSlice(a, s[i .. i + n]);
+        i += n;
+    }
+    return out.toOwnedSlice(a);
+}
+
+/// The code units of `s`.
+pub fn toUnits(a: Allocator, s: []const u8) ![]u16 {
+    const out = try a.alloc(u16, length(s));
+    var i: usize = 0;
+    var k: usize = 0;
+    while (i < s.len) : (k += 1) {
+        const u, const n = unitAt(s, i);
+        out[k] = u;
+        i += n;
+    }
+    return out[0..k];
+}
+
+pub fn fromUnits(a: Allocator, units: []const u16) ![]const u8 {
+    var n: usize = 0;
+    for (units) |u| n += if (u < 0x80) 1 else if (u < 0x800) 2 else 3;
+    var out: std.ArrayList(u8) = try .initCapacity(a, n);
+    for (units) |u| out.appendSliceAssumeCapacity(switch (u) {
+        0...0x7F => &.{@intCast(u)},
+        0x80...0x7FF => &.{ @intCast(0xC0 | (u >> 6)), @intCast(0x80 | (u & 0x3F)) },
+        else => &.{ @intCast(0xE0 | (u >> 12)), @intCast(0x80 | ((u >> 6) & 0x3F)), @intCast(0x80 | (u & 0x3F)) },
+    });
+    return out.items;
+}
+
+/// One code unit as a string.
+pub fn ofUnit(a: Allocator, u: u16) ![]const u8 {
+    if (u < 0x80) return ascii_chars[u .. u + 1];
+    var out: std.ArrayList(u8) = .empty;
+    try appendUnit(a, &out, u);
+    return out.toOwnedSlice(a);
+}
+
+const ascii_chars: [128]u8 = blk: {
+    var t: [128]u8 = undefined;
+    for (&t, 0..) |*c, i| c.* = i;
+    break :blk t;
+};
+
+/// Trim white space and line terminators.
+pub fn trim(s: []const u8, front: bool, back: bool) []const u8 {
+    var i: usize = 0;
+    var j: usize = s.len;
+    if (front) while (i < j) {
+        const u, const n = unitAt(s, i);
+        if (!isTrim(u)) break;
+        i += n;
+    };
+    if (back) while (j > i) {
+        var k = j - 1;
+        while (k > i and s[k] & 0xC0 == 0x80) k -= 1;
+        const u, _ = unitAt(s, k);
+        if (!isTrim(u)) break;
+        j = k;
+    };
+    return s[i..j];
+}
+
+/// Find `needle` in `hay` at or after code unit `from`: the unit index.
+pub fn indexOf(hay: []const u8, needle: []const u8, from: usize) ?usize {
+    const start = offset(hay, from);
+    if (start > hay.len) return null;
+    const at = std.mem.indexOfPos(u8, hay, start, needle) orelse return null;
+    // A match starts on a sequence boundary: CESU-8 sequences are
+    // self-synchronizing, and a needle starting with a continuation byte
+    // cannot occur in canonical strings.
+    if (isAscii(hay[0..at])) return at;
+    return length(hay[0..at]);
+}
+
+/// The last match of `needle` starting at or before code unit `from`.
+pub fn lastIndexOf(hay: []const u8, needle: []const u8, from: usize) ?usize {
+    const limit = offset(hay, from);
+    var end = @min(hay.len, limit + needle.len);
+    while (true) {
+        const at = std.mem.lastIndexOf(u8, hay[0..end], needle) orelse return null;
+        if (at <= limit) return length(hay[0..at]);
+        if (at == 0) return null;
+        end = at + needle.len - 1;
+    }
+}
+
+test "cesu-8 round trips" {
+    const a = std.testing.allocator;
+    const s = try fromUtf8(a, "a\u{1F600}b");
+    defer a.free(s);
+    try std.testing.expectEqual(@as(usize, 4), length(s));
+    const back = try toUtf8(a, s);
+    defer a.free(back);
+    try std.testing.expectEqualStrings("a\u{1F600}b", back);
+    try std.testing.expectEqualStrings("b", slice(s, 3, 4));
+    try std.testing.expectEqual(@as(?usize, 3), indexOf(s, "b", 0));
+}
+
+const unicode = @import("unicode.zig");
+
+fn findRun(runs: []const unicode.Run, cp: u21) ?u21 {
+    var lo: usize = 0;
+    var hi: usize = runs.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        const r = runs[mid];
+        if (cp < r.first) {
+            hi = mid;
+        } else if (cp > r.last) {
+            lo = mid + 1;
+        } else {
+            if ((cp - r.first) % r.stride != 0) return null;
+            return @intCast(@as(i32, cp) + r.delta);
+        }
+    }
+    return null;
+}
+
+fn findMulti(multi: []const unicode.Multi, cp: u21) ?*const unicode.Multi {
+    var lo: usize = 0;
+    var hi: usize = multi.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (cp < multi[mid].cp) {
+            hi = mid;
+        } else if (cp > multi[mid].cp) {
+            lo = mid + 1;
+        } else return &multi[mid];
+    }
+    return null;
+}
+
+/// The full (unconditional) case mapping of `cp` into `out`: the number
+/// of code points.
+pub fn mapCase(cp: u21, upper: bool, out: *[3]u21) usize {
+    if (cp < 0x80) {
+        const c: u8 = @intCast(cp);
+        out[0] = if (upper) std.ascii.toUpper(c) else std.ascii.toLower(c);
+        return 1;
+    }
+    const multi: []const unicode.Multi = if (upper) &unicode.upper_multi else &unicode.lower_multi;
+    if (findMulti(multi, cp)) |m| {
+        for (0..m.len) |i| out[i] = m.to[i];
+        return m.len;
+    }
+    out[0] = findRun(if (upper) &unicode.upper_runs else &unicode.lower_runs, cp) orelse cp;
+    return 1;
+}
+
+/// Whether `cp` has a case (changes under upper or lower mapping, or is
+/// a cased letter that maps to itself: approximated by the tables).
+pub fn isCased(cp: u21) bool {
+    var buf: [3]u21 = undefined;
+    if (mapCase(cp, true, &buf) != 1 or buf[0] != cp) return true;
+    if (mapCase(cp, false, &buf) != 1 or buf[0] != cp) return true;
+    return false;
+}
+
+/// Case-ignorable characters (approximation: combining marks, format
+/// characters, modifier letters and the word-internal punctuation).
+pub fn isCaseIgnorable(cp: u21) bool {
+    return switch (cp) {
+        '\'', '.', ':', '^', '`', 0xA8, 0xAD, 0xAF, 0xB4, 0xB7, 0xB8, 0x2018, 0x2019, 0x2024, 0x2027 => true,
+        0x300...0x36F, 0x483...0x489, 0x591...0x5BD, 0x610...0x61A, 0x64B...0x65F, 0x200B...0x200F, 0x2060...0x2064, 0xFE00...0xFE0F, 0xFE20...0xFE2F => true,
+        0x2B0...0x2FF => true,
+        else => false,
+    };
+}
+
+/// String.prototype.toUpperCase / toLowerCase.
+pub fn changeCase(a: Allocator, s: []const u8, upper: bool) ![]const u8 {
+    if (isAscii(s)) {
+        var changes = false;
+        for (s) |c| if ((if (upper) std.ascii.isLower(c) else std.ascii.isUpper(c))) {
+            changes = true;
+            break;
+        };
+        if (!changes) return s;
+        const out = try a.alloc(u8, s.len);
+        for (s, out) |c, *o| o.* = if (upper) std.ascii.toUpper(c) else std.ascii.toLower(c);
+        return out;
+    }
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacityPrecise(a, s.len);
+    var i: usize = 0;
+    while (i < s.len) {
+        const cp, const n = cpAt(s, i);
+        var buf: [3]u21 = undefined;
+        if (!upper and cp == 0x3A3) {
+            // Final sigma: after a cased letter, not before one.
+            if (finalSigma(s, i, n)) {
+                try appendCp(a, &out, 0x3C2);
+                i += n;
+                continue;
+            }
+        }
+        const k = if (cp >= 0xD800 and cp < 0xE000) blk: {
+            buf[0] = cp;
+            break :blk 1;
+        } else mapCase(cp, upper, &buf);
+        for (buf[0..k]) |c| try appendCp(a, &out, c);
+        i += n;
+    }
+    return out.toOwnedSlice(a);
+}
+
+fn finalSigma(s: []const u8, i: usize, n: usize) bool {
+    // Before: a cased letter, skipping case-ignorable ones.
+    var j = i;
+    var before = false;
+    while (j > 0) {
+        var k = j - 1;
+        while (k > 0 and s[k] & 0xC0 == 0x80) k -= 1;
+        var cp, _ = cpAt(s, k);
+        // A low surrogate: step over its pair.
+        if (cp >= 0xDC00 and cp < 0xE000 and k >= 3) {
+            const p, const pn = cpAt(s, k - 3);
+            if (pn == 6) {
+                cp = p;
+                k -= 3;
+            }
+        }
+        if (isCaseIgnorable(cp)) {
+            j = k;
+            continue;
+        }
+        before = isCased(cp);
+        break;
+    }
+    if (!before) return false;
+    j = i + n;
+    while (j < s.len) {
+        const cp, const m = cpAt(s, j);
+        if (isCaseIgnorable(cp)) {
+            j += m;
+            continue;
+        }
+        return !isCased(cp);
+    }
+    return true;
+}

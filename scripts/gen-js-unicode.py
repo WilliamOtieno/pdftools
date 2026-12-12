@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""Generate src/pdf/js/unicode.zig: the Unicode tables of the JavaScript
+interpreter (identifier characters, case mapping), from the Unicode
+database of this Python (unicodedata), so they follow its Unicode
+version. Offline: the stable sets the database does not expose
+(Other_ID_Start, Other_ID_Continue, Pattern_Syntax, Pattern_White_Space)
+are written out below.
+
+    python3 scripts/gen-js-unicode.py > src/pdf/js/unicode.zig
+"""
+import sys
+import unicodedata
+
+MAX = 0x110000
+
+OTHER_ID_START = [0x1885, 0x1886, 0x2118, 0x212E, 0x309B, 0x309C]
+OTHER_ID_CONTINUE = [0x00B7, 0x0387, *range(0x1369, 0x1372), 0x19DA, 0x200C, 0x200D, 0x30FB, 0xFF65]
+PATTERN_SYNTAX = [(0x21, 0x2F), (0x3A, 0x40), (0x5B, 0x5E), (0x60, 0x60), (0x7B, 0x7E), (0xA1, 0xA7), (0xA9, 0xA9),
+                  (0xAB, 0xAC), (0xAE, 0xAE), (0xB0, 0xB1), (0xB6, 0xB6), (0xBB, 0xBB), (0xBF, 0xBF), (0xD7, 0xD7),
+                  (0xF7, 0xF7), (0x2010, 0x2027), (0x2030, 0x203E), (0x2041, 0x2053), (0x2055, 0x205E),
+                  (0x2190, 0x245F), (0x2500, 0x2775), (0x2794, 0x2BFF), (0x2E00, 0x2E7F), (0x3001, 0x3003),
+                  (0x3008, 0x3020), (0x3030, 0x3030), (0xFD3E, 0xFD3F), (0xFE45, 0xFE46)]
+PATTERN_WHITE_SPACE = [(0x09, 0x0D), (0x20, 0x20), (0x85, 0x85), (0x200E, 0x200F), (0x2028, 0x2029)]
+
+
+def in_ranges(cp, ranges):
+    return any(a <= cp <= b for a, b in ranges)
+
+
+def id_sets():
+    start, cont = set(), set()
+    for cp in range(MAX):
+        cat = unicodedata.category(chr(cp))
+        if cat in ("Lu", "Ll", "Lt", "Lm", "Lo", "Nl") or cp in OTHER_ID_START:
+            start.add(cp)
+    cont = set(start)
+    for cp in range(MAX):
+        cat = unicodedata.category(chr(cp))
+        if cat in ("Mn", "Mc", "Nd", "Pc") or cp in OTHER_ID_CONTINUE:
+            cont.add(cp)
+    excl = lambda cp: in_ranges(cp, PATTERN_SYNTAX) or in_ranges(cp, PATTERN_WHITE_SPACE)
+    return {c for c in start if not excl(c)}, {c for c in cont if not excl(c)}
+
+
+def ranges_of(cps):
+    out = []
+    for cp in sorted(cps):
+        if out and out[-1][1] == cp - 1:
+            out[-1][1] = cp
+        else:
+            out.append([cp, cp])
+    return out
+
+
+def case_tables(upper):
+    """Single mappings as runs (first, last, delta, stride) and the
+    multi-character ones."""
+    single, multi = {}, []
+    for cp in range(MAX):
+        if 0xD800 <= cp < 0xE000:
+            continue
+        m = chr(cp).upper() if upper else chr(cp).lower()
+        if m == chr(cp):
+            continue
+        if len(m) == 1:
+            single[cp] = ord(m)
+        else:
+            multi.append((cp, [ord(c) for c in m]))
+    runs = []
+    for cp in sorted(single):
+        d = single[cp] - cp
+        if runs:
+            r = runs[-1]
+            stride = cp - r[1]
+            if r[2] == d and (r[3] == stride or (r[0] == r[1] and stride in (1, 2))):
+                r[1] = cp
+                r[3] = stride
+                continue
+        runs.append([cp, cp, d, 1])
+    return runs, multi
+
+
+def canon(cp, upper_runs, upper_multi):
+    """ES5 Canonicalize of a code unit (non-unicode, ignoreCase)."""
+    m = chr(cp).upper()
+    if len(m) != 1:
+        return cp
+    u = ord(m)
+    if u > 0xFFFF or (cp >= 128 and u < 128):
+        return cp
+    return u
+
+
+def main():
+    out = sys.stdout
+    start, cont = id_sets()
+    up_runs, up_multi = case_tables(True)
+    lo_runs, lo_multi = case_tables(False)
+    pairs = []
+    for cp in range(0x10000):
+        if 0xD800 <= cp < 0xE000:
+            continue
+        c = canon(cp, up_runs, up_multi)
+        if c != cp:
+            pairs.append((c, cp))
+    pairs.sort()
+    out.write("//! Unicode tables of the JavaScript interpreter (Unicode %s), made by\n" % unicodedata.unidata_version)
+    out.write("//! scripts/gen-js-unicode.py: do not edit.\n\n")
+    out.write("pub const version = \"%s\";\n\n" % unicodedata.unidata_version)
+
+    def write_ranges(name, rs):
+        out.write("pub const %s = [_][2]u21{\n" % name)
+        for i in range(0, len(rs), 6):
+            out.write("    " + " ".join(".{ 0x%X, 0x%X }," % (a, b) for a, b in rs[i:i + 6]) + "\n")
+        out.write("};\n\n")
+
+    write_ranges("id_start", ranges_of(start))
+    write_ranges("id_continue", ranges_of(cont - start))
+
+    def write_runs(name, runs):
+        out.write("/// first, last, delta, stride\n")
+        out.write("pub const %s = [_]Run{\n" % name)
+        for i in range(0, len(runs), 4):
+            out.write("    " + " ".join(".{ .first = 0x%X, .last = 0x%X, .delta = %d, .stride = %d }," % tuple(r) for r in runs[i:i + 4]) + "\n")
+        out.write("};\n\n")
+
+    def write_multi(name, multi):
+        out.write("pub const %s = [_]Multi{\n" % name)
+        for cp, m in multi:
+            ms = m + [0] * (3 - len(m))
+            out.write("    .{ .cp = 0x%X, .len = %d, .to = .{ 0x%X, 0x%X, 0x%X } },\n" % (cp, len(m), *ms))
+        out.write("};\n\n")
+
+    out.write("pub const Run = struct { first: u21, last: u21, delta: i32, stride: u8 };\n")
+    out.write("pub const Multi = struct { cp: u21, len: u8, to: [3]u21 };\n\n")
+    write_runs("upper_runs", up_runs)
+    write_multi("upper_multi", up_multi)
+    write_runs("lower_runs", lo_runs)
+    write_multi("lower_multi", lo_multi)
+    out.write("/// (canonical, unit) for every code unit whose ES5 Canonicalize\n")
+    out.write("/// differs from itself, by canonical value.\n")
+    out.write("pub const canon_inverse = [_][2]u16{\n")
+    for i in range(0, len(pairs), 8):
+        out.write("    " + " ".join(".{ 0x%X, 0x%X }," % p for p in pairs[i:i + 8]) + "\n")
+    out.write("};\n")
+
+
+main()
