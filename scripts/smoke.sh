@@ -17,6 +17,9 @@ hybrid=$fx/xfa/hybrid.pdf
 dynamic=$fx/xfa/dynamic.pdf
 scripted=$fx/xfa/scripted.pdf
 scripted_hybrid=$fx/xfa/scripted-hybrid.pdf
+invoice=$fx/acroform/invoice.pdf
+formats=$fx/acroform/formats.pdf
+calc_order=$fx/acroform/order.pdf
 sign=$fx/sign
 # Fixture keys are stored as "TESTING KEY" PEM blocks (tests/fixtures/sign/make.sh).
 testkey() { sed 's/TESTING KEY-----/PRIVATE KEY-----/' "$sign/$1" > "$out/$1" && echo "$out/$1"; }
@@ -122,6 +125,41 @@ printf '{"form1[0].Page1[0].Qty1[0]": "2", "form1[0].Page1[0].Price1[0]": "10.25
 "$bin" fill "$scripted_hybrid" "$out/hyb.json" -o "$out/scripted_hybrid.pdf" 2> /dev/null
 total=$("$bin" fields "$out/scripted_hybrid.pdf" | tr -d '\r' | awk '/^FieldName: form1\[0\].Page1\[0\].Total\[0\]$/ { f = 1 } f && /^FieldValue:/ { print; exit }')
 expect "fill (hybrid XFA scripts)" "FieldValue: 25" "$total"
+
+# AcroForm JavaScript: calculations in /CO order, formats, keystroke and
+# validate scripts, and the actions that are never performed.
+printf '{"qty1": "3", "price1": "12.5", "qty2": "2", "price2": "1,000.25"}' > "$out/invoice.json"
+"$bin" fill "$invoice" "$out/invoice.json" -o "$out/invoice_filled.pdf" 2> "$out/invoice.err"
+invoice_fields=$("$bin" fields "$out/invoice_filled.pdf" | tr -d '\r')
+grep -q 'FieldValue: 2364.08' <<< "$invoice_fields" || fail "fill: AcroForm total not calculated"
+grep -q 'FieldValue: 1000.25' <<< "$invoice_fields" || fail "fill: AcroForm keystroke script did not read the price"
+"$bin" flatten "$out/invoice_filled.pdf" -o "$out/invoice_flat.pdf"
+grep -qF "Total \$2,364.08" <<< "$("$bin" text "$out/invoice_flat.pdf")" || fail "fill: AcroForm format not drawn"
+grep -q 'scripts set 5 field(s)' "$out/invoice.err" || fail "fill: AcroForm script notes missing"
+echo "ok   fill (AcroForm calculations and formats)"
+
+printf '{"a": "5"}' > "$out/calc_order.json"
+"$bin" fill "$calc_order" "$out/calc_order.json" -o "$out/calc_order.pdf" 2> /dev/null
+expect "fill (AcroForm calculation order)" "5 11 10 110" "$("$bin" fields "$out/calc_order.pdf" | tr -d '\r' | sed -n 's/^FieldValue: //p' | tr '\n' ' ' | sed 's/ $//')"
+"$bin" fill "$calc_order" "$out/calc_order.json" --no-scripts -o "$out/calc_order_plain.pdf" 2> "$out/calc_order_plain.err"
+expect "fill --no-scripts (AcroForm)" "5" "$("$bin" fields "$out/calc_order_plain.pdf" | tr -d '\r' | sed -n 's/^FieldValue: //p' | tr '\n' ' ' | sed 's/ $//')"
+[ ! -s "$out/calc_order_plain.err" ] || fail "fill --no-scripts: AcroForm notes printed"
+
+printf '{"date": "3/5/2024", "phone": "5551234567", "rate": "0.075", "age": "130", "code": "abc", "agree": true}' > "$out/formats.json"
+"$bin" fill "$formats" "$out/formats.json" -o "$out/formats_filled.pdf" 2> "$out/formats.err"
+grep -q "warning: age: '130' was rejected by its validate script (Invalid value: must be greater than or equal to 0 and less than or equal to 120.)" "$out/formats.err" || fail "fill: AcroForm validate rejection not reported"
+grep -q "warning: code: 'abc' was rejected by its keystroke script (Use capital letters only.)" "$out/formats.err" || fail "fill: AcroForm keystroke rejection not reported"
+grep -q "submitForm (https://example.com/submit) was not performed" "$out/formats.err" || fail "fill: submitForm not reported"
+"$bin" flatten "$out/formats_filled.pdf" -o "$out/formats_flat.pdf"
+formats_text=$("$bin" text "$out/formats_flat.pdf" | tr -d '\r')
+grep -q '(555) 123-4567' <<< "$formats_text" || fail "fill: AFSpecial_Format not drawn"
+grep -q 'Rate 7.5%' <<< "$formats_text" || fail "fill: AFPercent_Format not drawn"
+grep -q 'Agreement agreed' <<< "$formats_text" || fail "fill: check box mouse-up script not run"
+if grep -q 'FieldValue: 130' <<< "$("$bin" fields "$out/formats_filled.pdf")"; then fail "fill: rejected value set"; fi
+echo "ok   fill (AcroForm keystroke and validate scripts)"
+
+"$bin" "$calc_order" fill_form "$out/calc_order.json" output "$out/calc_order_pdftk.pdf"
+expect "pdftk fill_form (AcroForm scripts)" "5 11 10 110" "$("$bin" fields "$out/calc_order_pdftk.pdf" | tr -d '\r' | sed -n 's/^FieldValue: //p' | tr '\n' ' ' | sed 's/ $//')"
 
 # Signatures (made by pyHanko); a changed byte breaks one.
 "$bin" signatures "$sign/pyhanko-two.pdf" --trust "$sign/ca.pem" | tr -d '\r' > "$out/sigs.txt"
@@ -310,5 +348,20 @@ grep -q 'scripts set' <<< "$resp" || fail "serve fill: no script notes"
 curl -sf "$url/api/docs/$id/pdf" -o "$out/served_scripted.pdf"
 grep -q '<Total>10</Total>' <<< "$("$bin" xfa export "$out/served_scripted.pdf")" || fail "serve fill: XFA scripts not run"
 echo "ok   serve fill (XFA scripts)"
+
+# The editor's fill op runs AcroForm JavaScript: a rejected value, then a
+# value that is calculated on, and the same without scripts.
+id=$(curl -sf --data-binary "@$invoice" "$url/api/docs?name=invoice.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: invoice upload returned no id"
+resp=$(curl -sf -H 'Content-Type: application/json' -d '{"op":"fill","values":{"qty1":"lots"}}' "$url/api/docs/$id/ops")
+grep -q "qty1: 'lots' was rejected by its keystroke script" <<< "$resp" || fail "serve fill: AcroForm rejection not in notes"
+resp=$(curl -sf -H 'Content-Type: application/json' -d '{"op":"fill","values":{"qty1":"4","price1":"2.5"}}' "$url/api/docs/$id/ops")
+grep -q 'scripts set' <<< "$resp" || fail "serve fill: no AcroForm script notes"
+curl -sf "$url/api/docs/$id/pdf" -o "$out/served_invoice.pdf"
+grep -q 'FieldValue: 11.6$' <<< "$("$bin" fields "$out/served_invoice.pdf" | tr -d '\r')" || fail "serve fill: AcroForm total not calculated"
+curl -sf -H 'Content-Type: application/json' -d '{"op":"fill","values":{"qty2":"1"},"scripts":false}' "$url/api/docs/$id/ops" > /dev/null
+curl -sf "$url/api/docs/$id/pdf" -o "$out/served_invoice2.pdf"
+grep -q 'FieldValue: 11.6$' <<< "$("$bin" fields "$out/served_invoice2.pdf" | tr -d '\r')" || fail "serve fill: scripts ran with scripts false"
+echo "ok   serve fill (AcroForm scripts)"
 
 echo "all smoke tests passed"
