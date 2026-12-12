@@ -110,7 +110,7 @@ pub fn handle(x: *Exchange) !void {
         if (eql(sub, "text")) return if (x.method == .GET) extractText(x, sess) else methodNotAllowed(x);
         if (eql(sub, "content")) return if (x.method == .GET) listContent(x, sess) else methodNotAllowed(x);
         if (eql(sub, "render")) return if (x.method == .GET) renderPage(x, sess) else methodNotAllowed(x);
-        if (eql(sub, "signatures")) return if (x.method == .GET) signatures(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "signatures")) return if (x.method == .GET or x.method == .POST) signatures(x, sess) else methodNotAllowed(x);
         if (eql(sub, "sign")) return if (x.method == .POST) signDoc(x, sess) else methodNotAllowed(x);
     }
     if (n == 4 and eql(sub, "attachments")) {
@@ -617,6 +617,9 @@ const ReportState = struct {
     /// The file was encrypted and its signatures were checked when it was
     /// opened; the editor works on a decrypted copy, which is not signed.
     decrypted: bool,
+    /// Checking the file as opened online needs its password again (it is
+    /// not kept): POST it with the request.
+    needs_password: bool = false,
     /// Revocation was also checked with the CAs.
     online: bool = false,
 };
@@ -637,37 +640,70 @@ fn withState(a: Allocator, report: []const u8, state: ReportState) ![]const u8 {
 /// GET /api/docs/:id/signatures: the `pdftools signatures --json` report
 /// of the current document, after `ReportState`. An encrypted file is
 /// reported as opened while no edit has been made (the session holds a
-/// decrypted rewrite). With `online=1`, revocation is also checked with the
-/// CAs: network requests, made without holding the document.
+/// decrypted rewrite, and the encrypted file for online checks). With
+/// `online=1`, revocation is also checked with the CAs: network requests,
+/// made without holding the document. POST {"password"} with `online=1`
+/// re-checks an encrypted file as opened whose user password is not empty;
+/// the password is used for this request only.
 fn signatures(x: *Exchange, sess: *Session) !void {
     const gpa = x.gpa();
     const store = &x.server.store;
     const online = x.queryFlag("online");
+    // The password of an encrypted file as opened, in memory cleared when
+    // the request ends (as for signing).
+    var zeroing: secret.ZeroingAllocator = .{ .parent = gpa };
+    var secret_arena: std.heap.ArenaAllocator = .init(zeroing.allocator());
+    defer secret_arena.deinit();
+    var password: ?[]const u8 = null;
+    if (x.method == .POST) {
+        const sa = secret_arena.allocator();
+        x.keep_alive = false;
+        const body = try x.readBodyMax(sa, 16 * 1024);
+        const req = std.json.parseFromSliceLeaky(struct { password: ?[]const u8 = null }, sa, body, .{ .ignore_unknown_fields = true }) catch
+            return x.sendError(.bad_request, "InvalidJson", "expected {password}");
+        password = req.password;
+    }
     var state: ReportState = undefined;
     var bytes: []const u8 = undefined;
+    var as_opened = false;
     {
         sess.mutex.lockUncancelable(x.io());
         defer sess.mutex.unlock(x.io());
-        state = .{ .version = sess.version, .edited = !sess.pristine, .rewritten = sess.rewritten, .decrypted = sess.opened_signatures != null };
-        if (sess.pristine) if (sess.opened_signatures) |j| {
-            if (online) return x.sendError(.conflict, "OnlineCheckUnavailable", "the signatures were checked on the encrypted file as opened, which the editor does not keep; " ++
-                "check that file with pdftools signatures --online");
-            return x.sendJson(.ok, try withState(x.arena, j, state));
+        state = .{
+            .version = sess.version,
+            .edited = !sess.pristine,
+            .rewritten = sess.rewritten,
+            .decrypted = sess.opened_signatures != null,
+            .needs_password = sess.opened_needs_password,
         };
-        if (!online) {
-            const doc = sess.doc(gpa) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
-            const json = store.signatureReport(x.arena, doc, sess.bytes, null, null) catch |err| {
-                return x.sendError(.internal_server_error, @errorName(err), "cannot read the signatures");
-            };
-            return x.sendJson(.ok, try withState(x.arena, json, state));
+        if (sess.pristine) if (sess.opened_signatures) |j| {
+            if (!online) return x.sendJson(.ok, try withState(x.arena, j, state));
+            const original = sess.opened_original orelse return x.sendError(.conflict, "OnlineCheckUnavailable", "the signatures were checked on the encrypted file as opened, which is not kept; " ++
+                "check that file with pdftools signatures --online");
+            if (sess.opened_needs_password and password == null) return x.sendError(.unprocessable_entity, "DocumentPasswordRequired", "the file as opened is encrypted: send its password to check it online");
+            bytes = try x.arena.dupe(u8, original);
+            as_opened = true;
+        };
+        if (!as_opened) {
+            if (!online) {
+                const doc = sess.doc(gpa) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
+                const json = store.signatureReport(x.arena, doc, sess.bytes, null, null) catch |err| {
+                    return x.sendError(.internal_server_error, @errorName(err), "cannot read the signatures");
+                };
+                return x.sendJson(.ok, try withState(x.arena, json, state));
+            }
+            bytes = try x.arena.dupe(u8, sess.bytes);
         }
-        bytes = try x.arena.dupe(u8, sess.bytes);
     }
-    const doc = pdf.Document.open(gpa, bytes, .{ .borrow = true }) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
+    const doc = pdf.Document.open(zeroing.allocator(), bytes, .{ .borrow = true, .password = if (as_opened) password orelse "" else "" }) catch |err| switch (err) {
+        error.IncorrectPassword => return x.sendError(.unprocessable_entity, "IncorrectPassword", "wrong password for the file as opened"),
+        else => return x.sendError(.internal_server_error, @errorName(err), "cannot parse document"),
+    };
     defer doc.deinit();
     var http: pdf.net.Http = .{ .gpa = gpa, .io = x.io() };
     var net_state: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = x.io() };
-    const json = store.signatureReport(x.arena, doc, bytes, null, &net_state) catch |err| {
+    const note: ?[]const u8 = if (as_opened) "checked on the encrypted file as opened; the editor works on a decrypted copy, which is not signed" else null;
+    const json = store.signatureReport(x.arena, doc, bytes, note, &net_state) catch |err| {
         return x.sendError(.internal_server_error, @errorName(err), "cannot read the signatures");
     };
     state.online = true;
@@ -684,6 +720,9 @@ const SignReq = struct {
     version: ?u32 = null,
     cert: []const u8 = "",
     key: []const u8 = "",
+    /// The key file's password; empty or absent: none (the empty password
+    /// is tried).
+    key_password: ?[]const u8 = null,
     chain: ?[]const u8 = null,
     field: ?[]const u8 = null,
     page: ?u32 = null,
@@ -696,10 +735,13 @@ const SignReq = struct {
     tsa_user: ?[]const u8 = null,
     tsa_password: ?[]const u8 = null,
     ltv: bool = false,
+    /// PNG or JPEG (base64) shown in a visible signature instead of the
+    /// text.
+    image: ?[]const u8 = null,
 };
 
-/// Largest sign request: a key and certificates.
-const max_sign_body = 4 << 20;
+/// Largest sign request: a key, certificates and an image.
+const max_sign_body = 8 << 20;
 
 /// A file sent as PEM text, or base64 of its bytes; null if neither.
 fn fileInput(a: Allocator, s: []const u8) !?[]const u8 {
@@ -727,46 +769,56 @@ fn readCredentials(sa: Allocator, a: Allocator, req: SignReq, out: *Credentials)
     if (req.key.len == 0) return .{ .status = .bad_request, .code = "MissingKey", .msg = "send the private key ('key')" };
     const key_file = (try fileInput(sa, req.key)) orelse
         return .{ .status = .unprocessable_entity, .code = "InvalidKey", .msg = "the private key is neither PEM text nor base64" };
-    out.key = pdf.keys.parse(sa, key_file) catch |err| return .{ .status = .unprocessable_entity, .code = @errorName(err), .msg = switch (err) {
-        error.EncryptedKey => "the private key is encrypted, which is not supported; decrypt it first, e.g. openssl pkey -in key.pem -out plain-key.pem",
-        error.Pkcs12NotSupported => "PKCS #12 files are not supported; extract the key and certificates with openssl pkcs12 -in id.p12 -nodes -out id.pem " ++
-            "and choose that file as both the key and the certificate",
-        error.UnsupportedKey => "unsupported key type (RSA and EC P-256/P-384 keys are supported)",
-        error.KeyTooSmall => "RSA keys must have at least 2048 bits",
-        error.KeyTooLarge => "RSA keys may have at most 4096 bits",
-        error.OutOfMemory => return error.OutOfMemory,
-        else => "no private key in the key file",
-    } };
+    const bundle = pdf.keys.load(sa, key_file, optText(req.key_password)) catch |err| {
+        const r: Refusal = .{ .status = .unprocessable_entity, .code = @errorName(err), .msg = "" };
+        return switch (err) {
+            error.PasswordRequired => .{ .status = r.status, .code = "KeyPasswordRequired", .msg = "the key file is encrypted: enter its password" },
+            error.WrongPassword => .{ .status = r.status, .code = "WrongKeyPassword", .msg = "wrong password for the key file" },
+            error.MacMismatch => .{ .status = r.status, .code = "KeyFileDamaged", .msg = "the password is right but the key file's integrity check (MAC) fails: it is damaged or was altered" },
+            error.UnsupportedEncryption => .{ .status = r.status, .code = "UnsupportedKeyEncryption", .msg = "the key file is encrypted with an algorithm or PKCS #12 mode that is not supported" },
+            error.TooManyIterations => .{ .status = r.status, .code = "KeyTooExpensive", .msg = "the key file asks for more key-derivation work than allowed" },
+            error.UnsupportedKey => .{ .status = r.status, .code = r.code, .msg = "unsupported key type (RSA and EC P-256/P-384 keys are supported)" },
+            error.KeyTooSmall => .{ .status = r.status, .code = r.code, .msg = "RSA keys must have at least 2048 bits" },
+            error.KeyTooLarge => .{ .status = r.status, .code = r.code, .msg = "RSA keys may have at most 4096 bits" },
+            error.InvalidKey => .{ .status = r.status, .code = r.code, .msg = "no private key in the key file" },
+            error.OutOfMemory => error.OutOfMemory,
+        };
+    };
+    out.key = bundle.key;
     var certs: std.ArrayList([]const u8) = .empty;
-    // Without `cert`, the certificates come from the key file (PEM).
+    // Without `cert`, the certificates come from the key file (PEM or PKCS #12).
     const separate = req.cert.len > 0;
+    if (!separate) {
+        if (bundle.certs.len == 0) return .{ .status = .unprocessable_entity, .code = "MissingCertificate", .msg = "send the signer's certificate ('cert'), or a key file that holds it" };
+        for (bundle.certs) |c| {
+            _ = pdf.x509.Certificate.parse(c) catch
+                return .{ .status = .unprocessable_entity, .code = "InvalidCertificate", .msg = "the key file holds a certificate that cannot be parsed" };
+            try certs.append(sa, c);
+        }
+    }
     for ([_]?[]const u8{ if (separate) req.cert else null, optText(req.chain) }, 0..) |input, i| {
         const what = if (i == 0) "certificate" else "chain";
-        const file = if (input) |text|
-            (try fileInput(sa, text)) orelse return .{
-                .status = .unprocessable_entity,
-                .code = "InvalidCertificate",
-                .msg = try std.fmt.allocPrint(a, "the {s} is neither PEM text nor base64", .{what}),
-            }
-        else if (i == 0) key_file else continue;
+        const text = input orelse continue;
+        const file = (try fileInput(sa, text)) orelse return .{
+            .status = .unprocessable_entity,
+            .code = "InvalidCertificate",
+            .msg = try std.fmt.allocPrint(a, "the {s} is neither PEM text nor base64", .{what}),
+        };
         const blocks: []const pdf.der.PemBlock = pdf.der.pemBlocks(sa, file) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => &.{},
         };
         const before = certs.items.len;
         for (blocks) |b| {
-            const unlabeled = b.label.len == 0 and (i > 0 or separate);
-            if (!unlabeled and !std.mem.eql(u8, b.label, "CERTIFICATE")) continue;
+            if (b.label.len > 0 and !std.mem.eql(u8, b.label, "CERTIFICATE")) continue;
             _ = pdf.x509.Certificate.parse(b.der) catch
                 return .{ .status = .unprocessable_entity, .code = "InvalidCertificate", .msg = try std.fmt.allocPrint(a, "the {s} file holds a certificate that cannot be parsed", .{what}) };
             try certs.append(sa, b.der);
         }
         if (certs.items.len == before) return .{ .status = .unprocessable_entity, .code = "MissingCertificate", .msg = if (i > 0)
             "no certificate in the chain file"
-        else if (separate)
-            "no certificate in the certificate file (PEM or DER; PKCS #12 files are not supported)"
         else
-            "send the signer's certificate ('cert'), or a key file that holds it" };
+            "no certificate in the certificate file (PEM or DER)" };
     }
     out.certs = certs.items;
     return null;
@@ -798,7 +850,7 @@ fn signDoc(x: *Exchange, sess: *Session) !void {
     x.keep_alive = false;
     const body = try x.readBodyMax(sa, max_sign_body);
     const req = std.json.parseFromSliceLeaky(SignReq, sa, body, .{ .ignore_unknown_fields = true }) catch
-        return x.sendError(.bad_request, "InvalidJson", "expected {cert, key, chain?, field?, page?, rect?, name?, reason?, location?, contact?, tsa?, tsa_user?, tsa_password?, ltv?, version?}");
+        return x.sendError(.bad_request, "InvalidJson", "expected {key, key_password?, cert?, chain?, field?, page?, rect?, image?, name?, reason?, location?, contact?, tsa?, tsa_user?, tsa_password?, ltv?, version?}");
 
     var opts: pdf.sign.Options = .{ .cert = "", .key = undefined, .time = 0 };
     opts.field = optText(req.field);
@@ -810,6 +862,9 @@ fn signDoc(x: *Exchange, sess: *Session) !void {
     if (req.rect) |r| {
         for (r) |v| if (!std.math.isFinite(v)) return x.sendError(.bad_request, "BadRect", "rect must be [x0, y0, x1, y1] in points");
         opts.rect = .{ @min(r[0], r[2]), @min(r[1], r[3]), @abs(r[2] - r[0]), @abs(r[3] - r[1]) };
+    }
+    if (optText(req.image)) |img| {
+        opts.image = (try fileInput(sa, img)) orelse return x.sendError(.unprocessable_entity, "InvalidImage", "the image is not base64");
     }
 
     // The key, then the certificates: the first signs, the rest are its chain.
@@ -938,6 +993,8 @@ fn signError(x: *Exchange, doc: *pdf.Document, err: anyerror, tsa_problem: []con
             "it cannot be updated incrementally, and rewriting it would break its signatures" },
         error.TimeStampFailed => .{ .bad_gateway, try std.fmt.allocPrint(x.arena, "cannot time-stamp: {s}", .{tsa_problem}) },
         error.TimeStampTooLarge => .{ .bad_gateway, "the time-stamp token is larger than the size measured for it; try again" },
+        error.UnsupportedImageFormat => .{ .unprocessable_entity, "the image must be PNG or JPEG" },
+        error.InvalidImage, error.ImageTooLarge => .{ .unprocessable_entity, try std.fmt.allocPrint(x.arena, "cannot use the image: {s}", .{@errorName(err)}) },
         else => .{ .unprocessable_entity, try std.fmt.allocPrint(x.arena, "cannot sign: {s}", .{@errorName(err)}) },
     };
     return x.sendError(status, @errorName(err), msg);
@@ -1795,11 +1852,11 @@ test withState {
     const a = arena.allocator();
     const state: ReportState = .{ .version = 3, .edited = true, .rewritten = false, .decrypted = false };
     try std.testing.expectEqualStrings(
-        "{\"version\":3,\"edited\":true,\"rewritten\":false,\"decrypted\":false,\"online\":false,\"signatures\":[]}",
+        "{\"version\":3,\"edited\":true,\"rewritten\":false,\"decrypted\":false,\"needs_password\":false,\"online\":false,\"signatures\":[]}",
         try withState(a, "{\"signatures\":[]}", state),
     );
     try std.testing.expectEqualStrings(
-        "{\"version\":3,\"edited\":true,\"rewritten\":false,\"decrypted\":false,\"online\":false}",
+        "{\"version\":3,\"edited\":true,\"rewritten\":false,\"decrypted\":false,\"needs_password\":false,\"online\":false}",
         try withState(a, " { } ", state),
     );
     try std.testing.expectError(error.InvalidReport, withState(a, "[]", state));
@@ -1839,6 +1896,15 @@ test readCredentials {
     const both = try std.mem.concat(a, u8, &.{ req.key, req.cert });
     try t.expectEqual(@as(?Refusal, null), try readCredentials(a, a, .{ .key = both }, &creds));
 
+    // Password-protected keys; a PKCS #12 file brings its chain.
+    const p12 = try base64Test(a, pdf.keys.readFixture(a, "signer-ec.p12").?);
+    try t.expectEqual(@as(?Refusal, null), try readCredentials(a, a, .{ .key = p12, .key_password = "secret" }, &creds));
+    try t.expectEqual(@as(usize, 3), creds.certs.len);
+    try t.expectEqual(@as(?Refusal, null), try readCredentials(a, a, .{ .key = pdf.keys.readFixture(a, "encrypted.key").?, .key_password = "secret", .cert = req.cert }, &creds));
+    try t.expectEqual(@as(usize, 1), creds.certs.len);
+    const damaged = pdf.keys.readFixture(a, "signer-ec.p12").?;
+    damaged[damaged.len - 15] ^= 1;
+
     // Refused, with what to do.
     const Case = struct { req: SignReq, code: []const u8 };
     const cases = [_]Case{
@@ -1846,8 +1912,10 @@ test readCredentials {
         .{ .req = .{ .key = req.key }, .code = "MissingCertificate" },
         .{ .req = .{ .key = req.key, .cert = "%%%" }, .code = "InvalidCertificate" },
         .{ .req = .{ .key = "not a key!", .cert = req.cert }, .code = "InvalidKey" },
-        .{ .req = .{ .key = pdf.keys.readFixture(a, "encrypted.key").?, .cert = req.cert }, .code = "EncryptedKey" },
-        .{ .req = .{ .key = try base64Test(a, pdf.keys.readFixture(a, "signer.p12").?), .cert = req.cert }, .code = "Pkcs12NotSupported" },
+        .{ .req = .{ .key = pdf.keys.readFixture(a, "encrypted.key").?, .cert = req.cert }, .code = "KeyPasswordRequired" },
+        .{ .req = .{ .key = pdf.keys.readFixture(a, "encrypted.key").?, .cert = req.cert, .key_password = "" }, .code = "KeyPasswordRequired" },
+        .{ .req = .{ .key = p12, .key_password = "wrong" }, .code = "WrongKeyPassword" },
+        .{ .req = .{ .key = try base64Test(a, damaged), .key_password = "secret" }, .code = "KeyFileDamaged" },
         .{ .req = .{ .key = req.key, .cert = req.key }, .code = "MissingCertificate" },
     };
     for (cases) |c| {

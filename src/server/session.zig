@@ -54,6 +54,14 @@ pub const Session = struct {
     /// Signature report (JSON) of an encrypted file as opened: the session
     /// keeps a decrypted rewrite, on which the signatures no longer verify.
     opened_signatures: ?[]u8 = null,
+    /// The encrypted file as opened, kept while the session lives when it
+    /// is signed, so that its signatures can be checked online later. It is
+    /// cleared and freed with the session.
+    opened_original: ?[]u8 = null,
+    /// Opening `opened_original` needs a password (the user password is not
+    /// empty). The password itself is never kept: an online check asks
+    /// for it again.
+    opened_needs_password: bool = false,
     // Guarded by the store mutex:
     refs: u32 = 1,
     removed: bool = false,
@@ -154,6 +162,10 @@ pub const Session = struct {
         s.redo.deinit(gpa);
         gpa.free(s.bytes);
         if (s.opened_signatures) |j| gpa.free(j);
+        if (s.opened_original) |o| {
+            std.crypto.secureZero(u8, o);
+            gpa.free(o);
+        }
         gpa.free(s.name);
         gpa.destroy(s);
     }
@@ -237,6 +249,9 @@ pub const Store = struct {
         errdefer gpa.free(owned);
         var opened_signatures: ?[]u8 = null;
         errdefer if (opened_signatures) |j| gpa.free(j);
+        var original: ?[]u8 = null;
+        errdefer if (original) |o| gpa.free(o);
+        var needs_password = false;
         {
             const d = pdf.Document.open(gpa, owned, .{ .borrow = true, .password = password }) catch |err| return switch (err) {
                 error.IncorrectPassword => error.IncorrectPassword,
@@ -259,7 +274,11 @@ pub const Store = struct {
                     error.OutOfMemory => error.OutOfMemory,
                     else => error.InvalidPdf,
                 };
-                gpa.free(owned);
+                if (opened_signatures != null) {
+                    // Kept for online checks of the signatures as opened.
+                    original = owned;
+                    needs_password = password.len > 0 and !opensWithoutPassword(gpa, owned);
+                } else gpa.free(owned);
                 owned = plain;
             }
         }
@@ -269,13 +288,27 @@ pub const Store = struct {
         const name_copy = try gpa.dupe(u8, if (name.len == 0) "document.pdf" else name);
         errdefer gpa.free(name_copy);
         // The store's reference and the caller's.
-        s.* = .{ .id = st.newId(), .name = name_copy, .bytes = owned, .refs = 2, .opened_signatures = opened_signatures };
+        s.* = .{
+            .id = st.newId(),
+            .name = name_copy,
+            .bytes = owned,
+            .refs = 2,
+            .opened_signatures = opened_signatures,
+            .opened_original = original,
+            .opened_needs_password = needs_password,
+        };
 
         st.mutex.lockUncancelable(st.io);
         defer st.mutex.unlock(st.io);
         if (st.sessions.items.len >= max_docs) return error.TooManyDocuments;
         try st.sessions.append(gpa, s);
         return s;
+    }
+
+    fn opensWithoutPassword(gpa: Allocator, bytes: []const u8) bool {
+        const d = pdf.Document.open(gpa, bytes, .{ .borrow = true, .password = "" }) catch return false;
+        d.deinit();
+        return true;
     }
 
     /// Look up a session and take a reference; pair with `release`.
