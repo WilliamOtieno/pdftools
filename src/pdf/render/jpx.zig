@@ -573,6 +573,11 @@ const TileHeader = struct {
 const max_pocs = 32;
 /// Precincts per tile, over all components and resolutions.
 const max_precincts = 1 << 20;
+/// Code-blocks with state (about 33 bytes each) and pieces of code-block
+/// data (16 bytes each) per tile: far more than real images have, but a
+/// few bytes of a crafted file could ask for gigabytes.
+const max_blocks = 1 << 21;
+const max_chunks = 1 << 22;
 
 // Decoder
 
@@ -1175,8 +1180,10 @@ const Tile = struct {
     body: Stream,
     hdr: Stream,
     packed_headers: bool,
+    /// These two grow a piece at a time, so they are not in the arena.
     chunks: std.ArrayList(Chunk) = .empty,
     pending: std.ArrayList(Pending) = .empty,
+    blocks: usize = 0,
 
     fn initComp(t: *Tile, tc: *TileComp, c: usize, style: *const Style, quant: *const Quant, roi: u8, nprec: *u64) (Allocator.Error || error{Skip})!void {
         const comp = t.d.siz.comps[c];
@@ -1284,7 +1291,7 @@ const Tile = struct {
     }
 
     /// Allocates a precinct's code-blocks and tag trees at its first packet.
-    fn newPrecinct(t: *Tile, res: *const Res, r: u32, pi: usize) Allocator.Error!*Precinct {
+    fn newPrecinct(t: *Tile, res: *const Res, r: u32, pi: usize) Stop!*Precinct {
         const prec = try t.a.create(Precinct);
         const i: u64 = pi % res.pw;
         const j: u64 = pi / res.pw;
@@ -1305,6 +1312,8 @@ const Tile = struct {
             pb.ny = @intCast(ceilShr(py1, res.cbh) - pb.cy0);
             const n = @as(usize, pb.nx) * pb.ny;
             t.d.work += n;
+            t.blocks += n;
+            if (t.blocks > max_blocks) return error.Stop;
             pb.incl = try .init(t.a, pb.nx, pb.ny);
             pb.zbp = try .init(t.a, pb.nx, pb.ny);
             pb.blocks = try t.a.alloc(Block, n);
@@ -1357,7 +1366,10 @@ const Tile = struct {
     /// RPCL, PCRL and CPRL: the precincts in the order the loops of
     /// B.12.1.3-5 over the reference grid reach them.
     fn byPosition(t: *Tile, pg: Poc, lye: u16, ce: usize, re: usize) Stop!void {
+        // Up to max_precincts entries for each POC entry: not in the arena.
+        const gpa = t.d.gpa;
         var entries: std.ArrayList(Entry) = .empty;
+        defer entries.deinit(gpa);
         for (pg.cs..ce) |c| {
             const tc = &t.comps[c];
             for (pg.rs..@min(re, tc.nres)) |r| {
@@ -1365,7 +1377,7 @@ const Tile = struct {
                 const levelno: u32 = tc.nres - 1 - @as(u32, @intCast(r));
                 for (0..res.ph) |j| for (0..res.pw) |i| {
                     t.d.work += 1;
-                    try entries.append(t.a, .{
+                    try entries.append(gpa, .{
                         .x = hitPos(res.x0, res.ppx, res.pgx, i, levelno, tc.comp.dx, t.x0),
                         .y = hitPos(res.y0, res.ppy, res.pgy, j, levelno, tc.comp.dy, t.y0),
                         .c = @intCast(c),
@@ -1375,6 +1387,7 @@ const Tile = struct {
                 };
             }
         }
+        if (t.d.work > t.d.budget) return error.Stop;
         const order = pg.order;
         std.mem.sortUnstable(Entry, entries.items, order, struct {
             fn less(o: u8, a: Entry, b: Entry) bool {
@@ -1427,12 +1440,13 @@ const Tile = struct {
         hs.pos = br.pos;
         // EPH marker.
         if (hs.data.len - hs.pos >= 2 and hs.data[hs.pos] == 0xFF and hs.data[hs.pos + 1] == 0x92) hs.pos += 2;
+        if (t.chunks.items.len + t.pending.items.len > max_chunks) return error.Stop;
         var truncated = false;
         for (t.pending.items) |pc| {
             const take: u32 = @intCast(@min(pc.len, body.data.len - body.pos));
             if (take < pc.len) truncated = true;
             const idx: u32 = @intCast(t.chunks.items.len);
-            try t.chunks.append(t.a, .{ .start = @intCast(body.pos), .len = take, .passes = pc.passes });
+            try t.chunks.append(t.d.gpa, .{ .start = @intCast(body.pos), .len = take, .passes = pc.passes });
             if (pc.blk.last != no_chunk) t.chunks.items[pc.blk.last].next = idx else pc.blk.first = idx;
             pc.blk.last = idx;
             body.pos += take;
@@ -1476,7 +1490,7 @@ const Tile = struct {
                     const nbits = @as(u32, blk.lblock) + floorLog2(n);
                     if (nbits > 32) return error.Stop;
                     const len = br.bits(nbits);
-                    try t.pending.append(t.a, .{ .blk = blk, .len = len, .passes = @intCast(n) });
+                    try t.pending.append(t.d.gpa, .{ .blk = blk, .len = len, .passes = @intCast(n) });
                     left -= n;
                     total += n;
                 }
@@ -2169,6 +2183,8 @@ fn decodeTile(d: *Decoder, a: Allocator, index: u32, h: *TileHeader) (Allocator.
         .hdr = .{ .data = &.{} },
         .packed_headers = false,
     };
+    defer t.chunks.deinit(d.gpa);
+    defer t.pending.deinit(d.gpa);
     if (t.x0 >= t.x1 or t.y0 >= t.y1) return error.Skip;
     var nprec: u64 = 0;
     for (t.comps, 0..) |*tc, c| {
