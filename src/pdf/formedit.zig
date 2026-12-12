@@ -171,7 +171,7 @@ pub fn addField(doc: *Document, nf: NewField) !Placed {
     const index = try appendAnnot(doc, page, w_ref);
     try fields.append(a, .{ .ref = field_ref });
 
-    if (p.value) |v| _ = try forms.setValues(doc, a, &.{.{ .name = name, .value = v }}, .{});
+    if (p.value) |v| _ = try forms.setValues(doc, a, &.{.{ .name = name, .value = v }}, .{ .scripts = false });
     switch (nf.type) {
         .text, .combo, .list => _ = try forms.refreshFieldAppearance(doc, name),
         else => {},
@@ -514,7 +514,7 @@ pub fn updateField(doc: *Document, name: []const u8, p: Properties, widget: ?Loc
         }
     }
 
-    if (p.value) |v| _ = try forms.setValues(doc, a, &.{.{ .name = full, .value = v }}, .{});
+    if (p.value) |v| _ = try forms.setValues(doc, a, &.{.{ .name = full, .value = v }}, .{ .scripts = false });
 
     const restyle = p.border_color != null or p.background_color != null or p.border_width != null or p.text_color != null;
     switch (kind) {

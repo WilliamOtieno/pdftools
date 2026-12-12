@@ -22,6 +22,7 @@ pub const sandbox = @import("sandbox.zig");
 pub const picture = @import("picture.zig");
 pub const formcalc = @import("formcalc.zig");
 pub const js = @import("js.zig");
+pub const xfascript = @import("xfascript.zig");
 pub const formedit = @import("formedit.zig");
 pub const der = @import("der.zig");
 pub const x509 = @import("x509.zig");

@@ -335,7 +335,8 @@ fn execute(ctx: *Ctx, cmd: *Command) !void {
     if (common.eql(op, "fill_form")) {
         if (cmd.op_args.items.len != 1) return ctx.fail("fill_form takes one FDF, XFDF or JSON file (or -)", .{});
         const data = try ctx.readInput(cmd.op_args.items[0]);
-        _ = pdf.forms.fillForm(first, gpa, data, .{ .need_appearances = cmd.need_appearances }) catch |err|
+        // As pdftk, without running the scripts of an XFA form.
+        _ = pdf.forms.fillForm(first, gpa, data, .{ .need_appearances = cmd.need_appearances, .scripts = false }) catch |err|
             return ctx.fail("fill_form failed: {s}", .{@errorName(err)});
         return finish(ctx, cmd, first, null);
     }
