@@ -21,8 +21,9 @@ add and remove subform instances) and xfa import, --kind jpx the JPEG
 sizes (full and reduced resolution) with one of several image
 dictionaries (/SMaskInData, /ColorSpace overrides, masks), for render,
 and --kind jbig2 the JBIG2 streams of the fixtures (NAME.jb2 with
-globals NAME.glob.jb2 if present), each mutant wrapped in a one-page PDF
-for render. Build the binary
+globals NAME.glob.jb2 if present), some with a flag flipped that changes
+how a segment is read (MMR, TPGDON, the extended template, colour), each
+mutant wrapped in a one-page PDF for render. Build the binary
 with runtime safety first, so out-of-bounds access and integer overflow
 panic instead of being undefined:
 
@@ -179,13 +180,23 @@ JPX_DICTS = [b"", b"/SMaskInData 1", b"/SMaskInData 2", b"/ColorSpace /DeviceRGB
              b"/Mask [0 10 0 10 0 10]", b"/SMaskInData 1 /SMask 6 0 R"]
 
 # JBIG2 segment fragments: headers of each segment type, region and page
-# fields, huge sizes, and the end marker of a region of unknown length.
+# fields, huge sizes, and the end marker of a region of unknown length;
+# a generic region with the extended template (EXTTEMPLATE, 12 AT
+# pixels), region information of a coloured region (COLEXTFLAG), page
+# flags of a page with coloured regions, a colour palette and a profiles
+# segment.
 JBIG2_TOKENS = [b"\x00\x00\x00\x00\x30\x00\x01\x00\x00\x00\x13", b"\x00\x00\x00\x01\x26\x00\x01\xff\xff\xff\xff",
                 b"\x00\x00\x00\x02\x00\x21\x01\x01", b"\x00\x00\x00\x03\x06\xe0\x00\x00\x00\x05\x01\x02\x03\x04\x05",
                 b"\x00\x00\x00\x04\x10\x00\x01", b"\x00\x00\x00\x05\x16\x20\x04\x01", b"\x00\x00\x00\x06\x2a\x20\x05\x01",
                 b"\x00\x00\x00\x07\x35\x00\x01", b"\x00\x00\x00\x08\x32\x00\x01\x00\x00\x00\x04",
                 b"\xff\xac", b"\xff\xff\xff\xff", b"\x7f\xff\xff\xff", b"\x80\x00\x00\x00", b"\x00\x00\x00\x00",
-                b"\x00\x01\x00\x00", b"\x00\x00\x10\x00", b"\xff", b"\x00", b"\x01", b"\x80", b"\x7f"]
+                b"\x00\x01\x00\x00", b"\x00\x00\x10\x00", b"\xff", b"\x00", b"\x01", b"\x80", b"\x7f",
+                b"\x00\x00\x00\x09\x26\x00\x01\x00\x00\x00\x2a" + b"\x00\x00\x00\x10" * 2 + b"\x00" * 8 + b"\x00\x18"
+                + b"\xfe\x00\x00\xfe\xfe\xff\xff\xfe\x01\xfe\x02\xff\xfd\x00\xfc\x00\x02\xfe\x03\xff\xfe\xfe\xfd\xff",
+                b"\x80\x00\xff\x00\x80\x81\x7f\xff\x00\x80", b"\x00\x00\x00\x10" * 2 + b"\x00" * 8 + b"\x0c",
+                b"\x00\x00\x00\x00\x00\x00\x00\x20", b"\x84", b"\x80\x00\x00", b"\x18", b"\x10",
+                b"\x00\x00\x00\x0a\x36\x00\x01\x00\x00\x00\x0a\x02\x03\x01\x00\x00\x00\x01\xcc\x00\x00",
+                b"\x00\x00\x00\x0b\x34\x00\x01\x00\x00\x00\x08\x00\x00\x00\x01\x00\x00\x00\x08"]
 
 # Script text: FormCalc and JavaScript (XML-escaped, as in the template).
 SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { return f(n + 1) } f(0);",
@@ -396,8 +407,9 @@ def to_pem(label, der):
     return b"-----BEGIN " + label + b"-----\n" + b"\n".join(lines) + b"\n-----END " + label + b"-----\n"
 
 
-def jbig2_size(data):
-    """Width and height of the first page information segment, or None."""
+def jbig2_segments(data):
+    """(type, data offset) of the segments of a JBIG2 stream, up to the
+    first of unknown length or the first header that makes no sense."""
     pos = 0
     if data[:8] == b"\x97JB2\r\n\x1a\n":
         pos = 9 if len(data) > 8 and data[8] & 2 else 13
@@ -406,17 +418,45 @@ def jbig2_size(data):
         flags, count = data[pos + 4], data[pos + 5] >> 5
         pos += 6
         if count > 4:
-            return None
+            return
         pos += count * (1 if number <= 256 else 2 if number <= 65536 else 4)
         pos += 4 if flags & 0x40 else 1
         length = int.from_bytes(data[pos:pos + 4], "big")
         pos += 4
-        if flags & 0x3F == 48 and pos + 8 <= len(data):
-            return int.from_bytes(data[pos:pos + 4], "big"), int.from_bytes(data[pos + 4:pos + 8], "big")
+        yield flags & 0x3F, pos
         if length == 0xFFFFFFFF:
-            return None
+            return
         pos += length
+
+
+def jbig2_size(data):
+    """Width and height of the first page information segment, or None."""
+    for kind, pos in jbig2_segments(data):
+        if kind == 48 and pos + 8 <= len(data):
+            return int.from_bytes(data[pos:pos + 4], "big"), int.from_bytes(data[pos + 4:pos + 8], "big")
     return None
+
+
+def jbig2_flip(rng, data):
+    """Flips one of the flags that change how segments are read: a generic
+    region's MMR, TPGDON or EXTTEMPLATE (the AT field grows from 8 bytes
+    to 24 or shrinks), a region's COLEXTFLAG (the end of the data holds a
+    colour ID or section), a page's 'may hold coloured regions'."""
+    flips = []
+    for kind, pos in jbig2_segments(data):
+        if kind in (36, 38, 39):
+            flips += [(pos + 17, 0x10), (pos + 17, 0x08), (pos + 17, 0x01)]
+        if kind in (4, 6, 7, 20, 22, 23, 36, 38, 39, 40, 42, 43):
+            flips.append((pos + 16, 0x08))
+        if kind == 48:
+            flips.append((pos + 16, 0x80))
+    flips = [f for f in flips if f[0] < len(data)]
+    if not flips:
+        return data
+    at, bit = rng.choice(flips)
+    data = bytearray(data)
+    data[at] ^= bit
+    return bytes(data)
 
 
 def jbig2_pdf(rng, globals_, page, size):
@@ -632,6 +672,8 @@ def main():
                 if args.kind == "script":
                     data = wrap_xdp(mutate_script(rng, data, raw))
                 else:
+                    if args.kind == "jbig2" and rng.randrange(3) == 0:
+                        data = jbig2_flip(rng, data)
                     data = mutate(rng, data, raw, tokens)
                 if args.kind == "pem":
                     data = to_pem(label, data)
