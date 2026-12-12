@@ -658,6 +658,7 @@ fn ctorFunction(it: *Interp, c: *const Call) Err!Value {
     try it.step((params.items.len + body.len) / 32 + 1);
     const f = parse.parseFunction(it.a, params.items, body, &d, it.budget) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.TooDeep => return error.TooDeep,
         error.ScriptError => {
             const msg = d.message;
             const p = "syntax error: ";

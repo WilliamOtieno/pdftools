@@ -27,7 +27,8 @@ pub const max_source = 1 << 18;
 /// Deepest nesting of the source.
 const max_nesting = 200;
 
-pub const Error = error{ ScriptError, OutOfMemory };
+/// TooDeep: the native stack ran short (with a budget only).
+pub const Error = error{ ScriptError, OutOfMemory, TooDeep };
 
 pub const Options = struct {
     /// Code that starts strict (eval in strict code).
@@ -167,7 +168,11 @@ pub const Parser = struct {
     fn enter(p: *Parser) Error!void {
         p.depth += 1;
         if (p.depth > max_nesting) return p.failAt(p.tok.line, "the script nests too deeply");
-        if (p.budget) |b| b.checkStack() catch return p.failAt(p.tok.line, "the script nests too deeply");
+        if (p.budget) |b| b.checkStack() catch {
+            p.d.message = "the script nests too deeply";
+            p.d.line = p.tok.line;
+            return error.TooDeep;
+        };
     }
 
     fn leave(p: *Parser) void {

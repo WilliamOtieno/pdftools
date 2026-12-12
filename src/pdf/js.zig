@@ -73,7 +73,10 @@ pub const Interp = interp.Interp;
 /// Parse a script; error.ScriptError (described in `d`) when it is not
 /// valid. The script may be run many times.
 pub fn parse(a: Allocator, src: []const u8, d: *Diag) (error{ ScriptError, OutOfMemory })!Script {
-    return parser.parse(a, src, d, .{});
+    return parser.parse(a, src, d, .{}) catch |e| switch (e) {
+        error.TooDeep => error.ScriptError,
+        else => |x| x,
+    };
 }
 
 /// Run a parsed script against `host`. Its value is the completion value
@@ -639,4 +642,230 @@ test "host objects" {
     // The value of the script is a host value.
     const r = try js.eval(arena.allocator(), "field", h.host(), &budget, &d);
     try testing.expect(r == .ref);
+}
+
+// ECMAScript 5.1 (cases after test262, BSD-3-Clause, rewritten)
+
+test "getters, setters and property descriptors" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectNum(6, "var o = { v: 3, get double() { return this.v * 2; } }; o.double");
+    try t.expectNum(5, "var o = { set v(x) { this._v = x + 1; } }; o.v = 4; o._v");
+    try t.expectStr("get,set", "var d = Object.getOwnPropertyDescriptor({ get a() {}, set a(x) {} }, 'a'); (typeof d.get == 'function' ? 'get' : '') + ',' + (typeof d.set == 'function' ? 'set' : '')");
+    try t.expectNum(1, "var o = {}; Object.defineProperty(o, 'x', { value: 1 }); o.x = 2; o.x");
+    try t.expectError(error.ScriptError, "TypeError", "'use strict'; var o = {}; Object.defineProperty(o, 'x', { value: 1 }); o.x = 2;");
+    try t.expectStr("false,false,false", "var d = Object.getOwnPropertyDescriptor(Object.defineProperty({}, 'x', { value: 1 }), 'x'); [d.writable, d.enumerable, d.configurable].join()");
+    try t.expectStr("a", "var o = Object.defineProperties({}, { a: { value: 1, enumerable: true }, b: { value: 2 } }); Object.keys(o).join()");
+    try t.expectStr("a,b", "Object.getOwnPropertyNames(Object.defineProperties({}, { a: { value: 1, enumerable: true }, b: { value: 2 } })).join()");
+    try t.expectError(error.ScriptError, "TypeError", "var o = {}; Object.defineProperty(o, 'x', { value: 1 }); Object.defineProperty(o, 'x', { value: 2 });");
+    try t.expectBool(true, "var o = Object.freeze({ a: 1 }); o.a = 2; o.b = 3; o.a === 1 && !('b' in o) && Object.isFrozen(o)");
+    try t.expectBool(true, "var o = Object.seal({ a: 1 }); o.a = 2; delete o.a; o.a === 2 && Object.isSealed(o) && !Object.isFrozen(o)");
+    try t.expectBool(false, "var o = Object.preventExtensions({}); o.x = 1; Object.isExtensible(o) || 'x' in o");
+    try t.expectBool(true, "var p = { greet: 1 }; var o = Object.create(p, { own: { value: 2, enumerable: true } }); Object.getPrototypeOf(o) === p && o.greet === 1 && o.own === 2");
+    try t.expectBool(true, "Object.getPrototypeOf(Object.create(null)) === null");
+    try t.expectStr("TypeError", "try { Object.defineProperty({}, 'x', { get: function () {}, value: 1 }); } catch (e) { e.name; }");
+    try t.expectNum(3, "var a = [1, 2, 3]; Object.defineProperty(a, 'length', { writable: false }); a.push; try { a.push(4); } catch (e) {} a.length");
+}
+
+test "strict mode" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectError(error.ScriptError, "ReferenceError", "'use strict'; undeclared = 1;");
+    try t.expectBool(true, "(function () { 'use strict'; return this; })() === undefined");
+    try t.expectBool(true, "(function () { return this; })() !== undefined");
+    try t.expectError(error.ScriptError, "syntax error", "'use strict'; with ({}) {}");
+    try t.expectError(error.ScriptError, "syntax error", "'use strict'; var eval = 1;");
+    try t.expectError(error.ScriptError, "syntax error", "'use strict'; delete x;");
+    try t.expectError(error.ScriptError, "syntax error", "'use strict'; var n = 010;");
+    try t.expectError(error.ScriptError, "syntax error", "function f(a, a) { 'use strict'; }");
+    try t.expectError(error.ScriptError, "syntax error", "'use strict'; var implements;");
+    try t.expectError(error.ScriptError, "TypeError", "'use strict'; delete Object.prototype;");
+    try t.expectNum(1, "function f(a) { 'use strict'; a = 2; return arguments[0]; } f(1)");
+    try t.expectNum(2, "function f(a) { a = 2; return arguments[0]; } f(1)");
+    try t.expectError(error.ScriptError, "TypeError", "(function () { 'use strict'; return arguments.callee; })()");
+    try t.expectError(error.ScriptError, "TypeError", "'use strict'; 'abc'.length = 1;");
+}
+
+test "with" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectNum(3, "var o = { a: 1, b: 2 }; with (o) { a + b }");
+    try t.expectNum(5, "var o = { a: 1 }; with (o) { a = 5; } o.a");
+    try t.expectBool(true, "var o = {}; with (o) { var v = 1; } v === 1 && !('v' in o)");
+    try t.expectStr("object", "var o = { f: function () { return typeof this; } }; with (o) { f() }");
+    try t.expectNum(3.141592653589793, "with (Math) PI");
+}
+
+test "eval and the Function constructor" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectNum(2, "eval('1 + 1')");
+    try t.expectNum(5, "function f() { var x = 5; return eval('x'); } f()");
+    try t.expectStr("global", "var x = 'global'; function f() { var x = 'local'; return (0, eval)('x'); } f()");
+    try t.expectNum(7, "function f() { eval('var y = 7'); return y; } f()");
+    try t.expectStr("undefined", "function f() { 'use strict'; eval('var y = 7'); return typeof y; } f()");
+    try t.expectNum(6, "new Function('a', 'b', 'return a * b')(2, 3)");
+    try t.expectNum(6, "Function('a, b', 'return a * b')(2, 3)");
+    try t.expectStr("anonymous", "new Function('').name");
+    try t.expectStr("SyntaxError", "try { eval('var'); } catch (e) { e.name; }");
+    try t.expectStr("SyntaxError", "try { new Function('{'); } catch (e) { e.name; }");
+    try t.expectNum(3, "eval('var z = 3; z')");
+    try t.expectBool(true, "eval({}) instanceof Object");
+}
+
+test "JSON" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("{\"a\":[1,\"x\",true,null],\"b\":{\"c\":1.5}}", "JSON.stringify({ a: [1, 'x', true, null], b: { c: 1.5 }, u: undefined, f: function () {} })");
+    try t.expectStr("{\n  \"a\": [\n    1\n  ]\n}", "JSON.stringify({ a: [1] }, null, 2)");
+    try t.expectStr("{\"a\":2}", "JSON.stringify({ a: 1, b: 2 }, function (k, v) { return k === 'b' ? undefined : (typeof v === 'number' ? v * 2 : v); })");
+    try t.expectStr("{\"b\":2}", "JSON.stringify({ a: 1, b: 2 }, ['b'])");
+    try t.expectStr("\"\u{2028}\\ud800\"", "JSON.stringify('\\u2028\\ud800')");
+    try t.expectStr("\"2024-03-05T00:00:00.000Z\"", "JSON.stringify(new Date(Date.UTC(2024, 2, 5)))");
+    try t.expectNum(3, "JSON.parse('{\"a\": [1, 2, {\"b\": 3}]}').a[2].b");
+    try t.expectNum(20, "JSON.parse('[1, 2]', function (k, v) { return Array.isArray(v) ? v[0] + v[1] * 10 - 1 : v; }) - 0 + 0 * 1 + (JSON.parse('[1,2]', function (k, v) { return typeof v === 'number' ? v * 2 : v; })[0] == 2 ? 0 : 1)");
+    try t.expectStr("SyntaxError", "try { JSON.parse(\"{'a': 1}\"); } catch (e) { e.name; }");
+    try t.expectStr("SyntaxError", "try { JSON.parse('[1,]'); } catch (e) { e.name; }");
+    try t.expectStr("TypeError", "var o = {}; o.self = o; try { JSON.stringify(o); } catch (e) { e.name; }");
+    try t.expectStr("[object JSON]", "Object.prototype.toString.call(JSON)");
+}
+
+test "built-ins of ES5.1" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("2,4,6", "[1, 2, 3].map(function (x) { return x * 2; }).join()");
+    try t.expectBool(true, "[2, 4].every(function (x) { return x % 2 == 0; }) && [1, 2].some(function (x) { return x > 1; })");
+    try t.expectNum(2, "var n = 0; [1, , 2].forEach(function () { n++; }); n");
+    try t.expectStr("cba", "['a', 'b', 'c'].reduceRight(function (s, x) { return s + x; })");
+    try t.expectNum(3, "[1, 2, 1, 2].lastIndexOf(2)");
+    try t.expectBool(true, "Array.isArray([]) && !Array.isArray({ length: 0 })");
+    try t.expectStr("x", "' \\t\\u00a0\\ufeffx\\n\\u2028'.trim()");
+    try t.expectStr("2024-03-05T13:04:05.006Z", "new Date(Date.UTC(2024, 2, 5, 13, 4, 5, 6)).toISOString()");
+    try t.expectStr("+275760-09-13T00:00:00.000Z", "new Date(8.64e15).toISOString()");
+    try t.expectStr("RangeError", "try { new Date(NaN).toISOString(); } catch (e) { e.name; }");
+    try t.expectBool(true, "new Date(NaN).toJSON() === null");
+    try t.expectBool(true, "typeof Date.now() == 'number'");
+    try t.expectNum(1709643845000, "Date.parse('2024-03-05T13:04:05Z')");
+    try t.expectNum(1709643845000, "Date.parse('2024-03-05T15:04:05+02:00')");
+    try t.expectStr("b,c", "Object.keys(Object.create({ a: 1 }, { b: { value: 1, enumerable: true }, c: { value: 1, enumerable: true } })).join()");
+    try t.expectStr("bound f", "function f() {} f.bind(null).name");
+    try t.expectNum(1, "function f(a, b) {} f.bind(null, 1).length");
+    try t.expectStr("1,2", "String([1, 2])");
+    try t.expectStr("3.14", "(3.14159).toFixed(2)");
+    try t.expectStr("1.0000000000000000555e-1", "(0.1).toExponential(19)");
+    try t.expectStr("abc", "String.prototype.concat.call('a', 'b', 'c')");
+    try t.expectStr("\u{3c2}", "'A\\u03a3'.toLowerCase().charAt(1)");
+    try t.expectStr("SS", "'\\u00df'.toUpperCase()");
+    try t.expectStr("[object Arguments]", "(function () { return Object.prototype.toString.call(arguments); })()");
+    try t.expectStr("[object Null]", "Object.prototype.toString.call(null)");
+}
+
+test "regular expressions as ES5 has them" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("zaacbbbcac,z,ac,a,,c", "String(/(z)((a+)?(b+)?(c))*/.exec('zaacbbbcac')).replace(/,,/g, ',,')");
+    try t.expectStr(",", "String(/(a*)*/.exec('b'))");
+    try t.expectStr("b,", "String(/(a*)b\\1+/.exec('baaaac'))");
+    try t.expectStr("aba,a", "String(/(?=(a+))a*b\\1/.exec('baaabac'))");
+    try t.expectStr("baaabaac,ba,,abaac", "String(/(.*?)a(?!(a+)b\\2c)\\2(.*)/.exec('baaabaac'))");
+    try t.expectBool(true, "/\\u212a/i.test('k') === false && /[a-z]/i.test('K')");
+    try t.expectBool(true, "/[^]/.test('\\n') && !/./.test('\\n')");
+    try t.expectStr("a-b-c", "'a1b22c'.replace(/\\d+/g, '-')");
+    try t.expectStr("$&x", "'x'.replace('x', '$$&x')");
+    try t.expectStr("[x]", "'x'.replace(/x/, '[$&]')");
+    try t.expectStr("a,X,b,X,", "'aXbX'.split(/(X)?/).join()");
+    try t.expectNum(0, "var re = /a/g; re.test('a'); re.test('a'); re.lastIndex");
+    try t.expectStr("/\\//", "String(new RegExp('/'))");
+    try t.expectStr("(?:)", "new RegExp('').source");
+    try t.expectBool(true, "/a{,2}/.test('a{,2}') && /]/.test(']') && /\\c/.test('\\\\c')");
+    try t.expectStr("SyntaxError", "try { new RegExp('a', 'gg'); } catch (e) { e.name; }");
+    try t.expectStr("SyntaxError", "try { new RegExp('[b-a]'); } catch (e) { e.name; }");
+    try t.expectBool(true, "/\\bfoo\\B/.test('foox') && /^\\d+$/m.test('a\\n12\\nb')");
+}
+
+test "automatic semicolons and parsing" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectNum(3, "var a = 1\nvar b = 2\na + b");
+    try t.expectStr("undefined", "function f() { return\n 1; } typeof f()");
+    try t.expectNum(2, "var i = 1\ni\n++\ni\ni");
+    try t.expectError(error.ScriptError, "a is not a function", "var a = 1, b = a\n(function () {})\n; 1");
+    try t.expectError(error.ScriptError, "syntax error", "for (var i = 0\n i < 3\n i++) {}");
+    try t.expectError(error.ScriptError, "syntax error", "throw\n1;");
+    try t.expectNum(2, "var x = 1; x\n/1/1+1");
+    try t.expectNum(5, "do {} while (false) 5");
+    try t.expectNum(4, "var o = { if: 1, class: 3 }; o.if + o.class");
+    try t.expectNum(255, "0xFF");
+    try t.expectNum(8, "010");
+    try t.expectStr("\u{e9}", "'\\u00e9'");
+    try t.expectNum(1, "var \\u0061b = 1; ab");
+}
+
+test "enumeration order and operators" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("1,2,b,a", "var o = { b: 1, a: 2, 2: 3, 1: 4 }; var k = []; for (var p in o) k.push(p); k.join()");
+    try t.expectStr("x,y", "var p = { y: 1 }; var o = Object.create(p); o.x = 1; var k = []; for (var n in o) k.push(n); k.join()");
+    try t.expectStr("a,c", "var o = { a: 1, b: 2, c: 3 }; var k = []; for (var p in o) { if (p == 'a') delete o.b; k.push(p); } k.join()");
+    try t.expectStr("function", "typeof Object.prototype.toString");
+    try t.expectStr("undefined", "typeof undeclared");
+    try t.expectBool(true, "delete undeclared && !delete Math.PI");
+    try t.expectBool(false, "var v = 1; delete v");
+    try t.expectBool(true, "'length' in [] && 0 in [1] && !(1 in [1])");
+    try t.expectError(error.ScriptError, "TypeError", "'x' in 'string'");
+    try t.expectBool(true, "function A() {} function B() {} B.prototype = new A(); new B() instanceof A");
+    try t.expectError(error.ScriptError, "TypeError", "({}) instanceof {}");
+    try t.expectNum(8, "2 ** 3");
+    try t.expectNum(-0.0, "-0");
+    try t.expectBool(true, "1 / Math.round(-0.4) === -Infinity");
+}
+
+test "ES2015 syntax" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectNum(9, "var sq = x => x * x; sq(3)");
+    try t.expectNum(5, "var add = (a, b) => { return a + b; }; add(2, 3)");
+    try t.expectBool(true, "var o = { f: function () { return (() => this)(); } }; o.f() === o");
+    try t.expectNum(2, "function f() { return (() => arguments.length)(); } f(1, 2)");
+    try t.expectStr("a1b2c", "var x = 1, y = 2; `a${x}b${y}c`");
+    try t.expectStr("line\nnext", "`line\nnext`");
+    try t.expectStr("a\\nb|a\nb", "function tag(s) { return s.raw[0] + '|' + s[0]; } tag`a\\nb`");
+    try t.expectBool(true, "function tag(s) { return s; } function f() { return tag`x`; } f() === f() && Object.isFrozen(f())");
+    try t.expectError(error.ScriptError, "ReferenceError", "{ x; let x = 1; }");
+    try t.expectError(error.ScriptError, "TypeError", "const c = 1; c = 2;");
+    try t.expectError(error.ScriptError, "syntax error", "let a; let a;");
+    try t.expectNum(1, "let x = 1; { let x = 2; } x");
+    try t.expectStr("0,1,2", "var fs = []; for (let i = 0; i < 3; i++) fs.push(() => i); fs.map(f => f()).join()");
+    try t.expectNum(6, "var s = 0; for (var v of [1, 2, 3]) s += v; s");
+    try t.expectStr("a|\u{1f600}|b", "var out = []; for (const c of 'a\\ud83d\\ude00b') out.push(c); out.join('|')");
+    try t.expectNum(7, "function f(a, b = a + 5) { return b; } f(2)");
+    try t.expectNum(2, "function f(a, b = 1) {} f.length + 1");
+    try t.expectNum(3, "function f(...rest) { return rest.length; } f(1, 2, 3)");
+    try t.expectNum(6, "function f(a, b, c) { return a + b + c; } f(...[1, 2, 3])");
+    try t.expectStr("1,2,3,4", "[1, ...[2, 3], 4].join()");
+    try t.expectStr("1,2,4", "var [a, b, , c = 4] = [1, 2, 3]; [a, b, c].join()");
+    try t.expectStr("1,2,3", "var { x, y: z, w = 3 } = { x: 1, y: 2 }; [x, z, w].join()");
+    try t.expectStr("2,1", "var a = 1, b = 2; [a, b] = [b, a]; [a, b].join()");
+    try t.expectStr("1,2,3", "var { a: { b: [c, d] }, e = 3 } = { a: { b: [1, 2] } }; [c, d, e].join()");
+    try t.expectStr("TypeError", "try { var { a } = null; } catch (e) { e.name; }");
+    try t.expectNum(3, "var a = 1, b = 2; var o = { a, b, sum() { return this.a + this.b; } }; o.sum()");
+    try t.expectNum(5, "var k = 'x'; var o = { [k + 'y']: 5 }; o.xy");
+    try t.expectStr("f", "var o = { f() {} }; o.f.name");
+    try t.expectError(error.ScriptError, "TypeError", "var o = { m() {} }; new o.m();");
+    try t.expectError(error.ScriptError, "syntax error", "class A {}");
+    try t.expectError(error.ScriptError, "syntax error", "function* g() {}");
+}
+
+test "eval and Function stay inside the sandbox" {
+    var t = T.init();
+    defer t.deinit();
+    t.budget.limits.steps_per_run = 100_000;
+    try t.expectError(error.StepLimit, "", "eval('for (;;) {}')");
+    try t.expectError(error.StepLimit, "", "new Function('while (true) {}')()");
+    try t.expectError(error.StepLimit, "", "(0, eval)('var s = 0; while (true) s++;')");
+    t.budget.limits.steps_per_run = 2_000_000;
+    try t.expectError(error.TooDeep, "", "eval('function r() { return eval(\"r()\"); } r()')");
+    try t.expectError(error.ScriptError, "too long", "var s = 'xx'; for (;;) s = eval('s + s');");
+    try t.expectError(error.ScriptError, "nests too deeply", "eval(Array(2000).join('['))");
+    try t.expectStr("typeof", "typeof require + typeof process + typeof fetch == 'undefinedundefinedundefined' ? 'typeof' : 'leak'");
 }

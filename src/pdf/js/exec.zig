@@ -258,6 +258,7 @@ pub fn evalCode(it: *Interp, env0: *Env, src: []const u8, direct: bool) Err!Valu
     try it.step(src.len / 32 + 1);
     const script = parse.parse(it.a, src, &d, .{ .strict = direct and it.strict, .budget = it.budget }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
+        error.TooDeep => return error.TooDeep,
         error.ScriptError => return it.throwError(.syntax_error, "{s}", .{stripPrefix(d.message)}),
     };
     const f = script.top;
@@ -327,6 +328,7 @@ pub fn scriptObject(it: *Interp, key: *const anyopaque, text: []const u8, javasc
     var d: sandbox.Diag = .{};
     const script = parse.parse(it.a, text, &d, .{ .budget = it.budget }) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
+        error.TooDeep => error.TooDeep,
         error.ScriptError => it.throwError(.syntax_error, "in a script object, line {d}: {s}", .{ d.line, stripPrefix(d.message) }),
     };
     const o = try it.newPlain();
