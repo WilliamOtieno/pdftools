@@ -204,6 +204,8 @@ pub const TNode = struct {
     members: []const *TNode = &.{},
     /// The caption text.
     caption: ?[]const u8 = null,
+    /// The template element (for drawing the form).
+    el: ?*const xml.Node = null,
 
     fn onValue(t: *const TNode) []const u8 {
         return if (t.items.len > 0) t.items[0] else "1";
@@ -246,7 +248,7 @@ fn buildTemplate(a: Allocator, template: *const xml.Node) Error!?*TNode {
 
 fn buildNode(a: Allocator, el: *const xml.Node, kind: Kind, depth: usize) Error!*TNode {
     const t = try a.create(TNode);
-    t.* = .{ .kind = kind, .name = nonEmpty(el.attr("name")) };
+    t.* = .{ .kind = kind, .name = nonEmpty(el.attr("name")), .el = el };
     try xfascript.nodeAttrs(a, t, el);
     var occur: ?*const xml.Node = null;
     var members: Members = .{};
@@ -365,7 +367,7 @@ fn exclMember(a: Allocator, t: *TNode, m: *Members, f: *const xml.Node, depth: u
     // The radio button as a field of its own, for scripts: its name,
     // events and presence.
     const node = try a.create(TNode);
-    node.* = .{ .kind = .field, .name = nonEmpty(f.attr("name")), .ui = .check, .match = .none };
+    node.* = .{ .kind = .field, .name = nonEmpty(f.attr("name")), .ui = .check, .match = .none, .el = f };
     try xfascript.nodeAttrs(a, node, f);
     for (f.children.items) |c| {
         if (c.kind != .element) continue;
@@ -1883,6 +1885,92 @@ pub fn formInfo(doc: *Document, a: Allocator) Error!?FormInfo {
     };
 }
 
+// Drawing
+
+/// A node of the XFA form as merged with its data, for drawing it.
+pub const ViewNode = struct {
+    /// Its template element: subform, subformSet, area, pageSet,
+    /// pageArea, exclGroup or field (a radio button under its exclGroup).
+    /// Draws and other content are read from it.
+    el: *const xml.Node,
+    kind: Kind,
+    som: []const u8,
+    /// The instances of its containers and fields, in template order;
+    /// an exclusion group's radio buttons.
+    children: []const *ViewNode = &.{},
+    /// A field's value ("" when empty): a check box's or radio button's
+    /// on value when on; the lines of a multi-select list joined by "\n".
+    value: []const u8 = "",
+    /// The value as shown: formatted with the display picture, or the
+    /// text of the chosen list item.
+    display: []const u8 = "",
+    /// presence and access when the scripts changed them, else null (the
+    /// template's).
+    presence: ?[]const u8 = null,
+    access: ?[]const u8 = null,
+};
+
+pub const View = struct {
+    /// The template element.
+    template: *const xml.Node,
+    root: *ViewNode,
+    notes: []const Note = &.{},
+};
+
+pub const ViewOptions = struct {
+    /// Run the scripts that run when the form opens (initialize,
+    /// calculations, ready, docReady) first.
+    scripts: bool = true,
+    now: i64 = 0,
+};
+
+/// The XFA form merged with its data, as a viewer shows it when it opens;
+/// null without an XFA template. Memory belongs to `a` (an arena).
+pub fn formView(doc: *Document, a: Allocator, opts: ViewOptions) Error!?View {
+    if (!try hasXfa(doc)) return null;
+    const f = (try Form.load(doc, a)) orelse return null;
+    const t = f.template orelse return null;
+    const template_el = (t.el orelse return null).parent orelse return null;
+    f.dom = true;
+    try f.bind();
+    const root = f.root_node orelse return null;
+    var notes: []const Note = &.{};
+    if (opts.scripts and xfascript.hasScripts(t)) {
+        const r = xfascript.run(f, a, a, root, .{ .now = opts.now, .open_only = true }) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.TooComplex,
+        };
+        notes = r.notes;
+    }
+    return .{ .template = template_el, .root = try viewNode(f, a, root, 0), .notes = notes };
+}
+
+fn viewNode(f: *Form, a: Allocator, n: *xfascript.FNode, depth: usize) Error!*ViewNode {
+    const v = try a.create(ViewNode);
+    v.* = .{ .el = n.t.el.?, .kind = n.t.kind, .som = n.som, .presence = n.presence, .access = n.access };
+    if (n.t.holdsValue() or (n.parent != null and n.parent.?.t.kind == .excl_group)) {
+        v.value = try viewValue(f, a, n);
+        v.display = try xfascript.displayText(a, n.t, v.value);
+    }
+    if (depth < max_depth) {
+        var kids: std.ArrayList(*ViewNode) = .empty;
+        for (n.children.items) |c| if (!c.detached and c.t.el != null) try kids.append(a, try viewNode(f, a, c, depth + 1));
+        v.children = kids.items;
+    }
+    return v;
+}
+
+fn viewValue(f: *Form, a: Allocator, n: *xfascript.FNode) Error![]const u8 {
+    if (n.parent) |p| if (p.t.kind == .excl_group) {
+        const on = if (n.t.items.len > 0) n.t.items[0] else "";
+        const gv = try viewValue(f, a, p);
+        return if (on.len > 0 and std.mem.eql(u8, gv, on)) on else "";
+    };
+    if (n.loaded) return n.value;
+    const inst = n.inst orelse return "";
+    return std.mem.join(a, "\n", try f.current(inst));
+}
+
 fn dupeAll(a: Allocator, list: []const []const u8) ![]const []const u8 {
     const out = try a.alloc([]const u8, list.len);
     for (list, out) |s, *o| o.* = try a.dupe(u8, s);
@@ -2567,4 +2655,20 @@ test "wide forms bind in linear time" {
     defer gpa.free(ds);
     try testing.expect(std.mem.indexOf(u8, ds, "</Rows><f0>v</f0><f1>v</f1><f2>v</f2>") != null);
     try testing.expect(std.mem.endsWith(u8, ds, "<f19999>v</f19999><g>19999</g></form1></xfa:data></xfa:datasets>"));
+}
+
+test "formView: instances, values and the display picture" {
+    const gpa = std.testing.allocator;
+    const doc = try openFixture(gpa, "events.pdf");
+    defer doc.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const v = (try formView(doc, arena.allocator(), .{})).?;
+    try std.testing.expect(v.template.is(null, "template"));
+    try std.testing.expectEqualStrings("form1[0]", v.root.som);
+    // form1: its page set, then Customer, Items, ...
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    for (v.root.children) |c| try names.print(gpa, "{s} ", .{c.el.attr("name") orelse "-"});
+    try std.testing.expect(std.mem.indexOf(u8, names.items, "Customer Items") != null);
 }

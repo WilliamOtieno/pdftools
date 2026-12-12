@@ -468,6 +468,34 @@ fn somIndex(som: []const u8) usize {
     return std.fmt.parseInt(usize, som[open + 1 .. som.len - 1], 10) catch 0;
 }
 
+/// How a field shows value `v`: formatted with its display picture, or
+/// the display text of the list item saved as `v`.
+pub fn displayText(a: Allocator, t: *const TNode, v: []const u8) ![]const u8 {
+    if (v.len == 0) return v;
+    if (t.kind == .field and t.ui == .choice and t.save.len > 0) {
+        var out: std.ArrayList(u8) = .empty;
+        var it = std.mem.splitScalar(u8, v, '\n');
+        var first = true;
+        while (it.next()) |line| {
+            if (!first) try out.append(a, '\n');
+            first = false;
+            var shown = line;
+            for (t.save, 0..) |sv, i| if (eql(sv, line) and i < t.items.len) {
+                shown = t.items[i];
+                break;
+            };
+            try out.appendSlice(a, shown);
+        }
+        return out.items;
+    }
+    const pic = (if (t.props) |p| p.picture else null) orelse return v;
+    const input: picture.Value = switch (valueType(t)) {
+        .decimal, .float, .integer => if (number(v)) |x| .{ .number = x } else .{ .text = v },
+        else => .{ .text = v },
+    };
+    return (try picture.format(a, pic, input, picture.locale(null))) orelse v;
+}
+
 /// Record the value this fill gives a field, and the one it had.
 pub fn userValue(a: Allocator, n: *FNode, text: []const u8, prev: []const u8) !void {
     n.user = try a.dupe(u8, text);
@@ -490,6 +518,9 @@ pub const Options = struct {
     /// A button (or other field) to click once the values given are
     /// entered, by SOM path, as the editor does.
     click: ?[]const u8 = null,
+    /// Only open the form (initialize, calculations, ready, docReady),
+    /// as a viewer does to show it.
+    open_only: bool = false,
 };
 
 pub const Result = struct {
@@ -598,6 +629,8 @@ const Runner = struct {
     calculating: bool = false,
     /// After the save (postSave): changes are not kept.
     saved: bool = false,
+    /// Only open the form (Options.open_only).
+    open_only: bool = false,
     value_bytes: usize = 0,
     stopped: bool = false,
     pending: std.ArrayList(Pending) = .empty,
@@ -1097,6 +1130,11 @@ const Runner = struct {
         try r.fireAll(.index_change);
         try r.calculate();
         for ([_]Activity{ .form_ready, .layout_ready, .doc_ready }) |act| try r.fireAll(act);
+        if (r.open_only) {
+            try r.ensureCalculated();
+            res.notes = r.notes.items;
+            return res;
+        }
 
         // The values given are entered, field by field in document order.
         try r.refreshOrder();
@@ -2850,6 +2888,7 @@ pub fn run(f: *xfa.Form, gpa: Allocator, a: Allocator, root: *FNode, opts: Optio
         .now = opts.now,
         .this = root,
         .tmp = a,
+        .open_only = opts.open_only,
     };
     for (r.order) |n| {
         try r.addListener(n);
