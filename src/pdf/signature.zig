@@ -107,6 +107,10 @@ pub const Signature = struct {
     chain: []const []const u8 = &.{},
     timestamp: ?TimeStampInfo = null,
     revocation: Revocation = .{},
+    /// Long-term validation data: the document has a DSS dictionary, and
+    /// that has a VRI entry for this signature (keyed by the SHA-1 of its
+    /// /Contents).
+    ltv: Ltv = .{},
 
     /// The signature does not match the document: integrity or the byte
     /// range failed.
@@ -119,6 +123,11 @@ pub const Signature = struct {
     pub fn invalid(s: *const Signature) bool {
         return s.broken() or (s.signed and s.revocation.revoked);
     }
+};
+
+pub const Ltv = struct {
+    dss: bool = false,
+    vri: bool = false,
 };
 
 pub const Revocation = struct {
@@ -221,6 +230,10 @@ pub fn verify(doc: *Document, a: Allocator, file: []const u8, opts: Options) ![]
         error.OutOfMemory => return error.OutOfMemory,
         else => .{},
     };
+    ctx.dss_dict = dssDict(doc) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
     // Fields sharing a signature dictionary share its verdict.
     var checked: std.AutoHashMapUnmanaged(*const Dict, usize) = .empty;
     // (copy, original) indices of such fields.
@@ -287,6 +300,25 @@ fn dssMaterial(doc: *Document, a: Allocator) !revocation.Material {
         }
     }
     return m;
+}
+
+/// The catalog's /DSS dictionary.
+fn dssDict(doc: *Document) !?*Dict {
+    return doc.getDict(try doc.catalog(), "DSS");
+}
+
+/// Whether the DSS has a /VRI entry for the signature with these
+/// /Contents: its key is the hexadecimal SHA-1 of the bytes (uppercase in
+/// ETSI EN 319 142-1; lowercase is accepted too).
+fn hasVri(doc: *Document, dss: *const Dict, contents: []const u8) !bool {
+    const vri = (try doc.getDict(dss, "VRI")) orelse return false;
+    var sha1: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(contents, &sha1, .{});
+    const key = std.fmt.bytesToHex(sha1, .upper);
+    for (vri.entries.items) |e| {
+        if (std.ascii.eqlIgnoreCase(e.key, &key)) return true;
+    }
+    return false;
 }
 
 fn dssArrays(doc: *Document, a: Allocator, d: *const Dict, keys: [3][]const u8, m: *revocation.Material, budget: *usize) !void {
@@ -398,6 +430,8 @@ const Ctx = struct {
     opts: Options,
     /// The DSS dictionary's data, for every signature.
     dss: revocation.Material = .{},
+    /// The DSS dictionary itself.
+    dss_dict: ?*Dict = null,
     /// Index in the report of the signature being checked.
     index: usize = 0,
     pending: std.ArrayList(Pending) = .empty,
@@ -433,6 +467,10 @@ const Ctx = struct {
             return;
         }
         c.contents_left -= contents.len;
+        if (c.dss_dict) |dss| s.ltv = .{ .dss = true, .vri = hasVri(doc, dss, contents) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => false,
+        } };
         const parts = try c.byteRange(s, v, contents);
 
         const sf = s.sub_filter orelse "";
@@ -1179,6 +1217,7 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
         if (s.coverage.later_changes.len > 0) try w.print("                later changes: {f}\n", .{safe(try std.mem.join(a, "; ", s.coverage.later_changes))});
         try verdict(w, "Certificate", s.certificate);
         try verdict(w, "Trust", s.trust);
+        try w.print("  LTV data:     {s}\n", .{ltvText(s.ltv)});
         if (s.revocation.check.message.len > 0) {
             try verdict(w, "Revocation", s.revocation.check);
             // One line per certificate once there is any data.
@@ -1193,6 +1232,11 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
     try w.print("\n{d} signature field(s), {d} signed, {d} broken", .{ sigs.len, signed, broken });
     if (revoked > 0) try w.print(", {d} with a certificate revoked before signing", .{revoked});
     try w.writeByte('\n');
+}
+
+fn ltvText(l: Ltv) []const u8 {
+    if (!l.dss) return "none (the document has no DSS)";
+    return if (l.vri) "DSS, with a VRI entry for this signature" else "DSS, without a VRI entry for this signature";
 }
 
 fn verdict(w: *Writer, label: []const u8, c: Check) !void {
@@ -1329,6 +1373,8 @@ pub fn writeJson(jw: *std.json.Stringify, a: Allocator, sigs: []const Signature,
             try jw.write(.{ .status = s.trust.status, .message = s.trust.message, .chain = s.chain });
             try jw.objectField("revocation");
             try writeRevocationJson(jw, a, &s.revocation);
+            try jw.objectField("ltv");
+            try jw.write(s.ltv);
         }
         try jw.endObject();
     }
@@ -1581,11 +1627,14 @@ test "revocation data in the document" {
     try t.expect(!early.invalid());
     try t.expectEqual(revocation.State.revoked, early.revocation.certificates[0].state);
     try t.expect(std.mem.indexOf(u8, early.revocation.check.message, "the signature stays valid") != null);
+    try t.expect(early.ltv.dss and early.ltv.vri);
     // Without the DSS, there is no data.
     const bytes = @import("keys.zig").readFixture(a, "revocation-dss.pdf").?;
     const first = std.mem.indexOf(u8, bytes, "%%EOF").? + "%%EOF\n".len;
     const bare = (try verifyFixture(a, "", "", bytes[0..first]))[0];
     try t.expectEqual(revocation.State.not_checked, bare.revocation.certificates[0].state);
+    try t.expect(!bare.ltv.dss and !bare.ltv.vri);
+    try t.expect(!late.ltv.dss);
 
     // A claimed time before the revocation: only a warning, since the
     // time cannot be trusted. The data is in the SignedData crls field.
@@ -1633,7 +1682,7 @@ test "revocation data in the document" {
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     try writeJson(&jw, a, &.{late}, null);
     const json = out.written();
-    for ([_][]const u8{ "\"revoked\":true", "\"revocation\":{\"status\":\"failed\"", "\"timeTrusted\":true", "\"status\":\"revoked\",\"method\":\"OCSP\",\"source\":\"document\"", "\"revokedAt\":\"2026-06-01T00:00:00Z\",\"reason\":\"key compromise\"" }) |part| {
+    for ([_][]const u8{ "\"ltv\":{\"dss\":false,\"vri\":false}", "\"revoked\":true", "\"revocation\":{\"status\":\"failed\"", "\"timeTrusted\":true", "\"status\":\"revoked\",\"method\":\"OCSP\",\"source\":\"document\"", "\"revokedAt\":\"2026-06-01T00:00:00Z\",\"reason\":\"key compromise\"" }) |part| {
         errdefer std.debug.print("{s}\n", .{json});
         try t.expect(std.mem.indexOf(u8, json, part) != null);
     }
