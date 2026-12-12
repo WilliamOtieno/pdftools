@@ -25,8 +25,15 @@ the highest. Palette and channel-definition files are mapped here and
 checked against opj_decompress's own handling of the JP2 file; the sYCC
 file uses opj_decompress's colour conversion as it is.
 
-Needs OpenJPEG 2.5 (opj_compress, opj_decompress). Output is deterministic
-for a given OpenJPEG version.
+HTJ2K codestreams come from OpenJPH's ojph_compress and from j2kenc.py
+(next to this script), which makes what no available encoder does. Those
+opj_decompress cannot decode either decode like a codestream it can
+(several HT sets like the last one alone) or are lossless (the reference
+is the source picture, and the encoder is checked on codestreams
+opj_decompress does decode).
+
+Needs OpenJPEG 2.5 (opj_compress, opj_decompress) and OpenJPH 0.x
+(ojph_compress). Output is deterministic for given versions of them.
 """
 import hashlib
 import os
@@ -35,6 +42,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+
+import j2kenc
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
@@ -167,6 +176,17 @@ def encode(name, planes, bits, opts, signed=False, sub=None):
         write_pnm(src, planes, bits)
         fmt = []
     run(["opj_compress", "-i", src, "-o", out] + fmt + opts)
+    with open(out, "rb") as fh:
+        return fh.read()
+
+
+def ojph(name, planes, bits, opts):
+    """Codestream bytes of grey or RGB planes encoded by OpenJPH's
+    ojph_compress (HTJ2K, one HT cleanup pass per code-block)."""
+    src = tmp(name + (".pgm" if len(planes) == 1 else ".ppm"))
+    write_pnm(src, planes, bits)
+    out = tmp(name + ".j2c")
+    run(["ojph_compress", "-i", src, "-o", out] + opts)
     with open(out, "rb") as fh:
         return fh.read()
 
@@ -641,13 +661,57 @@ def make_codestreams():
     cs["cmyk"] = encode("cmyk", planes_of(W, RH, 4, 8), 8, ["-n", "3"])
     cs["cblk4"] = encode("cblk4", p, 8, ["-n", "5", "-b", "4,4"])
     cs["cblk_wide"] = encode("cblk_wide", rgb(70, 9), 8, ["-n", "2", "-b", "64,4"])
+    make_ht(cs, p, big)
     return cs
 
 
-# Codestreams opj_decompress cannot decode: their (lossless) source planes.
-SOURCES = {}
+def ht_sets_plan(c, r, b, k):
+    """Placeholder passes, HT sets and passes in the last set, varied by
+    code-block, each set in a layer of its own (from layer k % 2)."""
+    v = 3 * r + b + 2 * k + c
+    p0 = v % 3
+    plan = {"p0": p0, "sets": 1 + (v // 3) % 3, "z": 1 + (v // 2) % 3, "refine_all": v % 2 == 0}
+    plan["layers"] = j2kenc.set_layers(p0, k % 2)
+    return plan
 
-REDUCED = {"tiles": [1], "irr97": [1, 2], "rpcl": [1], "sub420": [1], "cprl": [2]}
+
+def make_ht(cs, p, big):
+    """HTJ2K codestreams (Part 15). OpenJPH codes one HT cleanup pass per
+    code-block; j2kenc.py makes the rest: HT SigProp and MagRef passes,
+    placeholder passes, several HT sets over quality layers, and HT and
+    Part 1 code-blocks mixed in a tile-component."""
+    W, H = 37, 29
+    cs["ht_rev"] = ojph("ht_rev", p, 8, ["-reversible", "true", "-num_decomps", "4"])
+    cs["ht_irr"] = ojph("ht_irr", p, 8, ["-qstep", "0.01", "-num_decomps", "4"])
+    cs["ht_grey16"] = ojph("ht_grey16", grey(W, H, 16), 16, ["-reversible", "true", "-num_decomps", "3"])
+    cs["ht_tiles"] = ojph("ht_tiles", big, 8, ["-reversible", "true", "-num_decomps", "3", "-tile_size", "{24,20}",
+                                               "-precincts", "{16,16},{8,8}", "-block_size", "{8,16}",
+                                               "-prog_order", "PCRL", "-tileparts", "R"])
+    g = grey(40, 33)
+    cs["ht_refine"] = j2kenc.reversible(g, 8, 3, plan=lambda *a: {"z": 3})
+    cs["ht_vsc"] = j2kenc.reversible(g, 8, 3, cblk=0x48, xcb=4, ycb=4, plan=lambda *a: {"z": 2})
+    # Several HT sets and placeholder passes decode like the last HT set
+    # alone, which opj_decompress decodes (it takes at most 3 passes).
+    cs["ht_sets"] = j2kenc.reversible(p, 8, 3, mct=True, xcb=4, ycb=4, layers=5, plan=ht_sets_plan, ccap=1 << 13)
+    EQUIVALENT["ht_sets"] = j2kenc.reversible(p, 8, 3, mct=True, xcb=4, ycb=4, plan=lambda *a: {"z": ht_sets_plan(*a)["z"]})
+    # HT and Part 1 code-blocks: lossless, so the reference is the source.
+    mixed = lambda c, r, b, k: (c + r + k) % 2 == 1
+    cs["ht_mixed"] = j2kenc.reversible(p, 8, 3, cblk=0xC0, mct=True, xcb=3, ycb=3, part1=mixed, ccap=3 << 14)
+    SOURCES["ht_mixed"] = p
+    # The encoder's two block coders, checked with opj_decompress.
+    LOSSLESS["ht_mixed/ht"] = (j2kenc.reversible(p, 8, 3, mct=True, xcb=3, ycb=3), p)
+    LOSSLESS["ht_mixed/part1"] = (j2kenc.reversible(p, 8, 3, cblk=0, mct=True, xcb=3, ycb=3, part1=lambda *a: True), p)
+
+
+# Codestreams opj_decompress cannot decode: their (lossless) source planes,
+# or codestreams it can decode that decode the same.
+SOURCES = {}
+EQUIVALENT = {}
+# Codestreams (and their source planes) that opj_decompress must decode
+# losslessly: checks of j2kenc.py.
+LOSSLESS = {}
+
+REDUCED = {"tiles": [1], "irr97": [1, 2], "rpcl": [1], "sub420": [1], "cprl": [2], "ht_rev": [1], "ht_tiles": [2]}
 
 
 def make_jp2s(cs):
@@ -721,9 +785,9 @@ def jp2_reference(name, data, kind, cs):
 def main():
     global TMP
     make_pdf = "--no-pdf" not in sys.argv[1:]
-    for tool in ("opj_compress", "opj_decompress"):
+    for tool, project in (("opj_compress", "OpenJPEG"), ("opj_decompress", "OpenJPEG"), ("ojph_compress", "OpenJPH")):
         if not shutil.which(tool):
-            raise SystemExit("%s (OpenJPEG) is needed" % tool)
+            raise SystemExit("%s (%s) is needed" % (tool, project))
     TMP = tempfile.mkdtemp(prefix="jpx-fixtures-")
     try:
         os.makedirs(OUT, exist_ok=True)
@@ -748,6 +812,12 @@ def main():
             with open(path, "wb") as fh:
                 fh.write(data)
             exact = not irreversible(data)
+            if name in EQUIVALENT:
+                eq = tmp(name + ".eq.j2k")
+                with open(eq, "wb") as fh:
+                    fh.write(EQUIVALENT[name])
+                save(name + ".j2k", 0, component_ref(EQUIVALENT[name], eq), exact)
+                continue
             if name in SOURCES:
                 planes = SOURCES[name]
                 bits = siz_info(data)[4][0][0]
@@ -757,6 +827,12 @@ def main():
             save(name + ".j2k", 0, component_ref(data, path), exact)
             for r in REDUCED.get(name, []):
                 save(name + ".j2k", r, component_ref(data, path, r), exact)
+        for name, (data, planes) in sorted(LOSSLESS.items()):
+            path = tmp(name.replace("/", "_") + ".j2k")
+            with open(path, "wb") as fh:
+                fh.write(data)
+            bits = siz_info(data)[4][0][0]
+            same(component_ref(data, path), layout(data, [(len(q[0]), len(q), bits, [v for row in q for v in row], i) for i, q in enumerate(planes)]))
         # The edited codestreams decode like the originals.
         same(component_ref(cs["ppt"], os.path.join(OUT, "ppt.j2k")), component_ref(cs["sop_eph"], os.path.join(OUT, "sop_eph.j2k")))
         same(component_ref(cs["ppm"], os.path.join(OUT, "ppm.j2k")), component_ref(cs["sop_eph"], os.path.join(OUT, "sop_eph.j2k")))

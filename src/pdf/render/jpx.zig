@@ -18,9 +18,16 @@
 //! quantisation with guard bits, ROI maxshift, the reversible 5/3 and the
 //! irreversible 9/7 wavelet at any number of levels, and the reversible and
 //! irreversible component transforms. TLM, PLM, PLT, CRG and COM are
-//! skipped. Part 2 extensions (custom component transforms and wavelet
-//! kernels) are not implemented; HTJ2K code-blocks (Part 15) and components
-//! deeper than 16 bits return error.Unsupported.
+//! skipped.
+//!
+//! HTJ2K (Part 15): HT code-blocks with all three passes (decoded in
+//! htj2k.zig), placeholder passes, several HT sets spread over quality
+//! layers (the last one with an HT cleanup segment is decoded), and HT and
+//! Part 1 code-blocks mixed in a tile-component. CAP and CPF are skipped.
+//!
+//! Part 2 extensions (custom component transforms and wavelet kernels) are
+//! not implemented and components deeper than 16 bits return
+//! error.Unsupported.
 //!
 //! Options.reduce_to decodes large images at a lower resolution: wavelet
 //! levels that would only make the image larger than the caller needs are
@@ -36,6 +43,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const htj2k = @import("htj2k.zig");
 
 pub const Error = error{ InvalidJpx, Unsupported, ImageTooLarge } || Allocator.Error;
 
@@ -441,7 +449,9 @@ const style_reset = 2;
 const style_termall = 4;
 const style_vsc = 8;
 const style_segsym = 32;
+/// HT code-blocks (Part 15): all of them, or with style_mixed some.
 const style_ht = 64;
+const style_mixed = 128;
 
 /// Coding style of a tile-component (SPcod, SPcoc).
 const Style = struct {
@@ -484,7 +494,6 @@ fn parseStyle(sp: []const u8, custom_precincts: bool) Error!Style {
         .ycb = sp[2] + 2,
         .cblk = sp[3],
     };
-    if (s.cblk & style_ht != 0) return error.Unsupported;
     s.reversible = switch (sp[4]) {
         0 => false,
         1 => true,
@@ -607,13 +616,17 @@ const Decoder = struct {
     work: u64 = 0,
     budget: u64 = 0,
     t1: T1 = .{},
+    ht: htj2k.Scratch = .{},
     seg_buf: std.ArrayList(u8) = .empty,
+    ref_buf: std.ArrayList(u8) = .empty,
 
     fn deinit(d: *Decoder) void {
         for (d.planes) |p| d.gpa.free(p);
         d.gpa.free(d.planes);
         d.t1.deinit(d.gpa);
+        d.ht.deinit(d.gpa);
         d.seg_buf.deinit(d.gpa);
+        d.ref_buf.deinit(d.gpa);
     }
 
     fn compIndex(d: *const Decoder, body: []const u8, pos: *usize) ?usize {
@@ -1027,9 +1040,16 @@ const Block = struct {
     /// Coded bit-planes (with the ROI shift).
     numbps: u8 = 0,
     lblock: u8 = 3,
-    passes: u8 = 0,
+    passes: u16 = 0,
     included: bool = false,
+    /// Block coder, for tile-components with HT code-blocks: unknown until
+    /// the first codeword segment that is not empty (Part 15, A.4).
+    coder: Coder = .part1,
+    /// HT placeholder passes / 3 (Part 15, B.1).
+    p0: u8 = 0,
 };
+
+const Coder = enum(u8) { part1, ht, unknown };
 
 /// Data of some coding passes of a code-block, from one packet: a whole
 /// codeword segment or part of one.
@@ -1454,9 +1474,11 @@ const Tile = struct {
         if (truncated) return error.Stop;
     }
 
-    /// The code-block part of a non-empty packet header (B.10.3-7).
+    /// The code-block part of a non-empty packet header (B.10.3-7, and
+    /// Part 15 Annex B for HT code-blocks).
     fn header(t: *Tile, br: *Bits, tc: *const TileComp, res: *const Res, prec: *Precinct, l: u16) Stop!void {
         const cblk = tc.style.cblk;
+        const ht = cblk & style_ht != 0;
         for (0..res.nbands) |bi| {
             const pb = &prec.bands[bi];
             const mb: u32 = @as(u32, res.bands[bi].mb) + tc.roi;
@@ -1477,27 +1499,92 @@ const Tile = struct {
                     if (z > mb) return error.Stop;
                     blk.numbps = @intCast(@min(mb - z, 255));
                     blk.included = true;
+                    if (ht) blk.coder = .unknown;
                 }
                 const np = numPasses(br);
                 while (br.bit() != 0) {
                     blk.lblock += 1;
                     if (blk.lblock > 32 or br.overrun) return error.Stop;
                 }
-                var total: u32 = blk.passes;
-                var left = np;
-                while (left > 0) {
-                    const n = @min(left, segmentPasses(cblk, total));
-                    const nbits = @as(u32, blk.lblock) + floorLog2(n);
-                    if (nbits > 32) return error.Stop;
-                    const len = br.bits(nbits);
-                    try t.pending.append(t.d.gpa, .{ .blk = blk, .len = len, .passes = @intCast(n) });
-                    left -= n;
-                    total += n;
+                switch (blk.coder) {
+                    .part1 => {
+                        // Mixed tile-components have neither bypass nor
+                        // termination on each pass in Part 1 code-blocks.
+                        const style = if (ht) cblk & ~@as(u8, style_bypass | style_termall) else cblk;
+                        var total: u32 = blk.passes;
+                        var left = np;
+                        while (left > 0) {
+                            const n = @min(left, segmentPasses(style, total));
+                            try t.segment(br, blk, n, n);
+                            left -= n;
+                            total += n;
+                        }
+                    },
+                    .ht => {
+                        // Segments end at each HT cleanup pass and at the
+                        // end of each HT set.
+                        var left = np;
+                        while (left > 0) {
+                            const rel = blk.passes - 3 * @as(u32, blk.p0);
+                            const n = @min(left, @as(u32, if (rel % 3 == 1) 2 else 1));
+                            try t.segment(br, blk, n, n);
+                            left -= n;
+                        }
+                    },
+                    .unknown => try t.firstHt(br, blk, np, cblk & style_mixed != 0),
                 }
-                if (total > 164 or br.overrun) return error.Stop;
-                blk.passes = @intCast(total);
+                if (blk.passes > 3 * 109 or br.overrun) return error.Stop;
             };
         }
+    }
+
+    /// A codeword segment of `n` passes whose length has Lblock +
+    /// floor(log2(bits_n)) bits.
+    fn segment(t: *Tile, br: *Bits, blk: *Block, n: u32, bits_n: u32) Stop!void {
+        const nbits = @as(u32, blk.lblock) + floorLog2(bits_n);
+        if (nbits > 32) return error.Stop;
+        try t.addChunk(blk, br.bits(nbits), n);
+    }
+
+    fn addChunk(t: *Tile, blk: *Block, len: u32, n: u32) Stop!void {
+        try t.pending.append(t.d.gpa, .{ .blk = blk, .len = len, .passes = @intCast(n) });
+        blk.passes += @intCast(n);
+    }
+
+    /// The passes of an HT code-block whose contributions so far were all
+    /// placeholder passes (Part 15, B.3): they hold one HT cleanup pass and
+    /// up to two more, possibly after more placeholders, or placeholders
+    /// only. In mixed tile-components the first codeword segment that is
+    /// not empty tells: an HT code-block's length field starts with a 0
+    /// bit and Lblock is above 3 (Part 15, A.4).
+    fn firstHt(t: *Tile, br: *Bits, blk: *Block, np: u32, mixed: bool) Stop!void {
+        const z = (np - 1) % 3 + 1;
+        const first = np - z + 1;
+        const nbits = @as(u32, blk.lblock) + floorLog2(first);
+        const full = @as(u32, blk.lblock) + floorLog2(np);
+        if (full > 32) return error.Stop;
+        var len = br.bits(nbits);
+        if (len == 0) {
+            // Placeholders only: one empty segment of all the passes.
+            len = br.bits(full - nbits);
+            if (len == 0 and np % 3 == 0) {
+                blk.p0 +|= @intCast(np / 3);
+                return t.addChunk(blk, 0, np);
+            }
+            if (!mixed) return error.Stop;
+            blk.coder = .part1;
+            return t.addChunk(blk, len, np);
+        }
+        if (mixed and (blk.lblock <= 3 or len >> @intCast(nbits - 1) != 0)) {
+            // A Part 1 code-block: one segment of all the passes.
+            blk.coder = .part1;
+            len = len << @intCast(full - nbits) | br.bits(full - nbits);
+            return t.addChunk(blk, len, np);
+        }
+        blk.coder = .ht;
+        blk.p0 +|= @intCast((np - z) / 3);
+        try t.addChunk(blk, len, first);
+        if (z > 1) try t.segment(br, blk, z - 1, z - 1);
     }
 };
 
@@ -1754,7 +1841,8 @@ const max_block_flags = (1024 + 2) * (4 + 2);
 
 const T1 = struct {
     flags: []u16 = &.{},
-    data: []i32 = &.{},
+    /// Decoded values (see decodeBlock), also the HT decoder's output.
+    data: []i64 = &.{},
     w: u32 = 0,
     h: u32 = 0,
     stride: u32 = 0,
@@ -1772,7 +1860,7 @@ const T1 = struct {
     fn start(t: *T1, gpa: Allocator, w: u32, h: u32, orient: u2, vsc: bool) Allocator.Error!void {
         if (t.flags.len == 0) {
             t.flags = try gpa.alloc(u16, max_block_flags);
-            t.data = try gpa.alloc(i32, 4096);
+            t.data = try gpa.alloc(i64, 4096);
         }
         t.w = w;
         t.h = h;
@@ -1818,8 +1906,8 @@ const T1 = struct {
     }
 
     /// Significance propagation pass at bit-plane `p`.
-    fn sigPass(t: *T1, p: u5, comptime raw: bool) void {
-        const one_half: i32 = @as(i32, 3) << p;
+    fn sigPass(t: *T1, p: u6, comptime raw: bool) void {
+        const one_half: i64 = @as(i64, 3) << p;
         const zc = &zc_lut[t.orient];
         var y0: u32 = 0;
         while (y0 < t.h) : (y0 += 4) {
@@ -1845,8 +1933,8 @@ const T1 = struct {
     }
 
     /// Magnitude refinement pass.
-    fn refPass(t: *T1, p: u5, comptime raw: bool) void {
-        const half: i32 = @as(i32, 1) << p;
+    fn refPass(t: *T1, p: u6, comptime raw: bool) void {
+        const half: i64 = @as(i64, 1) << p;
         var y0: u32 = 0;
         while (y0 < t.h) : (y0 += 4) {
             const ymax = @min(y0 + 4, t.h);
@@ -1875,8 +1963,8 @@ const T1 = struct {
     }
 
     /// Cleanup pass, with run-length coding of empty columns.
-    fn cleanPass(t: *T1, p: u5, segsym: bool) void {
-        const one_half: i32 = @as(i32, 3) << p;
+    fn cleanPass(t: *T1, p: u6, segsym: bool) void {
+        const one_half: i64 = @as(i64, 3) << p;
         const zc = &zc_lut[t.orient];
         const s = t.stride;
         var y0: u32 = 0;
@@ -1935,40 +2023,47 @@ fn decodeBlock(d: *Decoder, tc: *TileComp, band: *const Band, blk: *const Block,
     const w = x1 - x0;
     const h = y1 - y0;
     const numbps: u32 = blk.numbps;
-    if (numbps == 0 or numbps > 61 or w == 0 or h == 0) return;
-    // Values are kept with one fractional bit in an i32: bit-planes below
-    // the top 30 (only there with large ROI shifts) are not decoded.
-    const drop: u5 = @intCast(numbps -| 30);
-    const passes = @min(blk.passes, 3 * (numbps - drop) - 2);
-    d.work += @as(u64, w) * h * passes;
-    const cblk = tc.style.cblk;
+    if (numbps == 0 or numbps > 97 or w == 0 or h == 0) return;
+    // Values are kept with one fractional bit in an i64: bit-planes below
+    // the top 61 (only there with large ROI shifts) are not decoded.
+    const drop: u6 = @intCast(numbps -| 61);
     const t1 = &d.t1;
-    try t1.start(d.gpa, w, h, band.orient, cblk & style_vsc != 0);
-    var k: u32 = 0;
-    var ci = blk.first;
-    while (k < passes and ci != no_chunk) {
-        // Gather one codeword segment.
-        const want = segmentPasses(cblk, k);
-        d.seg_buf.clearRetainingCapacity();
-        var got: u32 = 0;
-        while (ci != no_chunk and got < want) {
-            const ch = chunks[ci];
-            try d.seg_buf.appendSlice(d.gpa, data[ch.start..][0..ch.len]);
-            got += ch.passes;
-            ci = ch.next;
-        }
-        try d.seg_buf.appendSlice(d.gpa, &.{ 0xFF, 0xFF });
-        const raw = cblk & style_bypass != 0 and k >= 10 and passKind(k) != .clean;
-        if (raw) t1.raw.init(d.seg_buf.items) else t1.mq.init(d.seg_buf.items);
-        const end = @min(passes, k + got);
-        while (k < end) : (k += 1) {
-            const p: u5 = @intCast((if (k == 0) numbps - 1 else numbps - 2 - (k - 1) / 3) - drop);
-            switch (passKind(k)) {
-                .sig => if (raw) t1.sigPass(p, true) else t1.sigPass(p, false),
-                .ref => if (raw) t1.refPass(p, true) else t1.refPass(p, false),
-                .clean => t1.cleanPass(p, cblk & style_segsym != 0),
+    try t1.start(d.gpa, w, h, band.orient, tc.style.cblk & style_vsc != 0);
+    if (blk.coder == .ht) {
+        if (!try decodeHt(d, blk, w, h, numbps, drop, tc.style.cblk & style_vsc != 0, data, chunks)) return;
+    } else {
+        // Part 1 code-blocks of mixed tile-components have neither bypass
+        // nor termination on each pass (the bits mean something else).
+        var cblk = tc.style.cblk;
+        if (cblk & style_ht != 0) cblk &= ~@as(u8, style_bypass | style_termall | style_ht | style_mixed);
+        const passes = @min(blk.passes, 3 * (numbps - drop) - 2);
+        d.work += @as(u64, w) * h * passes;
+        var k: u32 = 0;
+        var ci = blk.first;
+        while (k < passes and ci != no_chunk) {
+            // Gather one codeword segment.
+            const want = segmentPasses(cblk, k);
+            d.seg_buf.clearRetainingCapacity();
+            var got: u32 = 0;
+            while (ci != no_chunk and got < want) {
+                const ch = chunks[ci];
+                try d.seg_buf.appendSlice(d.gpa, data[ch.start..][0..ch.len]);
+                got += ch.passes;
+                ci = ch.next;
             }
-            if (cblk & style_reset != 0 and !raw) t1.resetContexts();
+            try d.seg_buf.appendSlice(d.gpa, &.{ 0xFF, 0xFF });
+            const raw = cblk & style_bypass != 0 and k >= 10 and passKind(k) != .clean;
+            if (raw) t1.raw.init(d.seg_buf.items) else t1.mq.init(d.seg_buf.items);
+            const end = @min(passes, k + got);
+            while (k < end) : (k += 1) {
+                const p: u6 = @intCast((if (k == 0) numbps - 1 else numbps - 2 - (k - 1) / 3) - drop);
+                switch (passKind(k)) {
+                    .sig => if (raw) t1.sigPass(p, true) else t1.sigPass(p, false),
+                    .ref => if (raw) t1.refPass(p, true) else t1.refPass(p, false),
+                    .clean => t1.cleanPass(p, cblk & style_segsym != 0),
+                }
+                if (cblk & style_reset != 0 and !raw) t1.resetContexts();
+            }
         }
     }
 
@@ -1976,28 +2071,81 @@ fn decodeBlock(d: *Decoder, tc: *TileComp, band: *const Band, blk: *const Block,
     const oy = band.yoff + (y0 - band.y0);
     const step = band.step * 0.5;
     const reversible = tc.style.reversible;
+    const roi: u7 = @intCast(@min(tc.roi, 37));
     for (0..h) |y| {
         const src = t1.data[y * w ..][0..w];
         const dst = tc.coefs[(oy + y) * tc.w + ox ..][0..w];
-        if (tc.roi == 0 and drop == 0) {
+        if (roi == 0 and drop == 0) {
             if (reversible) {
-                for (src, dst) |v, *o| o.* = @divTrunc(v, 2);
+                for (src, dst) |v, *o| o.* = @intCast(std.math.clamp(@divTrunc(v, 2), std.math.minInt(i32), std.math.maxInt(i32)));
             } else {
                 for (src, dst) |v, *o| o.* = @bitCast(@as(f32, @floatFromInt(v)) * step);
             }
             continue;
         }
         // ROI: coefficients at or above 2^roi were shifted up (Annex H).
-        const roi: u6 = @intCast(@min(tc.roi, 37));
         for (src, dst) |v0, *o| {
-            var v: i64 = @as(i64, v0) << drop;
-            if (roi != 0 and @abs(v) >= @as(u64, 1) << (roi + 1)) v = if (v < 0) -(-v >> roi) else v >> roi;
+            var v: i128 = @as(i128, v0) << drop;
+            if (roi != 0 and @abs(v) >= @as(u128, 1) << (roi + 1)) v = if (v < 0) -(-v >> roi) else v >> roi;
             o.* = if (reversible)
                 @intCast(std.math.clamp(@divTrunc(v, 2), std.math.minInt(i32), std.math.maxInt(i32)))
             else
                 @bitCast(@as(f32, @floatFromInt(v)) * step);
         }
     }
+}
+
+/// Decodes an HT code-block into d.t1.data (Part 15): the last HT set
+/// with an HT cleanup segment, its bit-plane from the placeholder passes
+/// and the HT sets before it (B.3). `numbps` is the number of coded
+/// bit-planes, `drop` the low ones not kept. False when there is nothing
+/// to decode.
+fn decodeHt(d: *Decoder, blk: *const Block, w: u32, h: u32, numbps: u32, drop: u6, vsc: bool, data: []const u8, chunks: []const Chunk) Allocator.Error!bool {
+    const base = 3 * @as(u32, blk.p0);
+    // The last HT set whose cleanup segment is not empty.
+    var best: ?u32 = null;
+    var set: u32 = 0;
+    var cup_len: u64 = 0;
+    var pass: u32 = 0;
+    var ci = blk.first;
+    while (ci != no_chunk) : (ci = chunks[ci].next) {
+        const ch = chunks[ci];
+        pass += ch.passes;
+        if (pass <= base) continue;
+        const rel = pass - 1 - base;
+        if (rel / 3 != set) {
+            set = rel / 3;
+            cup_len = 0;
+        }
+        if (rel % 3 == 0) {
+            cup_len += ch.len;
+            if (cup_len >= 2) best = set;
+        }
+    }
+    const s = best orelse return false;
+    // Its segments.
+    d.seg_buf.clearRetainingCapacity();
+    d.ref_buf.clearRetainingCapacity();
+    pass = 0;
+    ci = blk.first;
+    while (ci != no_chunk) : (ci = chunks[ci].next) {
+        const ch = chunks[ci];
+        pass += ch.passes;
+        if (pass <= base or (pass - 1 - base) / 3 != s) continue;
+        const bytes = data[ch.start..][0..ch.len];
+        if ((pass - 1 - base) % 3 == 0) {
+            try d.seg_buf.appendSlice(d.gpa, bytes);
+        } else try d.ref_buf.appendSlice(d.gpa, bytes);
+    }
+    const in_set = @min(3, blk.passes - base - 3 * s);
+    const z: u8 = if (d.ref_buf.items.len == 0) 1 else @intCast(in_set);
+    // The cleanup pass's bit-plane, counted from the least significant
+    // coded one: its magnitude bits are the S_blk + 1 most significant.
+    const skipped = @as(u32, blk.p0) + s;
+    if (skipped >= numbps) return false;
+    const lsb = @as(i32, @intCast(numbps - 1 - skipped)) - drop;
+    d.work += try htj2k.decode(d.gpa, &d.ht, w, h, .{ .cup = d.seg_buf.items, .ref = d.ref_buf.items, .z = z }, vsc, lsb, d.t1.data);
+    return true;
 }
 
 // Inverse wavelet transform (Annex F)
@@ -2716,11 +2864,17 @@ test "unsupported features" {
     try testing.expectEqual(0x51, copy[siz - 1]);
     copy[siz + 2 + 36] = 19;
     try testing.expectError(error.Unsupported, decode(gpa, copy, .{}));
-    // High-throughput code-blocks.
-    @memcpy(copy, bytes);
-    const cod = std.mem.indexOf(u8, copy, "\xFF\x52").?;
-    copy[cod + 4 + 8] |= style_ht;
-    try testing.expectError(error.Unsupported, decode(gpa, copy, .{}));
+    // Part 1 code-blocks read as HT code-blocks, alone or mixed: nonsense,
+    // decoded as far as it goes.
+    for ([_]u8{ style_ht, style_ht | style_mixed }) |style| {
+        @memcpy(copy, bytes);
+        const cod = std.mem.indexOf(u8, copy, "\xFF\x52").?;
+        copy[cod + 4 + 8] |= style;
+        if (decode(gpa, copy, .{})) |img| {
+            var m = img;
+            m.deinit(gpa);
+        } else |_| {}
+    }
     // Not JPEG 2000 at all.
     try testing.expectError(error.InvalidJpx, decode(gpa, "\xFF\x4F\xFF\x52\x00\x02", .{}));
     try testing.expectError(error.InvalidJpx, decode(gpa, "", .{}));
@@ -3117,7 +3271,7 @@ test "truncated files decode what is there" {
     const gpa = testing.allocator;
     var dir = try openFixtureDir();
     defer dir.close(testing.io);
-    for ([_][]const u8{ "rev53.j2k", "irr97.j2k", "tiles.j2k", "ppm.j2k", "tp_order.j2k", "styles.j2k", "rgba.jp2", "palette.jp2", "sub420.j2k" }) |name| {
+    for ([_][]const u8{ "rev53.j2k", "irr97.j2k", "tiles.j2k", "ppm.j2k", "tp_order.j2k", "styles.j2k", "rgba.jp2", "palette.jp2", "sub420.j2k", "ht_tiles.j2k", "ht_sets.j2k", "ht_mixed.j2k" }) |name| {
         const bytes = try readFixture(dir, name);
         defer gpa.free(bytes);
         const cs = std.mem.indexOf(u8, bytes, "\xFF\x4F\xFF\x51").?;
@@ -3148,7 +3302,7 @@ test "corrupted fixtures never crash" {
     const gpa = testing.allocator;
     var dir = try openFixtureDir();
     defer dir.close(testing.io);
-    const names = [_][]const u8{ "rev53.j2k", "irr97.j2k", "tiles.j2k", "rpcl.j2k", "ppm.j2k", "ppt.j2k", "tp_order.j2k", "styles.j2k", "styles97.j2k", "coc_qcc.j2k", "roi.j2k", "sub_mixed.j2k", "signed12.j2k", "rgba.jp2", "palette.jp2", "sycc.jp2" };
+    const names = [_][]const u8{ "rev53.j2k", "irr97.j2k", "tiles.j2k", "rpcl.j2k", "ppm.j2k", "ppt.j2k", "tp_order.j2k", "styles.j2k", "styles97.j2k", "coc_qcc.j2k", "roi.j2k", "sub_mixed.j2k", "signed12.j2k", "rgba.jp2", "palette.jp2", "sycc.jp2", "ht_irr.j2k", "ht_tiles.j2k", "ht_refine.j2k", "ht_vsc.j2k", "ht_sets.j2k", "ht_mixed.j2k" };
     var files: [names.len][]u8 = undefined;
     var header_ends: [names.len]usize = undefined;
     for (names, 0..) |name, i| {
@@ -3220,4 +3374,8 @@ test "garbage input never crashes" {
             i.deinit(gpa);
         } else |_| {}
     }
+}
+
+test {
+    _ = htj2k;
 }
