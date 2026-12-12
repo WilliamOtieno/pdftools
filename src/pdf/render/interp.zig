@@ -1366,7 +1366,7 @@ const Interp = struct {
             error.UnsupportedImage => {
                 const codec = imagedec.codecOf(it.doc, d);
                 const what = switch (codec) {
-                    .jpx => "JPXDecode (JPEG 2000)",
+                    .jpx => "JPEG 2000 (HTJ2K, Part 2 or over 16-bit)",
                     .jbig2 => "JBIG2Decode",
                     else => "this image encoding",
                 };
