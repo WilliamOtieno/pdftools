@@ -340,7 +340,7 @@ pub const ColorSpace = struct {
             else => 0,
         };
         switch (cs.family) {
-            .cal_gray => return @floatCast(std.math.pow(f64, at(c, 0), cs.gamma[0])),
+            .cal_gray => return unitF(@floatCast(std.math.pow(f64, at(c, 0), cs.gamma[0]))),
             .cal_rgb => {
                 const m = cs.matrix;
                 var y: f64 = 0;

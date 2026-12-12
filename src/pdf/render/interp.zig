@@ -63,6 +63,10 @@ const max_content_bytes = 256 << 20;
 const max_group_bytes = 1 << 30;
 
 const srgb_space: Space = .srgb_space;
+/// Blending spaces with conversion grids, per document (device and ICC
+/// spaces) and per page (CIE-based spaces); more blend in the parent's
+/// space, with a warning.
+const max_spaces = 32;
 
 pub const Options = struct {
     /// Device pixels per PDF unit (dpi / 72).
@@ -235,10 +239,20 @@ pub const Renderer = struct {
             b.deinit(r.gpa);
             r.group_bytes -= group_bytes;
         };
-        const page_space = it.pageGroupSpace(page, res_dict) catch |err| switch (err) {
+        // A page /Group applies only to pages that use transparency, as in
+        // Ghostscript. Only blend modes see the difference between the
+        // background and the page group's transparent backdrop: other
+        // pages are drawn on the background directly.
+        const scan = it.pageScan(page, res_dict) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => Scan{ .blend = true, .transparency = true },
+        };
+        const page_space = if (!scan.transparency) null else it.pageGroupSpace(page, res_dict) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => null,
         };
+        it.page_transparent = scan.blend or page_space != null;
+        if (!it.page_transparent) if (r.opts.background) |bg| bm.fill(.{ bg[0], bg[1], bg[2], 255 });
         if (page_space) |sp| {
             group_bytes = Bitmap.bytesFor(rect, sp.n, 0);
             if (r.group_bytes + group_bytes <= max_group_bytes) {
@@ -268,30 +282,8 @@ pub const Renderer = struct {
             var white: ?[4]f32 = null;
             if (r.opts.background) |bg| white = sp.fromSrgb(.{ @as(f32, @floatFromInt(bg[0])) / 255, @as(f32, @floatFromInt(bg[1])) / 255, @as(f32, @floatFromInt(bg[2])) / 255 });
             canvas.flatten(&bm, pb, white, .{ .ctx = sp, .func = toSrgbConv });
-        } else if (r.opts.background) |bg| canvas.flattenRgb(&bm, bg);
+        } else if (it.page_transparent) if (r.opts.background) |bg| canvas.flattenRgb(&bm, bg);
         return bm;
-    }
-
-    /// The blending space of a colour space (null if it can't be one), with
-    /// its conversion grid. Device and ICC spaces are kept for the
-    /// renderer's lifetime; others (CIE-based) for the page.
-    fn spaceFor(r: *Renderer, page_arena: Allocator, cs: *const ColorSpace) Allocator.Error!?*const Space {
-        const sp = Space.init(cs) orelse return null;
-        if (sp.srgb) return &srgb_space;
-        const key: ?usize = switch (cs.family) {
-            .icc => @intFromPtr(cs.icc.?),
-            .gray => if (cs == &ColorSpace.gray) 1 else null,
-            .cmyk => if (cs == &ColorSpace.cmyk) 2 else null,
-            else => null,
-        };
-        if (key) |k| if (r.spaces.get(k)) |c| return c;
-        const where = if (key != null) r.arena() else page_arena;
-        const out = try where.create(Space);
-        out.* = sp;
-        try out.ensureGrid(where);
-        if (cs.icc) |ic| out.table = try ic.table(&r.cms, r.arena(), .relative);
-        if (key) |k| try r.spaces.put(r.arena(), k, out);
-        return out;
     }
 
     fn loadOptionalContent(r: *Renderer) document.Error!void {
@@ -494,6 +486,9 @@ const Interp = struct {
     target: *Bitmap,
     /// The blending space of `target`.
     space: *const Space = &srgb_space,
+    /// The page is drawn on a transparent backdrop and composited over the
+    /// background at the end (it has blend modes, or a page group).
+    page_transparent: bool = false,
     /// The target on which a text object's knockout group began (/TK),
     /// and the nesting depth of the content that began it.
     text_ko: ?*Bitmap = null,
@@ -501,6 +496,10 @@ const Interp = struct {
     /// Axial and radial shading colours in blending spaces, by shading
     /// and space.
     shade_luts: std.AutoHashMapUnmanaged([2]usize, []const [4]f32) = .empty,
+    /// Blending spaces of CIE-based colour spaces (see `spaceFor`).
+    page_spaces: std.AutoHashMapUnmanaged(usize, *Space) = .empty,
+    /// Parsed /Group dictionaries, by address.
+    groups: std.AutoHashMapUnmanaged(usize, ?GroupInfo) = .empty,
     gs: GState,
     stack: std.ArrayList(GState) = .empty,
     path: geom.Path,
@@ -601,8 +600,33 @@ const Interp = struct {
         };
     }
 
+    /// The blending space of a colour space (null if it can't be one), with
+    /// its conversion grid. Device and ICC spaces are kept for the
+    /// renderer's lifetime, others (CIE-based) for the page.
     fn spaceFor(it: *Interp, cs: *const ColorSpace) Allocator.Error!?*const Space {
-        return it.r.spaceFor(it.arena, cs);
+        const r = it.r;
+        const sp = Space.init(cs) orelse return null;
+        if (sp.srgb) return &srgb_space;
+        const key: ?usize = switch (cs.family) {
+            .icc => @intFromPtr(cs.icc.?),
+            .gray => if (cs == &ColorSpace.gray) 1 else null,
+            .cmyk => if (cs == &ColorSpace.cmyk) 2 else null,
+            else => null,
+        };
+        const map = if (key != null) &r.spaces else &it.page_spaces;
+        const where = if (key != null) r.arena() else it.arena;
+        const k = key orelse @intFromPtr(cs);
+        if (map.get(k)) |c| return c;
+        if (map.count() >= max_spaces) {
+            r.warn("too many transparency group colour spaces; some groups blend in their parent's space", .{});
+            return null;
+        }
+        const out = try where.create(Space);
+        out.* = sp;
+        try out.ensureGrid(where);
+        if (cs.icc) |ic| out.table = try ic.table(&r.cms, r.arena(), .relative);
+        try map.put(where, k, out);
+        return out;
     }
 
     // Transparency
@@ -677,6 +701,13 @@ const Interp = struct {
     /// The parsed /Group of a form or page; null unless it is a
     /// transparency group.
     fn groupInfo(it: *Interp, grp: *Dict) anyerror!?GroupInfo {
+        if (it.groups.get(@intFromPtr(grp))) |gi| return gi;
+        const gi = try it.parseGroup(grp);
+        try it.groups.put(it.arena, @intFromPtr(grp), gi);
+        return gi;
+    }
+
+    fn parseGroup(it: *Interp, grp: *Dict) anyerror!?GroupInfo {
         const doc = it.doc;
         const sn = (try doc.getName(grp, "S")) orelse return null;
         if (!eq(sn, "Transparency")) return null;
@@ -696,6 +727,28 @@ const Interp = struct {
     /// The page group's blending space when it isn't sRGB. As in
     /// Ghostscript, the page's /Group applies only when the page uses
     /// transparency.
+    /// What the page (with its annotations) uses of transparency.
+    fn pageScan(it: *Interp, page: *Dict, res: ?*Dict) document.Error!Scan {
+        var sc = try it.scanResources(res);
+        if (!it.r.opts.annotations) return sc;
+        const annots = (try it.doc.getArray(page, "Annots")) orelse return sc;
+        for (annots.items) |ao| {
+            const a = (try it.doc.resolve(ao)).asDict() orelse continue;
+            if (try it.doc.getNumber(a, "CA")) |v| if (v < 1) {
+                sc.transparency = true;
+            };
+            const ap = (try it.doc.getDict(a, "AP")) orelse continue;
+            const n = (try it.doc.resolve(ap.get("N") orelse continue)).asStream() orelse continue;
+            if (try it.doc.getDict(n.dict, "Group")) |_| sc.transparency = true;
+            const sub = try it.scanResources(try it.doc.getDict(n.dict, "Resources"));
+            sc.transparency = sc.transparency or sub.transparency;
+            sc.blend = sc.blend or sub.blend;
+        }
+        return sc;
+    }
+
+    /// The page group's blending space when it isn't sRGB (for a page
+    /// that uses transparency).
     fn pageGroupSpace(it: *Interp, page: *Dict, res: ?*Dict) anyerror!?*const Space {
         const grp = (try it.doc.getDict(page, "Group")) orelse return null;
         const saved = it.resources;
@@ -703,21 +756,7 @@ const Interp = struct {
         defer it.resources = saved;
         const gi = (try it.groupInfo(grp)) orelse return null;
         const sp = (try it.spaceFor(gi.cs orelse return null)) orelse return null;
-        if (sp.srgb) return null;
-        var transparent = (try it.scanResources(res)).transparency;
-        if (!transparent and it.r.opts.annotations) {
-            if (try it.doc.getArray(page, "Annots")) |annots| for (annots.items) |ao| {
-                const a = (try it.doc.resolve(ao)).asDict() orelse continue;
-                if (try it.doc.getNumber(a, "CA")) |v| if (v < 1) {
-                    transparent = true;
-                };
-                const ap = (try it.doc.getDict(a, "AP")) orelse continue;
-                const n = (try it.doc.resolve(ap.get("N") orelse continue)).asStream() orelse continue;
-                if (try it.doc.getDict(n.dict, "Group")) |_| transparent = true;
-                if ((try it.scanResources(try it.doc.getDict(n.dict, "Resources"))).transparency) transparent = true;
-            };
-        }
-        return if (transparent) sp else null;
+        return if (sp.srgb) null else sp;
     }
 
     /// Begin a non-isolated knockout group painted in place on the target:
