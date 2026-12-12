@@ -41,6 +41,15 @@ pub const oids = struct {
     pub const basic_constraints = der.oid("2.5.29.19");
     pub const key_usage = der.oid("2.5.29.15");
     pub const subject_key_id = der.oid("2.5.29.14");
+    pub const authority_key_id = der.oid("2.5.29.35");
+    pub const ext_key_usage = der.oid("2.5.29.37");
+    pub const crl_distribution_points = der.oid("2.5.29.31");
+    pub const authority_info_access = der.oid("1.3.6.1.5.5.7.1.1");
+    pub const ad_ocsp = der.oid("1.3.6.1.5.5.7.48.1");
+    pub const ad_ca_issuers = der.oid("1.3.6.1.5.5.7.48.2");
+    pub const kp_time_stamping = der.oid("1.3.6.1.5.5.7.3.8");
+    pub const kp_ocsp_signing = der.oid("1.3.6.1.5.5.7.3.9");
+    pub const ocsp_nocheck = der.oid("1.3.6.1.5.5.7.48.1.5");
 };
 
 // Digests
@@ -447,10 +456,19 @@ pub const Certificate = struct {
     /// keyUsage bits as in the BIT STRING, first octet in the high byte.
     key_usage: ?u16 = null,
     subject_key_id: ?[]const u8 = null,
+    /// Values (DER) of the authorityInfoAccess, cRLDistributionPoints and
+    /// extKeyUsage extensions, read on demand (see `urls`, `hasKeyPurpose`).
+    authority_info_access: ?[]const u8 = null,
+    crl_distribution_points: ?[]const u8 = null,
+    ext_key_usage: ?[]const u8 = null,
+    /// id-pkix-ocsp-nocheck: a delegated OCSP responder whose own
+    /// revocation is not to be checked.
+    ocsp_nocheck: bool = false,
 
     pub const key_usage_digital_signature: u16 = 0x8000;
     pub const key_usage_non_repudiation: u16 = 0x4000;
     pub const key_usage_cert_sign: u16 = 0x0400;
+    pub const key_usage_crl_sign: u16 = 0x0200;
 
     pub fn parse(bytes: []const u8) Error!Certificate {
         const cert = try der.parse(bytes);
@@ -519,7 +537,83 @@ pub const Certificate = struct {
             const os = try der.parse(value);
             if (os.tag != der.tag.octet_string) return error.InvalidDer;
             c.subject_key_id = os.body;
+        } else if (id.isOid(oids.authority_info_access)) {
+            c.authority_info_access = value;
+        } else if (id.isOid(oids.crl_distribution_points)) {
+            c.crl_distribution_points = value;
+        } else if (id.isOid(oids.ext_key_usage)) {
+            c.ext_key_usage = value;
+        } else if (id.isOid(oids.ocsp_nocheck)) {
+            c.ocsp_nocheck = true;
         }
+    }
+
+    /// Whether extKeyUsage lists `purpose` (an id-kp OID). A malformed
+    /// extension lists nothing.
+    pub fn hasKeyPurpose(c: *const Certificate, purpose: []const u8) bool {
+        const v = c.ext_key_usage orelse return false;
+        const seq = der.parse(v) catch return false;
+        if (seq.tag != der.tag.sequence) return false;
+        var r = seq.reader();
+        while (!r.atEnd()) {
+            const o = r.expect(der.tag.oid) catch return false;
+            if (std.mem.eql(u8, o.body, purpose)) return true;
+        }
+        return false;
+    }
+
+    pub const UrlKind = enum {
+        /// authorityInfoAccess id-ad-ocsp
+        ocsp,
+        /// authorityInfoAccess id-ad-caIssuers
+        ca_issuers,
+        /// cRLDistributionPoints full names
+        crl,
+    };
+
+    /// The URIs of one kind the certificate names (any scheme; callers
+    /// pick the ones they can use). Malformed extensions yield none.
+    pub fn urls(c: *const Certificate, a: Allocator, kind: UrlKind) Allocator.Error![]const []const u8 {
+        var out: std.ArrayList([]const u8) = .empty;
+        switch (kind) {
+            .ocsp, .ca_issuers => {
+                const v = c.authority_info_access orelse return out.items;
+                const method = if (kind == .ocsp) oids.ad_ocsp else oids.ad_ca_issuers;
+                var r = (der.parse(v) catch return out.items).reader();
+                while (!r.atEnd()) {
+                    var ad = (r.expect(der.tag.sequence) catch break).reader();
+                    const m = ad.expect(der.tag.oid) catch break;
+                    const loc = ad.next() catch break;
+                    if (std.mem.eql(u8, m.body, method) and loc.tag == der.tag.context(6, false)) try out.append(a, loc.body);
+                }
+            },
+            .crl => {
+                const v = c.crl_distribution_points orelse return out.items;
+                var r = (der.parse(v) catch return out.items).reader();
+                while (!r.atEnd()) {
+                    var dp = (r.expect(der.tag.sequence) catch break).reader();
+                    // distributionPoint [0] { fullName [0] GeneralNames }
+                    const name = (dp.optional(der.tag.context(0, true)) catch break) orelse continue;
+                    const full = name.child(der.tag.context(0, true)) catch continue;
+                    var gr = full.reader();
+                    while (!gr.atEnd()) {
+                        const g = gr.next() catch break;
+                        if (g.tag == der.tag.context(6, false)) try out.append(a, g.body);
+                    }
+                }
+            },
+        }
+        return out.items;
+    }
+
+    /// The subjectPublicKey BIT STRING's value, which OCSP identifies
+    /// keys by.
+    pub fn publicKeyBits(c: *const Certificate) Error![]const u8 {
+        var r = (try der.parse(c.spki)).reader();
+        _ = try r.expect(der.tag.sequence);
+        const bits = try r.expect(der.tag.bit_string);
+        if (bits.body.len == 0) return error.InvalidDer;
+        return bits.body[1..];
     }
 
     pub fn selfIssued(c: *const Certificate) bool {
@@ -538,7 +632,7 @@ pub const Certificate = struct {
 };
 
 /// Verify a signature whose algorithm identifier names the hash.
-fn verifySigned(message: []const u8, alg: Element, sig: []const u8, key: PublicKey) bool {
+pub fn verifySigned(message: []const u8, alg: Element, sig: []const u8, key: PublicKey) bool {
     const scheme = (schemeFromAlgId(alg) catch return false) orelse return false;
     const hash = scheme.hash() orelse return false;
     var out: [HashAlg.max_len]u8 = undefined;
@@ -720,6 +814,43 @@ pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certi
         cur = next;
     }
     return untrusted(a, chain.items, "certificate chain too long", .{});
+}
+
+/// The certificates from `leaf` up through `pool` and `roots`, linked by
+/// name and verified signatures (validity and CA constraints are
+/// `evaluateTrust`'s business), for revocation checks: the issuer of each
+/// is the next. `anchored` tells that the last one is a trusted root or
+/// self-issued, so that it has no issuer to ask; otherwise its issuer was
+/// not found.
+pub const Chain = struct { certs: []const Certificate, anchored: bool };
+
+pub fn buildChain(a: Allocator, leaf: *const Certificate, pool: []const Certificate, roots: ?*const Bundle) Allocator.Error!Chain {
+    var certs: std.ArrayList(Certificate) = .empty;
+    var cur = leaf.*;
+    var issuer_checks: usize = 0;
+    while (certs.items.len < 12) {
+        try certs.append(a, cur);
+        if (roots) |rs| if (rootFor(rs, nameBody(cur.subject))) |root| {
+            if (std.mem.eql(u8, root.spki, cur.spki)) return .{ .certs = certs.items, .anchored = true };
+        };
+        if (cur.selfIssued()) return .{ .certs = certs.items, .anchored = true };
+        if (roots) |rs| if (rootFor(rs, nameBody(cur.issuer))) |root| {
+            if (cur.signedBy(&root)) {
+                try certs.append(a, root);
+                return .{ .certs = certs.items, .anchored = true };
+            }
+        };
+        const next = for (pool) |*c| {
+            if (std.mem.eql(u8, c.der, cur.der) or !std.mem.eql(u8, cur.issuer, c.subject)) continue;
+            if (issuer_checks == 16) break null;
+            issuer_checks += 1;
+            if (cur.signedBy(c)) break c.*;
+        } else null;
+        cur = next orelse return .{ .certs = certs.items, .anchored = false };
+        // A loop of cross-signed certificates.
+        for (certs.items) |c| if (std.mem.eql(u8, c.der, cur.der)) return .{ .certs = certs.items, .anchored = false };
+    }
+    return .{ .certs = certs.items, .anchored = false };
 }
 
 fn untrusted(a: Allocator, chain: []const []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!Trust {
