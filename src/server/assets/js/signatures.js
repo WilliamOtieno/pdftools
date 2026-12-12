@@ -146,7 +146,7 @@ export class SignaturesTab {
     const sum = summarize(report);
     const g = groups(report);
 
-    for (const n of notices(report)) body.append(el('div', { class: `sig-notice ${n.kind}`, role: n.kind === 'warn' ? 'alert' : null }, n.text));
+    for (const n of notices(report)) body.append(el('div', { class: `sig-notice ${n.kind}` }, n.text));
     if (report.note && !report.decrypted) body.append(el('div', { class: 'sig-notice info' }, report.note));
 
     body.append(

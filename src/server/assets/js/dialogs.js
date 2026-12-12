@@ -39,7 +39,7 @@ export function modal({ title, body, buttons = [{ label: 'OK', value: true, prim
         ev.preventDefault();
         ev.stopPropagation();
         done(null);
-      } else if (ev.key === 'Enter' && !ev.shiftKey && ev.target.tagName !== 'TEXTAREA') {
+      } else if (ev.key === 'Enter' && !ev.shiftKey && ev.target.tagName !== 'TEXTAREA' && ev.target.type !== 'file') {
         const primary = buttons.find((b) => b.primary);
         if (primary) {
           ev.preventDefault();
