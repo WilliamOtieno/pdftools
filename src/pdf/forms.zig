@@ -26,6 +26,7 @@ const Stream = obj.Stream;
 pub const fdf = @import("fdf.zig");
 pub const std14 = @import("std14.zig");
 const xfa = @import("xfa.zig");
+const acrojs = @import("acrojs.zig");
 
 pub const FieldValue = fdf.FieldValue;
 
@@ -42,9 +43,14 @@ pub const FillOptions = struct {
     /// field fill XFA fields by SOM name (the only fields of an XFA-only
     /// form). Ignored with `drop_xfa` or `flatten`.
     update_xfa: bool = true,
-    /// Run the XFA form's scripts (calculations, validations) once the
-    /// values are in its data; see xfascript.zig.
+    /// Run the form's scripts: those of an XFA form (calculations,
+    /// validations; see xfascript.zig) once the values are in its data,
+    /// else the AcroForm's JavaScript (keystroke and validate scripts of
+    /// the fields given, calculations, formats; see acrojs.zig).
     scripts: bool = true,
+    /// Run an XFA form's scripts (pdftk's fill_form does not); without
+    /// them the AcroForm's JavaScript runs.
+    xfa_scripts: bool = true,
     /// The time those scripts see, in milliseconds since 1970 (UTC).
     now: i64 = 0,
 };
@@ -62,10 +68,13 @@ pub const FillReport = struct {
     xfa_updated: bool = false,
     /// The XFA form data could not be updated (it is left as it was).
     xfa_error: ?anyerror = null,
-    /// Fields the XFA form's scripts changed.
+    /// Fields the form's scripts changed.
     calculated: usize = 0,
-    /// What the XFA form's scripts reported (errors, failed validations,
-    /// messages).
+    /// Values the AcroForm's keystroke or validate scripts rejected (the
+    /// fields keep their values).
+    rejected: usize = 0,
+    /// What the form's scripts reported (errors, failed validations,
+    /// rejected values, messages).
     notes: []const xfa.Note = &.{},
 };
 
@@ -686,6 +695,8 @@ const Item = struct {
     widgets: std.ArrayList(WidgetInfo) = .empty,
     tree_index: usize = std.math.maxInt(usize),
     insert_index: usize = 0,
+    /// Index in Model.items.
+    position: usize = 0,
 };
 
 const Model = struct {
@@ -820,6 +831,7 @@ fn buildModel(doc: *Document, a: Allocator) !Model {
             return x.insert_index < y.insert_index;
         }
     }.lt);
+    for (m.items.items, 0..) |it, i| it.position = i;
     return m;
 }
 
@@ -2229,6 +2241,12 @@ const Setter = struct {
     model: *Model,
     ap: ApCtx,
     need_appearances: bool,
+    /// Text drawn in text and combo box appearances instead of the value
+    /// (what a format script made of it).
+    shown: ?[]const u8 = null,
+    /// Draw text and choice appearances (scripts' values are drawn once,
+    /// when the scripts are done).
+    draw: bool = true,
 
     fn setV(s: *Setter, it: *const Item, v: Object) !void {
         try it.value_dict.put(s.a, "V", v);
@@ -2250,7 +2268,9 @@ const Setter = struct {
         };
         try s.setV(it, try s.textObj(value));
         _ = it.value_dict.remove("RV");
-        for (it.widgets.items) |wi| _ = try generateWidgetAppearance(&s.ap, it, wi, .{ .text = value });
+        if (s.draw) for (it.widgets.items) |wi| {
+            _ = try generateWidgetAppearance(&s.ap, it, wi, .{ .text = s.shown orelse value });
+        };
     }
 
     fn setChoice(s: *Setter, it: *const Item, fv: FieldValue, kind: Kind) !void {
@@ -2297,14 +2317,14 @@ const Setter = struct {
             try it.value_dict.put(a, "I", try Object.newArray(a, iarr.items));
         } else _ = it.value_dict.remove("I");
 
-        for (it.widgets.items) |wi| {
+        if (s.draw) for (it.widgets.items) |wi| {
             if (kind == .combo) {
                 var shown = if (wanted.items.len > 0) wanted.items[0] else "";
                 for (opts) |o| if (std.mem.eql(u8, o.export_value, shown)) {
                     shown = o.display;
                     break;
                 };
-                _ = try generateWidgetAppearance(&s.ap, it, wi, .{ .text = shown });
+                _ = try generateWidgetAppearance(&s.ap, it, wi, .{ .text = s.shown orelse shown });
             } else {
                 const choices = try a.alloc([]const u8, opts.len);
                 for (opts, 0..) |o, i| choices[i] = o.display;
@@ -2313,7 +2333,7 @@ const Setter = struct {
                     if (t > 0) try it.value_dict.put(a, "TI", Object.int(t)) else _ = it.value_dict.remove("TI");
                 }
             }
-        }
+        };
     }
 
     fn setButton(s: *Setter, it: *const Item, fv: FieldValue, kind: Kind) !void {
@@ -2376,6 +2396,128 @@ const Setter = struct {
     }
 };
 
+/// The fields of a form as its scripts see them (acrojs.zig): read live
+/// from the document, and set the way a fill sets them. Fields are
+/// numbered in /Fields order; allocations come from the document arena
+/// unless an allocator is given.
+pub const ScriptForm = struct {
+    doc: *Document,
+    model: *Model,
+    setter: *Setter,
+
+    fn item(f: *const ScriptForm, i: usize) *Item {
+        return f.model.items.items[i];
+    }
+
+    pub fn count(f: *const ScriptForm) usize {
+        return f.model.items.items.len;
+    }
+
+    pub fn indexOf(f: *const ScriptForm, field_name: []const u8) ?usize {
+        const it = f.model.by_name.get(field_name) orelse return null;
+        return it.position;
+    }
+
+    /// Fully qualified name.
+    pub fn name(f: *const ScriptForm, i: usize) []const u8 {
+        return f.item(i).name;
+    }
+
+    pub fn kind(f: *const ScriptForm, i: usize) !Kind {
+        return f.model.kind(f.item(i));
+    }
+
+    pub fn flags(f: *const ScriptForm, i: usize) !u32 {
+        return f.model.fieldFlags(f.item(i));
+    }
+
+    /// The field dictionary (the one with the value).
+    pub fn fieldDict(f: *const ScriptForm, i: usize) *Dict {
+        return f.item(i).value_dict;
+    }
+
+    pub fn widgetCount(f: *const ScriptForm, i: usize) usize {
+        return f.item(i).widgets.items.len;
+    }
+
+    pub fn widgetDict(f: *const ScriptForm, i: usize, w: usize) *Dict {
+        return f.item(i).widgets.items[w].dict;
+    }
+
+    /// Zero-based page of a widget, null when it is on no page.
+    pub fn widgetPage(f: *const ScriptForm, i: usize, w: usize) ?usize {
+        return f.item(i).widgets.items[w].page;
+    }
+
+    /// An attribute inherited down the field tree (/V, /DV, /Ff, /Opt,
+    /// /MaxLen ...), from the first widget up.
+    pub fn attr(f: *const ScriptForm, i: usize, key: []const u8) !?Object {
+        return f.model.inheritField(Model.base(f.item(i)), key);
+    }
+
+    /// An attribute with the AcroForm's default (/DA, /Q), from widget
+    /// `w` up.
+    pub fn widgetAttr(f: *const ScriptForm, i: usize, w: usize, key: []const u8) !?Object {
+        const it = f.item(i);
+        const start: *const Dict = if (w < it.widgets.items.len) it.widgets.items[w].dict else Model.base(it);
+        return f.model.inherit(start, key);
+    }
+
+    pub fn acroform(f: *const ScriptForm) ?*Dict {
+        return f.model.acroform;
+    }
+
+    /// The values (/V) as text: one, several for a multi-select list box,
+    /// a button's state name, none when unset.
+    pub fn values(f: *const ScriptForm, a: Allocator, i: usize) ![]const []const u8 {
+        const v = (try f.attr(i, "V")) orelse return &.{};
+        return valueStrings(f.doc, a, v);
+    }
+
+    /// The default values (/DV) as text.
+    pub fn defaults(f: *const ScriptForm, a: Allocator, i: usize) ![]const []const u8 {
+        const v = (try f.attr(i, "DV")) orelse return &.{};
+        return valueStrings(f.doc, a, v);
+    }
+
+    /// The options of a choice field (/Opt), or the export values of a
+    /// check box or radio group.
+    pub fn options(f: *const ScriptForm, a: Allocator, i: usize) ![]const Option {
+        const v = (try f.attr(i, "Opt")) orelse return &.{};
+        const arr = v.asArray() orelse return &.{};
+        return optionsOf(f.doc, a, arr);
+    }
+
+    /// The on-state of a check box or radio button widget.
+    pub fn onState(f: *const ScriptForm, a: Allocator, i: usize, w: usize) !?[]const u8 {
+        const st = (try widgetOnState(f.doc, f.widgetDict(i, w))) orelse return null;
+        return try nameText(a, st);
+    }
+
+    /// Set a value as a fill does, without drawing it: `redraw` draws it
+    /// once the scripts are done.
+    pub fn set(f: *const ScriptForm, i: usize, fv: FieldValue) !void {
+        const it = f.item(i);
+        f.setter.shown = null;
+        f.setter.draw = false;
+        defer f.setter.draw = true;
+        switch (try f.model.kind(it)) {
+            .text => try f.setter.setText(it, fv),
+            .combo => try f.setter.setChoice(it, fv, .combo),
+            .list => try f.setter.setChoice(it, fv, .list),
+            .checkbox => try f.setter.setButton(it, fv, .checkbox),
+            .radio => try f.setter.setButton(it, fv, .radio),
+            .pushbutton, .signature, .unknown => {},
+        }
+    }
+
+    /// Regenerate a text or choice field's appearances from its value,
+    /// drawing `shown` in text and combo boxes when given.
+    pub fn redraw(f: *const ScriptForm, i: usize, shown: ?[]const u8) !void {
+        _ = try redrawItem(&f.setter.ap, f.item(i), shown);
+    }
+};
+
 /// Set field values. Unknown names are reported, not errors.
 pub fn setValues(doc: *Document, gpa: Allocator, values: []const FieldValue, opts: FillOptions) !FillReport {
     const a = doc.allocator();
@@ -2384,36 +2526,73 @@ pub fn setValues(doc: *Document, gpa: Allocator, values: []const FieldValue, opt
     var report: FillReport = .{};
     var unknown: std.ArrayList([]const u8) = .empty;
     var skipped: std.ArrayList([]const u8) = .empty;
+    const has_xfa = opts.update_xfa and try xfa.hasXfa(doc);
+    const xfa_scripts = has_xfa and opts.scripts and opts.xfa_scripts and xfa.hasScripts(doc, gpa);
     // When the XFA is about to go (flattening, --drop-xfa), it is still
     // filled if it has scripts, so that their results reach the AcroForm
     // fields of a hybrid form first.
-    const with_xfa = opts.update_xfa and try xfa.hasXfa(doc) and
-        ((!opts.drop_xfa and !opts.flatten) or (opts.scripts and xfa.hasScripts(doc, gpa)));
+    const with_xfa = has_xfa and ((!opts.drop_xfa and !opts.flatten) or xfa_scripts);
+    // A hybrid form's XFA scripts stand for its AcroForm's: only one set runs.
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    var form: ScriptForm = .{ .doc = doc, .model = &model, .setter = &s };
+    const runner: ?*acrojs.Runner = if (opts.scripts and !xfa_scripts)
+        try acrojs.start(&form, gpa, scratch.allocator(), .{ .now = opts.now })
+    else
+        null;
+    defer if (runner) |r| r.deinit();
     var xfa_entries: std.ArrayList(xfa.Entry) = .empty;
-    for (values) |fv| {
-        const it = model.by_name.get(fv.name) orelse {
-            if (with_xfa) try xfa_entries.append(a, .{ .value = fv }) else try unknown.append(a, fv.name);
+    for (values) |given| {
+        const it = model.by_name.get(given.name) orelse {
+            if (with_xfa) try xfa_entries.append(a, .{ .value = given }) else try unknown.append(a, given.name);
             continue;
         };
         const kind = try model.kind(it);
         switch (kind) {
+            .pushbutton, .signature, .unknown => {
+                try skipped.append(a, given.name);
+                continue;
+            },
+            else => {},
+        }
+        // The field's keystroke and validate scripts may change the value,
+        // or reject it.
+        var fv = given;
+        if (runner) |r| fv = (try r.commit(it.position, given)) orelse {
+            report.rejected += 1;
+            continue;
+        };
+        switch (kind) {
             .text => try s.setText(it, fv),
             .combo, .list => try s.setChoice(it, fv, kind),
             .checkbox, .radio => try s.setButton(it, fv, kind),
-            .pushbutton, .signature, .unknown => {
-                try skipped.append(a, fv.name);
-                continue;
-            },
+            .pushbutton, .signature, .unknown => unreachable,
         }
+        if (runner) |r| try r.changed(it.position);
         report.filled += 1;
         if (with_xfa) try xfa_entries.append(a, .{ .value = fv, .acroform = true });
     }
+    var notes: std.ArrayList(xfa.Note) = .empty;
+    if (runner) |r| {
+        const res = try r.finish();
+        try notes.appendSlice(a, res.notes);
+        report.calculated = res.changed.len;
+        // What the scripts changed goes into the XFA data too.
+        if (with_xfa) for (res.changed) |i| {
+            const vals = try form.values(a, i);
+            try xfa_entries.append(a, .{ .acroform = true, .value = .{
+                .name = form.name(i),
+                .value = if (vals.len > 0) vals[0] else "",
+                .values = if (vals.len > 1) vals else &.{},
+            } });
+        };
+    }
     if (xfa_entries.items.len > 0) {
-        if (xfa.fill(doc, gpa, xfa_entries.items, .{ .scripts = opts.scripts, .now = opts.now })) |res| {
+        if (xfa.fill(doc, gpa, xfa_entries.items, .{ .scripts = xfa_scripts, .now = opts.now })) |res| {
             report.filled += res.xfa_only;
             report.xfa_updated = res.written > 0 or res.calculated > 0;
-            report.calculated = res.calculated;
-            report.notes = res.notes;
+            report.calculated += res.calculated;
+            try notes.appendSlice(a, res.notes);
             try unknown.appendSlice(a, res.unknown);
             try skipped.appendSlice(a, res.skipped);
         } else |err| {
@@ -2422,6 +2601,7 @@ pub fn setValues(doc: *Document, gpa: Allocator, values: []const FieldValue, opt
             for (xfa_entries.items) |e| if (!e.acroform) try unknown.append(a, e.value.name);
         }
     }
+    report.notes = try notes.toOwnedSlice(a);
     report.unknown = try unknown.toOwnedSlice(a);
     report.skipped = try skipped.toOwnedSlice(a);
     if (model.acroform) |af| {
@@ -2912,21 +3092,31 @@ pub fn refreshFieldAppearance(doc: *Document, name: []const u8) !bool {
     var model = try buildModel(doc, a);
     const it = model.by_name.get(name) orelse return false;
     var ap: ApCtx = .{ .doc = doc, .a = a, .model = &model };
+    return redrawItem(&ap, it, null);
+}
+
+/// Regenerate the appearances of a text or choice field from its value,
+/// drawing `shown` instead of the value in text and combo boxes when
+/// given; false for other fields.
+fn redrawItem(ap: *ApCtx, it: *Item, shown: ?[]const u8) !bool {
+    const doc = ap.doc;
+    const a = ap.a;
+    const model = ap.model;
     const kind = try model.kind(it);
     const b = Model.base(it);
     const vals: []const []const u8 = if (try model.inheritField(b, "V")) |v| try valueStrings(doc, a, v) else &.{};
     const opts: []const Option = if (try model.inheritField(b, "Opt")) |v| (if (v.asArray()) |arr| try optionsOf(doc, a, arr) else &.{}) else &.{};
     switch (kind) {
         .text => for (it.widgets.items) |wi| {
-            _ = try generateWidgetAppearance(&ap, it, wi, .{ .text = if (vals.len > 0) vals[0] else "" });
+            _ = try generateWidgetAppearance(ap, it, wi, .{ .text = shown orelse if (vals.len > 0) vals[0] else "" });
         },
         .combo => {
-            var shown: []const u8 = if (vals.len > 0) vals[0] else "";
-            for (opts) |o| if (std.mem.eql(u8, o.export_value, shown)) {
-                shown = o.display;
+            var text: []const u8 = if (vals.len > 0) vals[0] else "";
+            for (opts) |o| if (std.mem.eql(u8, o.export_value, text)) {
+                text = o.display;
                 break;
             };
-            for (it.widgets.items) |wi| _ = try generateWidgetAppearance(&ap, it, wi, .{ .text = shown });
+            for (it.widgets.items) |wi| _ = try generateWidgetAppearance(ap, it, wi, .{ .text = shown orelse text });
         },
         .list => {
             const choices = try a.alloc([]const u8, opts.len);
@@ -2939,7 +3129,7 @@ pub fn refreshFieldAppearance(doc: *Document, name: []const u8) !bool {
                 };
             }
             for (it.widgets.items) |wi| {
-                const top = try generateWidgetAppearance(&ap, it, wi, .{ .list = .{ .choices = choices, .selected = selected.items } });
+                const top = try generateWidgetAppearance(ap, it, wi, .{ .list = .{ .choices = choices, .selected = selected.items } });
                 if (top) |t| {
                     if (t > 0) try it.value_dict.put(a, "TI", Object.int(t)) else _ = it.value_dict.remove("TI");
                 }
