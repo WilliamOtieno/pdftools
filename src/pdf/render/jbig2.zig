@@ -104,13 +104,13 @@ const item_cost = 64;
 /// Work charged for each halftone grid cell on top of its pixels.
 const cell_cost = 16;
 
-/// Units of decoding work for one image: about one per pixel decoded, one
-/// per eight pixels drawn with a combination operator, and one per bit of
-/// memory kept from one segment to the next (bitmaps, symbol lists,
-/// tables, retained contexts), so these never take more than an eighth of
-/// the budget in bytes. Sixteen times the image area leaves room for
-/// dictionaries shared with other pages; the floor serves small images
-/// with large global dictionaries.
+/// Units of decoding work for one image: about one per pixel decoded (and
+/// per row, however narrow), one per row and eight pixels drawn with a
+/// combination operator, and one per bit of memory kept from one segment to
+/// the next (bitmaps, symbol lists, tables, retained contexts), so these
+/// never take more than an eighth of the budget in bytes. Sixteen times the
+/// image area leaves room for dictionaries shared with other pages; the
+/// floor serves small images with large global dictionaries.
 fn workBudget(opts: Options) u64 {
     const area = @as(u64, opts.width) * opts.height;
     return std.math.clamp(area *| 16, 1 << 26, 1 << 30);
@@ -156,12 +156,13 @@ const Bitmap = struct {
 };
 
 /// Draws `src` onto `dst` with its top left corner at (x, y), clipped.
-fn compose(dst: *Bitmap, src: *const Bitmap, x: i64, y: i64, op: Op) void {
+/// Returns the work done: one unit per row plus one per eight pixels.
+fn compose(dst: *Bitmap, src: *const Bitmap, x: i64, y: i64, op: Op) u64 {
     const x0 = @max(x, 0);
     const y0 = @max(y, 0);
     const x1 = @min(x +| @as(i64, src.width), @as(i64, dst.width));
     const y1 = @min(y +| @as(i64, src.height), @as(i64, dst.height));
-    if (x0 >= x1 or y0 >= y1) return;
+    if (x0 >= x1 or y0 >= y1) return 0;
     const sx: usize = @intCast(x0 - x);
     const dx: usize = @intCast(x0);
     const w: usize = @intCast(x1 - x0);
@@ -173,6 +174,7 @@ fn compose(dst: *Bitmap, src: *const Bitmap, x: i64, y: i64, op: Op) void {
             inline else => |o| composeRow(o, drow, dx, srow, sx, w),
         }
     }
+    return @as(u64, @intCast(y1 - y0)) * (1 + w / 8);
 }
 
 /// Combines `w` pixels of `s` starting at column `sx` into `d` at `dx`.
@@ -1033,10 +1035,11 @@ const Decoder = struct {
     }
 
     /// A white bitmap. Bitmaps too large for what is left of the budget
-    /// fail the segment without ending decoding.
+    /// fail the segment without ending decoding. Decoding goes row by row,
+    /// so a row of width 0 costs as much as one pixel.
     fn newBitmap(d: *Decoder, alloc: Allocator, w: u64, h: u64) SegError!Bitmap {
         if (w > max_dim or h > max_dim) return error.InvalidData;
-        const area = w * h;
+        const area = @max(w, 1) * h;
         if (area > d.budget) return error.InvalidData;
         try d.charge(area + item_cost);
         const stride: usize = @intCast((w + 7) / 8);
@@ -1233,8 +1236,7 @@ const Decoder = struct {
             try d.createPage(d.opts.width, d.opts.height, 0, false);
         }
         if (d.page.?.growable and info.y >= 0) try d.growPage(@as(u64, @intCast(info.y)) +| bm.height);
-        try d.charge(@as(u64, bm.width) * bm.height / 8);
-        compose(&d.page.?.bm, bm, info.x, info.y, info.op);
+        try d.charge(compose(&d.page.?.bm, bm, info.x, info.y, info.op));
     }
 
     /// Where a region decodes to: scratch space if it goes onto the page,
@@ -1311,7 +1313,7 @@ const Decoder = struct {
         }
         if (reference == null) {
             var area = try d.newBitmap(d.temp(), info.width, info.height);
-            if (d.page) |*p| compose(&area, &p.bm, -info.x, -info.y, .replace);
+            if (d.page) |*p| try d.charge(compose(&area, &p.bm, -info.x, -info.y, .replace));
             reference = area;
         }
         var bm = try d.newBitmap(d.regionAllocator(s), info.width, info.height);
@@ -1540,8 +1542,7 @@ const Decoder = struct {
                     x = if (right) t -| (wi - 1) else t;
                     y = if (top) si else si -| (hi - 1);
                 }
-                try d.charge(@as(u64, ib.width) * ib.height / 8);
-                compose(bm, ib, x, y, p.combop);
+                try d.charge(compose(bm, ib, x, y, p.combop));
                 if (!p.transposed and !right) curs +|= wi - 1;
                 if (p.transposed and top) curs +|= hi - 1;
                 n += 1;
@@ -1727,7 +1728,7 @@ const Decoder = struct {
         const pats = try d.keep().alloc(Bitmap, @intCast(count));
         for (pats, 0..) |*pat, i| {
             pat.* = try d.newBitmap(d.keep(), pw, ph);
-            compose(pat, &all, -@as(i64, @intCast(i)) * pw, 0, .replace);
+            try d.charge(compose(pat, &all, -@as(i64, @intCast(i)) * pw, 0, .replace));
         }
         try d.results.put(d.keep(), s.number, .{ .patterns = pats });
     }
@@ -1823,8 +1824,7 @@ const Decoder = struct {
                 gray = (gray << 1) | ((pl.data[mg * pl.stride + ng / 8] >> @intCast(7 - ng % 8)) & 1);
             }
             const v = @min(gray, pats.len - 1);
-            try d.charge(@as(u64, @intCast(pw * ph)) / 8);
-            compose(&bm, &pats[v], x, y, combop);
+            try d.charge(compose(&bm, &pats[v], x, y, combop));
         };
         try d.regionDone(s, &bm, info);
     }
@@ -2045,7 +2045,7 @@ const SymbolDecoder = struct {
         var x: i64 = 0;
         for (widths, 0..) |w, k| {
             var bm = try d.newBitmap(d.keep(), w, height);
-            compose(&bm, &all, -x, 0, .replace);
+            try d.charge(compose(&bm, &all, -x, 0, .replace));
             sd.all[sd.num_in + first + k] = bm;
             x += w;
         }
@@ -2226,7 +2226,7 @@ test "combination operators at any alignment" {
         const x = rand.intRangeAtMost(i64, -45, 45);
         const y = rand.intRangeAtMost(i64, -6, 6);
         const op: Op = @fromBackingInt(@intCast(rand.intRangeAtMost(u3, 0, 4)));
-        compose(&dst, &src, x, y, op);
+        _ = compose(&dst, &src, x, y, op);
         for (0..dh) |yy| for (0..dw) |xx| {
             const xi: i64 = @intCast(xx);
             const yi: i64 = @intCast(yy);
@@ -2305,6 +2305,9 @@ test "sizes and counts that cannot be met are refused without allocating" {
     try expectBlank(comptime page ++ testSegment(1, Kind.symbol_dictionary, &.{}, &([_]u8{ 0, 0, 3, 0xFF, 0, 0, 0, 0, 0, 0 } ++ be32(0xFFFFFFFF) ++ be32(0xFFFFFFFF))), &.{}, 16, 8, 1);
     try expectBlank(comptime page ++ testSegment(1, Kind.pattern_dictionary, &.{}, &([_]u8{ 0, 255, 255 } ++ be32(0xFFFFFFFF))) ++
         testSegment(2, Kind.halftone_immediate, &.{1}, &(testRegionInfo(16, 8, 0, 0, 0) ++ [_]u8{0} ++ be32(0x7FFFFFFF) ++ be32(0x7FFFFFFF) ++ be32(0) ++ be32(0) ++ [_]u8{ 1, 0, 0, 0 })), &.{}, 16, 8, 1);
+    // Regions of width 0 cost a unit per row like any other.
+    try expectBlank(comptime page ++ testSegment(1, Kind.generic_immediate, &.{}, &(testRegionInfo(0, 1 << 29, 0, 0, 0) ++ [_]u8{ 8, 3, 0xFF, 0, 0, 0, 0, 0, 0 })), &.{}, 16, 8, 1);
+    try expectBlank(comptime page ++ testSegment(1, Kind.refinement_immediate, &.{}, &(testRegionInfo(0, 1 << 29, 0, 0, 0) ++ [_]u8{3})), &.{}, 16, 8, 1);
     // A text region with four billion instances and no symbols ends at
     // the first.
     try expectBlank(comptime page ++ testSegment(1, Kind.text_immediate, &.{}, &(testRegionInfo(16, 8, 0, 0, 0) ++ [_]u8{ 0, 0 } ++ be32(0xFFFFFFFF))), &.{}, 16, 8, 1);
