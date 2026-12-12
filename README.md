@@ -44,14 +44,14 @@ options.
 | `merge`, `split`, `pages`, `rotate` | Combine, split, select, reorder and rotate pages |
 | `stamp`, `background` | Put a PDF page or image on top of or behind pages |
 | `fields`, `fill`, `fdf`, `flatten` | Form fields, filled from FDF, XFDF or JSON |
-| `xfa` | XFA form data as XML; `fill` fills XFA forms too |
+| `xfa` | XFA form data as XML; `fill` fills XFA forms too, running their calculations and validations |
 | `encrypt`, `decrypt` | AES-256, AES-128 and RC4 passwords |
 | `sign`, `signatures`, `timestamp` | Digital signatures (PAdES): sign, time-stamp, and verify existing ones with revocation checks |
 | `attach`, `unpack` | File attachments |
 | `compress`, `uncompress` | Compressed or decoded streams |
 | `text` | Text extraction |
 | `content` | List, move, delete and retype the text, shapes and images of a page |
-| `render` | Pages to PNG images |
+| `render` | Pages to PNG images, with ICC colour management |
 | `convert` | PNG and JPEG images to PDF, and PDF pages to PNG |
 | `jam` | Scale and n-up pages (pdfjam) |
 | `serve` | The web editor |
@@ -96,11 +96,14 @@ The server has no authentication and listens on `127.0.0.1`; use
 
 ## Limitations
 
-- Rendering draws JPEG 2000 and JBIG2 images as gray boxes, and has no ICC
-  colour management.
-- Signature checks don't include revocation (CRL, OCSP), and signing adds no
-  trusted time-stamp.
-- XFA forms are filled without running their scripts or calculations.
+- Rendering has no HTJ2K or other JPEG 2000 Part 2 features, and skips
+  JBIG2's extended generic template and colour extensions. Transparency
+  groups are blended in sRGB.
+- XFA scripts run in a sandbox that supports an ES5 subset of JavaScript.
+  Adding or removing subform instances, and click, change or exit events, are
+  not supported. JavaScript in plain AcroForm fields does not run.
+- The editor has no signatures panel: check signatures with
+  `pdftools signatures` or the API.
 
 ## Building
 
