@@ -112,7 +112,7 @@ pub fn setup(it: *Interp, which: Intrinsic, o: *Object) Err!void {
         },
         inline .type_error_proto, .range_error_proto, .syntax_error_proto, .reference_error_proto, .eval_error_proto, .uri_error_proto => |w| {
             o.proto = try it.intrinsic(.error_proto);
-            const kind: ErrorKind = @enumFromInt(@intFromEnum(w) - @intFromEnum(Intrinsic.error_proto));
+            const kind: ErrorKind = @fromBackingInt(@intCast(@backingInt(w) - @backingInt(Intrinsic.error_proto)));
             o.lazy = &(comptime nativeErrorProto(kind));
         },
         .Object => ctor(o, ctorObject, 1, "Object", &object_statics),
@@ -124,7 +124,7 @@ pub fn setup(it: *Interp, which: Intrinsic, o: *Object) Err!void {
         .Date => ctor(o, b_date.construct, 7, "Date", &b_date.statics),
         .RegExp => ctor(o, b_regexp.construct, 2, "RegExp", &b_regexp.statics),
         inline .Error, .TypeError, .RangeError, .SyntaxError, .ReferenceError, .EvalError, .URIError => |w| {
-            const kind: ErrorKind = @enumFromInt(@intFromEnum(w) - @intFromEnum(Intrinsic.Error));
+            const kind: ErrorKind = @fromBackingInt(@intCast(@backingInt(w) - @backingInt(Intrinsic.Error)));
             ctor(o, errorCtor(kind), 1, kind.name(), &(comptime [_]Native{protoRef(I.errorProto(kind))}));
             if (kind != .error_) o.proto = try it.intrinsic(.Error);
         },

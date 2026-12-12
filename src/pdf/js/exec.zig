@@ -1266,7 +1266,7 @@ fn evalCall(it: *Interp, env: *Env, e: *const Expr) Err!Value {
             const ref = try resolve(it, env, name);
             f = try getRef(it, ref, name);
             if (ref == .object and ref.object.with) this = .{ .object = ref.object.obj };
-            if (std.mem.eql(u8, name, "eval") and f == .object and f.object == it.intrinsics[@intFromEnum(I.Intrinsic.eval)]) {
+            if (std.mem.eql(u8, name, "eval") and f == .object and f.object == it.intrinsics[@backingInt(I.Intrinsic.eval)]) {
                 const args = try evalArgs(it, env, c.args);
                 it.line = e.line;
                 if (args.len == 0) return .undefined;

@@ -7,7 +7,7 @@ database does not expose (Other_ID_Start, Other_ID_Continue,
 Pattern_Syntax, Pattern_White_Space, the word-break classes of
 Case_Ignorable) are written out below.
 
-    python3 scripts/gen-js-unicode.py > src/pdf/js/unicode.zig
+    python3 scripts/gen-js-unicode.py | zig fmt --stdin > src/pdf/js/unicode.zig
 """
 import sys
 import unicodedata

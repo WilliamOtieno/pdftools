@@ -373,11 +373,11 @@ pub const Intrinsic = enum {
 };
 
 pub fn errorProto(k: ErrorKind) Intrinsic {
-    return @enumFromInt(@intFromEnum(Intrinsic.error_proto) + @intFromEnum(k));
+    return @fromBackingInt(@intCast(@backingInt(Intrinsic.error_proto) + @backingInt(k)));
 }
 
 pub fn errorCtor(k: ErrorKind) Intrinsic {
-    return @enumFromInt(@intFromEnum(Intrinsic.Error) + @intFromEnum(k));
+    return @fromBackingInt(@intCast(@backingInt(Intrinsic.Error) + @backingInt(k)));
 }
 
 const UnitCache = struct { ptr: usize = 0, len: usize = 0, units: usize = 0, ascii: bool = true, unit: usize = 0, byte: usize = 0 };
@@ -473,7 +473,7 @@ pub const Interp = struct {
     // Objects
 
     pub fn intrinsic(it: *Interp, which: Intrinsic) Err!*Object {
-        const i = @intFromEnum(which);
+        const i = @backingInt(which);
         if (it.intrinsics[i]) |o| return o;
         const o = try it.a.create(Object);
         o.* = .{};

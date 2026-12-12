@@ -113,18 +113,18 @@ pub const Tag = enum {
 };
 
 const keywords = [_]struct { []const u8, Tag }{
-    .{ "break", .kw_break },     .{ "case", .kw_case },             .{ "catch", .kw_catch },
-    .{ "class", .kw_class },     .{ "const", .kw_const },           .{ "continue", .kw_continue },
-    .{ "debugger", .kw_debugger }, .{ "default", .kw_default },     .{ "delete", .kw_delete },
-    .{ "do", .kw_do },           .{ "else", .kw_else },             .{ "enum", .kw_enum },
-    .{ "export", .kw_export },   .{ "extends", .kw_extends },       .{ "false", .kw_false },
-    .{ "finally", .kw_finally }, .{ "for", .kw_for },               .{ "function", .kw_function },
-    .{ "if", .kw_if },           .{ "import", .kw_import },         .{ "in", .kw_in },
+    .{ "break", .kw_break },           .{ "case", .kw_case },       .{ "catch", .kw_catch },
+    .{ "class", .kw_class },           .{ "const", .kw_const },     .{ "continue", .kw_continue },
+    .{ "debugger", .kw_debugger },     .{ "default", .kw_default }, .{ "delete", .kw_delete },
+    .{ "do", .kw_do },                 .{ "else", .kw_else },       .{ "enum", .kw_enum },
+    .{ "export", .kw_export },         .{ "extends", .kw_extends }, .{ "false", .kw_false },
+    .{ "finally", .kw_finally },       .{ "for", .kw_for },         .{ "function", .kw_function },
+    .{ "if", .kw_if },                 .{ "import", .kw_import },   .{ "in", .kw_in },
     .{ "instanceof", .kw_instanceof }, .{ "new", .kw_new },         .{ "null", .kw_null },
-    .{ "return", .kw_return },   .{ "super", .kw_super },           .{ "switch", .kw_switch },
-    .{ "this", .kw_this },       .{ "throw", .kw_throw },           .{ "true", .kw_true },
-    .{ "try", .kw_try },         .{ "typeof", .kw_typeof },         .{ "var", .kw_var },
-    .{ "void", .kw_void },       .{ "while", .kw_while },           .{ "with", .kw_with },
+    .{ "return", .kw_return },         .{ "super", .kw_super },     .{ "switch", .kw_switch },
+    .{ "this", .kw_this },             .{ "throw", .kw_throw },     .{ "true", .kw_true },
+    .{ "try", .kw_try },               .{ "typeof", .kw_typeof },   .{ "var", .kw_var },
+    .{ "void", .kw_void },             .{ "while", .kw_while },     .{ "with", .kw_with },
 };
 
 pub fn keyword(text: []const u8) ?Tag {
@@ -298,17 +298,17 @@ pub const Lexer = struct {
 
     fn punct(l: *Lexer, t: *Token) Error!void {
         const puncts = [_]struct { []const u8, Tag }{
-            .{ ">>>=", .ushr_eq },  .{ "...", .ellipsis }, .{ "===", .eq3 },     .{ "!==", .ne2 },     .{ "<<=", .shl_eq },
-            .{ ">>=", .shr_eq },    .{ ">>>", .ushr },     .{ "**=", .star2_eq }, .{ "==", .eq2 },      .{ "!=", .ne },
-            .{ "<=", .le },         .{ ">=", .ge },        .{ "&&", .and2 },      .{ "||", .or2 },      .{ "++", .inc },
-            .{ "--", .dec },        .{ "<<", .shl },       .{ ">>", .shr },       .{ "+=", .plus_eq },  .{ "-=", .minus_eq },
-            .{ "*=", .star_eq },    .{ "/=", .slash_eq },  .{ "%=", .percent_eq }, .{ "&=", .amp_eq }, .{ "|=", .pipe_eq },
-            .{ "^=", .caret_eq },   .{ "=>", .arrow },     .{ "**", .star2 },     .{ "{", .lbrace },    .{ "}", .rbrace },
-            .{ "(", .lparen },      .{ ")", .rparen },     .{ "[", .lbracket },   .{ "]", .rbracket },  .{ ".", .dot },
-            .{ ";", .semi },        .{ ",", .comma },      .{ "<", .lt },         .{ ">", .gt },        .{ "+", .plus },
-            .{ "-", .minus },       .{ "*", .star },       .{ "/", .slash },      .{ "%", .percent },   .{ "&", .amp },
-            .{ "|", .pipe },        .{ "^", .caret },      .{ "!", .bang },       .{ "~", .tilde },     .{ "?", .question },
-            .{ ":", .colon },       .{ "=", .assign },
+            .{ ">>>=", .ushr_eq }, .{ "...", .ellipsis }, .{ "===", .eq3 },       .{ "!==", .ne2 },    .{ "<<=", .shl_eq },
+            .{ ">>=", .shr_eq },   .{ ">>>", .ushr },     .{ "**=", .star2_eq },  .{ "==", .eq2 },     .{ "!=", .ne },
+            .{ "<=", .le },        .{ ">=", .ge },        .{ "&&", .and2 },       .{ "||", .or2 },     .{ "++", .inc },
+            .{ "--", .dec },       .{ "<<", .shl },       .{ ">>", .shr },        .{ "+=", .plus_eq }, .{ "-=", .minus_eq },
+            .{ "*=", .star_eq },   .{ "/=", .slash_eq },  .{ "%=", .percent_eq }, .{ "&=", .amp_eq },  .{ "|=", .pipe_eq },
+            .{ "^=", .caret_eq },  .{ "=>", .arrow },     .{ "**", .star2 },      .{ "{", .lbrace },   .{ "}", .rbrace },
+            .{ "(", .lparen },     .{ ")", .rparen },     .{ "[", .lbracket },    .{ "]", .rbracket }, .{ ".", .dot },
+            .{ ";", .semi },       .{ ",", .comma },      .{ "<", .lt },          .{ ">", .gt },       .{ "+", .plus },
+            .{ "-", .minus },      .{ "*", .star },       .{ "/", .slash },       .{ "%", .percent },  .{ "&", .amp },
+            .{ "|", .pipe },       .{ "^", .caret },      .{ "!", .bang },        .{ "~", .tilde },    .{ "?", .question },
+            .{ ":", .colon },      .{ "=", .assign },
         };
         const rest = l.src[l.i..];
         for (puncts) |p| if (std.mem.startsWith(u8, rest, p[0])) {
