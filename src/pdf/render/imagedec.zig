@@ -305,9 +305,9 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
 
     // Per-sample conversion helpers.
     var conv: Converter = try .init(ctx.arena, cs, raw, is_mask, &decode_lo, &decode_hi, decode_default, intent);
-    if (!is_mask and cs.family == .icc and conv.fast == .none) {
+    if (!is_mask and cs.family == .icc and conv.fast == .none and ctx.cms != null) {
         const space = cs.icc.?;
-        if (try space.table(ctx.keep, intent)) |t| {
+        if (try space.table(ctx.cms.?, ctx.keep, intent)) |t| {
             conv.table = t;
             conv.fast = .icc;
             if (raw.bpc <= 8) {

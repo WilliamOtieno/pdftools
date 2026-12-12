@@ -1090,6 +1090,11 @@ pub const Table = struct {
         return t.data[i];
     }
 
+    /// Memory the table holds.
+    pub fn bytes(t: *const Table) usize {
+        return @sizeOf(Table) + encode_points + t.data.len * @sizeOf(f32);
+    }
+
     /// sRGB bytes for normalised device values (Lab already normalised).
     pub fn lookup(t: *const Table, in: []const f32) [3]u8 {
         switch (t.kind) {

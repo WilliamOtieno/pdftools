@@ -63,11 +63,15 @@ pub const IccSpace = struct {
     }
 
     /// The image table for an intent, built on first use in `arena` (which
-    /// must live as long as the space); null for more than 4 channels.
-    pub fn table(s: *IccSpace, arena: Allocator, intent: Intent) Allocator.Error!?*const icc.Table {
+    /// must live as long as the space); null for more than 4 channels, or
+    /// when the tables of `cms` have used up their memory budget (images
+    /// are then converted per pixel).
+    pub fn table(s: *IccSpace, cms: *Cms, arena: Allocator, intent: Intent) Allocator.Error!?*const icc.Table {
         const i = @backingInt(intent);
         if (s.tables[i]) |t| return t;
+        if (cms.table_bytes >= Cms.max_table_bytes) return null;
         const t = try icc.buildTable(arena, &s.xf[i]) orelse return null;
+        cms.table_bytes += t.bytes();
         s.tables[i] = t;
         return t;
     }
@@ -89,6 +93,10 @@ pub const Cms = struct {
     defaults: std.AutoHashMapUnmanaged(usize, [3]?*const ColorSpace) = .empty,
     /// The output intent's profile as DeviceGray, DeviceRGB or DeviceCMYK.
     output: [3]?*const ColorSpace = .{ null, null, null },
+    /// Memory held by image tables (a document can have many profiles).
+    table_bytes: usize = 0,
+
+    const max_table_bytes = 64 << 20;
 };
 
 /// Where colour spaces are loaded: `arena` holds per-page results; with a
@@ -697,4 +705,23 @@ test "indexed and separation" {
     const sep: ColorSpace = .{ .family = .separation, .n = 1, .base = &ColorSpace.cmyk, .tint = f };
     const red = sep.toRgb(&.{1});
     try testing.expect(red[0] > 0.9 and red[1] < 0.15);
+}
+
+test "ICC image tables stay within a memory budget" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var dir = std.Io.Dir.cwd().openDir(io, "tests/fixtures/icc", .{}) catch return error.SkipZigTest;
+    defer dir.close(io);
+    const bytes = dir.readFileAlloc(io, "rgb-wide.icc", a, .unlimited) catch return error.SkipZigTest;
+    const cs = (try fromProfile(a, bytes, 3)).?;
+    try testing.expectEqual(Family.icc, cs.family);
+    try testing.expect(try fromProfile(a, bytes, 4) == null);
+    var cms: Cms = .{};
+    const t = (try cs.icc.?.table(&cms, a, .relative)).?;
+    try testing.expect(cms.table_bytes > 0);
+    cms.table_bytes = Cms.max_table_bytes;
+    try testing.expect(try cs.icc.?.table(&cms, a, .perceptual) == null);
+    try testing.expectEqual(t, (try cs.icc.?.table(&cms, a, .relative)).?);
 }
