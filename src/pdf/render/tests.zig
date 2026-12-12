@@ -172,6 +172,101 @@ test "image XObject with decode array, gray 1-bit and stencil mask" {
     try expectColor(white, r.px(90, 75), 0);
 }
 
+fn readJpxFixture(name: []const u8) ![]u8 {
+    var dir = std.Io.Dir.cwd().openDir(testing.io, "tests/fixtures/images/jpx", .{}) catch return error.SkipZigTest;
+    defer dir.close(testing.io);
+    return dir.readFileAlloc(testing.io, name, testing.allocator, .unlimited);
+}
+
+fn jpxObject(dict: []const u8, data: []const u8) ![]u8 {
+    return std.fmt.allocPrint(testing.allocator, "<</Type/XObject/Subtype/Image/Filter/JPXDecode{s}/Length L>>\nstream\n{s}\nendstream", .{ dict, data });
+}
+
+test "JPXDecode: opacity with /SMaskInData, /Indexed over palette indices" {
+    const gpa = testing.allocator;
+    const rgba = try readJpxFixture("rgba.jp2");
+    defer gpa.free(rgba);
+    const pal = try readJpxFixture("palette.jp2");
+    defer gpa.free(pal);
+    const im1 = try jpxObject("/Width 37/Height 30/SMaskInData 1", rgba);
+    defer gpa.free(im1);
+    const im2 = try jpxObject("/Width 37/Height 30", rgba);
+    defer gpa.free(im2);
+    // Index 0 blue, every other index red.
+    var cs: std.ArrayList(u8) = .empty;
+    defer cs.deinit(gpa);
+    try cs.appendSlice(gpa, "/Width 37/Height 30/ColorSpace[/Indexed/DeviceRGB 63<0000FF");
+    for (0..63) |_| try cs.appendSlice(gpa, "FF0000");
+    try cs.appendSlice(gpa, ">]");
+    const im3 = try jpxObject(cs.items, pal);
+    defer gpa.free(im3);
+    var r = try renderPdf(.{
+        .media = "[0 0 111 90]",
+        .content = "0 1 0 rg 0 0 111 90 re f q 37 0 0 30 0 60 cm /Im1 Do Q q 37 0 0 30 37 60 cm /Im2 Do Q q 37 0 0 30 0 0 cm /Im3 Do Q",
+        .resources = "<</XObject<</Im1 5 0 R/Im2 6 0 R/Im3 7 0 R>>>>",
+    }, &.{ im1, im2, im3 }, .{});
+    defer r.deinit();
+    try testing.expectEqual(0, r.warnings);
+    // The opaque black corner, the clear hole showing the green page, and
+    // the same hole drawn without /SMaskInData.
+    try expectColor(black, r.px(1, 1), 8);
+    try expectColor(.{ 0, 255, 0 }, r.px(11, 15), 8);
+    try testing.expect(r.px(48, 15)[1] < 200);
+    // Indices: (x * 3 / 4 + y / 2) % 40, so 0 at the top left.
+    try expectColor(blue, r.px(0, 60), 0);
+    try expectColor(red, r.px(20, 70), 0);
+}
+
+test "JPXDecode: a palette mapping that loses a channel" {
+    const gpa = testing.allocator;
+    const pal = try readJpxFixture("palette.jp2");
+    defer gpa.free(pal);
+    // The second of three channels names a component that does not exist,
+    // leaving two channels in an sRGB image.
+    const cmap = std.mem.indexOf(u8, pal, "cmap").? + 4;
+    pal[cmap + 4] = 1;
+    const im = try jpxObject("/Width 37/Height 30", pal);
+    defer gpa.free(im);
+    var r = try renderPdf(.{ .content = "q 100 0 0 100 0 0 cm /Im Do Q", .resources = "<</XObject<</Im 5 0 R>>>>" }, &.{im}, .{});
+    defer r.deinit();
+    try testing.expectEqual(0, r.warnings);
+}
+
+test "JPXDecode: the JP2 file's ICC profile is applied" {
+    const gpa = testing.allocator;
+    const orig = try readJpxFixture("icc.jp2");
+    defer gpa.free(orig);
+    // The same image with the profile's tone curves made linear (gamma 1
+    // instead of 2.2): colour managed, its midtones come out lighter.
+    const linear = try gpa.dupe(u8, orig);
+    defer gpa.free(linear);
+    const curve = "curv\x00\x00\x00\x00\x00\x00\x00\x01\x02\x33";
+    var patched: usize = 0;
+    var at: usize = 0;
+    while (std.mem.indexOfPos(u8, linear, at, curve)) |i| : (at = i + curve.len) {
+        linear[i + curve.len - 2] = 1;
+        linear[i + curve.len - 1] = 0;
+        patched += 1;
+    }
+    try testing.expectEqual(3, patched);
+    const im1 = try jpxObject("/Width 37/Height 30", orig);
+    defer gpa.free(im1);
+    const im2 = try jpxObject("/Width 37/Height 30", linear);
+    defer gpa.free(im2);
+    var r = try renderPdf(.{
+        .media = "[0 0 128 48]",
+        .content = "q 64 0 0 48 0 0 cm /Im1 Do Q q 64 0 0 48 64 0 cm /Im2 Do Q",
+        .resources = "<</XObject<</Im1 5 0 R/Im2 6 0 R>>>>",
+    }, &.{ im1, im2 }, .{});
+    defer r.deinit();
+    try testing.expectEqual(0, r.warnings);
+    var sums = [2]u64{ 0, 0 };
+    for (0..48) |y| for (0..64) |x| for (0..2) |k| {
+        for (r.px(x + 64 * k, y)) |v| sums[k] += v;
+    };
+    try testing.expect(sums[1] > sums[0] + sums[0] / 10);
+}
+
 test "axial shading" {
     var r = try renderPdf(.{
         .content = "/S sh",
