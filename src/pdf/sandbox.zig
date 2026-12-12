@@ -137,6 +137,12 @@ pub const Value = union(enum) {
     ref: Ref,
     /// Several objects (`Item[*]`).
     list: []const Ref,
+    /// A method of an object, called through Host.call.
+    method: struct { obj: Ref, name: []const u8 },
+    /// A script object (XFA `<variables><script name=...>`): its source,
+    /// which the interpreter of its language runs once per run to make
+    /// an object of its variables and functions.
+    script: struct { key: *const anyopaque, text: []const u8, javascript: bool },
 };
 
 /// An index in a SOM step: none given, `[*]`, `[n]`, `[+n]`/`[-n]`.
@@ -187,6 +193,9 @@ pub const Host = struct {
         now: *const fn (ctx: *anyopaque) i64,
         /// Where the host reports why it raised error.ScriptError.
         diag: *const fn (ctx: *anyopaque) *Diag,
+        /// A message for the user from a script (an alert, a message
+        /// box, console output): recorded, never shown.
+        note: *const fn (ctx: *anyopaque, text: []const u8) void,
     };
 
     pub fn this(h: Host) ?Ref {
@@ -219,12 +228,17 @@ pub const Host = struct {
     pub fn diag(h: Host) *Diag {
         return h.vt.diag(h.ctx);
     }
+    pub fn note(h: Host, text: []const u8) void {
+        h.vt.note(h.ctx, text);
+    }
 };
 
 /// A host with no objects, for scripts that only compute (and tests).
 pub const NullHost = struct {
     d: Diag = .{},
     time: i64 = 0,
+    /// The last note.
+    last_note: []const u8 = "",
 
     pub fn host(self: *NullHost) Host {
         return .{ .ctx = self, .vt = &vt };
@@ -281,6 +295,12 @@ pub const NullHost = struct {
             fn f(ctx: *anyopaque) *Diag {
                 const self: *NullHost = @ptrCast(@alignCast(ctx));
                 return &self.d;
+            }
+        }.f,
+        .note = struct {
+            fn f(ctx: *anyopaque, text: []const u8) void {
+                const self: *NullHost = @ptrCast(@alignCast(ctx));
+                self.last_note = text;
             }
         }.f,
     };

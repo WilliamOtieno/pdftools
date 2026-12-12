@@ -970,6 +970,8 @@ pub const Interp = struct {
             },
             .undefined => .null,
             .boolean => |b| .{ .number = if (b) 1 else 0 },
+            .method => |m| it.err("'{s}' is a method, not a value", .{m.name}),
+            .script => it.err("a script object is not a value", .{}),
             else => v,
         };
     }
