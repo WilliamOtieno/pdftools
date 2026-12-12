@@ -91,7 +91,7 @@ pub const sign_usage =
     \\usage: pdftools sign <in.pdf> --cert cert.pem --key key.pem [-o out.pdf] [--chain ca.pem]...
     \\         [--field NAME] [--page N] [--rect 'x y w h'] [--image sig.png]
     \\         [--name NAME] [--reason TEXT] [--location TEXT] [--contact TEXT] [--password PW]
-    \\         [--tsa URL [--tsa-user USER --tsa-password PW]]
+    \\         [--tsa URL [--tsa-user USER --tsa-password PW]] [--ltv]
     \\  adds a PAdES signature (ETSI.CAdES.detached, SHA-256) in an incremental update; the
     \\  original bytes and earlier signatures stay intact. Output defaults to stdout.
     \\  --field    an empty signature field to sign, or the name of a new field; without it the
@@ -110,6 +110,10 @@ pub const sign_usage =
     \\             gets a trusted time stamp (PAdES baseline T). The TSA sees a digest of the
     \\             signature, nothing of the document; two requests are made (the first
     \\             measures the token)
+    \\  --ltv      then add the chain's certificates and their revocation data, fetched from
+    \\             the CAs' OCSP responders and CRLs (http), to the document's DSS (PAdES
+    \\             baseline LT; with --tsa, the time-stamping authority's too); the CAs
+    \\             learn which certificates are checked
     \\  encrypted input is signed with its encryption kept (--password: user or owner password);
     \\  a document certified with no changes allowed (DocMDP P=1) is refused
 ;
@@ -125,9 +129,12 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var page: ?usize = null;
     var opts: pdf.sign.Options = .{ .cert = "", .key = undefined, .time = 0 };
     var tsa: TsaArgs = .{};
+    var ltv = false;
     while (try a.nextFlag(ctx.arena)) |f| {
         if (try tsa.flag(ctx, &a, f)) {
             // taken
+        } else if (common.eql(f, "--ltv")) {
+            ltv = true;
         } else if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--cert")) {
@@ -224,7 +231,44 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
         else => ctx.fail("cannot sign: {s}", .{@errorName(err)}),
     };
     defer ctx.gpa.free(signed.bytes);
+    if (ltv) {
+        var online: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = ctx.io };
+        if (try addLtv(ctx, signed.bytes, signed.field, password, &online, opts.time)) |with_dss| {
+            defer ctx.gpa.free(with_dss);
+            return ctx.writeOutput(output, with_dss);
+        }
+    }
     try ctx.writeOutput(output, signed.bytes);
+}
+
+/// The signed file with the validation data of field `field` in its DSS,
+/// or null (with a warning) when none could be fetched. Reports what was
+/// found for each certificate on stderr.
+fn addLtv(ctx: *Ctx, signed: []const u8, field: []const u8, password: ?[]const u8, online: *pdf.revocation.Online, now: i64) !?[]u8 {
+    const doc = try ctx.openPdfBytes(signed, "the signed file", password);
+    defer doc.deinit();
+    const a = ctx.arena;
+    const data = pdf.sign.validationData(doc, a, field, online, now) catch |err| {
+        return ctx.fail("cannot read the new signature: {s}", .{@errorName(err)});
+    };
+    for (data.verdicts.items) |v| {
+        const what = switch (v.state) {
+            .good, .revoked => try std.fmt.allocPrint(a, "{s} ({s})", .{ @tagName(v.state), v.method.?.text() }),
+            .unknown => try std.fmt.allocPrint(a, "no answer: {s}", .{v.note orelse "?"}),
+            .not_checked => try std.fmt.allocPrint(a, "not checked: {s}", .{v.note orelse "?"}),
+        };
+        try ctx.stderr.print("{f}: {f}\n", .{ signature.safe(v.name), signature.safe(what) });
+    }
+    if (data.empty()) {
+        ctx.warn("no revocation data could be fetched; the signature is written without a DSS", .{});
+        return null;
+    }
+    const out = pdf.sign.addValidationData(doc, ctx.gpa, field, &data) catch |err| {
+        return ctx.fail("cannot add the validation data: {s}", .{@errorName(err)});
+    };
+    try ctx.stderr.print("added {d} certificate(s), {d} OCSP response(s) and {d} CRL(s) to the DSS\n", .{ data.certs.items.len, data.ocsps.items.len, data.crls.items.len });
+    try ctx.stderr.flush();
+    return out.bytes;
 }
 
 /// --tsa, --tsa-user and --tsa-password.

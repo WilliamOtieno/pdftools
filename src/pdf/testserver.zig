@@ -70,6 +70,7 @@ const World = struct {
         if (std.mem.eql(u8, target, "/certs/intermediate.der")) {
             return .{ .body = (try der.pemBlocks(a, w.files.get("intermediate.pem").?))[0].der, .content_type = "application/pkix-cert" };
         }
+        if (std.mem.eql(u8, target, "/certs/ca.der")) return .{ .body = w.ca_cert, .content_type = "application/pkix-cert" };
         if (std.mem.eql(u8, target, "/moved")) return .{ .status = .found, .location = "/crl/ca.crl" };
         if (std.mem.eql(u8, target, "/moved-ftp")) return .{ .status = .found, .location = "ftp://crl.pdftools.test/ca.crl" };
         if (std.mem.startsWith(u8, target, "/tsa/")) return w.tsaReply(a, body);
@@ -545,4 +546,59 @@ test "the TSA's answer is checked" {
     client.url = "ftp://tsa.pdftools.test/";
     try t.expectError(error.TimeStampFailed, client.stamp(a, &@as([32]u8, @splat(0))));
     try t.expectEqualStrings("cannot reach the time-stamping authority: unsupported URL (http: or https: only)", client.problem());
+}
+
+test "sign --ltv: validation data in the DSS, then verify offline" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: Rig = .{};
+    try rig.start(a);
+    defer rig.stop();
+    var client: tsp.Client = .{ .fetcher = rig.fetcher(), .io = t.io, .url = "http://tsa.pdftools.test/" };
+    const signed = try signFixture(a, "revocation/revocable.pem", "signer-rsa.key", &.{}, &client);
+
+    var online: revocation.Online = .{ .fetcher = rig.fetcher(), .io = t.io };
+    const doc = try Document.open(t.allocator, signed, .{ .borrow = true });
+    defer doc.deinit();
+    const data = try sign.validationData(doc, a, "Approval", &online, testing_time);
+    // The signer by OCSP; the root is not checked, and the TSA's
+    // certificate names no OCSP or CRL address.
+    try t.expectEqual(@as(usize, 2), data.verdicts.items.len);
+    try expectVerdict(data.verdicts.items[0], .good, .ocsp, .online);
+    try expectVerdict(data.verdicts.items[1], .not_checked, null, null);
+    try t.expectEqualStrings("pdftools Test TSA", data.verdicts.items[1].name);
+    try t.expectEqual(@as(usize, 1), data.ocsps.items.len);
+    try t.expectEqual(@as(usize, 0), data.crls.items.len);
+    // Revocable Signer, the CA (from caIssuers) and the TSA.
+    try t.expectEqual(@as(usize, 3), data.certs.items.len);
+
+    const with_dss = try sign.addValidationData(doc, t.allocator, "Approval", &data);
+    defer t.allocator.free(with_dss.bytes);
+    try t.expect(std.mem.startsWith(u8, with_dss.bytes, signed));
+
+    // Offline, the DSS answers; the signature still verifies.
+    const sigs = try verify(a, with_dss.bytes, null);
+    try t.expectEqual(signature.Status.ok, sigs[0].integrity.status);
+    try t.expectEqual(signature.Status.ok, sigs[0].revocation.check.status);
+    try t.expect(sigs[0].revocation.time_trusted);
+    try expectVerdict(sigs[0].revocation.certificates[0], .good, .ocsp, .document);
+
+    // The VRI entry is keyed by the SHA-1 of the signature's /Contents.
+    const again = try Document.open(t.allocator, with_dss.bytes, .{ .borrow = true });
+    defer again.deinit();
+    const dss = (try again.getDict(try again.catalog(), "DSS")).?;
+    const vri = (try again.getDict(dss, "VRI")).?;
+    try t.expectEqual(@as(usize, 1), vri.entries.items.len);
+    try t.expectEqual(@as(usize, 40), vri.entries.items[0].key.len);
+    try t.expectEqual(@as(usize, 1), (try again.getArray(dss, "OCSPs")).?.items.len);
+
+    // A second round adds to the same DSS.
+    const data2 = try sign.validationData(again, a, "Approval", &online, testing_time);
+    const twice = try sign.addValidationData(again, t.allocator, "Approval", &data2);
+    defer t.allocator.free(twice.bytes);
+    const third = try Document.open(t.allocator, twice.bytes, .{ .borrow = true });
+    defer third.deinit();
+    const dss3 = (try third.getDict(try third.catalog(), "DSS")).?;
+    try t.expectEqual(@as(usize, 2), (try third.getArray(dss3, "OCSPs")).?.items.len);
 }

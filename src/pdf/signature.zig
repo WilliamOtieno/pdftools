@@ -1198,11 +1198,11 @@ fn verdict(w: *Writer, label: []const u8, c: Check) !void {
 /// A string from the document or its certificates, for a terminal:
 /// control characters (which could move the cursor or fake lines of the
 /// report) and bidirectional overrides are shown as '?'.
-fn safe(s: []const u8) Safe {
+pub fn safe(s: []const u8) Safe {
     return .{ .s = s };
 }
 
-const Safe = struct {
+pub const Safe = struct {
     s: []const u8,
 
     pub fn format(v: Safe, w: *Writer) Writer.Error!void {

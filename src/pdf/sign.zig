@@ -2,7 +2,8 @@
 //! SHA-256, RSA PKCS#1 v1.5 or ECDSA), or baseline T with a signature
 //! time stamp from a time-stamping authority, added in an incremental
 //! update, so the original bytes and any earlier signatures stay valid;
-//! and document time stamps (ETSI.RFC3161).
+//! document time stamps (ETSI.RFC3161); and validation data in the DSS
+//! (baseline LT).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -22,6 +23,7 @@ const keys = @import("keys.zig");
 const cms = @import("cms.zig");
 const signature = @import("signature.zig");
 const tsp = @import("tsp.zig");
+const revocation = @import("revocation.zig");
 const Document = document.Document;
 const Object = obj.Object;
 const Dict = obj.Dict;
@@ -78,6 +80,8 @@ pub const Error = error{
     /// writer.saveIncremental).
     DamagedDocument,
     SigningFailed,
+    /// The signature to add validation data for cannot be read.
+    InvalidSignature,
     /// The time-stamping authority failed or its answer failed a check
     /// (tsp.Client.problem() says why).
     TimeStampFailed,
@@ -248,6 +252,83 @@ pub fn timestamp(doc: *Document, gpa: Allocator, opts: TimestampOptions) !Signed
     if (token.len > reserved) return error.TimeStampTooLarge;
     fill(prep, token);
     return .{ .bytes = prep.bytes, .field = name };
+}
+
+/// The certificates of the signer of field `field_name` and of its
+/// signature time stamp's authority, with their revocation data fetched
+/// by `online` at time `at` (PAdES baseline LT).
+pub fn validationData(doc: *Document, a: Allocator, field_name: []const u8, online: *revocation.Online, at: i64) !revocation.Collected {
+    var out: revocation.Collected = .{};
+    const contents = try signatureContents(doc, a, field_name);
+    const sd = try cms.parse(a, contents);
+    if (sd.signers.len == 0) return error.InvalidSignature;
+    const si = &sd.signers[0];
+    const cert = sd.signerCert(si) orelse return error.InvalidSignature;
+    try revocation.collect(a, online, cert, sd.certificates, at, &out);
+    if (si.attribute(false, cms.oids.timestamp_token) catch null) |token| {
+        const ts = cms.parseTimeStamp(a, token.raw) catch return out;
+        if (ts.result.cert) |tsa| try revocation.collect(a, online, tsa, ts.sd.certificates, at, &out);
+    }
+    return out;
+}
+
+/// The decoded /Contents of signature field `field_name`.
+fn signatureContents(doc: *Document, a: Allocator, field_name: []const u8) ![]const u8 {
+    for (try signature.collectFields(doc, a)) |f| {
+        if (!std.mem.eql(u8, f.name, field_name)) continue;
+        const v = (try doc.getDict(f.dict, "V")) orelse break;
+        return (try doc.getString(v, "Contents")) orelse break;
+    }
+    return error.InvalidSignature;
+}
+
+/// Add `data` to the document's DSS (ETSI EN 319 142-1), made when
+/// absent, in an incremental update, with a VRI entry for the signature
+/// of field `field_name`.
+pub fn addValidationData(doc: *Document, gpa: Allocator, field_name: []const u8, data: *const revocation.Collected) !Signed {
+    const a = doc.allocator();
+    if (doc.repaired) return error.DamagedDocument;
+    const contents = try signatureContents(doc, a, field_name);
+    const cat = try doc.catalog();
+    const dss = (try doc.getDict(cat, "DSS")) orelse blk: {
+        const d = try Dict.create(a);
+        try d.put(a, "Type", .{ .name = "DSS" });
+        try cat.put(a, "DSS", .{ .ref = try doc.add(.{ .dict = d }) });
+        break :blk d;
+    };
+    const vri_entry = try Dict.create(a);
+    try vri_entry.put(a, "Type", .{ .name = "VRI" });
+    const kinds = [_]struct { []const u8, []const u8, []const []const u8 }{
+        .{ "Certs", "Cert", data.certs.items },
+        .{ "OCSPs", "OCSP", data.ocsps.items },
+        .{ "CRLs", "CRL", data.crls.items },
+    };
+    for (kinds) |k| {
+        if (k[2].len == 0) continue;
+        var refs: std.ArrayList(Object) = .empty;
+        for (k[2]) |bytes| try refs.append(a, .{ .ref = try doc.addStream(null, bytes) });
+        const arr = (try doc.getArray(dss, k[0])) orelse blk: {
+            try dss.put(a, k[0], try Object.newArray(a, &.{}));
+            break :blk (try doc.getArray(dss, k[0])).?;
+        };
+        try arr.appendSlice(a, refs.items);
+        try vri_entry.put(a, k[1], try Object.newArray(a, refs.items));
+    }
+    // VRI keys: the uppercase hex SHA-1 of the signature's /Contents.
+    var sha1: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(contents, &sha1, .{});
+    const key = try std.fmt.allocPrint(a, "{X}", .{&sha1});
+    const vri = (try doc.getDict(dss, "VRI")) orelse blk: {
+        const d = try Dict.create(a);
+        try dss.put(a, "VRI", .{ .dict = d });
+        break :blk d;
+    };
+    try vri.put(a, key, .{ .dict = vri_entry });
+    const out = writer.saveIncremental(doc, gpa) catch |err| return switch (err) {
+        error.DamagedDocument => error.DamagedDocument,
+        else => |e| e,
+    };
+    return .{ .bytes = out, .field = field_name };
 }
 
 /// The length of a token for a random digest: the TSA learns nothing of

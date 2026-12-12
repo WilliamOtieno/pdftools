@@ -649,6 +649,9 @@ pub const Online = struct {
     cache: std.StringHashMapUnmanaged(?[]const u8) = .empty,
     /// Why the last fetch failed.
     last_problem: []const u8 = "",
+    /// Where to keep the responses and CRLs that decide a status, to
+    /// embed them (`collect`).
+    keep: ?*Collected = null,
 
     /// GET `url` (cached). Null when it failed; `last_problem` says why.
     fn get(o: *Online, a: Allocator, url: []const u8, max: usize, accept: []const u8) Allocator.Error!?[]const u8 {
@@ -699,6 +702,57 @@ pub const Online = struct {
         return out.items;
     }
 };
+
+/// Validation data to embed in a document (PAdES baseline LT): a chain's
+/// certificates and the OCSP responses and CRLs that decided their status.
+pub const Collected = struct {
+    certs: std.ArrayList([]const u8) = .empty,
+    /// OCSPResponse encodings.
+    ocsps: std.ArrayList([]const u8) = .empty,
+    crls: std.ArrayList([]const u8) = .empty,
+    /// One for each certificate checked.
+    verdicts: std.ArrayList(Verdict) = .empty,
+
+    fn add(c: *Collected, a: Allocator, list: *std.ArrayList([]const u8), bytes: []const u8) Allocator.Error!void {
+        _ = c;
+        for (list.items) |x| if (std.mem.eql(u8, x, bytes)) return;
+        try list.append(a, bytes);
+    }
+
+    pub fn empty(c: *const Collected) bool {
+        return c.ocsps.items.len == 0 and c.crls.items.len == 0;
+    }
+};
+
+/// Fetch the revocation data of `leaf`'s chain at time `at`: the chain is
+/// built from `pool`, completed from caIssuers URLs, and each certificate
+/// but a self-issued root is checked online (OCSP, else the CRL).
+pub fn collect(a: Allocator, online: *Online, leaf: *const Certificate, pool: []const Certificate, at: i64, out: *Collected) Allocator.Error!void {
+    var all: std.ArrayList(Certificate) = .empty;
+    try all.appendSlice(a, pool);
+    var chain = try x509.buildChain(a, leaf, all.items, null);
+    var rounds: usize = 0;
+    while (!chain.anchored and rounds < 3) : (rounds += 1) {
+        const got = try online.fetchIssuers(a, &chain.certs[chain.certs.len - 1]);
+        if (got.len == 0) break;
+        try all.appendSlice(a, got);
+        const longer = try x509.buildChain(a, leaf, all.items, null);
+        if (longer.certs.len <= chain.certs.len) break;
+        chain = longer;
+    }
+    const material: Material = .{};
+    var ops: usize = 64;
+    var checker: Checker = .{ .a = a, .material = &material, .online = online, .ops_left = &ops };
+    online.keep = out;
+    defer online.keep = null;
+    const n = if (chain.anchored) chain.certs.len - 1 else chain.certs.len;
+    for (chain.certs, 0..) |*cert, i| {
+        try out.add(a, &out.certs, cert.der);
+        if (i >= n) continue;
+        const issuer: ?*const Certificate = if (i + 1 < chain.certs.len) &chain.certs[i + 1] else null;
+        try out.verdicts.append(a, try checker.check(cert, issuer, at));
+    }
+}
 
 /// Certificates in `bytes`: one DER certificate, PEM blocks, or a
 /// certs-only CMS SignedData.
@@ -1083,7 +1137,10 @@ pub const Checker = struct {
                 try notes.append(a, try std.fmt.allocPrint(a, "{s} answered: {s}", .{ url, r.status.text() }));
                 continue;
             };
-            if (try c.fromOcsp(basic, cert, issuer, at, .online, &nonce, notes)) |f| return f;
+            if (try c.fromOcsp(basic, cert, issuer, at, .online, &nonce, notes)) |f| {
+                if (o.keep) |k| if (decided(f)) try k.add(a, &k.ocsps, body);
+                return f;
+            }
         }
         return null;
     }
@@ -1108,7 +1165,10 @@ pub const Checker = struct {
                 const blocks = der.pemBlocks(a, body) catch &.{};
                 if (blocks.len > 0) crl_der = blocks[0].der;
             }
-            if (try c.fromCrl(crl_der, cert, issuer, at, .online, notes)) |f| return f;
+            if (try c.fromCrl(crl_der, cert, issuer, at, .online, notes)) |f| {
+                if (o.keep) |k| if (decided(f)) try k.add(a, &k.crls, crl_der);
+                return f;
+            }
         }
         return null;
     }

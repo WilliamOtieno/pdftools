@@ -426,7 +426,7 @@ pdftools xfa import in.pdf data.xml -o out.pdf</pre>
 <pre>pdftools sign in.pdf --cert cert.pem --key key.pem -o signed.pdf [--chain ca.pem]...
               [--field NAME] [--page N] [--rect 'x y w h'] [--image sig.png]
               [--name NAME] [--reason TEXT] [--location TEXT] [--contact TEXT] [--password PW]
-              [--tsa URL [--tsa-user USER --tsa-password PW]]</pre>
+              [--tsa URL [--tsa-user USER --tsa-password PW]] [--ltv]</pre>
         <p><code>pdftools sign</code> adds a PAdES baseline-B signature: a detached CMS signature
           (<code>ETSI.CAdES.detached</code>) over SHA-256 with the <code>contentType</code>,
           <code>messageDigest</code> and <code>signingCertificateV2</code> signed attributes, RSA PKCS#1 v1.5 or
@@ -468,6 +468,13 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           never the document. The answer must be granted, be for that digest and nonce, verify, and be signed
           by a certificate for time stamping. A first request, for a random digest, measures the token so that
           the space reserved in the file fits it. Requests time out after 10 seconds.</p>
+        <p><code>sign --ltv</code> then adds validation data for long-term validation (PAdES baseline LT):
+          the certificates of the signer's chain, completed from caIssuers addresses, and for each one but
+          the root an OCSP response (or else a CRL) fetched from its CA, in the document's DSS with a VRI
+          entry for the signature, in a second incremental update. With <code>--tsa</code>, the
+          time-stamping authority's certificates and their revocation data are added too. pdftools reports
+          what it found for each certificate; when nothing could be fetched, the signed file is written
+          without a DSS.</p>
       </section>
 
       <section id="editor">
