@@ -27,6 +27,8 @@ pub const formedit = @import("formedit.zig");
 pub const der = @import("der.zig");
 pub const x509 = @import("x509.zig");
 pub const keys = @import("keys.zig");
+pub const pbe = @import("pbe.zig");
+pub const pkcs12 = @import("pkcs12.zig");
 pub const cms = @import("cms.zig");
 pub const net = @import("net.zig");
 pub const tsp = @import("tsp.zig");
@@ -53,4 +55,6 @@ pub const SaveOptions = writer.SaveOptions;
 test {
     @import("std").testing.refAllDecls(@This());
     _ = @import("testserver.zig");
+    _ = @import("des.zig");
+    _ = @import("rc2.zig");
 }
