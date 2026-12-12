@@ -159,12 +159,21 @@ pub const Activity = enum {
     }
 };
 
-/// An `<event>` of a template node: its script, and whether it also has
-/// an action scripts cannot do (submit, execute, signData).
+/// What an event does instead of running a script: submit the form, run
+/// a data connection (execute) or sign the data (signData).
+pub const Action = struct {
+    kind: enum { submit, execute, sign_data },
+    /// submit: the URL; execute: the connection; signData: the operation.
+    target: []const u8 = "",
+    /// submit: the format sent; execute: the execute type.
+    format: []const u8 = "",
+};
+
+/// An `<event>` of a template node: its script, or its action.
 pub const EventScript = struct {
     activity: Activity,
     script: ?Script = null,
-    action: bool = false,
+    action: ?Action = null,
     /// The node listened to, when not the event's own (a SOM expression
     /// from the event's node).
     ref: ?[]const u8 = null,
@@ -262,8 +271,14 @@ pub fn property(a: Allocator, t: *TNode, c: *const xml.Node) !bool {
         var e: EventScript = .{ .activity = activity };
         if (activity.ofNode() and !(ref.len == 0 or eql(ref, "$"))) e.ref = ref;
         if (c.child("script")) |s| e.script = try readScript(a, s);
-        e.action = c.child("submit") != null or c.child("execute") != null or c.child("signData") != null;
-        if (e.script == null and !e.action) return true;
+        if (c.child("submit")) |x| {
+            e.action = .{ .kind = .submit, .target = x.attr("target") orelse "", .format = x.attr("format") orelse "xdp" };
+        } else if (c.child("execute")) |x| {
+            e.action = .{ .kind = .execute, .target = x.attr("connection") orelse "", .format = x.attr("executeType") orelse "import" };
+        } else if (c.child("signData")) |x| {
+            e.action = .{ .kind = .sign_data, .target = x.attr("operation") orelse "sign" };
+        }
+        if (e.script == null and e.action == null) return true;
         try (try propsOf(a, t)).events.append(a, e);
         return true;
     }
@@ -320,7 +335,7 @@ pub fn nodeAttrs(a: Allocator, t: *TNode, el: *const xml.Node) !void {
 pub fn hasScripts(t: *const TNode) bool {
     if (t.props) |p| {
         if (p.calculate != null or p.validate != null) return true;
-        for (p.events.items) |e| if (e.script != null) return true;
+        for (p.events.items) |e| if (e.script != null or e.action != null) return true;
     }
     for (t.members) |m| if (hasScripts(m)) return true;
     for (t.children.items) |c| if (hasScripts(c)) return true;
@@ -330,7 +345,7 @@ pub fn hasScripts(t: *const TNode) bool {
 /// Whether node `t` has a script for its own `activity`.
 pub fn hasEvent(t: *const TNode, activity: Activity) bool {
     const p = t.props orelse return false;
-    for (p.events.items) |e| if (e.activity == activity and e.script != null and e.ref == null) return true;
+    for (p.events.items) |e| if (e.activity == activity and (e.script != null or e.action != null) and e.ref == null) return true;
     return false;
 }
 
@@ -344,10 +359,26 @@ pub fn eventNames(a: Allocator, t: *const TNode) ![]const []const u8 {
     return out.items;
 }
 
+/// The events of the form as a whole (prePrint, postPrint, preSign,
+/// postSign, docClose) that some node of `root` has a script for.
+pub fn formEventNames(a: Allocator, root: *const TNode) ![]const []const u8 {
+    var seen: std.EnumSet(Activity) = .empty;
+    var stack: std.ArrayList(*const TNode) = .empty;
+    try stack.append(a, root);
+    while (stack.pop()) |t| {
+        if (t.props) |p| for (p.events.items) |e| if (e.script != null) seen.insert(e.activity);
+        for (t.members) |m| try stack.append(a, m);
+        for (t.children.items) |c| try stack.append(a, c);
+    }
+    var out: std.ArrayList([]const u8) = .empty;
+    for ([_]Activity{ .pre_print, .post_print, .pre_sign, .post_sign, .doc_close }) |e| if (seen.contains(e)) try out.append(a, e.name());
+    return out.items;
+}
+
 fn addEventNames(a: Allocator, t: *const TNode, seen: *std.EnumSet(Activity), out: *std.ArrayList([]const u8)) !void {
     const p = t.props orelse return;
     for (p.events.items) |e| {
-        if (e.script == null or e.ref != null or seen.contains(e.activity)) continue;
+        if ((e.script == null and e.action == null) or e.ref != null or seen.contains(e.activity)) continue;
         seen.insert(e.activity);
         try out.append(a, e.activity.name());
     }
@@ -521,7 +552,25 @@ pub const Options = struct {
     /// Only open the form (initialize, calculations, ready, docReady),
     /// as a viewer does to show it.
     open_only: bool = false,
+    /// An event of the form as a whole to run after the click (prePrint,
+    /// postPrint, preSign, postSign, docClose), as a viewer does around
+    /// printing, signing and closing. After docClose nothing is saved.
+    event: ?Activity = null,
 };
+
+/// What scripts asked the viewer to do once they have run: import or
+/// export the form data, or print.
+pub const Request = struct {
+    kind: enum { import_data, export_data, print },
+    /// The file named (importData, exportData).
+    file: []const u8 = "",
+    /// exportData: the whole XDP (else the data only).
+    xdp: bool = true,
+};
+
+const max_requests = 4;
+/// Most xfa.form.remerge calls in one run.
+const max_remerges = 16;
 
 pub const Result = struct {
     notes: []const Note = &.{},
@@ -533,6 +582,12 @@ pub const Result = struct {
     removed: usize = 0,
     /// The field to click was found.
     clicked: bool = false,
+    /// A script set xfa.event.cancelAction in the form event run
+    /// (Options.event).
+    cancelled: bool = false,
+    requests: []const Request = &.{},
+    /// The form, merged again when a script called xfa.form.remerge.
+    form: ?*xfa.Form = null,
 };
 
 // Running
@@ -631,6 +686,8 @@ const Runner = struct {
     saved: bool = false,
     /// Only open the form (Options.open_only).
     open_only: bool = false,
+    /// Options.event.
+    app_event: ?Activity = null,
     value_bytes: usize = 0,
     stopped: bool = false,
     pending: std.ArrayList(Pending) = .empty,
@@ -640,6 +697,11 @@ const Runner = struct {
     listened: std.EnumSet(Activity) = .empty,
     /// Presentation properties scripts set, by owner and path.
     attrs: std.StringHashMapUnmanaged([]const u8) = .empty,
+    requests: std.ArrayList(Request) = .empty,
+    /// Times the form was merged again (xfa.form.remerge), and the fields
+    /// whose values went into the data then.
+    remerges: usize = 0,
+    flushed: std.ArrayList(*FNode) = .empty,
     added: usize = 0,
     removed: usize = 0,
     /// Memory for what a host call hands a script: the running script's
@@ -922,7 +984,114 @@ const Runner = struct {
         if (!any.* and e.activity != .initialize and e.script != null and r.depth == 0) try r.ensureCalculated();
         any.* = true;
         if (e.script) |*s| _ = try r.exec(n, s, e.activity);
-        if (e.action) try r.note(.info, "{s} ({s}): submitting, running a web service or signing is not done while filling", .{ n.som, e.activity.text() });
+        if (e.action) |act| try r.perform(n, act);
+    }
+
+    /// An event's action, with the events of the form around it
+    /// (preSubmit and postSubmit, preExecute and postExecute, preSign
+    /// and postSign). What would reach the network, or needs a
+    /// certificate, is not done; a note says so.
+    fn perform(r: *Runner, n: *FNode, act: Action) sandbox.Error!void {
+        if (r.stopped or n.detached) return;
+        if (r.saved) return r.note(.info, "{s}: {s} is not done after the form was saved", .{ n.som, actionName(act) });
+        const pre: Activity, const post: Activity = switch (act.kind) {
+            .submit => .{ .pre_submit, .post_submit },
+            .execute => .{ .pre_execute, .post_execute },
+            .sign_data => .{ .pre_sign, .post_sign },
+        };
+        if (act.kind == .submit) {
+            // A viewer submits only a form whose fields are valid.
+            try r.ensureCalculated();
+            if (!try r.validateTree(r.root)) return r.note(.warning, "{s}: the form was not submitted: some fields failed their validations", .{n.som});
+        }
+        if (try r.formEvent(pre, n)) return r.note(.info, "{s}: a {s} script cancelled {s}", .{ n.som, pre.text(), actionName(act) });
+        switch (act.kind) {
+            .submit => try r.note(.info, "{s}: submitting the form ({s}) to {s} was not done: pdftools does not send forms over the network", .{ n.som, act.format, if (act.target.len > 0) act.target else "its server" }),
+            .execute => try r.note(.info, "{s}: running the data connection {s} ({s}) was not done: pdftools does not connect to web services or databases", .{ n.som, if (act.target.len > 0) act.target else "(unnamed)", act.format }),
+            .sign_data => try r.note(.info, "{s}: signing the form data ({s}) was not done: XML data signatures are not made; sign the PDF with pdftools sign", .{ n.som, act.target }),
+        }
+        _ = try r.formEvent(post, n);
+    }
+
+    fn actionName(act: Action) []const u8 {
+        return switch (act.kind) {
+            .submit => "the submission",
+            .execute => "the data connection",
+            .sign_data => "signing the data",
+        };
+    }
+
+    /// Run event `activity` of the form as a whole (on every node that
+    /// has it) for node `target`; whether a script cancelled the action
+    /// (xfa.event.cancelAction).
+    fn formEvent(r: *Runner, activity: Activity, target: ?*FNode) sandbox.Error!bool {
+        const saved = r.ev;
+        defer r.ev = saved;
+        r.ev = .{ .target = target };
+        try r.fireAll(activity);
+        return r.ev.cancel;
+    }
+
+    /// xfa.form.remerge: the values so far go into the data, and the form
+    /// is merged with it again. The old nodes are taken out of the form
+    /// (scripts holding them change nothing); the new ones are
+    /// initialized and calculated, as when the form opens.
+    fn remerge(r: *Runner) sandbox.Error!void {
+        if (r.saved) return r.fail("the form cannot be merged again after it was saved");
+        r.remerges += 1;
+        if (r.remerges > max_remerges) return r.fail("the form was merged with its data again too many times");
+        try r.refreshOrder();
+        for (r.order) |n| {
+            if (n.detached or !n.loaded or !n.holdsValue() or n.isMember()) continue;
+            if (eql(n.value, n.original)) continue;
+            writeValue(r.f, r.a, n) catch |e| return switch (e) {
+                error.OutOfMemory => error.OutOfMemory,
+                else => r.fail("the form's data cannot be written"),
+            };
+            try r.flushed.append(r.a, n);
+        }
+        const g = r.f.remerge() catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => r.fail("the form cannot be merged with its data again"),
+        };
+        for (r.order) |n| n.detached = true;
+        const old_this = r.this;
+        r.f = g;
+        r.root = g.root_node.?;
+        r.names = .empty;
+        r.bound = .empty;
+        r.managers = .empty;
+        r.listeners = .empty;
+        r.listened = .empty;
+        r.pending = .empty;
+        r.order = try documentOrder(r.a, r.root);
+        r.order_dirty = false;
+        for (r.order) |n| {
+            try r.addListener(n);
+            if (n.holdsValue() and !n.isMember()) if (n.data) |d| {
+                const gop = try r.bound.getOrPut(r.a, d);
+                if (!gop.found_existing) gop.value_ptr.* = n;
+            };
+        }
+        r.dirty = true;
+        // The running script goes on from the same place in the new form.
+        r.this = r.root;
+        for (r.order) |n| if (eql(n.som, old_this.som)) {
+            r.this = n;
+            break;
+        };
+        try r.fireAll(.initialize);
+        try r.fireAll(.index_change);
+        try r.calculate();
+    }
+
+    /// Something for the viewer to do after the scripts have run.
+    fn request(r: *Runner, req: Request) sandbox.Error!void {
+        for (r.requests.items) |q| if (q.kind == req.kind) return;
+        if (r.requests.items.len >= max_requests) return;
+        var kept = req;
+        kept.file = try r.a.dupe(u8, req.file[0..@min(req.file.len, 256)]);
+        try r.requests.append(r.a, kept);
     }
 
     /// Whether the event `ref` of node `l` names node `n`.
@@ -1146,6 +1315,18 @@ const Runner = struct {
             try r.clickField(n);
         };
 
+        // An event of the form as a whole: printing, signing, closing.
+        if (r.app_event) |act| {
+            try r.ensureCalculated();
+            res.cancelled = try r.formEvent(act, null);
+            if (act == .doc_close) {
+                // The form is closed: nothing is validated or saved.
+                res.notes = r.notes.items;
+                res.requests = r.requests.items;
+                return res;
+            }
+        }
+
         // Calculations, until the values settle; then validations.
         try r.ensureCalculated();
         try r.validateAll();
@@ -1154,13 +1335,23 @@ const Runner = struct {
         try r.fireAll(.pre_save);
         try r.ensureCalculated();
 
-        // What changed.
+        // What changed (before a remerge too).
         var changed: std.ArrayList(*FNode) = .empty;
+        try changed.appendSlice(r.a, r.flushed.items);
         try r.refreshOrder();
         for (r.order) |n| {
             if (n.detached or !n.loaded or !n.holdsValue()) continue;
             if (eql(n.value, n.original)) continue;
             try changed.append(r.a, n);
+        }
+        if (r.flushed.items.len > 0) {
+            // Each field once, as it is now.
+            var seen: std.StringHashMapUnmanaged(void) = .empty;
+            var i = changed.items.len;
+            while (i > 0) {
+                i -= 1;
+                if ((try seen.getOrPut(r.a, changed.items[i].som)).found_existing) _ = changed.orderedRemove(i);
+            }
         }
         // postSave: what it changes is not saved.
         var kept: std.ArrayList([]const u8) = .empty;
@@ -1190,6 +1381,8 @@ const Runner = struct {
         res.changed = changed.items;
         res.added = r.added;
         res.removed = r.removed;
+        res.requests = r.requests.items;
+        if (r.remerges > 0) res.form = r.f;
         return res;
     }
 
@@ -2163,7 +2356,10 @@ const Runner = struct {
                     try r.initializeTree(r.root);
                     return .{ .boolean = true };
                 }
-                if (eql(name, "remerge")) return r.fail("merging the form with its data again is not supported while filling");
+                if (eql(name, "remerge")) {
+                    try r.remerge();
+                    return .undefined;
+                }
                 return .{ .boolean = true };
             },
             else => return null,
@@ -2279,12 +2475,32 @@ const Runner = struct {
             try r.resetData(a, args);
             return .undefined;
         }
-        if (eql(name, "print") or eql(name, "gotoURL")) {
-            try r.note(.info, "{s} ({s}): {s} is not done while filling", .{ r.this.som, r.event.text(), name });
+        if (eql(name, "print")) {
+            // The viewer prints once the scripts have run (the editor
+            // offers to; there is nothing to print to on the command line).
+            try r.request(.{ .kind = .print });
+            try r.note(.info, "{s} ({s}): the form asks to be printed", .{ r.this.som, r.event.text() });
             return .undefined;
         }
-        if (eql(name, "importData") or eql(name, "exportData"))
-            return r.fail("importing and exporting data is not available while filling");
+        if (eql(name, "gotoURL")) {
+            try r.note(.info, "{s} ({s}): opening {s} was not done: pdftools does not open links from forms", .{ r.this.som, r.event.text(), try argText(a, args, 0) });
+            return .undefined;
+        }
+        if (eql(name, "importData") or eql(name, "exportData")) {
+            // Done by the viewer once the scripts have run, with the same
+            // XML as pdftools xfa import and export.
+            const import = eql(name, "importData");
+            const file = if (args.len > 0 and args[0] != .undefined and args[0] != .null) try argText(a, args, 0) else "";
+            const xdp = if (import or args.len < 2) true else switch (args[1]) {
+                .boolean => |b| b,
+                .number => |x| x != 0,
+                .string => |t| !(eql(t, "0") or eql(t, "false")),
+                else => true,
+            };
+            try r.request(.{ .kind = if (import) .import_data else .export_data, .file = file, .xdp = xdp });
+            try r.note(.info, "{s} ({s}): the form asks to {s} its data (the editor asks for the file; on the command line, use pdftools xfa {s})", .{ r.this.som, r.event.text(), if (import) "import" else "export", if (import) "import" else "export" });
+            return if (import) .undefined else .{ .boolean = true };
+        }
         return .undefined;
     }
 
@@ -2889,6 +3105,7 @@ pub fn run(f: *xfa.Form, gpa: Allocator, a: Allocator, root: *FNode, opts: Optio
         .this = root,
         .tmp = a,
         .open_only = opts.open_only,
+        .app_event = opts.event,
     };
     for (r.order) |n| {
         try r.addListener(n);
@@ -2897,19 +3114,23 @@ pub fn run(f: *xfa.Form, gpa: Allocator, a: Allocator, root: *FNode, opts: Optio
             if (!gop.found_existing) gop.value_ptr.* = n;
         };
     }
-    const res = try r.runAll(opts.click);
-    // The new values go into the data.
-    for (res.changed) |n| {
-        const d = n.data orelse continue;
-        const multi = n.t.kind == .field and n.t.ui == .choice and n.t.multi_select and std.mem.indexOfScalar(u8, n.value, '\n') != null;
-        if (multi) {
-            var parts: std.ArrayList([]const u8) = .empty;
-            var it = std.mem.splitScalar(u8, n.value, '\n');
-            while (it.next()) |p| try parts.append(a, p);
-            try f.setValue(d, .{ .many = parts.items });
-        } else try f.setValue(d, .{ .one = n.value });
-    }
+    var res = try r.runAll(opts.click);
+    // The new values go into the data (of the form as merged last).
+    for (res.changed) |n| if (!n.detached) try writeValue(r.f, a, n);
+    if (r.remerges > 0) res.form = r.f;
     return res;
+}
+
+/// Write the value of field `n` into its data value.
+fn writeValue(f: *xfa.Form, a: Allocator, n: *FNode) !void {
+    const d = n.data orelse return;
+    const multi = n.t.kind == .field and n.t.ui == .choice and n.t.multi_select and std.mem.indexOfScalar(u8, n.value, '\n') != null;
+    if (multi) {
+        var parts: std.ArrayList([]const u8) = .empty;
+        var it = std.mem.splitScalar(u8, n.value, '\n');
+        while (it.next()) |p| try parts.append(a, p);
+        try f.setValue(d, .{ .many = parts.items });
+    } else try f.setValue(d, .{ .one = n.value });
 }
 
 // Tests
@@ -3527,4 +3748,123 @@ test "formInfo lists fields, buttons and the events they run" {
     try testing.expectEqualStrings("radio", info.fields[3].kind);
     try testing.expectEqualStrings("click", info.fields[3].events[0]);
     try testing.expect(info.fields[4].hidden and info.fields[4].read_only);
+}
+
+test "submit, execute and signData buttons run the events around them" {
+    const form =
+        \\<subform name="form1">
+        \\ <field name="Log"><event activity="preSubmit" ref="$form"><script contentType="application/x-javascript">this.rawValue = (this.rawValue || "") + "pre:" + Cancel.rawValue + ";"; if (Cancel.rawValue == "1") xfa.event.cancelAction = true;</script></event>
+        \\  <event activity="postSubmit" ref="$form"><script contentType="application/x-javascript">this.rawValue += "post;"</script></event>
+        \\  <event activity="preExecute" ref="$form"><script contentType="application/x-javascript">this.rawValue = "exec;"</script></event>
+        \\  <event activity="postExecute" ref="$form"><script contentType="application/x-javascript">this.rawValue += "done;"</script></event>
+        \\  <event activity="preSign" ref="$form"><script>$ = "sign;"</script></event></field>
+        \\ <field name="Cancel"/>
+        \\ <field name="Need"><validate nullTest="error"/></field>
+        \\ <field name="Send"><ui><button/></ui><event activity="click"><submit target="https://example.com/x" format="xml"/></event></field>
+        \\ <field name="Run"><ui><button/></ui><event activity="click"><execute connection="DB" executeType="import"/></event></field>
+        \\ <field name="Sign"><ui><button/></ui><event activity="click"><signData operation="sign"/></event></field>
+        \\</subform>
+    ;
+    {
+        var t = try fillTest(form, &.{.{ "form1.Need", "x" }}, .{ .click = "form1.Send" });
+        defer t.deinit();
+        try expectValue(&t, "Log", "pre:null;post;");
+        try testing.expect(t.hasNote("submitting the form (xml) to https://example.com/x was not done"));
+    }
+    {
+        var t = try fillTest(form, &.{ .{ "form1.Need", "x" }, .{ "form1.Cancel", "1" } }, .{ .click = "form1.Send" });
+        defer t.deinit();
+        try expectValue(&t, "Log", "pre:1;");
+        try testing.expect(t.hasNote("cancelled the submission"));
+    }
+    {
+        // Not valid: not submitted, no preSubmit.
+        var t = try fillTest(form, &.{}, .{ .click = "form1.Send" });
+        defer t.deinit();
+        try testing.expect(t.value("Log") == null);
+        try testing.expect(t.hasNote("the form was not submitted"));
+    }
+    {
+        var t = try fillTest(form, &.{}, .{ .click = "form1.Run" });
+        defer t.deinit();
+        try expectValue(&t, "Log", "exec;done;");
+        try testing.expect(t.hasNote("running the data connection DB (import) was not done"));
+    }
+    {
+        var t = try fillTest(form, &.{}, .{ .click = "form1.Sign" });
+        defer t.deinit();
+        try expectValue(&t, "Log", "sign;");
+        try testing.expect(t.hasNote("signing the form data (sign) was not done"));
+    }
+}
+
+test "form events around printing, signing and closing; requests to the viewer" {
+    const form =
+        \\<subform name="form1">
+        \\ <field name="Printed"><event activity="prePrint" ref="$host"><script>$ = "printing"</script></event>
+        \\  <event activity="postPrint" ref="$host"><script>$ = "printed"</script></event>
+        \\  <event activity="preSign" ref="$host"><script contentType="application/x-javascript">this.rawValue = "signing"; xfa.event.cancelAction = true;</script></event>
+        \\  <event activity="docClose" ref="$host"><script contentType="application/x-javascript">this.rawValue = "closed"; xfa.host.messageBox("bye")</script></event></field>
+        \\ <field name="Io"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">xfa.host.exportData("out.xml", 0); xfa.host.importData(); xfa.host.print(1, "0", "0", 0, 1, 0, 0, 0); xfa.host.exportData("again.xdp")</script></event></field>
+        \\</subform>
+    ;
+    {
+        var t = try fillTest(form, &.{}, .{ .event = .pre_print });
+        defer t.deinit();
+        try expectValue(&t, "Printed", "printing");
+    }
+    {
+        var t = try fillTest(form, &.{}, .{ .event = .pre_sign });
+        defer t.deinit();
+        try expectValue(&t, "Printed", "signing");
+        try testing.expect(t.res.cancelled);
+    }
+    {
+        // Nothing is saved after docClose; its notes are kept.
+        var t = try fillTest(form, &.{}, .{ .event = .doc_close });
+        defer t.deinit();
+        try testing.expect(t.value("Printed") == null);
+        try testing.expect(t.hasNote("message: bye"));
+    }
+    {
+        var t = try fillTest(form, &.{}, .{ .click = "form1.Io" });
+        defer t.deinit();
+        const q = t.res.requests;
+        try testing.expectEqual(@as(usize, 3), q.len);
+        try testing.expect(q[0].kind == .export_data and !q[0].xdp);
+        try testing.expectEqualStrings("out.xml", q[0].file);
+        try testing.expect(q[1].kind == .import_data and q[2].kind == .print);
+    }
+    try testing.expectEqual(xfa.FormEvent.post_sign, xfa.FormEvent.parse("postSign").?);
+    try testing.expect(xfa.FormEvent.parse("click") == null);
+}
+
+test "xfa.form.remerge merges the form with its data again" {
+    var t = try fillTest(
+        \\<subform name="form1">
+        \\ <subform name="Rows"><subform name="Row"><occur min="1" max="-1" initial="1"/><field name="A"/></subform></subform>
+        \\ <field name="Go"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">
+        \\  Before.rawValue = "kept";
+        \\  var g = xfa.datasets.data.form1.Rows;
+        \\  Rows._Row.addInstance(); Rows._Row.addInstance();
+        \\  xfa.form.remerge();
+        \\  Count.rawValue = xfa.resolveNode("Rows")._Row.count + ":" + Before.rawValue;
+        \\ </script></event></field>
+        \\ <field name="Before"/>
+        \\ <field name="Count"/>
+        \\ <field name="Inits"><event activity="initialize"><script contentType="application/x-javascript">this.rawValue = Number(this.rawValue || 0) + 1</script></event></field>
+        \\</subform>
+    , &.{}, .{ .click = "form1.Go" });
+    defer t.deinit();
+    try expectValue(&t, "Count", "3:kept");
+    try expectValue(&t, "Before", "kept");
+    // Initialized when the form opened, and again when merged again.
+    try expectValue(&t, "Inits", "2");
+    var u = try fillTest(
+        \\<subform name="form1">
+        \\ <field name="Loop"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">while (true) xfa.form.remerge();</script></event></field>
+        \\</subform>
+    , &.{}, .{ .click = "form1.Loop" });
+    defer u.deinit();
+    try testing.expect(u.hasNote("merged with its data again too many times"));
 }

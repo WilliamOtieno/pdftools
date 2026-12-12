@@ -72,6 +72,9 @@ pub const FillReport = struct {
     notes: []const xfa.Note = &.{},
     /// The XFA field given as `click` was found and clicked.
     clicked: bool = false,
+    /// What the XFA form's scripts asked the viewer to do (import or
+    /// export the data, print).
+    requests: []const xfa.Request = &.{},
 };
 
 pub const Kind = enum {
@@ -2420,6 +2423,7 @@ pub fn setValues(doc: *Document, gpa: Allocator, values: []const FieldValue, opt
             report.clicked = res.clicked;
             report.calculated = res.calculated;
             report.notes = res.notes;
+            report.requests = res.requests;
             try unknown.appendSlice(a, res.unknown);
             try skipped.appendSlice(a, res.skipped);
         } else |err| {

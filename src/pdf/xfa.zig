@@ -736,6 +736,18 @@ pub const Form = struct {
     }
 
     /// Take a data node (a subform instance's group) out of the data.
+    /// The form merged again with its data as it is now (xfa.form.remerge):
+    /// the data is saved and a new form, with its form DOM, made from it.
+    pub fn remerge(f: *Form) Error!*Form {
+        f.changed = true;
+        try f.save();
+        const g = (try Form.load(f.doc, f.a)) orelse return error.InvalidXfa;
+        g.dom = true;
+        try g.bind();
+        if (g.root_node == null) return error.InvalidXfa;
+        return g;
+    }
+
     pub fn removeData(f: *Form, d: *DNode) Error!void {
         if (d.removed or d.is_data) return;
         const parent = d.parent orelse return;
@@ -1564,7 +1576,41 @@ pub const ScriptOptions = struct {
     /// A field (a button) to click once the values are entered, by SOM
     /// path: its click event runs, as when it is clicked in the editor.
     click: ?[]const u8 = null,
+    /// An event of the form as a whole to run then (see FormEvent).
+    event: ?FormEvent = null,
 };
+
+/// Events of the form as a whole that a viewer runs around what it does:
+/// printing (prePrint, postPrint), signing (preSign, postSign) and
+/// closing the document (docClose).
+pub const FormEvent = enum {
+    pre_print,
+    post_print,
+    pre_sign,
+    post_sign,
+    doc_close,
+
+    /// By its XFA name (prePrint ...).
+    pub fn parse(name: []const u8) ?FormEvent {
+        inline for (@typeInfo(FormEvent).@"enum".field_names) |n| {
+            const e = @field(FormEvent, n);
+            if (std.mem.eql(u8, e.activity().name(), name)) return e;
+        }
+        return null;
+    }
+
+    pub fn activity(e: FormEvent) xfascript.Activity {
+        return switch (e) {
+            .pre_print => .pre_print,
+            .post_print => .post_print,
+            .pre_sign => .pre_sign,
+            .post_sign => .post_sign,
+            .doc_close => .doc_close,
+        };
+    }
+};
+
+pub const Request = xfascript.Request;
 
 pub const Note = xfascript.Note;
 
@@ -1586,6 +1632,12 @@ pub const FillResult = struct {
     script_removed: usize = 0,
     /// The field to click was found (and its events run).
     clicked: bool = false,
+    /// A script of the form event (ScriptOptions.event) cancelled what
+    /// the viewer was about to do (xfa.event.cancelAction).
+    cancelled: bool = false,
+    /// What the scripts asked the viewer to do: import or export the
+    /// data, print.
+    requests: []const Request = &.{},
     /// What the scripts reported: errors, failed validations, messages.
     notes: []const Note = &.{},
 };
@@ -1661,14 +1713,29 @@ pub fn fill(doc: *Document, gpa: Allocator, entries: []const Entry, opts: Script
         res.script_added = run.added;
         res.script_removed = run.removed;
         res.clicked = run.clicked;
+        res.cancelled = run.cancelled;
+        res.requests = run.requests;
         for (run.changed) |n| if (n.data != null) try changed.append(a, n.som);
+        // Merged again by a script: the data is that form's.
+        if (run.form) |g| f = g;
     }
     res.notes = try notes.toOwnedSlice(da);
-    try f.save();
-    if (changed.items.len > 0) _ = try syncAcroForm(doc, gpa, changed.items);
     res.unknown = try unknown.toOwnedSlice(da);
     res.skipped = try skipped.toOwnedSlice(da);
+    // A closed form is not saved.
+    if (opts.event == .doc_close) return res;
+    try f.save();
+    if (changed.items.len > 0) _ = try syncAcroForm(doc, gpa, changed.items);
     return res;
+}
+
+/// Run an event of the form as a whole (see FormEvent), as a viewer does
+/// around printing, signing and closing; the values its scripts set are
+/// saved (except after docClose, which changes nothing).
+pub fn formEvent(doc: *Document, gpa: Allocator, event: FormEvent, opts: ScriptOptions) Error!FillResult {
+    var o = opts;
+    o.event = event;
+    return fill(doc, gpa, &.{}, o);
 }
 
 /// Click field `name` of the XFA form (by SOM path), as the editor does:
@@ -1687,19 +1754,24 @@ const ScriptRun = struct {
     added: usize = 0,
     removed: usize = 0,
     clicked: bool = false,
+    cancelled: bool = false,
+    requests: []const Request = &.{},
+    form: ?*Form = null,
 };
 
 /// Run the scripts of a form bound with its DOM; notes go to the
 /// document arena.
 fn runScripts(f: *Form, gpa: Allocator, a: Allocator, root: *xfascript.FNode, opts: ScriptOptions) Error!ScriptRun {
-    const r = xfascript.run(f, gpa, a, root, .{ .now = opts.now, .click = opts.click }) catch |e| return switch (e) {
+    const r = xfascript.run(f, gpa, a, root, .{ .now = opts.now, .click = opts.click, .event = if (opts.event) |e| e.activity() else null }) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.TooComplex,
     };
     const da = f.doc.allocator();
     const notes = try da.alloc(Note, r.notes.len);
     for (r.notes, notes) |n, *o| o.* = .{ .level = n.level, .text = try da.dupe(u8, n.text) };
-    return .{ .notes = notes, .changed = r.changed, .added = r.added, .removed = r.removed, .clicked = r.clicked };
+    const requests = try da.alloc(Request, r.requests.len);
+    for (r.requests, requests) |q, *o| o.* = .{ .kind = q.kind, .file = try da.dupe(u8, q.file), .xdp = q.xdp };
+    return .{ .notes = notes, .changed = r.changed, .added = r.added, .removed = r.removed, .clicked = r.clicked, .cancelled = r.cancelled, .requests = requests, .form = r.form };
 }
 
 // Listing
@@ -1817,6 +1889,9 @@ pub const FormInfo = struct {
     fields: []const FormField,
     /// Fields left out (past max_info_fields).
     more: usize = 0,
+    /// The events of the form as a whole it has scripts for, of those a
+    /// viewer runs around printing, signing and closing (FormEvent).
+    form_events: []const []const u8 = &.{},
 };
 
 /// Most fields formInfo lists.
@@ -1882,6 +1957,7 @@ pub fn formInfo(doc: *Document, a: Allocator) Error!?FormInfo {
         .scripts = if (f.template) |t| xfascript.hasScripts(t) else false,
         .fields = out.items,
         .more = more,
+        .form_events = if (f.template) |t| try xfascript.formEventNames(a, t) else &.{},
     };
 }
 
@@ -2038,6 +2114,7 @@ pub const ImportResult = struct {
     /// Fields the form's scripts changed, and what they reported.
     calculated: usize = 0,
     notes: []const Note = &.{},
+    requests: []const Request = &.{},
 };
 
 /// Replace the form data with an XML document: a datasets packet, an XDP
@@ -2095,7 +2172,8 @@ pub fn importXml(doc: *Document, gpa: Allocator, bytes: []const u8, opts: Script
                 const run = try runScripts(g, gpa, a, top, opts);
                 res.notes = run.notes;
                 res.calculated = run.changed.len;
-                try g.save();
+                res.requests = run.requests;
+                try (run.form orelse g).save();
             }
         }
     }
