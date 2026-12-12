@@ -378,6 +378,8 @@ const ref_data: u8 = 1;
 const ref_pseudo: u8 = 2;
 const ref_manager: u8 = 3;
 
+const NameIndex = std.StringHashMapUnmanaged(std.ArrayList(*FNode));
+
 /// The instance manager of a subform: the instances of `t` under
 /// `parent`.
 const Manager = struct { parent: *FNode, t: *const TNode };
@@ -397,11 +399,16 @@ const Runner = struct {
     event: Event = .initialize,
     pseudo: [@backingInt(Pseudo.template) + 1]u8 = @splat(0),
     notes: std.ArrayList(Note) = .empty,
+    noted: std.StringHashMapUnmanaged(void) = .empty,
     dropped_notes: usize = 0,
     compiled: std.AutoHashMapUnmanaged(*const Script, ?Compiled) = .empty,
     /// Errors already noted, by node and event.
     reported: std.AutoHashMapUnmanaged(struct { *const FNode, Event }, void) = .empty,
     managers: std.AutoHashMapUnmanaged(struct { *const FNode, *const TNode }, *Manager) = .empty,
+    /// The children of form nodes by name (childrenNamed).
+    names: std.AutoHashMapUnmanaged(*const FNode, NameIndex) = .empty,
+    /// The field bound to each data value.
+    bound: std.AutoHashMapUnmanaged(*const xfa.DNode, *FNode) = .empty,
     /// A value changed during the current pass.
     changed: bool = false,
     value_bytes: usize = 0,
@@ -414,12 +421,17 @@ const Runner = struct {
         return .{ .ctx = r, .vt = &vtable };
     }
 
+    /// Note something once (scripts run again on every pass).
     fn note(r: *Runner, level: Note.Level, comptime fmt: []const u8, args: anytype) !void {
         if (r.notes.items.len >= max_notes) {
             r.dropped_notes += 1;
             return;
         }
-        try r.notes.append(r.a, .{ .level = level, .text = try std.fmt.allocPrint(r.a, fmt, args) });
+        // Not from the run's arena: it may be what ran out.
+        const text = try cleanText(r.a, try std.fmt.allocPrint(r.a, fmt, args));
+        const gop = try r.noted.getOrPut(r.a, text);
+        if (gop.found_existing) return;
+        try r.notes.append(r.a, .{ .level = level, .text = text });
     }
 
     // Values
@@ -482,7 +494,7 @@ const Runner = struct {
             },
             .ref => |ref| {
                 if (asForm(ref)) |m| if (m.holdsValue()) return r.load(m);
-                if (asData(ref)) |d| return dataText(a, d);
+                if (asData(ref)) |d| return r.dataValue(d);
                 return "";
             },
             .list => |l| {
@@ -579,10 +591,13 @@ const Runner = struct {
             try r.scriptError(n, event, try r.a.dupe(u8, msg), r.d.line);
             return null;
         };
+        // The run's arena may be full by now; what follows allocates
+        // outside it (the result itself stays valid until it goes).
+        r.tmp = r.a;
         switch (event) {
             .calculate => {
                 if (!n.holdsValue() or result == .undefined) return true;
-                const text = try r.canonical(a, n, result);
+                const text = try r.canonical(r.a, n, result);
                 if (n.user) |u| if (!n.override_noted and !eql(u, text)) {
                     n.override_noted = true;
                     try r.note(.warning, "{s}: the value given was replaced by its calculation", .{n.som});
@@ -717,13 +732,25 @@ const Runner = struct {
 
     // Name resolution
 
-    /// Children of `n` called `name`, looking through unnamed containers.
-    fn childrenNamed(r: *Runner, n: *const FNode, name: []const u8, out: *std.ArrayList(*FNode), depth: usize) !void {
+    /// Children of `n` called `name`, looking through unnamed containers
+    /// (an index per node, built once).
+    fn childrenNamed(r: *Runner, n: *const FNode, name: []const u8, out: *std.ArrayList(*FNode)) !void {
+        const gop = try r.names.getOrPut(r.a, n);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = .empty;
+            try indexChildren(r.a, gop.value_ptr, n, 0);
+        }
+        if (gop.value_ptr.get(name)) |list| try out.appendSlice(r.tmp, list.items);
+    }
+
+    fn indexChildren(a: Allocator, index: *NameIndex, n: *const FNode, depth: usize) !void {
         if (depth > xml.max_depth) return;
         for (n.children.items) |c| {
             if (c.t.name) |cn| {
-                if (eql(cn, name)) try out.append(r.tmp, c);
-            } else if (c.transparent()) try r.childrenNamed(c, name, out, depth + 1);
+                const gop = try index.getOrPut(a, cn);
+                if (!gop.found_existing) gop.value_ptr.* = .empty;
+                try gop.value_ptr.append(a, c);
+            } else if (c.transparent()) try indexChildren(a, index, c, depth + 1);
         }
     }
 
@@ -799,7 +826,7 @@ const Runner = struct {
         while (anc) |n| : (anc = n.parent) {
             try r.budget.step(1);
             cands.clearRetainingCapacity();
-            try r.childrenNamed(n, name, &cands, 0);
+            try r.childrenNamed(n, name, &cands);
             if (n.parent == null) if (n.t.name) |rn| if (eql(rn, name)) try cands.append(r.tmp, n);
             if (cands.items.len > 0) {
                 const refs = try r.pick(cands.items, index);
@@ -813,9 +840,9 @@ const Runner = struct {
     }
 
     fn scriptObject(r: *Runner, n: *const FNode, name: []const u8) !?HValue {
-        _ = r;
         const p = props(n) orelse return null;
         for (p.objects.items) |*o| if (eql(o.name, name)) {
+            if (r.lang != .javascript or o.script.lang != .javascript) return r.fail("script objects are supported in JavaScript only");
             return .{ .script = .{ .key = o, .text = o.script.text, .javascript = o.script.lang == .javascript } };
         };
         return null;
@@ -825,6 +852,7 @@ const Runner = struct {
     fn manager(r: *Runner, from: *FNode, name: []const u8) !?*Manager {
         var anc: ?*FNode = from;
         while (anc) |n| : (anc = n.parent) {
+            try r.budget.step(1 + n.t.children.items.len);
             if (try findTemplateChild(n, name, 0)) |found| {
                 const key = .{ found[0], found[1] };
                 if (r.managers.get(key)) |m| return m;
@@ -847,6 +875,7 @@ const Runner = struct {
     }
 
     fn instances(r: *Runner, m: *const Manager) ![]*FNode {
+        try r.budget.step(m.parent.children.items.len);
         var out: std.ArrayList(*FNode) = .empty;
         try collectInstances(r.tmp, m.parent, m.t, &out, 0);
         return out.items;
@@ -865,11 +894,13 @@ const Runner = struct {
     fn stepForm(r: *Runner, n: *FNode, s: sandbox.Step) sandbox.Error![]const Ref {
         var cands: std.ArrayList(*FNode) = .empty;
         switch (s.kind) {
-            .name => try r.childrenNamed(n, s.name, &cands, 0),
-            .class => for (n.children.items) |c| {
-                if (eql(c.className(), s.name)) try cands.append(r.tmp, c);
+            .name => try r.childrenNamed(n, s.name, &cands),
+            .class => {
+                try r.budget.step(n.children.items.len);
+                for (n.children.items) |c| if (eql(c.className(), s.name)) try cands.append(r.tmp, c);
             },
             .all => {
+                try r.budget.step(n.children.items.len);
                 const out = try r.tmp.alloc(Ref, n.children.items.len);
                 for (n.children.items, out) |c, *o| o.* = formRef(c);
                 return out;
@@ -893,12 +924,13 @@ const Runner = struct {
     }
 
     fn stepData(r: *Runner, d: *xfa.DNode, s: sandbox.Step) sandbox.Error![]const Ref {
+        try r.budget.step(d.children.items.len);
         var cands: std.ArrayList(*xfa.DNode) = .empty;
         switch (s.kind) {
-            .name => for (d.children.items) |c| if (c.el != null and eql(c.name, s.name)) try cands.append(r.tmp, c),
-            .all => for (d.children.items) |c| if (c.el != null) try cands.append(r.tmp, c),
-            .class => for (d.children.items) |c| if (c.el != null) {
-                const group = c.el.?.hasElementChildren();
+            .name => for (d.children.items) |c| if (eql(c.name, s.name)) try cands.append(r.tmp, c),
+            .all => try cands.appendSlice(r.tmp, d.children.items),
+            .class => for (d.children.items) |c| {
+                const group = isGroup(c);
                 if ((eql(s.name, "dataGroup") and group) or (eql(s.name, "dataValue") and !group)) try cands.append(r.tmp, c);
             },
             .descendant => {
@@ -909,7 +941,7 @@ const Runner = struct {
                     var i = x.children.items.len;
                     while (i > 0) {
                         i -= 1;
-                        if (x.children.items[i].el != null) try stack.append(r.tmp, x.children.items[i]);
+                        try stack.append(r.tmp, x.children.items[i]);
                     }
                     if (x != d and eql(x.name, s.name)) try cands.append(r.tmp, x);
                 }
@@ -973,11 +1005,11 @@ const Runner = struct {
             cur = try r.tmp.dupe(Ref, &.{r.pseudoRef(.datasets)});
             i = 1;
             if (i < s.len and s[i] != '.') {
-                const st = try parseStep(s, &i, .name);
+                const st = parseStep(s, &i, .name) catch return r.badSom(s);
                 cur = try r.step(cur[0], st);
             }
         } else {
-            const st = try parseStep(s, &i, .name);
+            const st = parseStep(s, &i, .name) catch return r.badSom(s);
             if (st.kind != .name) return r.fail("the SOM expression must start with a name");
             const got = (try r.lookupFrom(base, st.name, st.index)) orelse return &.{};
             cur = switch (got) {
@@ -987,7 +1019,7 @@ const Runner = struct {
             };
         }
         while (i < s.len) {
-            if (s[i] != '.') return r.fail("invalid SOM expression");
+            if (s[i] != '.') return r.badSom(s);
             i += 1;
             var kind: sandbox.Step.Kind = .name;
             if (i < s.len and s[i] == '.') {
@@ -999,7 +1031,7 @@ const Runner = struct {
             } else if (i < s.len and s[i] == '*') {
                 kind = .all;
             }
-            const st = try parseStep(s, &i, kind);
+            const st = parseStep(s, &i, kind) catch return r.badSom(s);
             var next: std.ArrayList(Ref) = .empty;
             for (cur) |o| {
                 if (st.kind == .name and st.index == .none) {
@@ -1015,6 +1047,11 @@ const Runner = struct {
             if (cur.len == 0) return cur;
         }
         return cur;
+    }
+
+    fn badSom(r: *Runner, som: []const u8) sandbox.Error {
+        r.d.message = std.fmt.allocPrint(r.tmp, "invalid SOM expression '{s}'", .{som[0..@min(som.len, 80)]}) catch "invalid SOM expression";
+        return error.ScriptError;
     }
 
     fn fail(r: *Runner, msg: []const u8) sandbox.Error {
@@ -1055,6 +1092,7 @@ const Runner = struct {
         if (eql(name, "index") or eql(name, "instanceIndex")) return .{ .number = @floatFromInt(n.index) };
         if (eql(name, "somExpression")) return .{ .string = try std.mem.concat(r.tmp, u8, &.{ "xfa[0].form[0].", n.som }) };
         if (eql(name, "nodes")) {
+            try r.budget.step(n.children.items.len);
             const out = try r.tmp.alloc(Ref, n.children.items.len);
             for (n.children.items, out) |c, *o| o.* = formRef(c);
             return .{ .list = out };
@@ -1062,7 +1100,8 @@ const Runner = struct {
         if (eql(name, "all")) {
             if (n.parent) |p| {
                 var cands: std.ArrayList(*FNode) = .empty;
-                if (n.t.name) |nm| try r.childrenNamed(p, nm, &cands, 0) else try cands.append(r.tmp, n);
+                if (n.t.name) |nm| try r.childrenNamed(p, nm, &cands) else try cands.append(r.tmp, n);
+                try r.budget.step(cands.items.len);
                 const out = try r.tmp.alloc(Ref, cands.items.len);
                 for (cands.items, out) |c, *o| o.* = formRef(c);
                 return .{ .list = out };
@@ -1087,7 +1126,7 @@ const Runner = struct {
         for (form_methods) |m| if (eql(name, m)) return .{ .method = .{ .obj = formRef(n), .name = m } };
         // A child.
         var cands: std.ArrayList(*FNode) = .empty;
-        try r.childrenNamed(n, name, &cands, 0);
+        try r.childrenNamed(n, name, &cands);
         if (cands.items.len > 0) {
             const refs = try r.pick(cands.items, .none);
             if (refs.len > 0) return .{ .ref = refs[0] };
@@ -1098,17 +1137,18 @@ const Runner = struct {
     }
 
     fn getData(r: *Runner, d: *xfa.DNode, name: []const u8) sandbox.Error!?HValue {
-        if (eql(name, "value")) return .{ .string = try dataText(r.tmp, d) };
-        if (eql(name, "isNull")) return .{ .boolean = (try dataText(r.tmp, d)).len == 0 };
+        if (eql(name, "value")) return .{ .string = try r.dataValue(d) };
+        if (eql(name, "isNull")) return .{ .boolean = (try r.dataValue(d)).len == 0 };
         if (eql(name, "name")) return .{ .string = d.name };
-        if (eql(name, "className")) return .{ .string = if (d.el != null and d.el.?.hasElementChildren()) "dataGroup" else "dataValue" };
+        if (eql(name, "className")) return .{ .string = if (isGroup(d)) "dataGroup" else "dataValue" };
         if (eql(name, "parent")) return if (d.parent) |p| .{ .ref = dataRef(p) } else .{ .ref = r.pseudoRef(.datasets) };
+        try r.budget.step(d.children.items.len);
         if (eql(name, "nodes")) {
             var out: std.ArrayList(Ref) = .empty;
-            for (d.children.items) |c| if (c.el != null) try out.append(r.tmp, dataRef(c));
+            for (d.children.items) |c| try out.append(r.tmp, dataRef(c));
             return .{ .list = out.items };
         }
-        for (d.children.items) |c| if (c.el != null and eql(c.name, name)) return .{ .ref = dataRef(c) };
+        for (d.children.items) |c| if (eql(c.name, name)) return .{ .ref = dataRef(c) };
         return null;
     }
 
@@ -1222,23 +1262,27 @@ const Runner = struct {
         return false;
     }
 
+    /// Write a data value: the value of the field bound to it, if any
+    /// (it goes into the data with the others), else the data itself.
     fn writeData(r: *Runner, d: *xfa.DNode, text: []const u8) sandbox.Error!void {
+        if (r.bound.get(d)) |n| return r.setText(n, text);
         try r.account(text.len + 64);
         r.f.setValue(d, .{ .one = try r.a.dupe(u8, text) }) catch |e| return switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             else => r.fail("the data could not be changed"),
         };
-        // Fields bound to it see the new value.
-        for (r.order) |n| if (n.data == d and n.loaded) {
-            try r.account(text.len);
-            n.value = try r.a.dupe(u8, text);
-        };
+    }
+
+    /// The text of a data value, as the field bound to it has it now.
+    fn dataValue(r: *Runner, d: *xfa.DNode) ![]const u8 {
+        if (r.bound.get(d)) |n| return r.load(n);
+        return dataText(r.tmp, d);
     }
 
     fn value(r: *Runner, obj: Ref) sandbox.Error!?HValue {
         if (asForm(obj)) |n| return if (n.holdsValue()) try r.typed(n) else .null;
         if (asData(obj)) |d| {
-            const t = try dataText(r.tmp, d);
+            const t = try r.dataValue(d);
             return if (t.len == 0) .null else .{ .string = t };
         }
         return null;
@@ -1399,6 +1443,41 @@ fn asData(r: Ref) ?*xfa.DNode {
     return if (r.kind == ref_data) @ptrCast(@alignCast(r.ptr)) else null;
 }
 
+/// Longest note, in bytes.
+const max_note = 400;
+
+/// Text for a note: valid UTF-8 (other bytes become U+FFFD, as do lone
+/// surrogates from JavaScript strings), without control characters, cut
+/// at max_note bytes.
+fn cleanText(a: Allocator, s: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (out.items.len >= max_note) {
+            try out.appendSlice(a, "...");
+            break;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
+        if (n == 0 or i + n > s.len or !std.unicode.utf8ValidateSlice(s[i .. i + n])) {
+            try out.appendSlice(a, "\u{fffd}");
+            i += 1;
+            continue;
+        }
+        if (n == 1 and (s[i] < 0x20 or s[i] == 0x7f)) {
+            try out.append(a, ' ');
+        } else try out.appendSlice(a, s[i .. i + n]);
+        i += n;
+    }
+    return out.items;
+}
+
+/// A data group: an element with elements in it, or one made for a
+/// subform.
+fn isGroup(d: *const xfa.DNode) bool {
+    if (d.el) |el| return el.hasElementChildren() or d.group;
+    return d.group or d.children.items.len > 0;
+}
+
 fn dataText(a: Allocator, d: *const xfa.DNode) ![]const u8 {
     const el = d.el orelse return "";
     return el.textContent(a);
@@ -1480,6 +1559,10 @@ pub fn run(f: *xfa.Form, gpa: Allocator, a: Allocator, root: *FNode, opts: Optio
         .now = opts.now,
         .this = root,
         .tmp = a,
+    };
+    for (r.order) |n| if (n.holdsValue()) if (n.data) |d| {
+        const gop = try r.bound.getOrPut(a, d);
+        if (!gop.found_existing) gop.value_ptr.* = n;
     };
     const res = try r.runAll();
     // The new values go into the data.
@@ -1747,6 +1830,10 @@ test "script errors, refused functions and budgets become notes" {
         \\ <field name="Fn"><calculate><script contentType="application/x-javascript">new Function("return 1")()</script></calculate></field>
         \\ <field name="Deep"><calculate><script contentType="application/x-javascript">function f(n) { return f(n + 1); } f(0)</script></calculate></field>
         \\ <field name="Grow"><calculate><script contentType="application/x-javascript">var s = "x"; while (true) s += s;</script></calculate></field>
+        \\ <field name="Hog"><calculate><script contentType="application/x-javascript">
+        \\  var s = "x"; for (var i = 0; i &lt; 19; i++) s += s;
+        \\  var a = []; while (true) a.push(s + a.length);
+        \\ </script></calculate></field>
         \\ <field name="Add"><calculate><script contentType="application/x-javascript">form1._Row.addInstance(1)</script></calculate></field>
         \\ <field name="Ok"><calculate><script>"fine"</script></calculate></field>
         \\ <subform name="Row"/>
@@ -1764,6 +1851,7 @@ test "script errors, refused functions and budgets become notes" {
     try testing.expect(t.hasNote("script error in form1[0].Fn[0]"));
     try testing.expect(t.hasNote("script error in form1[0].Deep[0]"));
     try testing.expect(t.hasNote("script error in form1[0].Grow[0]"));
+    try testing.expect(t.hasNote("script error in form1[0].Hog[0]"));
     try testing.expect(t.hasNote("script error in form1[0].Add[0]"));
     // Each error is reported once, though calculations ran twice.
     var n: usize = 0;
@@ -1822,4 +1910,36 @@ test "forms without scripts are filled as before" {
     try expectValue(&t, "A", "x");
     try testing.expectEqual(@as(usize, 0), t.res.notes.len);
     try testing.expectEqual(@as(usize, 0), t.res.calculated);
+}
+
+test "data values follow their fields" {
+    var t = try fillTest(
+        \\<subform name="form1">
+        \\ <field name="A"><calculate><script>5</script></calculate></field>
+        \\ <field name="B"><calculate><script>$record.A + 1</script></calculate></field>
+        \\ <field name="C"><calculate><script contentType="application/x-javascript">xfa.record.A.value + "!"</script></calculate></field>
+        \\ <field name="D"><event activity="initialize"><script contentType="application/x-javascript">xfa.resolveNode("$record.D").value = "set"</script></event></field>
+        \\ <field name="E"><calculate><script contentType="application/x-javascript">xfa.host.messageBox("once"); xfa.resolveNode("A[")</script></calculate></field>
+        \\</subform>
+    , &.{}, .{});
+    defer t.deinit();
+    try expectValue(&t, "A", "5");
+    try expectValue(&t, "B", "6");
+    try expectValue(&t, "C", "5!");
+    try expectValue(&t, "D", "set");
+    try testing.expect(t.hasNote("invalid SOM expression 'A['"));
+    var n: usize = 0;
+    for (t.res.notes) |note| {
+        if (std.mem.indexOf(u8, note.text, "message: once") != null) n += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), n);
+}
+
+test "note text is valid UTF-8, one line, bounded" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("a b \u{fffd}\u{fffd}\u{fffd} é \u{fffd}", try cleanText(a, "a\nb \xed\xa0\x80 é \xff"));
+    const long = try cleanText(a, &(@as([1000]u8, @splat('x'))));
+    try testing.expectEqual(@as(usize, max_note + 3), long.len);
 }
