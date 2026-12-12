@@ -106,7 +106,7 @@ export class Panels {
     this.tabBar = el('div', { class: 'tabs', role: 'tablist' });
     this.body = el('div', { class: 'panel-body' });
     for (const [id, label, ic] of TABS) {
-      const b = el('button', { class: 'tab', role: 'tab', dataset: { tab: id }, title: label }, icon(ic), el('span', {}, label));
+      const b = el('button', { class: 'tab', role: 'tab', dataset: { tab: id }, title: label, 'aria-label': label }, icon(ic), el('span', {}, label));
       b.addEventListener('click', () => this.show(id));
       this.tabBar.append(b);
     }
@@ -139,6 +139,7 @@ export class Panels {
       }
       b.querySelector('.badge')?.remove();
       if (n) b.append(el('span', { class: 'badge' }, String(n)));
+      b.setAttribute('aria-label', n ? `${b.title} (${n})` : b.title);
     }
     if (!info) {
       this.body.append(el('div', { class: 'empty' }, 'No document open.'));

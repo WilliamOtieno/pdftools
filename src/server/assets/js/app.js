@@ -440,7 +440,10 @@ class App {
     let unsigned = [];
     try {
       const report = await this.panels.signatures.report();
-      unsigned = (report.signatures || []).filter((s) => !s.signed);
+      const widgets = (this.info?.annotations || []).filter((a) => a.widget);
+      unsigned = (report.signatures || [])
+        .filter((s) => !s.signed)
+        .map((s) => ({ ...s, rect: widgets.find((a) => a.widget.name === s.field)?.rect }));
     } catch (err) {
       return this.error(err);
     }
@@ -449,6 +452,10 @@ class App {
       field,
       page: this.viewer.current,
       pageCount: this.info.pageCount,
+      pickBox: () => {
+        toast('Drag the signature box on a page, or click for the default size. Esc cancels.', 'info', 6000);
+        return this.tools.pickBox();
+      },
       sign: (body) => {
         body.version = this.info.version;
         return api.sign(this.docId, body);

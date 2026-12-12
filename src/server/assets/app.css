@@ -717,8 +717,17 @@ body[data-tool='prepare'] .viewer-inner { padding-top: 66px; }
 
 /* Signatures tab. With six tabs, each takes the width of its label (all
    fit at the default panel width); labels shorten rather than overflow. */
-.tabs.many .tab { flex: 1 1 auto; min-width: 0; padding-left: 1px; padding-right: 1px; }
-.tabs.many .tab > span:not([class]) { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Six tabs: labels while they fit, else icons (the label stays the tooltip
+   and the accessible name). */
+.tabs.many { container-type: inline-size; column-gap: 4px; }
+.tabs.many .tab { flex: 1 1 auto; min-width: 0; padding: 8px 4px 6px; }
+.tabs.many .tab > span:not([class]) { white-space: nowrap; }
+@container (max-width: 400px) {
+  .tabs.many .tab { padding: 9px 2px 8px; }
+  .tabs.many .tab > span:not([class]) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .tabs.many .tab .icon svg { width: 20px; height: 20px; }
+  .tabs.many .badge { right: auto; left: calc(50% + 4px); top: 2px; }
+}
 .sig-notice { border: 1px solid var(--accent-border); background: var(--accent-soft); border-radius: 6px; padding: 8px 10px; margin-bottom: 10px; font-size: 12px; }
 .sig-notice.warn { color: var(--warn-text); background: var(--warn-bg); border-color: var(--warn-border); }
 .sig-summary { display: flex; gap: 10px; align-items: center; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
@@ -745,13 +754,16 @@ body[data-tool='prepare'] .viewer-inner { padding-top: 66px; }
 .sig-reasons.invalid { color: var(--bad-text); background: var(--bad-bg); }
 .sig-reasons.unknown { color: var(--warn-text); background: var(--warn-bg); }
 .sig-reasons.remarks { color: var(--muted); background: var(--surface-2); }
-.sig-facts { font-size: 12px; margin: 0 0 8px; }
+/* One label column for every card, so the cards line up. */
+.sig-facts { font-size: 12px; margin: 0 0 8px; grid-template-columns: 88px minmax(0, 1fr); }
+.sig-facts dt { overflow-wrap: anywhere; }
 .sig-sub { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 8px 0 4px; }
 .sig-changes { margin: 0 0 8px; padding-left: 18px; font-size: 12px; overflow-wrap: anywhere; }
 .sig-checks { list-style: none; margin: 0 0 8px; padding: 0; font-size: 12px; }
-.sig-checks li { display: grid; grid-template-columns: 10px 72px 1fr; gap: 6px; align-items: baseline; padding: 2px 0; overflow-wrap: anywhere; }
+.sig-checks li { display: grid; grid-template-columns: 10px 72px 1fr; gap: 6px; align-items: baseline; padding: 2px 0; line-height: 16px; overflow-wrap: anywhere; }
 .sig-check-label { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
-.sig-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); align-self: center; }
+/* On the first line of its row: (line height - dot) / 2. */
+.sig-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); align-self: start; margin-top: 4px; }
 .sig-dot.ok { background: var(--ok); }
 .sig-dot.warning { background: var(--caution); }
 .sig-dot.failed { background: var(--danger); }
@@ -831,8 +843,18 @@ fieldset.sign-group legend { padding: 0 4px; font-size: 12px; font-weight: 600; 
 .sign-form .hint { margin: 0 0 8px; }
 .sign-form .hint .icon svg { width: 13px; height: 13px; vertical-align: -2px; }
 .sign-form input[type='url'], .sign-form input[type='number'] { border: 1px solid var(--border); border-radius: 6px; background: var(--surface); padding: 5px 8px; min-height: 30px; }
-.sign-form input[type='file'] { font-size: 12px; max-width: 100%; }
-.sign-form input[type='file']:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 1px; border-radius: 4px; }
+.file-pick { display: flex; align-items: center; gap: 8px; min-height: 30px; min-width: 0; }
+.file-pick .btn { flex: none; }
+.file-pick .file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.file-pick .file-name.empty { color: var(--muted); }
+.file-pick .file-clear { flex: none; min-width: 24px; height: 24px; }
+.file-pick .file-native { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; overflow: hidden; }
+.sign-draw { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.sign-draw .hint { margin: 0; }
+.sign-preview-wrap { display: flex; justify-content: center; padding: 8px; margin-bottom: 6px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; }
+.sign-preview { display: block; outline: 1px dashed var(--sel); box-shadow: var(--shadow); }
+body.picking-box .overlay { pointer-events: auto; cursor: crosshair; touch-action: none; }
+.drag-preview.pick { border-style: solid; }
 .form-error { color: var(--bad-text); background: var(--bad-bg); border: 1px solid var(--bad-border); border-radius: 6px; padding: 8px 10px; overflow-wrap: anywhere; }
 .form-progress { color: var(--muted); padding: 4px 2px; }
 .sig-pad { display: block; border: 1px solid var(--border); border-radius: 8px; background: var(--paper); touch-action: none; cursor: crosshair; margin: 10px 0 8px; max-width: 100%; }

@@ -5,6 +5,7 @@
 
 import { el, icon } from './util.js';
 import { api } from './api.js';
+import { promptPassword } from './dialogs.js';
 import {
   CHECKS,
   certificationText,
@@ -48,10 +49,10 @@ export class SignaturesTab {
   }
 
   /** The report of the current version (fetched when needed). */
-  async report({ online = false } = {}) {
+  async report({ online = false, password = null } = {}) {
     const key = this.key();
     if (!online && this.cache?.key === key && this.cache.report) return this.cache.report;
-    const report = await api.signatures(this.app.docId, { online });
+    const report = await api.signatures(this.app.docId, { online, password });
     if (this.key() === key) this.cache = { key, report };
     return report;
   }
@@ -82,11 +83,22 @@ export class SignaturesTab {
 
   async checkOnline() {
     if (this.checkingOnline || !this.app.docId) return;
+    // The encrypted file as opened is checked again; its password is not
+    // kept, so it is asked for when the file has a user password.
+    const cached = this.cache?.report;
+    let password = null;
+    if (cached?.decrypted && !cached.edited && cached.needs_password) {
+      password = await promptPassword(this.app.info?.name || 'The document', {
+        text: 'The signatures are checked on the encrypted file as opened. Enter its password again to check them online; it is used for this check only.',
+        action: 'Check online',
+      });
+      if (password == null) return;
+    }
     this.checkingOnline = true;
     this.refresh();
     this.app.busy(true);
     try {
-      await this.report({ online: true });
+      await this.report({ online: true, password });
       this.app.status('Signatures re-checked with online revocation checks');
     } catch (err) {
       this.app.error(err);
@@ -157,7 +169,7 @@ export class SignaturesTab {
         el('div', {}, el('strong', {}, sum.title), sum.detail ? el('div', { class: 'muted' }, sum.detail) : null),
       ),
     );
-    const canOnline = !(report.decrypted && !report.edited) && sum.signed + sum.timestamps > 0;
+    const canOnline = sum.signed + sum.timestamps > 0;
     body.append(
       el(
         'div',
