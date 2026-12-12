@@ -216,7 +216,9 @@ export class Tools {
     if (!info?.annotations) return;
     const anns = info.annotations.filter((a) => a.page === v.index);
     const widgets = anns.filter((a) => a.widget && !a.hidden && FILLABLE.has(a.widget.kind));
-    if (this.tool === 'form') this.decorateForm(v, widgets);
+    // Buttons of an XFA form with click scripts can be clicked when filling.
+    const buttons = anns.filter((a) => a.widget && !a.hidden && a.widget.kind === 'button' && this.app.xfaClickable(a.widget.name));
+    if (this.tool === 'form') this.decorateForm(v, widgets.concat(buttons));
     else if (this.tool !== 'prepare') this.decorateFields(v, widgets);
     for (const a of anns) {
       if (a.hidden || SKIP_SUBTYPES.has(a.subtype)) continue;
@@ -457,6 +459,10 @@ export class Tools {
         input.value = w.value || '';
         input.style.fontSize = `${fs}px`;
         this.sendValue(input, w);
+      } else if (w.kind === 'button') {
+        const f = this.app.xfaClickable(w.name);
+        input = el('button', { type: 'button', class: 'xfa-button', title: `${f?.label || w.name}: runs the form's click script` });
+        input.addEventListener('click', () => this.app.xfaClick(w.name));
       } else if (w.kind === 'signature') {
         input = el('button', { class: 'sig-field', title }, 'Click to sign');
         input.addEventListener('click', async () => {

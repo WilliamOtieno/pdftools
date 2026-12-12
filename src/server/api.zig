@@ -352,6 +352,14 @@ fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, out: Outcome) !void {
         try writePlain(jw, fields, 0);
     } else |err| try sectionError(jw, "fields", err);
 
+    // The XFA form: its fields, buttons and events (pdf.xfa).
+    if (pdf.xfa.formInfo(doc, arena)) |fi| {
+        if (fi) |form| {
+            try jw.objectField("xfa");
+            try writePlain(jw, form, 0);
+        }
+    } else |err| try sectionError(jw, "xfa", err);
+
     // Annotations, including widgets with their field data (annots.zig).
     if (annots.list(doc, arena)) |items| {
         try jw.objectField("annotations");
@@ -890,7 +898,9 @@ pub const op_docs = [_]OpDoc{
     .{ .name = "merge", .label = "Append document", .fields = "blob | doc | data" },
     .{ .name = "insert_blank", .label = "Insert blank page", .fields = "at?, size? [w, h] (default: the size of the neighbouring page)" },
     .{ .name = "set_info", .label = "Edit properties", .fields = "info: {Key: \"value\" | null}" },
-    .{ .name = "fill", .label = "Fill form", .fields = "values: {name: value} | [{name, value}], need_appearances?, flatten?" },
+    .{ .name = "fill", .label = "Fill form", .fields = "values: {name: value} | [{name, value}] (a list of values selects several items of a list), need_appearances?, flatten?; " ++
+        "an XFA form's scripts run: the fields' enter, change and exit events, then calculations, validations, preSave and postSave" },
+    .{ .name = "xfa_click", .label = "Click form button", .fields = "name (an XFA field's SOM path, as info.xfa lists it): runs its click event and then the form's calculations, validations, preSave and postSave" },
     .{ .name = "flatten", .label = "Flatten form", .fields = "annotations? (also draw annotations, images and signatures into the page content)" },
     .{ .name = "add_field", .label = "Add form field", .fields = "field: {type (text, checkbox, radio, combo, list, signature), page, rect, name?, group? (radio group to join), " ++
         "tooltip?, required?, read_only?, multiline?, password?, comb?, max_len?, multi_select?, editable?, options? ([\"a\", ...] or [{value, label}]), " ++
@@ -1125,6 +1135,14 @@ fn applyOne(c: *ApplyCtx, op: OpReq) !void {
         c.note("filled {d} field(s)", .{report.filled});
         if (report.unknown.len > 0) c.note("unknown fields: {d}", .{report.unknown.len});
         for (report.notes) |n| c.note("{s}", .{n.text});
+    } else if (eql(name, "xfa_click")) {
+        const field = op.name orelse return c.fail("missing 'name'", .{});
+        const res = pdf.xfa.click(doc, gpa, field, .{ .now = c.now() * 1000 }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return c.fail("{s}", .{pdf.xfa.describe(err)}),
+        };
+        if (!res.clicked) return c.fail("the XFA form has no field {s} with scripts to run", .{field});
+        for (res.notes) |n| c.note("{s}", .{n.text});
     } else if (eql(name, "flatten")) {
         if (op.annotations) {
             const n = try annots.flatten(doc, .{});
@@ -1269,18 +1287,25 @@ fn fieldValues(c: *ApplyCtx, v: std.json.Value) ![]pdf.forms.FieldValue {
     switch (v) {
         .object => |obj| {
             var it = obj.iterator();
-            while (it.next()) |e| try out.append(arena, .{ .name = e.key_ptr.*, .value = try scalarString(c, e.value_ptr.*) });
+            while (it.next()) |e| try out.append(arena, try fieldValue(c, e.key_ptr.*, e.value_ptr.*));
         },
         .array => |arr| for (arr.items) |item| {
             if (item != .object) return c.fail("'values' entries must be {{name, value}} objects", .{});
             const n = item.object.get("name") orelse return c.fail("'values' entry without 'name'", .{});
             if (n != .string) return c.fail("field names must be strings", .{});
-            const val = item.object.get("value") orelse .null;
-            try out.append(arena, .{ .name = n.string, .value = try scalarString(c, val) });
+            try out.append(arena, try fieldValue(c, n.string, item.object.get("value") orelse .null));
         },
         else => return c.fail("'values' must be an object or an array", .{}),
     }
     return out.toOwnedSlice(arena);
+}
+
+/// A value, or a list of them (the selections of a multi-select list).
+fn fieldValue(c: *ApplyCtx, name: []const u8, v: std.json.Value) !pdf.forms.FieldValue {
+    if (v != .array) return .{ .name = name, .value = try scalarString(c, v) };
+    const list = try c.x.arena.alloc([]const u8, v.array.items.len);
+    for (v.array.items, list) |item, *o| o.* = try scalarString(c, item);
+    return .{ .name = name, .value = if (list.len > 0) list[0] else "", .values = list };
 }
 
 fn scalarString(c: *ApplyCtx, v: std.json.Value) ![]const u8 {

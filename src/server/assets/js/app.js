@@ -355,6 +355,20 @@ class App {
     return this.runOps([{ op: 'fill', values }]);
   }
 
+  /** The XFA field (by SOM path) when clicking it runs a script: a button
+   *  or other field with a click event. */
+  xfaClickable(name) {
+    const f = this.info?.xfa?.fields?.find((x) => x.name === name);
+    return f?.events?.includes('click') ? f : null;
+  }
+
+  /** Click an XFA button: its click event runs on the server, then the
+   *  form's calculations, and the document (with any rows it added or
+   *  removed) is shown again. */
+  xfaClick(name) {
+    return this.runOps([{ op: 'xfa_click', name }]);
+  }
+
   addAnnot(annot) {
     return this.runOps([{ op: 'add_annot', annot }]);
   }
