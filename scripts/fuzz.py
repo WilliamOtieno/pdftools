@@ -8,8 +8,10 @@ merge/split/rotate/flatten/unpack into a temporary directory, on each mutant.
 content (content --delete, --move, --transform, --set-text).
 --kind image mutates the PNG and JPEG fixtures for convert and stamp,
 --kind data FDF and XFDF exported from the form fixtures (and a JSON
-sample) for fill, and --kind pem the DER inside the signing fixtures'
-certificates and keys for sign and signatures --trust. Build the binary
+sample) for fill, --kind pem the DER inside the signing fixtures'
+certificates and keys for sign and signatures --trust, and --kind jbig2 the
+JBIG2 streams of the fixtures (NAME.jb2 with globals NAME.glob.jb2 if
+present), each mutant wrapped in a one-page PDF for render. Build the binary
 with runtime safety first, so out-of-bounds access and integer overflow
 panic instead of being undefined:
 
@@ -96,6 +98,9 @@ KINDS = {
         ["sign", "{plain}", "--cert", "{cert}", "--key", "{key}", "--chain", "{in}", "-o", "{out}/s.pdf"],
         ["signatures", "{signed}", "--no-system-trust", "--trust", "{in}"],
     ]),
+    "jbig2": (".pdf", [
+        ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "10"],
+    ]),
 }
 
 TOKENS = [b"[", b"]", b"<<", b">>", b"(", b")", b"<", b">", b"/", b" R ", b" 0 R",
@@ -127,6 +132,15 @@ DER_TOKENS = [b"\x30\x80", b"\x24\x80", b"\x00\x00", b"\x30\x84\xff\xff\xff\xff"
               b"\x02\x09\x7f\xff\xff\xff\xff\xff\xff\xff\xff", b"\x02\x01\x00",
               b"\x06\x03\x55\x1d\x13", b"\x01\x01\xff", b"\x03\x01\x00", b"\x04\x00",
               b"\xa0\x03\x02\x01\x7f", b"\x17\x0d991231235959Z"]
+
+# JBIG2 segment fragments: headers of each segment type, region and page
+# fields, huge sizes, and the end marker of a region of unknown length.
+JBIG2_TOKENS = [b"\x00\x00\x00\x00\x30\x00\x01\x00\x00\x00\x13", b"\x00\x00\x00\x01\x26\x00\x01\xff\xff\xff\xff",
+                b"\x00\x00\x00\x02\x00\x21\x01\x01", b"\x00\x00\x00\x03\x06\xe0\x00\x00\x00\x05\x01\x02\x03\x04\x05",
+                b"\x00\x00\x00\x04\x10\x00\x01", b"\x00\x00\x00\x05\x16\x20\x04\x01", b"\x00\x00\x00\x06\x2a\x20\x05\x01",
+                b"\x00\x00\x00\x07\x35\x00\x01", b"\x00\x00\x00\x08\x32\x00\x01\x00\x00\x00\x04",
+                b"\xff\xac", b"\xff\xff\xff\xff", b"\x7f\xff\xff\xff", b"\x80\x00\x00\x00", b"\x00\x00\x00\x00",
+                b"\x00\x01\x00\x00", b"\x00\x00\x10\x00", b"\xff", b"\x00", b"\x01", b"\x80", b"\x7f"]
 
 NUM_RE = re.compile(rb"\d+")
 
@@ -199,14 +213,82 @@ def to_pem(label, der):
     return b"-----BEGIN " + label + b"-----\n" + b"\n".join(lines) + b"\n-----END " + label + b"-----\n"
 
 
+def jbig2_size(data):
+    """Width and height of the first page information segment, or None."""
+    pos = 0
+    if data[:8] == b"\x97JB2\r\n\x1a\n":
+        pos = 9 if len(data) > 8 and data[8] & 2 else 13
+    while pos + 11 <= len(data):
+        number = int.from_bytes(data[pos:pos + 4], "big")
+        flags, count = data[pos + 4], data[pos + 5] >> 5
+        pos += 6
+        if count > 4:
+            return None
+        pos += count * (1 if number <= 256 else 2 if number <= 65536 else 4)
+        pos += 4 if flags & 0x40 else 1
+        length = int.from_bytes(data[pos:pos + 4], "big")
+        pos += 4
+        if flags & 0x3F == 48 and pos + 8 <= len(data):
+            return int.from_bytes(data[pos:pos + 4], "big"), int.from_bytes(data[pos + 4:pos + 8], "big")
+        if length == 0xFFFFFFFF:
+            return None
+        pos += length
+    return None
+
+
+def jbig2_pdf(rng, globals_, page, size):
+    """A one-page PDF drawing the JBIG2 stream `page` as an image, sometimes
+    as an image mask or with a /Decode array."""
+    w, h = size
+    if rng.randrange(10) == 0:
+        w, h = max(1, w + rng.randrange(-8, 9)), max(1, h + rng.randrange(-8, 9))
+    image = b"/Type/XObject/Subtype/Image/Width %d/Height %d/Filter/JBIG2Decode" % (w, h)
+    image += rng.choice((b"/ColorSpace/DeviceGray/BitsPerComponent 1", b"/ImageMask true",
+                         b"/ColorSpace/DeviceGray/BitsPerComponent 1/Decode[1 0]"))
+    content = b"q 200 0 0 200 0 0 cm 0 0 1 rg /Im Do Q"
+    objs = [b"<</Type/Catalog/Pages 2 0 R>>",
+            b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 200 200]/Resources<</XObject<</Im 5 0 R>>>>/Contents 4 0 R>>",
+            b"<</Length %d>>stream\n" % len(content) + content + b"\nendstream"]
+    if globals_:
+        image += b"/DecodeParms<</JBIG2Globals 6 0 R>>"
+    objs.append(b"<<" + image + b"/Length %d>>stream\n" % len(page) + page + b"\nendstream")
+    if globals_:
+        objs.append(b"<</Length %d>>stream\n" % len(globals_) + globals_ + b"\nendstream")
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    out += b"".join(b"%010d 00000 n \n" % off for off in offsets)
+    out += b"trailer\n<</Size %d/Root 1 0 R>>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
 def load_seeds(kind, binary, dirs, work):
-    """Seeds as (label, bytes); the label is the PEM label for --kind pem."""
+    """Seeds as (label, bytes); the label is the PEM label for --kind pem,
+    and (globals, (width, height)) for --kind jbig2."""
     exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
-            "pem": (".pem", ".key")}[kind]
+            "pem": (".pem", ".key"), "jbig2": (".jb2",)}[kind]
     files = []
     for s in dirs:
         for root, _, names in os.walk(s):
             files += [os.path.join(root, f) for f in names if f.lower().endswith(exts)]
+    if kind == "jbig2":
+        seeds = []
+        for f in sorted(files):
+            if f.endswith(".glob.jb2"):
+                continue
+            with open(f, "rb") as fh:
+                data = fh.read()
+            globals_ = b""
+            if os.path.exists(f[:-4] + ".glob.jb2"):
+                with open(f[:-4] + ".glob.jb2", "rb") as fh:
+                    globals_ = fh.read()
+            seeds.append(((globals_, jbig2_size(data) or (64, 64)), data))
+        return seeds
     seeds = []
     for i, f in enumerate(sorted(files)):
         with open(f, "rb") as fh:
@@ -304,7 +386,8 @@ def main():
     seeds = load_seeds(args.kind, binary, args.seeds or [args.fixtures], work)
     if not seeds:
         sys.exit("no seeds found")
-    tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS, "pem": DER_TOKENS}[args.kind]
+    tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS,
+              "pem": DER_TOKENS, "jbig2": JBIG2_TOKENS}[args.kind]
     raw = [d for _, d in seeds]
     print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
 
@@ -321,6 +404,11 @@ def main():
                 data = mutate(rng, data, raw, tokens)
                 if args.kind == "pem":
                     data = to_pem(label, data)
+                elif args.kind == "jbig2":
+                    globals_, size = label
+                    if globals_ and rng.randrange(4) == 0:
+                        globals_ = mutate(rng, globals_, raw, tokens)
+                    data = jbig2_pdf(rng, globals_, data, size)
                 with open(path, "wb") as fh:
                     fh.write(data)
                 jobs += [(binary, path, c, args.timeout, args.max_rss, fixed) for c in commands]
