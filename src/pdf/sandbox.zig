@@ -143,7 +143,18 @@ pub const Value = union(enum) {
     /// which the interpreter of its language runs once per run to make
     /// an object of its variables and functions.
     script: struct { key: *const anyopaque, text: []const u8, javascript: bool },
+    /// A script's array, element by element. Only hosts that ask for
+    /// them (VTable.structured) are handed arrays and objects; others get
+    /// their text, as scripts would print them. Acrobat's methods take
+    /// arrays (`setItems`, `resetForm`) and return them (colours).
+    array: []const Value,
+    /// A script's plain object: its own enumerable properties, in order
+    /// (Acrobat's named parameters, `submitForm({cURL: ...})`).
+    object: []const Member,
 };
+
+/// A property of an object crossing the interface.
+pub const Member = struct { key: []const u8, value: Value };
 
 /// An index in a SOM step: none given, `[*]`, `[n]`, `[+n]`/`[-n]`.
 pub const Index = union(enum) {
@@ -196,6 +207,9 @@ pub const Host = struct {
         /// A message for the user from a script (an alert, a message
         /// box, console output): recorded, never shown.
         note: *const fn (ctx: *anyopaque, text: []const u8) void,
+        /// Hand the host a script's arrays and plain objects as
+        /// Value.array and Value.object instead of their text.
+        structured: bool = false,
     };
 
     pub fn this(h: Host) ?Ref {
@@ -244,7 +258,7 @@ pub const NullHost = struct {
         return .{ .ctx = self, .vt = &vt };
     }
 
-    const vt: Host.VTable = .{
+    pub const vt: Host.VTable = .{
         .this = struct {
             fn f(_: *anyopaque) ?Ref {
                 return null;
