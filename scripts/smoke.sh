@@ -545,8 +545,11 @@ grep -q '"dialogs":\[{"kind":"alert","message":"This form runs its scripts in th
 if grep -q 'Welcome' <<< "$(event '{"event":"Open"}')"; then fail "serve events: the document scripts ran twice"; fi
 grep -q '"event":{"rc":false,"value":"12","selStart":2,"selEnd":2}' <<< "$(event '{"event":"Keystroke","field":"qty","value":"12","change":"a","selStart":2,"selEnd":2}')" || fail "serve events: keystroke not refused"
 grep -q '"event":{"rc":true,"value":"123"' <<< "$(event '{"event":"Keystroke","field":"qty","value":"12","change":"3","selStart":2,"selEnd":2}')" || fail "serve events: keystroke refused"
-curl -sf -H "$json" -d '{"op":"fill","values":{"qty":"3","price":"2.50"}}' "$url/api/docs/$id/ops" > /dev/null
-grep -q '"changed":true' <<< "$(event '{"event":"MouseUp","field":"calc","page":0,"index":4}')" || fail "serve events: button changed nothing"
+# What format scripts show: the editor shows it in fields out of focus.
+grep -qF "\"display\":{\"price\":\"\$2.50\"}" <<< "$(curl -sf -H "$json" -d '{"op":"fill","values":{"qty":"3","price":"2.50"}}' "$url/api/docs/$id/ops")" || fail "serve fill: no formatted text"
+resp=$(event '{"event":"MouseUp","field":"calc","page":0,"index":4}')
+grep -q '"changed":true' <<< "$resp" || fail "serve events: button changed nothing"
+grep -qF "\"display\":{\"price\":\"\$2.50\",\"total\":\"\$7.50\"}" <<< "$resp" || fail "serve events: no formatted text of a calculated field"
 grep -q '^FieldValue: 7.5$' <<< "$(event_fields)" || fail "serve events: Calculate did not set the total"
 grep -q '"ask":{"kind":"response","message":"What is your name?","title":"Hello","default":"World"' <<< "$(event '{"event":"MouseUp","field":"hello"}')" || fail "serve events: no question"
 grep -q '"ask":{"kind":"alert","message":"Put Ada into the Name field?"' <<< "$(event '{"event":"MouseUp","field":"hello","answers":["Ada"]}')" || fail "serve events: no second question"
@@ -564,6 +567,10 @@ resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"
 grep -q '"ask":{"kind":"alert","message":"'"'"'bob'"'"' has no @. Keep it?"' <<< "$resp" || fail "serve fill: no question"
 resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"interactive":true,"answers":[3]}' "$url/api/docs/$id/ops")
 grep -q "email: 'bob' was rejected by its validate script" <<< "$resp" || fail "serve fill: the answer No was not used"
+printf '{"price": "1234.5"}' > "$out/price.json"
+"$bin" fill "$events" "$out/price.json" -o "$out/events_price.pdf" 2> /dev/null
+id=$(curl -sf --data-binary "@$out/events_price.pdf" "$url/api/docs?name=price.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+grep -qF "\"display\":{\"price\":\"\$1,234.50\"}" <<< "$(event '{"event":"Open"}')" || fail "serve events: Open did not format the fields"
 echo "ok   serve form events"
 
 # A change the form's scripts make to a signed document is an incremental

@@ -476,6 +476,8 @@ export class Tools {
       Object.assign(input.dataset, { page: String(a.page), index: String(a.index) });
       // The form's scripts for focus, blur, the mouse and keystrokes.
       if (w.actions?.length) this.app.formEvents?.bind(input, { field: w.name, page: a.page, index: a.index, kind: w.kind, events: w.actions });
+      // Out of focus, a field with a format script shows its formatted text.
+      if (w.kind === 'text' && !w.password && w.actions?.includes('F')) this.app.formEvents?.formatted(input, w.name, w.value || '', this.app.info?.display?.[w.name]);
       v.formLayer.append(input);
     }
   }
@@ -484,13 +486,15 @@ export class Tools {
    *  text put back after a rebuild fires no change event. */
   sendValue(input, w) {
     let sent = w.value || '';
+    // The value typed, not the formatted text a field may show (formevents.js).
+    const value = () => this.app.formEvents?.rawValue(input) ?? input.value;
     const send = async () => {
       // The keystroke scripts see what was typed first.
       await this.app.formEvents?.idle(input);
-      if (this.rebuilding || input.value === sent) return;
+      if (this.rebuilding || value() === sent) return;
       const prev = sent;
-      sent = input.value;
-      if (!(await this.app.fillFields({ [w.name]: input.value }))) sent = prev;
+      sent = value();
+      if (!(await this.app.fillFields({ [w.name]: sent }))) sent = prev;
     };
     input.addEventListener('change', send);
     input.addEventListener('blur', send);

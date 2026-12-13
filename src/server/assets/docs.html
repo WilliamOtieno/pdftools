@@ -427,6 +427,9 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
             their context is kept while it is open (for the variables of the document's scripts, timers and
             <code>event.source</code>), up to 32 MB; when it is made again, they run again quietly, without
             alerts or changes. Changes the scripts make one after the other are one step to undo.</li>
+          <li>A text field with a format script shows its formatted text (<code>$1,234.50</code>) while
+            it does not have the focus, and its value (<code>1234.5</code>) while you edit it; the value is
+            what is filled in.</li>
           <li>When scripts change a push button's caption, colours or icon, or a check box's or radio
             button's style or colours, their appearances are drawn again.</li>
         </ul>
@@ -873,7 +876,9 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           page in <code>pages</code> has <code>actions</code> (<code>O</code>, <code>C</code>) when it has
           open or close actions, and <code>formScripts: {open, actions}</code> tells whether the document
           has scripts to run when it opens, and which of <code>WS</code>, <code>DS</code>, <code>WC</code>,
-          <code>WP</code>, <code>DP</code> it has.</p>
+          <code>WP</code>, <code>DP</code> it has. <code>display</code> (<code>{name: text}</code>) has
+          the text the format scripts show for fields, for those whose value they formatted (in a fill,
+          an event, or the <code>Open</code> event, which formats every field with a value).</p>
         <p>A fill runs the form's scripts (<a href="#acroform-js">Form scripts</a>). With
           <code>"interactive": true</code> in the request, their alerts come back in
           <code>script.dialogs</code> (<code>{kind, message, title, icon, buttons}</code>; buttons 0 OK,
@@ -919,7 +924,8 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           <code>value</code> and <code>selStart</code> the text and caret after it; <code>script</code> as for
           a fill (with <code>ask</code>, the event is to be sent again with the answers); and when the
           scripts changed the document, <code>changed</code> is true and <code>info</code> the new document
-          info. As with ops, the changes are an incremental update of a signed document, and
+          info (otherwise the reply to <code>Open</code> has <code>display</code>, as in the info). As
+          with ops, the changes are an incremental update of a signed document, and
           <code>info.warnings</code> tells when they invalidate a signature. The changes of events that
           follow one another are one undo step. Timers are fired by the
           client: send <code>Timer</code> with the id after <code>ms</code> milliseconds (once, or every

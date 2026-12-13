@@ -291,3 +291,99 @@ test('bind: the events a widget has scripts for, and keystrokes of a text input'
   fe.bind(box, { field: 'agree', kind: 'checkbox', events: ['U'] });
   assert.ok(!listeners['c:click'] && !listeners['c:pointerup'], 'a check box runs its mouse-up through the fill');
 });
+
+/** A text input: its value, focus and listeners. */
+class FakeInput {
+  constructor(value) {
+    this.tagName = 'INPUT';
+    this.type = 'text';
+    this.value = value;
+    this.hasFocus = false;
+    this.isConnected = true;
+    this.on = {};
+  }
+  addEventListener(t, f) {
+    (this.on[t] ||= []).push(f);
+  }
+  emit(t) {
+    for (const f of this.on[t] || []) f();
+  }
+  focus() {
+    this.hasFocus = true;
+    this.emit('focus');
+  }
+  blur() {
+    this.hasFocus = false;
+    this.emit('blur');
+  }
+  setSelectionRange() {}
+}
+
+test('a field with a format script shows its formatted text out of focus, its value in it', () => {
+  const { fe } = editor([]);
+  fe.focused = (i) => i.hasFocus;
+  const input = new FakeInput('2.5');
+  fe.formatted(input, 'price', '2.5', '$2.50');
+  assert.equal(input.value, '$2.50');
+  assert.equal(fe.rawValue(input), '2.5', 'the value sent is the value');
+  input.focus();
+  assert.equal(input.value, '2.5');
+  input.blur();
+  assert.equal(input.value, '$2.50', 'unchanged: formatted again');
+  input.focus();
+  input.value = '3';
+  input.emit('input');
+  input.blur();
+  assert.equal(input.value, '3', 'a new value waits for its own text');
+  assert.equal(fe.rawValue(input), '3');
+
+  // Typed before the page was made again: kept when the focus comes back.
+  const again = new FakeInput('2.5');
+  fe.formatted(again, 'price', '2.5', '$2.50');
+  again.value = '2.57';
+  again.focus();
+  assert.equal(again.value, '2.57');
+});
+
+test('the formatted text comes later: from the reply to Open', async () => {
+  const { fe, app } = editor([{ display: { price: '$1,234.50' } }]);
+  fe.focused = (i) => i.hasFocus;
+  fe.docId = 'd1';
+  const input = new FakeInput('1234.5');
+  const other = new FakeInput('7');
+  fe.formatted(input, 'price', '1234.5', undefined);
+  fe.formatted(other, 'qty', '7', undefined);
+  assert.equal(input.value, '1234.5');
+  await fe.fire('Open', null);
+  await app.chain;
+  assert.equal(input.value, '$1,234.50');
+  assert.equal(other.value, '7');
+  assert.deepEqual(app.info.display, { price: '$1,234.50' });
+  // A field being edited keeps what is typed.
+  input.focus();
+  input.value = '9';
+  fe.setDisplay({ price: '$5.00' });
+  assert.equal(input.value, '9');
+  // One no longer shown is let go.
+  other.isConnected = false;
+  fe.setDisplay({});
+  assert.ok(!fe.live.has(other));
+});
+
+test('keystrokes check the value of a formatted field, not its text', async () => {
+  const { fe, app, calls } = editor([{ event: { rc: false, value: '2.5', selStart: 3, selEnd: 3 } }]);
+  fe.focused = (i) => i.hasFocus;
+  fe.docId = 'd1';
+  const input = new FakeInput('2.5');
+  fe.bind(input, { field: 'price', page: 0, index: 1, kind: 'text', events: ['K', 'F'] });
+  fe.formatted(input, 'price', '2.5', '$2.50');
+  input.focus();
+  input.value = '2.5x';
+  input.emit('input');
+  await fe.idle(input);
+  await app.chain;
+  assert.equal(input.value, '2.5');
+  assert.deepEqual(calls.at(-1), { event: 'Keystroke', field: 'price', page: 0, index: 1, value: '2.5', selStart: 3, selEnd: 3, change: 'x', answers: [] });
+  input.blur();
+  assert.equal(input.value, '$2.50');
+});
