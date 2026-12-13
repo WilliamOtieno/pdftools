@@ -540,3 +540,58 @@ test('the notes of a reply go to the status line: scripts loaded again after the
   await fe.fire('MouseUp', { field: 'count' });
   assert.deepEqual(shown, [note]);
 });
+
+// Fill form's inputs (tools.js): what a page rebuild keeps of the input
+// that has the focus.
+const { Tools } = await import(pathToFileURL(`${dir}/tools.js`).href);
+
+function fillInput(value) {
+  const handlers = {};
+  return {
+    value,
+    selectionStart: 0,
+    selectionEnd: 0,
+    tagName: 'INPUT',
+    dataset: { index: '1' },
+    matches: (sel) => sel === '.form-input' || sel.startsWith('input:not'),
+    addEventListener(type, f) {
+      (handlers[type] ||= []).push(f);
+    },
+    async emit(type) {
+      for (const f of handlers[type] || []) await f();
+    },
+  };
+}
+
+test('a rebuild keeps typed text in the focused input, not text the field already has', async () => {
+  const filled = [];
+  const tools = Object.create(Tools.prototype);
+  tools.rebuilding = false;
+  tools.app = { formEvents: null, fillFields: async (v) => (filled.push(v), true) };
+  const v = { formLayer: { contains: () => true } };
+  const saved = globalThis.document;
+  try {
+    // Tabbed into Shout, typed nothing; a script then sets Shout to KIM.
+    const shout = fillInput('');
+    tools.sendValue(shout, { name: 'Shout', value: '' });
+    globalThis.document = { activeElement: shout };
+    let kept = tools.focusedField(v);
+    assert.equal(kept.value, null, 'nothing typed: the rebuilt input shows the field value');
+    const rebuilt = fillInput('KIM');
+    tools.sendValue(rebuilt, { name: 'Shout', value: 'KIM' });
+    await rebuilt.emit('blur');
+    assert.deepEqual(filled, [], 'leaving it does not send the old empty text');
+
+    // Typed "ab" that is not sent yet: kept across the rebuild, and sent.
+    const name = fillInput('');
+    tools.sendValue(name, { name: 'Name', value: '' });
+    name.value = 'ab';
+    globalThis.document = { activeElement: name };
+    kept = tools.focusedField(v);
+    assert.equal(kept.value, 'ab');
+    await name.emit('blur');
+    assert.deepEqual(filled, [{ Name: 'ab' }]);
+  } finally {
+    globalThis.document = saved;
+  }
+});

@@ -220,8 +220,10 @@ export class Tools {
     if (!info?.annotations) return;
     const anns = info.annotations.filter((a) => a.page === v.index);
     const widgets = anns.filter((a) => a.widget && !a.hidden && FILLABLE.has(a.widget.kind));
-    // Fill form also has the push buttons with an action, to click.
-    if (this.tool === 'form') this.decorateForm(v, anns.filter((a) => a.widget && !a.hidden && (FILLABLE.has(a.widget.kind) || (a.widget.kind === 'button' && a.widget.actions?.length))));
+    // Fill form also has the push buttons with an action, or (in an XFA
+    // form) a click script, to click.
+    const clickable = (w) => w.kind === 'button' && (w.actions?.length || this.app.xfaClickable(w.name));
+    if (this.tool === 'form') this.decorateForm(v, anns.filter((a) => a.widget && !a.hidden && (FILLABLE.has(a.widget.kind) || clickable(a.widget))));
     else if (this.tool !== 'prepare') this.decorateFields(v, widgets);
     for (const a of anns) {
       if (a.hidden || SKIP_SUBTYPES.has(a.subtype)) continue;
@@ -480,6 +482,11 @@ export class Tools {
         input.value = w.value || '';
         input.style.fontSize = `${fs}px`;
         this.sendValue(input, w);
+      } else if (w.kind === 'button' && this.app.xfaClickable(w.name)) {
+        // An XFA form's button: its click script runs on the server.
+        const f = this.app.xfaClickable(w.name);
+        input = el('button', { type: 'button', class: 'xfa-button', title: `${f?.label || w.name}: runs the form's click script` });
+        input.addEventListener('click', () => this.app.xfaClick(w.name));
       } else if (w.kind === 'signature') {
         input = el('button', { class: 'sig-field', title }, 'Click to sign');
         input.addEventListener('click', async () => {
@@ -496,7 +503,8 @@ export class Tools {
       Object.assign(input.style, style);
       Object.assign(input.dataset, { page: String(a.page), index: String(a.index) });
       // The form's scripts for focus, blur, the mouse and keystrokes.
-      if (w.actions?.length) this.app.formEvents?.bind(input, { field: w.name, page: a.page, index: a.index, kind: w.kind, events: w.actions });
+      // (An XFA button's click runs its XFA script only.)
+      if (w.actions?.length && !input.classList.contains('xfa-button')) this.app.formEvents?.bind(input, { field: w.name, page: a.page, index: a.index, kind: w.kind, events: w.actions });
       // Out of focus, a field with a format script shows its formatted text.
       const typed = (w.kind === 'text' && !w.password) || (w.kind === 'combo' && input.tagName === 'INPUT');
       if (typed && w.actions?.includes('F')) this.app.formEvents?.formatted(input, w.name, input.value, this.app.info?.display?.[w.name]);
@@ -521,6 +529,8 @@ export class Tools {
     };
     input.addEventListener('change', send);
     input.addEventListener('blur', send);
+    // Whether the input holds text the field does not have yet (focusedField).
+    input.unsent = () => value() !== sent;
   }
 
   /** Fill a list box that takes several items when its selection changes:
@@ -553,11 +563,14 @@ export class Tools {
     }
   }
 
-  /** The Fill form input of page `v` that has the focus, with its unsent text. */
+  /** The Fill form input of page `v` that has the focus, with its unsent text.
+   *  Text is kept only when something was typed that the field does not have
+   *  yet: otherwise the rebuilt input shows the field's value, which a script
+   *  may just have set, and leaving it must not send the old text back. */
   focusedField(v) {
     const e = document.activeElement;
     if (!e?.matches?.('.form-input') || !v.formLayer.contains(e)) return null;
-    const text = e.matches('input:not([type="checkbox"], [type="radio"]), textarea, select');
+    const text = e.matches('input:not([type="checkbox"], [type="radio"]), textarea, select') && (e.unsent?.() ?? true);
     const caret = text && e.tagName !== 'SELECT';
     return {
       index: e.dataset.index,
@@ -616,6 +629,7 @@ export class Tools {
 
   onPointerDown(v, ev) {
     if (ev.button !== 0) return;
+    if (this.picking) return this.dragBox(v, ev);
     const t = this.tool;
     if (t === 'note') return this.placeNote(v, ev);
     if (t === 'ink') return this.drawInk(v, ev);
@@ -629,7 +643,7 @@ export class Tools {
       this.editor.commit();
       return;
     }
-    const t = this.tool;
+    const t = this.picking ? 'pick' : this.tool;
     const [sx, sy] = this.local(v, ev);
     const preview = el('div', { class: `drag-preview ${t}` });
     if (t === 'ellipse') preview.style.borderRadius = '50%';
@@ -657,7 +671,8 @@ export class Tools {
       const w = Math.abs(ex - sx);
       const h = Math.abs(ey - sy);
       const box = [Math.min(sx, ex), Math.min(sy, ey), w, h];
-      if (t === 'text') this.startTextEditor(v, box, w < 8 && h < 8);
+      if (t === 'pick') this.finishPick(v, box, w < 8 && h < 8);
+      else if (t === 'text') this.startTextEditor(v, box, w < 8 && h < 8);
       else if (t === 'signature') this.placeSignature(v, box, w < 8 && h < 8);
       else if (t === 'image') this.placeImage(v, box, w < 8 && h < 8);
       else if (t === 'prepare') this.createField(v, box, w < 8 && h < 8);
@@ -788,6 +803,41 @@ export class Tools {
       rect = this.pdfRect(v, box[0], box[1], box[0] + box[2], box[1] + box[3]);
     }
     if (await this.app.placeImage(v.index, rect, img.dataUrl, 'Image')) await this.setTool('select');
+  }
+
+  /**
+   * Let the user drag a box on a page, the way Prepare form draws a field (a
+   * click places one of `size` points), whatever tool is selected; Escape
+   * cancels. Resolves with {page, rect} (PDF points) or null.
+   */
+  pickBox(size = FIELD_TYPES.signature.size) {
+    this.picking?.finish(null);
+    return new Promise((resolve) => {
+      const onKey = (ev) => {
+        if (ev.key !== 'Escape') return;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        finish(null);
+      };
+      const finish = (r) => {
+        if (this.picking?.finish !== finish) return;
+        this.picking = null;
+        document.body.classList.remove('picking-box');
+        document.removeEventListener('keydown', onKey, true);
+        resolve(r);
+      };
+      this.picking = { size, finish };
+      document.body.classList.add('picking-box');
+      document.addEventListener('keydown', onKey, true);
+    });
+  }
+
+  finishPick(v, box, clicked) {
+    const s = this.app.viewer.scale;
+    let [x, y, w, h] = box;
+    if (clicked) [w, h] = this.picking.size.map((n) => n * s);
+    else if (w < 4 || h < 4) return;
+    this.picking.finish({ page: v.index, rect: this.pdfRect(v, x, y, x + w, y + h) });
   }
 
   async createField(v, box, clicked) {

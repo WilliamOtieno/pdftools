@@ -1,0 +1,1551 @@
+//! The core of the JavaScript interpreter: values, objects and their
+//! properties as ECMAScript 5.1 defines them ([[GetOwnProperty]],
+//! [[DefineOwnProperty]], [[Get]], [[Put]], [[Delete]] with the array,
+//! string and arguments exotics), environments, conversions, calls and
+//! the bridge to the host. Statements and expressions are in exec.zig,
+//! the built-in objects in the b_*.zig files.
+
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+const sandbox = @import("../sandbox.zig");
+const ast = @import("ast.zig");
+const num = @import("num.zig");
+const regex = @import("regex.zig");
+const ustr = @import("str.zig");
+const exec = @import("exec.zig");
+const builtins = @import("builtins.zig");
+
+const Host = sandbox.Host;
+const HRef = sandbox.Ref;
+const HValue = sandbox.Value;
+const Diag = sandbox.Diag;
+
+pub const Error = sandbox.Error;
+pub const Err = sandbox.Error || error{Throw};
+
+pub const Value = union(enum) {
+    undefined,
+    null,
+    boolean: bool,
+    number: f64,
+    /// CESU-8 text (see str.zig).
+    string: []const u8,
+    object: *Object,
+
+    pub fn num(x: f64) Value {
+        return .{ .number = x };
+    }
+    pub fn str(s: []const u8) Value {
+        return .{ .string = s };
+    }
+    pub fn bool_(b: bool) Value {
+        return .{ .boolean = b };
+    }
+    pub fn obj(o: *Object) Value {
+        return .{ .object = o };
+    }
+    pub fn isCallable(v: Value) bool {
+        return v == .object and v.object.callable();
+    }
+};
+
+pub const Class = enum { object, array, arguments, function, error_, boolean, number, string, date, regexp, math, json, host, list };
+
+pub const Attrs = packed struct(u8) {
+    writable: bool = false,
+    enumerable: bool = false,
+    configurable: bool = false,
+    accessor: bool = false,
+    deleted: bool = false,
+    _pad: u3 = 0,
+
+    pub const all: Attrs = .{ .writable = true, .enumerable = true, .configurable = true };
+    /// Built-in methods: writable, configurable, not enumerable.
+    pub const hidden: Attrs = .{ .writable = true, .configurable = true };
+    pub const none: Attrs = .{};
+};
+
+pub const Prop = struct {
+    key: []const u8,
+    value: Value = .undefined,
+    getter: ?*Object = null,
+    setter: ?*Object = null,
+    attrs: Attrs,
+};
+
+/// An own property as found (virtual ones included).
+pub const Own = struct {
+    value: Value = .undefined,
+    getter: ?*Object = null,
+    setter: ?*Object = null,
+    attrs: Attrs,
+};
+
+/// A property descriptor: absent fields are null.
+pub const Desc = struct {
+    value: ?Value = null,
+    get: ?Value = null,
+    set: ?Value = null,
+    writable: ?bool = null,
+    enumerable: ?bool = null,
+    configurable: ?bool = null,
+
+    pub fn isAccessor(d: Desc) bool {
+        return d.get != null or d.set != null;
+    }
+    pub fn isData(d: Desc) bool {
+        return d.value != null or d.writable != null;
+    }
+    pub fn data(v: Value, a: Attrs) Desc {
+        return .{ .value = v, .writable = a.writable, .enumerable = a.enumerable, .configurable = a.configurable };
+    }
+};
+
+/// A property key: an array index or another string.
+pub const Key = union(enum) {
+    idx: u32,
+    str: []const u8,
+
+    pub fn of(s: []const u8) Key {
+        if (num.arrayIndex(s)) |i| return .{ .idx = i };
+        return .{ .str = s };
+    }
+
+    /// The key as text, in `buf` for an index.
+    pub fn text(k: Key, buf: *[10]u8) []const u8 {
+        return switch (k) {
+            .str => |s| s,
+            .idx => |i| std.fmt.bufPrint(buf, "{d}", .{i}) catch unreachable,
+        };
+    }
+
+    pub fn eqlStr(k: Key, s: []const u8) bool {
+        return k == .str and std.mem.eql(u8, k.str, s);
+    }
+};
+
+/// Properties in insertion order, with a hash index once there are many.
+pub const PropMap = struct {
+    list: std.ArrayList(Prop) = .empty,
+    index: std.StringHashMapUnmanaged(u32) = .empty,
+    dead: u32 = 0,
+    /// The last lookups by where the key text is (names in the syntax
+    /// tree stay put): checked against the key found, so never stale.
+    recent: [4]struct { at: u32 = 0, i: u32 = 0 } = @splat(.{}),
+
+    const indexed = 8;
+
+    pub fn find(m: *PropMap, key: []const u8) ?*Prop {
+        if (m.list.items.len > indexed) {
+            const at: u32 = @truncate(@intFromPtr(key.ptr));
+            const r = &m.recent[(at ^ (at >> 5)) & 3];
+            if (r.at == at and r.i < m.list.items.len) {
+                const p = &m.list.items[r.i];
+                if (!p.attrs.deleted and std.mem.eql(u8, p.key, key)) return p;
+            }
+            const i = m.index.get(key) orelse return null;
+            r.* = .{ .at = at, .i = i };
+            return &m.list.items[i];
+        }
+        for (m.list.items) |*p| if (!p.attrs.deleted and std.mem.eql(u8, p.key, key)) return p;
+        return null;
+    }
+
+    pub fn add(m: *PropMap, a: Allocator, p: Prop) !*Prop {
+        try m.list.append(a, p);
+        const n = m.list.items.len;
+        if (n == indexed + 1) {
+            for (m.list.items, 0..) |q, i| if (!q.attrs.deleted) try m.index.put(a, q.key, @intCast(i));
+        } else if (n > indexed + 1) try m.index.put(a, p.key, @intCast(n - 1));
+        return &m.list.items[n - 1];
+    }
+
+    pub fn remove(m: *PropMap, a: Allocator, key: []const u8) !void {
+        const p = m.find(key) orelse return;
+        p.attrs.deleted = true;
+        if (m.list.items.len > indexed) _ = m.index.remove(key);
+        m.dead += 1;
+        if (m.dead > 16 and m.dead * 2 > m.list.items.len) {
+            var w: usize = 0;
+            for (m.list.items) |q| if (!q.attrs.deleted) {
+                m.list.items[w] = q;
+                w += 1;
+            };
+            m.list.items.len = w;
+            m.dead = 0;
+            m.index.clearRetainingCapacity();
+            if (w > indexed) for (m.list.items, 0..) |q, i| try m.index.put(a, q.key, @intCast(i));
+        }
+    }
+};
+
+pub const NativeFn = *const fn (it: *Interp, c: *const Call) Err!Value;
+
+pub const Call = struct {
+    this: Value,
+    args: []const Value,
+    callee: *Object,
+    /// Set for `new`.
+    new_target: ?*Object = null,
+
+    pub fn arg(c: *const Call, i: usize) Value {
+        return if (i < c.args.len) c.args[i] else .undefined;
+    }
+};
+
+/// A built-in property, made with the others of its object when the
+/// object is first used.
+pub const Native = struct {
+    name: []const u8,
+    /// A method of `len` parameters ...
+    f: ?NativeFn = null,
+    len: u8 = 0,
+    /// ... or an accessor ...
+    get: ?NativeFn = null,
+    set: ?NativeFn = null,
+    /// ... or a value.
+    value: ?*const fn (it: *Interp) Err!Value = null,
+    /// ... or an accessor whose getter and setter are %ThrowTypeError%.
+    thrower: bool = false,
+    attrs: Attrs = Attrs.hidden,
+};
+
+pub const Func = union(enum) {
+    script: struct {
+        f: *const ast.Func,
+        env: *Env,
+        /// The `this` of an arrow function.
+        this: Value = .undefined,
+        /// The name given by where an anonymous function was defined.
+        name: ?[]const u8 = null,
+    },
+    native: struct {
+        f: NativeFn,
+        len: u8 = 0,
+        name: []const u8 = "",
+        ctor: bool = false,
+        /// Data of the function (a bound value).
+        data: Value = .undefined,
+    },
+    bound: struct { target: *Object, this: Value, args: []const Value },
+    host: struct { obj: HRef, name: []const u8 },
+};
+
+pub const Data = union(enum) {
+    none,
+    /// Boolean, Number and String objects.
+    prim: Value,
+    date: f64,
+    regexp: struct { re: *const regex.Regex, source: []const u8, flags: []const u8 },
+    func: Func,
+    arguments: struct { env: *Env, map: []?u32 },
+    host: HRef,
+    list: []const HRef,
+    /// An array iterator (Array.prototype.keys, values, entries): its
+    /// array, null once done.
+    array_iter: struct { target: ?*Object, i: u32 = 0, kind: IterKind },
+};
+
+pub const IterKind = enum { keys, values, entries };
+
+pub const Object = struct {
+    proto: ?*Object = null,
+    class: Class = .object,
+    extensible: bool = true,
+    /// The function's length, name and prototype are not made yet.
+    fn_pending: bool = false,
+    /// Some key of `props` is an array index.
+    index_props: bool = false,
+    length_writable: bool = true,
+    /// Built-in properties not made yet.
+    lazy: []const Native = &.{},
+    props: PropMap = .{},
+    /// Array elements (null for a hole), and the array length.
+    elems: std.ArrayList(?Value) = .empty,
+    length: u32 = 0,
+    data: Data = .none,
+
+    pub fn callable(o: *const Object) bool {
+        return o.data == .func;
+    }
+
+    pub fn isCtor(o: *const Object) bool {
+        return switch (o.data) {
+            .func => |f| switch (f) {
+                .script => |s| s.f.kind == .normal,
+                .native => |n| n.ctor,
+                .bound => |b| b.target.isCtor(),
+                .host => false,
+            },
+            else => false,
+        };
+    }
+};
+
+pub const Binding = struct {
+    name: []const u8,
+    value: Value = .undefined,
+    mutable: bool = true,
+    /// Out of its temporal dead zone.
+    init: bool = true,
+    /// Made by eval: delete removes it.
+    deletable: bool = false,
+    /// let, const or class.
+    lexical: bool = false,
+    /// The name of a named function expression: assignment is ignored
+    /// in sloppy code.
+    silent: bool = false,
+    dead: bool = false,
+};
+
+pub const Env = struct {
+    parent: ?*Env,
+    /// An object environment (the global object, `with`).
+    obj: ?*Object = null,
+    with: bool = false,
+    binds: std.ArrayList(Binding) = .empty,
+
+    pub fn find(e: *Env, name: []const u8) ?u32 {
+        for (e.binds.items, 0..) |*b, i| {
+            if (b.name.ptr == name.ptr and b.name.len == name.len and !b.dead) return @intCast(i);
+        }
+        for (e.binds.items, 0..) |*b, i| {
+            if (!b.dead and std.mem.eql(u8, b.name, name)) return @intCast(i);
+        }
+        return null;
+    }
+
+    pub fn add(e: *Env, a: Allocator, b: Binding) !u32 {
+        try e.binds.append(a, b);
+        return @intCast(e.binds.items.len - 1);
+    }
+};
+
+pub const Flow = enum { normal, break_, continue_, return_ };
+
+pub const ErrorKind = enum {
+    error_,
+    type_error,
+    range_error,
+    syntax_error,
+    reference_error,
+    eval_error,
+    uri_error,
+
+    pub fn name(k: ErrorKind) []const u8 {
+        return switch (k) {
+            .error_ => "Error",
+            .type_error => "TypeError",
+            .range_error => "RangeError",
+            .syntax_error => "SyntaxError",
+            .reference_error => "ReferenceError",
+            .eval_error => "EvalError",
+            .uri_error => "URIError",
+        };
+    }
+};
+
+/// The objects of the language, made when first used.
+pub const Intrinsic = enum {
+    object_proto,
+    function_proto,
+    array_proto,
+    string_proto,
+    number_proto,
+    boolean_proto,
+    date_proto,
+    regexp_proto,
+    error_proto,
+    type_error_proto,
+    range_error_proto,
+    syntax_error_proto,
+    reference_error_proto,
+    eval_error_proto,
+    uri_error_proto,
+    Object,
+    Function,
+    Array,
+    String,
+    Number,
+    Boolean,
+    Date,
+    RegExp,
+    Error,
+    TypeError,
+    RangeError,
+    SyntaxError,
+    ReferenceError,
+    EvalError,
+    URIError,
+    Math,
+    JSON,
+    eval,
+    throw_type_error,
+    console,
+    util,
+    app,
+    list_proto,
+    array_iterator_proto,
+};
+
+pub fn errorProto(k: ErrorKind) Intrinsic {
+    return @fromBackingInt(@intCast(@backingInt(Intrinsic.error_proto) + @backingInt(k)));
+}
+
+pub fn errorCtor(k: ErrorKind) Intrinsic {
+    return @fromBackingInt(@intCast(@backingInt(Intrinsic.Error) + @backingInt(k)));
+}
+
+const UnitCache = struct { ptr: usize = 0, len: usize = 0, units: usize = 0, ascii: bool = true, unit: usize = 0, byte: usize = 0 };
+
+const max_proto_chain = 100_000;
+
+pub const Interp = struct {
+    a: Allocator,
+    host: Host,
+    budget: *sandbox.Budget,
+    d: *Diag,
+    global: *Object,
+    /// The global object as an environment, and the top-level lexical
+    /// declarations above it.
+    global_obj_env: *Env,
+    global_env: *Env,
+    intrinsics: [std.enums.values(Intrinsic).len]?*Object = @splat(null),
+
+    // The running code.
+    this_val: Value = .undefined,
+    strict: bool = false,
+    /// Evaluating the parameters of a function.
+    in_params: bool = false,
+    /// Where `var` (and direct eval's var) declarations go.
+    var_env: *Env,
+    flow: Flow = .normal,
+    label: ?[]const u8 = null,
+    ret: Value = .undefined,
+
+    /// The exception in flight.
+    thrown: Value = .undefined,
+    line: u32 = 0,
+    throw_line: u32 = 0,
+    wrappers: std.AutoHashMapUnmanaged(usize, *Object) = .empty,
+    script_objects: std.AutoHashMapUnmanaged(usize, *Object) = .empty,
+    /// The template objects of tagged templates, by site.
+    templates: std.AutoHashMapUnmanaged(usize, *Object) = .empty,
+    seed: u64 = 0x2545F4914F6CDD1D,
+    unit_cache: UnitCache = .{},
+    /// The scripts of a Context: a top-level let or const may declare
+    /// again a name an earlier script declared (as consoles allow), so a
+    /// script can run more than once.
+    redeclare: bool = false,
+    /// A Context's: the code eval and the Function constructor parse,
+    /// with its functions (ast.Code), so that it can name them.
+    code_log: ?*std.ArrayList(ast.Code) = null,
+
+    pub fn init(a: Allocator, host: Host, budget: *sandbox.Budget, d: *Diag) Err!*Interp {
+        const it = try a.create(Interp);
+        const global = try a.create(Object);
+        global.* = .{ .lazy = &builtins.globals };
+        const genv = try a.create(Env);
+        genv.* = .{ .parent = null, .obj = global };
+        const lenv = try a.create(Env);
+        lenv.* = .{ .parent = genv };
+        it.* = .{ .a = a, .host = host, .budget = budget, .d = d, .global = global, .global_obj_env = genv, .global_env = lenv, .var_env = genv };
+        global.proto = try it.intrinsic(.object_proto);
+        it.this_val = .{ .object = global };
+        return it;
+    }
+
+    // Errors
+
+    pub fn throwError(it: *Interp, kind: ErrorKind, comptime f: []const u8, args: anytype) Err {
+        const msg = try std.fmt.allocPrint(it.a, f, args);
+        const o = try it.makeError(kind, msg);
+        return it.throwValue(.{ .object = o });
+    }
+
+    pub fn throwValue(it: *Interp, v: Value) Err {
+        it.thrown = v;
+        it.throw_line = it.line;
+        return error.Throw;
+    }
+
+    pub fn makeError(it: *Interp, kind: ErrorKind, msg: []const u8) Err!*Object {
+        const o = try it.newObject(try it.intrinsic(errorProto(kind)));
+        o.class = .error_;
+        _ = try o.props.add(it.a, .{ .key = "message", .value = .{ .string = msg }, .attrs = Attrs.hidden });
+        return o;
+    }
+
+    /// A host failure (error.ScriptError, described in the diag) as an
+    /// exception scripts can catch.
+    pub fn hostError(it: *Interp, e: sandbox.Error) Err {
+        if (e != error.ScriptError) return e;
+        const msg = it.host.diag().message;
+        const text = try ustr.fromUtf8(it.a, if (msg.len > 0) msg else "the form refused the operation");
+        return it.throwError(.error_, "{s}", .{text});
+    }
+
+    pub fn checkString(it: *Interp, n: usize) Err!void {
+        if (n > it.budget.limits.max_string) return it.throwError(.range_error, "string too long", .{});
+    }
+
+    pub fn step(it: *Interp, n: u64) Err!void {
+        try it.budget.step(n);
+    }
+
+    // Objects
+
+    pub fn intrinsic(it: *Interp, which: Intrinsic) Err!*Object {
+        const i = @backingInt(which);
+        if (it.intrinsics[i]) |o| return o;
+        const o = try it.a.create(Object);
+        o.* = .{};
+        it.intrinsics[i] = o;
+        try builtins.setup(it, which, o);
+        return o;
+    }
+
+    pub fn newObject(it: *Interp, proto: ?*Object) Err!*Object {
+        const o = try it.a.create(Object);
+        o.* = .{ .proto = proto };
+        return o;
+    }
+
+    pub fn newPlain(it: *Interp) Err!*Object {
+        return it.newObject(try it.intrinsic(.object_proto));
+    }
+
+    pub fn newArray(it: *Interp, items: []const Value) Err!*Object {
+        if (items.len > it.budget.limits.max_array) return it.throwError(.range_error, "array too long", .{});
+        const o = try it.newObject(try it.intrinsic(.array_proto));
+        o.class = .array;
+        try o.elems.ensureTotalCapacityPrecise(it.a, items.len);
+        for (items) |v| o.elems.appendAssumeCapacity(v);
+        o.length = @intCast(items.len);
+        return o;
+    }
+
+    pub fn newNative(it: *Interp, f: NativeFn, len: u8, name: []const u8) Err!*Object {
+        const o = try it.newObject(try it.intrinsic(.function_proto));
+        o.class = .function;
+        o.data = .{ .func = .{ .native = .{ .f = f, .len = len, .name = name } } };
+        o.fn_pending = true;
+        return o;
+    }
+
+    pub fn newClosure(it: *Interp, f: *const ast.Func, env: *Env, name: ?[]const u8) Err!*Object {
+        const o = try it.newObject(try it.intrinsic(.function_proto));
+        o.class = .function;
+        o.data = .{ .func = .{ .script = .{ .f = f, .env = env, .this = if (f.kind == .arrow) it.this_val else .undefined, .name = name } } };
+        o.fn_pending = true;
+        return o;
+    }
+
+    /// Make the built-in and function properties not made yet.
+    pub fn materialize(it: *Interp, o: *Object) Err!void {
+        if (o.fn_pending) {
+            o.fn_pending = false;
+            const f = o.data.func;
+            var len: f64 = 0;
+            var name: []const u8 = "";
+            switch (f) {
+                .script => |s| {
+                    len = @floatFromInt(s.f.length);
+                    name = s.name orelse s.f.name orelse "";
+                    if (s.f.kind == .getter or s.f.kind == .setter)
+                        name = try std.mem.concat(it.a, u8, &.{ if (s.f.kind == .getter) "get " else "set ", name });
+                },
+                .native => |n| {
+                    len = @floatFromInt(n.len);
+                    name = n.name;
+                },
+                .bound, .host => {},
+            }
+            const ro: Attrs = .{ .configurable = true };
+            if (f != .bound) {
+                _ = try o.props.add(it.a, .{ .key = "length", .value = Value.num(len), .attrs = ro });
+                _ = try o.props.add(it.a, .{ .key = "name", .value = Value.str(name), .attrs = ro });
+            }
+            if (f == .script and f.script.f.kind == .normal) {
+                const p = try it.newPlain();
+                _ = try p.props.add(it.a, .{ .key = "constructor", .value = .{ .object = o }, .attrs = Attrs.hidden });
+                _ = try o.props.add(it.a, .{ .key = "prototype", .value = .{ .object = p }, .attrs = .{ .writable = true } });
+            }
+        }
+        if (o.lazy.len > 0) {
+            const table = o.lazy;
+            o.lazy = &.{};
+            for (table) |n| {
+                // A property the script set first keeps its value.
+                if (o.props.find(n.name) != null) continue;
+                var p: Prop = .{ .key = n.name, .attrs = n.attrs };
+                if (n.f) |f| {
+                    p.value = .{ .object = try it.newNative(f, n.len, n.name) };
+                } else if (n.thrower) {
+                    p.attrs.accessor = true;
+                    p.attrs.writable = false;
+                    const t = try it.intrinsic(.throw_type_error);
+                    p.getter = t;
+                    p.setter = t;
+                } else if (n.get != null or n.set != null) {
+                    p.attrs.accessor = true;
+                    p.attrs.writable = false;
+                    if (n.get) |g| p.getter = try it.newNative(g, 0, try std.mem.concat(it.a, u8, &.{ "get ", n.name }));
+                    if (n.set) |s| p.setter = try it.newNative(s, 1, try std.mem.concat(it.a, u8, &.{ "set ", n.name }));
+                } else if (n.value) |make| {
+                    p.value = try make(it);
+                }
+                if (num.arrayIndex(n.name) != null) o.index_props = true;
+                _ = try o.props.add(it.a, p);
+            }
+        }
+    }
+
+    // [[GetOwnProperty]]
+
+    pub fn getOwn(it: *Interp, o: *Object, key: Key) Err!?Own {
+        if (o.fn_pending or o.lazy.len > 0) try it.materialize(o);
+        switch (o.class) {
+            .array => switch (key) {
+                .idx => |i| if (i < o.elems.items.len) {
+                    if (o.elems.items[i]) |v| return .{ .value = v, .attrs = Attrs.all };
+                },
+                .str => |s| if (std.mem.eql(u8, s, "length"))
+                    return .{ .value = Value.num(@floatFromInt(o.length)), .attrs = .{ .writable = o.length_writable } },
+            },
+            .string => if (o.data == .prim) {
+                const s = o.data.prim.string;
+                switch (key) {
+                    .idx => |i| if (try it.unitAt(s, i)) |u| return .{ .value = Value.str(try ustr.ofUnit(it.a, u)), .attrs = .{ .enumerable = true } },
+                    .str => |k| if (std.mem.eql(u8, k, "length")) return .{ .value = Value.num(@floatFromInt(it.unitLength(s))), .attrs = .{} },
+                }
+            },
+            .arguments => if (key == .idx) {
+                const m = o.data.arguments;
+                if (key.idx < m.map.len) if (m.map[key.idx]) |bi| {
+                    var buf: [10]u8 = undefined;
+                    if (o.props.find(key.text(&buf))) |p| {
+                        p.value = m.env.binds.items[bi].value;
+                        return .{ .value = p.value, .attrs = p.attrs };
+                    }
+                };
+            },
+            .host => {
+                var buf: [10]u8 = undefined;
+                const k = key.text(&buf);
+                if (o.props.find(k)) |p| return ownOf(p);
+                const got = it.host.get(it.a, o.data.host, try ustr.toUtf8(it.a, k)) catch |e| return it.hostError(e);
+                if (got) |v| return .{ .value = try it.fromHost(v), .attrs = Attrs.all };
+                return null;
+            },
+            .list => {
+                const refs = o.data.list;
+                switch (key) {
+                    .idx => |i| if (i < refs.len) return .{ .value = .{ .object = try it.wrap(refs[i]) }, .attrs = .{ .enumerable = true } },
+                    .str => |s| if (std.mem.eql(u8, s, "length")) return .{ .value = Value.num(@floatFromInt(refs.len)), .attrs = .{} },
+                }
+            },
+            else => {},
+        }
+        if (key == .idx and !o.index_props) return null;
+        var buf: [10]u8 = undefined;
+        const p = o.props.find(key.text(&buf)) orelse return null;
+        return ownOf(p);
+    }
+
+    fn ownOf(p: *const Prop) Own {
+        return .{ .value = p.value, .getter = p.getter, .setter = p.setter, .attrs = p.attrs };
+    }
+
+    pub fn getProperty(it: *Interp, o0: *Object, key: Key) Err!?Own {
+        var o: ?*Object = o0;
+        var n: usize = 0;
+        while (o) |x| : (o = x.proto) {
+            if (try it.getOwn(x, key)) |p| return p;
+            n += 1;
+            if (n > max_proto_chain) break;
+        }
+        return null;
+    }
+
+    pub fn hasProperty(it: *Interp, o: *Object, key: Key) Err!bool {
+        return (try it.getProperty(o, key)) != null;
+    }
+
+    pub fn hasOwn(it: *Interp, o: *Object, key: Key) Err!bool {
+        return (try it.getOwn(o, key)) != null;
+    }
+
+    // [[Get]]
+
+    pub fn getWith(it: *Interp, o: *Object, key: Key, receiver: Value) Err!Value {
+        // Fast path: an array element.
+        if (o.class == .array and key == .idx and key.idx < o.elems.items.len) {
+            if (o.elems.items[key.idx]) |v| return v;
+        }
+        const p = (try it.getProperty(o, key)) orelse return .undefined;
+        if (p.attrs.accessor) {
+            const g = p.getter orelse return .undefined;
+            return it.call(.{ .object = g }, receiver, &.{});
+        }
+        return p.value;
+    }
+
+    pub fn get(it: *Interp, o: *Object, key: Key) Err!Value {
+        return it.getWith(o, key, .{ .object = o });
+    }
+
+    pub fn getStr(it: *Interp, o: *Object, key: []const u8) Err!Value {
+        return it.get(o, Key.of(key));
+    }
+
+    /// GetValue of `base[key]` for any base (primitives through their
+    /// prototypes).
+    pub fn getV(it: *Interp, base: Value, key: Key) Err!Value {
+        switch (base) {
+            .object => |o| return it.get(o, key),
+            .string => |s| {
+                switch (key) {
+                    .idx => |i| if (try it.unitAt(s, i)) |u| return Value.str(try ustr.ofUnit(it.a, u)),
+                    .str => |k| if (std.mem.eql(u8, k, "length")) return Value.num(@floatFromInt(it.unitLength(s))),
+                }
+                return it.getWith(try it.intrinsic(.string_proto), key, base);
+            },
+            .number => return it.getWith(try it.intrinsic(.number_proto), key, base),
+            .boolean => return it.getWith(try it.intrinsic(.boolean_proto), key, base),
+            .undefined, .null => {
+                var buf: [10]u8 = undefined;
+                return it.throwError(.type_error, "cannot read property '{s}' of {s}", .{ key.text(&buf), if (base == .null) "null" else "undefined" });
+            },
+        }
+    }
+
+    // [[DefineOwnProperty]]
+
+    fn reject(it: *Interp, throw: bool, key: Key, comptime why: []const u8) Err!bool {
+        if (!throw) return false;
+        var buf: [10]u8 = undefined;
+        return it.throwError(.type_error, "cannot " ++ why ++ " property '{s}'", .{key.text(&buf)});
+    }
+
+    pub fn defineOwn(it: *Interp, o: *Object, key: Key, desc: Desc, throw: bool) Err!bool {
+        switch (o.class) {
+            .array => {
+                if (key.eqlStr("length")) return it.defineArrayLength(o, desc, throw);
+                if (key == .idx) {
+                    const i = key.idx;
+                    if (i >= o.length and !o.length_writable) return it.reject(throw, key, "define");
+                    if (!try it.defineGeneric(o, key, desc, throw)) return false;
+                    if (i >= o.length) o.length = i + 1;
+                    return true;
+                }
+            },
+            .arguments => if (key == .idx) {
+                const m = o.data.arguments;
+                const mapped = key.idx < m.map.len and m.map[key.idx] != null;
+                if (!mapped) return it.defineGeneric(o, key, desc, throw);
+                const bi = m.map[key.idx].?;
+                // Refresh the value first so the checks see it.
+                _ = try it.getOwn(o, key);
+                if (!try it.defineGeneric(o, key, desc, throw)) return false;
+                if (desc.isAccessor()) {
+                    m.map[key.idx] = null;
+                } else {
+                    if (desc.value) |v| m.env.binds.items[bi].value = v;
+                    if (desc.writable == false) m.map[key.idx] = null;
+                }
+                return true;
+            },
+            else => {},
+        }
+        return it.defineGeneric(o, key, desc, throw);
+    }
+
+    /// ES5 8.12.9.
+    pub fn defineGeneric(it: *Interp, o: *Object, key: Key, desc: Desc, throw: bool) Err!bool {
+        const cur = (try it.getOwn(o, key)) orelse {
+            if (!o.extensible) return it.reject(throw, key, "add");
+            var p: Prop = .{ .key = undefined, .attrs = .{ .enumerable = desc.enumerable orelse false, .configurable = desc.configurable orelse false } };
+            if (desc.isAccessor()) {
+                p.attrs.accessor = true;
+                if (desc.get) |g| p.getter = if (g == .object) g.object else null;
+                if (desc.set) |s| p.setter = if (s == .object) s.object else null;
+            } else {
+                p.value = desc.value orelse .undefined;
+                p.attrs.writable = desc.writable orelse false;
+            }
+            try it.storeNew(o, key, p);
+            return true;
+        };
+        // Nothing to change.
+        if (desc.value == null and desc.get == null and desc.set == null and desc.writable == null and desc.enumerable == null and desc.configurable == null) return true;
+        const ca = cur.attrs;
+        if (!ca.configurable) {
+            if (desc.configurable == true) return it.reject(throw, key, "redefine");
+            if (desc.enumerable) |e| if (e != ca.enumerable) return it.reject(throw, key, "redefine");
+        }
+        var next = cur;
+        if (desc.isAccessor() or desc.isData()) {
+            if (ca.accessor != desc.isAccessor()) {
+                if (!ca.configurable) return it.reject(throw, key, "redefine");
+                next = .{ .attrs = .{ .enumerable = ca.enumerable, .configurable = ca.configurable, .accessor = desc.isAccessor() } };
+            } else if (!ca.accessor) {
+                if (!ca.configurable and !ca.writable) {
+                    if (desc.writable == true) return it.reject(throw, key, "redefine");
+                    if (desc.value) |v| if (!sameValue(v, cur.value)) return it.reject(throw, key, "redefine");
+                }
+            } else if (!ca.configurable) {
+                if (desc.set) |s| if (!sameObj(s, cur.setter)) return it.reject(throw, key, "redefine");
+                if (desc.get) |g| if (!sameObj(g, cur.getter)) return it.reject(throw, key, "redefine");
+            }
+        }
+        if (desc.value) |v| next.value = v;
+        if (desc.writable) |w| next.attrs.writable = w;
+        if (desc.get) |g| next.getter = if (g == .object) g.object else null;
+        if (desc.set) |s| next.setter = if (s == .object) s.object else null;
+        if (desc.enumerable) |e| next.attrs.enumerable = e;
+        if (desc.configurable) |c| next.attrs.configurable = c;
+        if (next.attrs.accessor) next.attrs.writable = false;
+        try it.storeExisting(o, key, next);
+        return true;
+    }
+
+    fn sameObj(v: Value, o: ?*Object) bool {
+        return if (v == .object) o == v.object else o == null;
+    }
+
+    /// Store a new own property.
+    fn storeNew(it: *Interp, o: *Object, key: Key, p0: Prop) Err!void {
+        var p = p0;
+        if (o.class == .array and key == .idx and !p.attrs.accessor and p.attrs.writable and p.attrs.enumerable and p.attrs.configurable) {
+            const i = key.idx;
+            if (i < o.elems.items.len) {
+                o.elems.items[i] = p.value;
+                return;
+            }
+            // Dense up to the cap; past it, and far past the end, an
+            // element is a property of its own (a sparse array).
+            if ((i <= o.elems.items.len + 64 or i <= o.elems.items.len * 2) and i < it.budget.limits.max_array) {
+                try it.step(i + 1 - o.elems.items.len);
+                try o.elems.appendNTimes(it.a, null, i - o.elems.items.len);
+                try o.elems.append(it.a, p.value);
+                return;
+            }
+        }
+        p.key = switch (key) {
+            .str => |s| s,
+            .idx => |i| blk: {
+                if (o.props.list.items.len >= it.budget.limits.max_array) return it.throwError(.range_error, "too many elements", .{});
+                o.index_props = true;
+                break :blk try std.fmt.allocPrint(it.a, "{d}", .{i});
+            },
+        };
+        _ = try o.props.add(it.a, p);
+    }
+
+    /// Store a changed own property.
+    fn storeExisting(it: *Interp, o: *Object, key: Key, p: Own) Err!void {
+        const default = !p.attrs.accessor and p.attrs.writable and p.attrs.enumerable and p.attrs.configurable;
+        switch (o.class) {
+            .array => if (key == .idx and key.idx < o.elems.items.len and o.elems.items[key.idx] != null) {
+                if (default) {
+                    o.elems.items[key.idx] = p.value;
+                    return;
+                }
+                o.elems.items[key.idx] = null;
+                return it.storeNew(o, key, .{ .key = undefined, .value = p.value, .getter = p.getter, .setter = p.setter, .attrs = p.attrs });
+            },
+            .string => if (o.data == .prim) {
+                // Index and length properties never change (the checks
+                // allowed only what they already are).
+                if (key == .idx and key.idx < it.unitLength(o.data.prim.string)) return;
+                if (key.eqlStr("length")) return;
+            },
+            .host => {
+                var buf: [10]u8 = undefined;
+                if (o.props.find(key.text(&buf)) == null) {
+                    return it.storeNew(o, key, .{ .key = undefined, .value = p.value, .getter = p.getter, .setter = p.setter, .attrs = p.attrs });
+                }
+            },
+            .list => return,
+            else => {},
+        }
+        var buf: [10]u8 = undefined;
+        const q = o.props.find(key.text(&buf)) orelse return;
+        q.value = p.value;
+        q.getter = p.getter;
+        q.setter = p.setter;
+        q.attrs = p.attrs;
+    }
+
+    /// ES5 15.4.5.1 for "length".
+    fn defineArrayLength(it: *Interp, o: *Object, desc: Desc, throw: bool) Err!bool {
+        const key: Key = .{ .str = "length" };
+        const v = desc.value orelse {
+            if (desc.isAccessor() or desc.configurable == true or desc.enumerable == true) return it.reject(throw, key, "redefine");
+            if (desc.writable == true and !o.length_writable) return it.reject(throw, key, "redefine");
+            if (desc.writable == false) o.length_writable = false;
+            return true;
+        };
+        const new_len = try it.toUint32(v);
+        if (@as(f64, @floatFromInt(new_len)) != try it.toNumber(v)) return it.throwError(.range_error, "invalid array length", .{});
+        if (desc.isAccessor() or desc.configurable == true or desc.enumerable == true) return it.reject(throw, key, "redefine");
+        if (!o.length_writable) {
+            if (desc.writable == true) return it.reject(throw, key, "redefine");
+            if (new_len != o.length) return it.reject(throw, key, "redefine");
+            return true;
+        }
+        const ok = try it.setArrayLength(o, new_len);
+        if (desc.writable == false) o.length_writable = false;
+        if (!ok) return it.reject(throw, key, "shorten the array past a non-configurable");
+        return true;
+    }
+
+    /// Set an array's length, deleting the elements past it; false when a
+    /// non-configurable element stopped it.
+    pub fn setArrayLength(it: *Interp, o: *Object, new_len: u32) Err!bool {
+        if (new_len >= o.length) {
+            o.length = new_len;
+            return true;
+        }
+        if (o.elems.items.len > new_len) o.elems.items.len = new_len;
+        if (o.index_props) {
+            // Sparse elements past the new length, from the last.
+            var idx: std.ArrayList(u32) = .empty;
+            for (o.props.list.items) |p| if (!p.attrs.deleted) if (num.arrayIndex(p.key)) |i| if (i >= new_len) try idx.append(it.a, i);
+            std.mem.sort(u32, idx.items, {}, std.sort.desc(u32));
+            for (idx.items) |i| {
+                var buf: [10]u8 = undefined;
+                const k = (Key{ .idx = i }).text(&buf);
+                const p = o.props.find(k).?;
+                if (!p.attrs.configurable) {
+                    o.length = i + 1;
+                    return false;
+                }
+                try o.props.remove(it.a, k);
+            }
+        }
+        o.length = new_len;
+        return true;
+    }
+
+    // [[Put]]
+
+    /// ES5 8.12.5 with `receiver` the object written to.
+    pub fn put(it: *Interp, o: *Object, key: Key, v: Value, throw: bool) Err!void {
+        // Fast paths: a writable array element or own data property.
+        if (o.class == .array and key == .idx and key.idx < o.elems.items.len and o.elems.items[key.idx] != null) {
+            o.elems.items[key.idx] = v;
+            return;
+        }
+        switch (o.class) {
+            .object, .function, .error_, .date, .regexp, .math, .json, .boolean, .number => if (!o.fn_pending and o.lazy.len == 0) {
+                var buf: [10]u8 = undefined;
+                if (o.props.find(key.text(&buf))) |p| if (!p.attrs.accessor and p.attrs.writable) {
+                    p.value = v;
+                    return;
+                };
+            },
+            else => {},
+        }
+        if (o.class == .host) {
+            var buf: [10]u8 = undefined;
+            const k = key.text(&buf);
+            if (o.props.find(k) == null) {
+                const hv = try it.toHost(v);
+                if (it.host.set(it.a, o.data.host, try ustr.toUtf8(it.a, k), hv) catch |e| return it.hostError(e)) return;
+            }
+        }
+        if (try it.getOwn(o, key)) |own| {
+            if (own.attrs.accessor) {
+                const s = own.setter orelse {
+                    _ = try it.reject(throw, key, "set getter-only");
+                    return;
+                };
+                _ = try it.call(.{ .object = s }, .{ .object = o }, &.{v});
+                return;
+            }
+            if (!own.attrs.writable) {
+                _ = try it.reject(throw, key, "assign to read-only");
+                return;
+            }
+            _ = try it.defineOwn(o, key, .{ .value = v }, throw);
+            return;
+        }
+        if (o.proto) |p| if (try it.getProperty(p, key)) |inh| {
+            if (inh.attrs.accessor) {
+                const s = inh.setter orelse {
+                    _ = try it.reject(throw, key, "set getter-only");
+                    return;
+                };
+                _ = try it.call(.{ .object = s }, .{ .object = o }, &.{v});
+                return;
+            }
+            if (!inh.attrs.writable) {
+                _ = try it.reject(throw, key, "assign to read-only");
+                return;
+            }
+        };
+        if (!o.extensible) {
+            _ = try it.reject(throw, key, "add");
+            return;
+        }
+        _ = try it.defineOwn(o, key, Desc.data(v, Attrs.all), throw);
+    }
+
+    /// PutValue on any base: primitives (ES5 8.7.2).
+    pub fn putV(it: *Interp, base: Value, key: Key, v: Value, throw: bool) Err!void {
+        switch (base) {
+            .object => |o| return it.put(o, key, v, throw),
+            .undefined, .null => {
+                var buf: [10]u8 = undefined;
+                return it.throwError(.type_error, "cannot set property '{s}' of {s}", .{ key.text(&buf), if (base == .null) "null" else "undefined" });
+            },
+            else => {
+                const o = try it.toObject(base);
+                if (try it.getOwn(o, key)) |own| {
+                    if (!own.attrs.accessor) {
+                        _ = try it.reject(throw, key, "assign to read-only");
+                        return;
+                    }
+                }
+                if (try it.getProperty(o, key)) |p| {
+                    if (p.attrs.accessor) {
+                        if (p.setter) |s| {
+                            _ = try it.call(.{ .object = s }, base, &.{v});
+                            return;
+                        }
+                    }
+                }
+                _ = try it.reject(throw, key, "create");
+            },
+        }
+    }
+
+    // [[Delete]]
+
+    pub fn delete(it: *Interp, o: *Object, key: Key, throw: bool) Err!bool {
+        const own = (try it.getOwn(o, key)) orelse return true;
+        if (!own.attrs.configurable) return it.reject(throw, key, "delete");
+        switch (o.class) {
+            .array => if (key == .idx and key.idx < o.elems.items.len and o.elems.items[key.idx] != null) {
+                o.elems.items[key.idx] = null;
+                return true;
+            },
+            .arguments => if (key == .idx) {
+                const m = o.data.arguments;
+                if (key.idx < m.map.len) m.map[key.idx] = null;
+            },
+            .host => {},
+            else => {},
+        }
+        var buf: [10]u8 = undefined;
+        try o.props.remove(it.a, key.text(&buf));
+        return true;
+    }
+
+    // Own keys, in order: indices ascending, then the other keys as
+    // they were added.
+
+    pub fn ownKeys(it: *Interp, o: *Object, only_enumerable: bool) Err![]Key {
+        if (o.fn_pending or o.lazy.len > 0) try it.materialize(o);
+        var idx: std.ArrayList(u32) = .empty;
+        var strs: std.ArrayList(Key) = .empty;
+        switch (o.class) {
+            .array => {
+                try it.step(o.elems.items.len / 16 + 1);
+                for (o.elems.items, 0..) |e, i| if (e != null) try idx.append(it.a, @intCast(i));
+                if (!only_enumerable) try strs.append(it.a, .{ .str = "length" });
+            },
+            .string => if (o.data == .prim) {
+                const n = it.unitLength(o.data.prim.string);
+                try it.step(n / 16 + 1);
+                for (0..n) |i| try idx.append(it.a, @intCast(i));
+                if (!only_enumerable) try strs.append(it.a, .{ .str = "length" });
+            },
+            .list => {
+                for (0..o.data.list.len) |i| try idx.append(it.a, @intCast(i));
+                if (!only_enumerable) try strs.append(it.a, .{ .str = "length" });
+            },
+            else => {},
+        }
+        const dense_end = idx.items.len;
+        for (o.props.list.items) |p| {
+            if (p.attrs.deleted) continue;
+            if (only_enumerable and !p.attrs.enumerable) continue;
+            if (num.arrayIndex(p.key)) |i| {
+                try idx.append(it.a, i);
+            } else try strs.append(it.a, .{ .str = p.key });
+        }
+        if (idx.items.len > dense_end) std.mem.sort(u32, idx.items, {}, std.sort.asc(u32));
+        const out = try it.a.alloc(Key, idx.items.len + strs.items.len);
+        for (idx.items, 0..) |i, k| out[k] = .{ .idx = i };
+        @memcpy(out[idx.items.len..], strs.items);
+        return out;
+    }
+
+    // Conversions
+
+    pub fn toBoolean(v: Value) bool {
+        return switch (v) {
+            .undefined, .null => false,
+            .boolean => |b| b,
+            .number => |x| !(x == 0 or std.math.isNan(x)),
+            .string => |s| s.len > 0,
+            .object => true,
+        };
+    }
+
+    pub const Hint = enum { default, number, string };
+
+    pub fn toPrimitive(it: *Interp, v: Value, hint: Hint) Err!Value {
+        const o = switch (v) {
+            .object => |o| o,
+            else => return v,
+        };
+        if (o.class == .host) {
+            const name = (it.host.get(it.a, o.data.host, "className") catch null) orelse HValue{ .string = "XFAObject" };
+            const cls = switch (name) {
+                .string => |s| s,
+                else => "XFAObject",
+            };
+            return .{ .string = try std.fmt.allocPrint(it.a, "[object {s}]", .{try ustr.fromUtf8(it.a, cls)}) };
+        }
+        if (o.class == .list) return .{ .string = "[object XFAObject]" };
+        const h: Hint = if (hint == .default) (if (o.class == .date) .string else .number) else hint;
+        const order = if (h == .string) [2][]const u8{ "toString", "valueOf" } else [2][]const u8{ "valueOf", "toString" };
+        for (order) |name| {
+            const f = try it.get(o, .{ .str = name });
+            if (f.isCallable()) {
+                const r = try it.call(f, v, &.{});
+                if (r != .object) return r;
+            }
+        }
+        return it.throwError(.type_error, "cannot convert object to primitive value", .{});
+    }
+
+    pub fn toNumber(it: *Interp, v: Value) Err!f64 {
+        return switch (v) {
+            .undefined => std.math.nan(f64),
+            .null => 0,
+            .boolean => |b| if (b) 1 else 0,
+            .number => |x| x,
+            .string => |s| num.stringToNumber(s),
+            .object => it.toNumber(try it.toPrimitive(v, .number)),
+        };
+    }
+
+    pub fn toInteger(it: *Interp, v: Value) Err!f64 {
+        return num.toInteger(try it.toNumber(v));
+    }
+
+    pub fn toInt32(it: *Interp, v: Value) Err!i32 {
+        if (v == .number) return num.int32(v.number);
+        return num.int32(try it.toNumber(v));
+    }
+
+    pub fn toUint32(it: *Interp, v: Value) Err!u32 {
+        if (v == .number) return num.uint32(v.number);
+        return num.uint32(try it.toNumber(v));
+    }
+
+    pub fn toString(it: *Interp, v: Value) Err![]const u8 {
+        return switch (v) {
+            .undefined => "undefined",
+            .null => "null",
+            .boolean => |b| if (b) "true" else "false",
+            .number => |x| try num.toString(it.a, x),
+            .string => |s| s,
+            .object => it.toString(try it.toPrimitive(v, .string)),
+        };
+    }
+
+    pub fn toObject(it: *Interp, v: Value) Err!*Object {
+        switch (v) {
+            .object => |o| return o,
+            .undefined, .null => return it.throwError(.type_error, "cannot convert {s} to object", .{if (v == .null) "null" else "undefined"}),
+            .boolean => {
+                const o = try it.newObject(try it.intrinsic(.boolean_proto));
+                o.class = .boolean;
+                o.data = .{ .prim = v };
+                return o;
+            },
+            .number => {
+                const o = try it.newObject(try it.intrinsic(.number_proto));
+                o.class = .number;
+                o.data = .{ .prim = v };
+                return o;
+            },
+            .string => {
+                const o = try it.newObject(try it.intrinsic(.string_proto));
+                o.class = .string;
+                o.data = .{ .prim = v };
+                return o;
+            },
+        }
+    }
+
+    pub fn toKey(it: *Interp, v: Value) Err!Key {
+        switch (v) {
+            .number => |x| {
+                if (x >= 0 and x < 4294967295.0 and @trunc(x) == x) return .{ .idx = @intFromFloat(x) };
+                return Key.of(try num.toString(it.a, x));
+            },
+            .string => |s| return Key.of(s),
+            else => return Key.of(try it.toString(try it.toPrimitive(v, .string))),
+        }
+    }
+
+    pub fn keyValue(it: *Interp, k: Key) Err!Value {
+        return switch (k) {
+            .str => |s| Value.str(s),
+            .idx => |i| Value.str(try std.fmt.allocPrint(it.a, "{d}", .{i})),
+        };
+    }
+
+    pub fn typeOf(v: Value) []const u8 {
+        return switch (v) {
+            .undefined => "undefined",
+            .null => "object",
+            .boolean => "boolean",
+            .number => "number",
+            .string => "string",
+            .object => |o| if (o.callable()) "function" else "object",
+        };
+    }
+
+    // Strings by code unit
+
+    /// Facts about the last string indexed, so loops over a string stay
+    /// linear.
+    fn unitInfo(it: *Interp, s: []const u8) *UnitCache {
+        const c = &it.unit_cache;
+        if (c.ptr != @intFromPtr(s.ptr) or c.len != s.len) {
+            c.* = .{ .ptr = @intFromPtr(s.ptr), .len = s.len };
+            var units: usize = 0;
+            for (s) |b| {
+                if (b & 0xC0 != 0x80) units += 1;
+            }
+            c.units = units;
+            c.ascii = units == s.len;
+            it.budget.step(s.len / 256) catch {};
+        }
+        return c;
+    }
+
+    pub fn unitLength(it: *Interp, s: []const u8) usize {
+        if (s.len < 16) return if (ustr.isAscii(s)) s.len else ustr.length(s);
+        return it.unitInfo(s).units;
+    }
+
+    /// The code unit at index `i`, null past the end.
+    pub fn unitAt(it: *Interp, s: []const u8, i: usize) Err!?u16 {
+        if (i >= s.len) return null;
+        const off = (try it.unitOffset(s, i)) orelse return null;
+        return ustr.unitAt(s, off)[0];
+    }
+
+    /// The byte offset of unit `i` (null past the end).
+    pub fn unitOffset(it: *Interp, s: []const u8, i: usize) Err!?usize {
+        if (s.len < 16 and ustr.isAscii(s)) return if (i < s.len) i else null;
+        const c = it.unitInfo(s);
+        if (c.ascii) return if (i < s.len) i else null;
+        if (i >= c.units) return null;
+        var unit: usize = 0;
+        var byte: usize = 0;
+        if (i >= c.unit) {
+            unit = c.unit;
+            byte = c.byte;
+        }
+        try it.step((i - unit) / 64 + 1);
+        while (unit < i and byte < s.len) {
+            _, const n = ustr.unitAt(s, byte);
+            byte += n;
+            unit += 1;
+        }
+        c.unit = unit;
+        c.byte = byte;
+        return byte;
+    }
+
+    /// Units `from..to` of `s`.
+    pub fn unitSlice(it: *Interp, s: []const u8, from: usize, to: usize) Err![]const u8 {
+        if (from >= to) return "";
+        const i = (try it.unitOffset(s, from)) orelse return "";
+        const j = (try it.unitOffset(s, to)) orelse s.len;
+        return s[i..j];
+    }
+
+    pub fn concat(it: *Interp, x: []const u8, y: []const u8) Err![]const u8 {
+        if (x.len == 0) return y;
+        if (y.len == 0) return x;
+        try it.checkString(x.len + y.len);
+        return std.mem.concat(it.a, u8, &.{ x, y });
+    }
+
+    // Calls
+
+    pub fn call(it: *Interp, fv: Value, this: Value, args: []const Value) Err!Value {
+        if (fv != .object or !fv.object.callable()) return it.throwError(.type_error, "not a function", .{});
+        return it.callObj(fv.object, this, args, null);
+    }
+
+    pub fn construct(it: *Interp, f: *Object, args: []const Value) Err!Value {
+        if (!f.isCtor()) return it.throwError(.type_error, "not a constructor", .{});
+        return it.callObj(f, .undefined, args, f);
+    }
+
+    fn callObj(it: *Interp, fo: *Object, this: Value, args: []const Value, new_target: ?*Object) Err!Value {
+        try it.budget.step(1);
+        try it.budget.checkStack();
+        try it.budget.enterCall();
+        defer it.budget.leaveCall();
+        const line = it.line;
+        defer it.line = line;
+        switch (fo.data.func) {
+            .native => |n| {
+                var c: Call = .{ .this = this, .args = args, .callee = fo, .new_target = new_target };
+                return n.f(it, &c);
+            },
+            .bound => |b| {
+                const all = try std.mem.concat(it.a, Value, &.{ b.args, args });
+                if (new_target != null) return it.construct(b.target, all);
+                return it.callObj(b.target, b.this, all, null);
+            },
+            .host => |m| {
+                const hargs = try it.a.alloc(HValue, args.len);
+                for (args, 0..) |x, i| hargs[i] = try it.toHost(x);
+                const r = it.host.call(it.a, m.obj, m.name, hargs) catch |e| return it.hostError(e);
+                const v = r orelse return it.throwError(.type_error, "{s} is not a function", .{m.name});
+                return it.fromHost(v);
+            },
+            .script => |s| {
+                if (new_target) |nt| {
+                    const pv = try it.get(nt, .{ .str = "prototype" });
+                    const proto = if (pv == .object) pv.object else try it.intrinsic(.object_proto);
+                    const obj = try it.newObject(proto);
+                    const r = try exec.callScript(it, fo, s.f, s.env, .{ .object = obj }, args);
+                    return if (r == .object) r else .{ .object = obj };
+                }
+                return exec.callScript(it, fo, s.f, s.env, if (s.f.kind == .arrow) s.this else this, args);
+            },
+        }
+    }
+
+    pub fn instanceOf(it: *Interp, v: Value, f: Value) Err!bool {
+        if (f != .object or !f.object.callable()) return it.throwError(.type_error, "right-hand side of instanceof is not callable", .{});
+        var fo = f.object;
+        while (fo.data.func == .bound) fo = fo.data.func.bound.target;
+        if (v != .object) return false;
+        const pv = try it.get(fo, .{ .str = "prototype" });
+        if (pv != .object) return it.throwError(.type_error, "function has non-object prototype in instanceof check", .{});
+        var o = v.object.proto;
+        var n: usize = 0;
+        while (o) |x| : (o = x.proto) {
+            if (x == pv.object) return true;
+            n += 1;
+            if (n > max_proto_chain) break;
+        }
+        return false;
+    }
+
+    // Arrays and array-likes
+
+    pub fn lengthOf(it: *Interp, o: *Object) Err!u32 {
+        if (o.class == .array) return o.length;
+        return it.toUint32(try it.get(o, .{ .str = "length" }));
+    }
+
+    /// The elements of an array-like (for apply and spread).
+    pub fn listOf(it: *Interp, v: Value) Err![]Value {
+        if (v == .undefined or v == .null) return &.{};
+        if (v != .object) return it.throwError(.type_error, "argument list is not an object", .{});
+        const o = v.object;
+        const n = try it.lengthOf(o);
+        if (n > it.budget.limits.max_array) return it.throwError(.range_error, "too many arguments", .{});
+        const out = try it.a.alloc(Value, n);
+        try it.step(n / 8 + 1);
+        for (out, 0..) |*x, i| x.* = try it.get(o, .{ .idx = @intCast(i) });
+        return out;
+    }
+
+    // Property descriptors as objects
+
+    pub fn fromDesc(it: *Interp, p: Own) Err!Value {
+        const o = try it.newPlain();
+        if (p.attrs.accessor) {
+            try it.addData(o, "get", if (p.getter) |g| Value.obj(g) else .undefined);
+            try it.addData(o, "set", if (p.setter) |s| Value.obj(s) else .undefined);
+        } else {
+            try it.addData(o, "value", p.value);
+            try it.addData(o, "writable", Value.bool_(p.attrs.writable));
+        }
+        try it.addData(o, "enumerable", Value.bool_(p.attrs.enumerable));
+        try it.addData(o, "configurable", Value.bool_(p.attrs.configurable));
+        return .{ .object = o };
+    }
+
+    /// Add an enumerable data property to a fresh object.
+    pub fn addData(it: *Interp, o: *Object, key: []const u8, v: Value) Err!void {
+        _ = try it.defineOwn(o, Key.of(key), Desc.data(v, Attrs.all), false);
+    }
+
+    pub fn toDesc(it: *Interp, v: Value) Err!Desc {
+        if (v != .object) return it.throwError(.type_error, "property description must be an object", .{});
+        const o = v.object;
+        var d: Desc = .{};
+        if (try it.hasProperty(o, .{ .str = "enumerable" })) d.enumerable = toBoolean(try it.get(o, .{ .str = "enumerable" }));
+        if (try it.hasProperty(o, .{ .str = "configurable" })) d.configurable = toBoolean(try it.get(o, .{ .str = "configurable" }));
+        if (try it.hasProperty(o, .{ .str = "value" })) d.value = try it.get(o, .{ .str = "value" });
+        if (try it.hasProperty(o, .{ .str = "writable" })) d.writable = toBoolean(try it.get(o, .{ .str = "writable" }));
+        if (try it.hasProperty(o, .{ .str = "get" })) {
+            const g = try it.get(o, .{ .str = "get" });
+            if (g != .undefined and !g.isCallable()) return it.throwError(.type_error, "getter must be a function", .{});
+            d.get = g;
+        }
+        if (try it.hasProperty(o, .{ .str = "set" })) {
+            const s = try it.get(o, .{ .str = "set" });
+            if (s != .undefined and !s.isCallable()) return it.throwError(.type_error, "setter must be a function", .{});
+            d.set = s;
+        }
+        if (d.isAccessor() and d.isData()) return it.throwError(.type_error, "a property cannot both have accessors and a value or writable", .{});
+        return d;
+    }
+
+    // The host
+
+    pub fn wrap(it: *Interp, r: HRef) Err!*Object {
+        const key = @intFromPtr(r.ptr) ^ (@as(usize, r.kind) << 1);
+        if (it.wrappers.get(key)) |o| if (o.data.host.eql(r)) return o;
+        const o = try it.newPlain();
+        o.class = .host;
+        o.data = .{ .host = r };
+        try it.wrappers.put(it.a, key, o);
+        return o;
+    }
+
+    pub fn fromHost(it: *Interp, v: HValue) Err!Value {
+        return switch (v) {
+            .undefined => .undefined,
+            .null => .null,
+            .boolean => |b| .{ .boolean = b },
+            .number => |x| .{ .number = x },
+            .string => |s| .{ .string = try ustr.fromUtf8(it.a, s) },
+            .ref => |r| .{ .object = try it.wrap(r) },
+            .list => |refs| blk: {
+                const o = try it.newObject(try it.intrinsic(.list_proto));
+                o.class = .list;
+                o.data = .{ .list = refs };
+                break :blk .{ .object = o };
+            },
+            .method => |m| blk: {
+                const o = try it.newObject(try it.intrinsic(.function_proto));
+                o.class = .function;
+                o.data = .{ .func = .{ .host = .{ .obj = m.obj, .name = m.name } } };
+                break :blk .{ .object = o };
+            },
+            .script => |so| .{ .object = try exec.scriptObject(it, so.key, so.text, so.javascript) },
+            .array => |items| blk: {
+                try it.step(items.len / 16);
+                const o = try it.newArray(&.{});
+                if (items.len > it.budget.limits.max_array) return it.throwError(.range_error, "array too long", .{});
+                try o.elems.ensureTotalCapacityPrecise(it.a, items.len);
+                for (items) |x| try o.elems.append(it.a, try it.fromHost(x));
+                o.length = @intCast(items.len);
+                break :blk .{ .object = o };
+            },
+            .object => |members| blk: {
+                try it.step(members.len / 16);
+                const o = try it.newPlain();
+                for (members) |m| {
+                    const key = Key.of(try ustr.fromUtf8(it.a, m.key));
+                    _ = try it.defineOwn(o, key, Desc.data(try it.fromHost(m.value), Attrs.all), true);
+                }
+                break :blk .{ .object = o };
+            },
+        };
+    }
+
+    pub fn toHost(it: *Interp, v: Value) Err!HValue {
+        return switch (v) {
+            .undefined => .undefined,
+            .null => .null,
+            .boolean => |b| .{ .boolean = b },
+            .number => |x| .{ .number = x },
+            .string => |s| .{ .string = try ustr.toUtf8(it.a, s) },
+            .object => |o| switch (o.data) {
+                .host => |r| .{ .ref = r },
+                .list => |refs| .{ .list = refs },
+                .func => |f| switch (f) {
+                    .host => |m| .{ .method = .{ .obj = m.obj, .name = m.name } },
+                    else => .{ .string = try ustr.toUtf8(it.a, try it.toString(v)) },
+                },
+                else => if (it.host.vt.structured and (o.class == .array or o.class == .object))
+                    try it.toHostStructured(o, 0)
+                else
+                    .{ .string = try ustr.toUtf8(it.a, try it.toString(v)) },
+            },
+        };
+    }
+
+    /// An array or plain object by value, for hosts that take them
+    /// (VTable.structured); nested ones down to a depth of 8 (deeper
+    /// ones, and cycles, end as undefined). An object gives its own
+    /// enumerable properties in order.
+    fn toHostStructured(it: *Interp, o: *Object, depth: usize) Err!HValue {
+        if (depth >= 8) return .undefined;
+        if (o.class == .array) {
+            const n = o.length;
+            if (n > it.budget.limits.max_array) return it.throwError(.range_error, "array too long", .{});
+            try it.step(1 + n / 16);
+            const out = try it.a.alloc(HValue, n);
+            for (out, 0..) |*y, i| y.* = try it.elementToHost(try it.get(o, .{ .idx = @intCast(i) }), depth + 1);
+            return .{ .array = out };
+        }
+        const keys = try it.ownKeys(o, true);
+        try it.step(1 + keys.len / 16);
+        const out = try it.a.alloc(sandbox.Member, keys.len);
+        for (keys, out) |k, *m| {
+            var buf: [10]u8 = undefined;
+            const text = switch (k) {
+                .str => |t| try ustr.toUtf8(it.a, t),
+                .idx => try it.a.dupe(u8, k.text(&buf)),
+            };
+            m.* = .{ .key = text, .value = try it.elementToHost(try it.get(o, k), depth + 1) };
+        }
+        return .{ .object = out };
+    }
+
+    fn elementToHost(it: *Interp, v: Value, depth: usize) Err!HValue {
+        if (v == .object and (v.object.class == .array or v.object.class == .object))
+            return it.toHostStructured(v.object, depth);
+        return it.toHost(v);
+    }
+};
+
+pub fn sameValue(x: Value, y: Value) bool {
+    if (x == .number and y == .number) {
+        const a = x.number;
+        const b = y.number;
+        if (std.math.isNan(a)) return std.math.isNan(b);
+        if (a == 0 and b == 0) return std.math.signbit(a) == std.math.signbit(b);
+        return a == b;
+    }
+    return strictEquals(x, y);
+}
+
+pub fn sameValueZero(x: Value, y: Value) bool {
+    if (x == .number and y == .number and std.math.isNan(x.number)) return std.math.isNan(y.number);
+    return strictEquals(x, y);
+}
+
+pub fn strictEquals(x: Value, y: Value) bool {
+    return switch (x) {
+        .undefined => y == .undefined,
+        .null => y == .null,
+        .boolean => |b| y == .boolean and y.boolean == b,
+        .number => |n| y == .number and y.number == n,
+        .string => |s| y == .string and std.mem.eql(u8, s, y.string),
+        .object => |o| y == .object and y.object == o,
+    };
+}

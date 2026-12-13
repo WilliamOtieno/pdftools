@@ -1,0 +1,98 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 7 0 R /NeedsRendering true >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<<  /Length 241 >>
+stream
+BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL
+(Please wait...) Tj T*
+() Tj T*
+(If this message is not eventually replaced by the proper contents of the document, your PDF) Tj T*
+(viewer may not be able to display this type of document.) Tj T*
+ET
+
+endstream
+endobj
+6 0 obj
+<<  /Length 7775 >>
+stream
+<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/" timeStamp="2024-05-02T09:30:00Z" uuid="6c1f8a6e-3f0b-4a7d-9c42-1d2f3e4a5b6c">
+<config xmlns="http://www.xfa.org/schema/xci/3.1/">
+<agent name="designer">
+   <destination>pdf</destination>
+   <pdf>
+      <fontInfo/>
+   </pdf>
+</agent>
+<present>
+   <pdf>
+      <version>1.7</version>
+      <adobeExtensionLevel>8</adobeExtensionLevel>
+   </pdf>
+   <common/>
+   <xdp>
+      <packets>*</packets>
+   </xdp>
+</present>
+</config>
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" locale="en_US">
+<pageSet><pageArea name="Page1" id="Page1"><medium stock="letter" short="8.5in" long="11in"/><contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>
+<draw name="Title" w="7.5in" h="0.5in" x="0in" y="0in"><font typeface="Times New Roman" size="18pt" weight="bold"/><para hAlign="center" vAlign="middle"/><value><text>Draws and fields</text></value></draw>
+<draw name="Box" w="2in" h="1in" x="0in" y="0.6in"><value><rectangle><edge thickness="2pt"><color value="0,0,255"/></edge><corner join="round" radius="0.15in"/><fill><color value="255,255,0"/></fill></rectangle></value></draw>
+<draw name="Diagonal" w="1in" h="1in" x="2.2in" y="0.6in"><value><line slope="/"><edge thickness="2pt"><color value="255,0,0"/></edge></line></value></draw>
+<draw name="Circle" w="1in" h="1in" x="3.4in" y="0.6in"><value><arc circular="1"><edge thickness="2pt"><color value="0,128,0"/></edge><fill><color value="200,255,200"/></fill></arc></value></draw>
+<draw name="Logo" w="1in" h="1in" x="4.6in" y="0.6in"><value><image contentType="image/png">iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAGElEQVR42mP4z8AARGDiPwMKB0LBhJA4AJ6jD/EhJkfGAAAAAElFTkSuQmCC</image></value></draw>
+<draw name="Rich" w="3.5in" h="0.8in" x="0in" y="1.8in"><font typeface="Helvetica" size="10pt"/><value><exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml"><p>First <b>bold</b> paragraph.</p><p>Second paragraph.</p></body></exData></value></draw>
+<draw name="Framed" w="3.5in" h="0.8in" x="3.7in" y="1.8in"><border><edge thickness="1pt"><color value="255,0,0"/></edge><edge thickness="1pt"><color value="0,0,255"/></edge><fill><color value="230,230,230"/></fill></border><margin topInset="2mm" rightInset="2mm"/><para hAlign="right"/><font typeface="Courier" size="10pt" posture="italic"/><value><text>Right aligned</text></value></draw>
+<field name="Name" w="3.5in" h="0.3in" x="0in" y="2.8in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/><caption placement="left" reserve="0.8in"><para vAlign="middle"/><value><text>Name</text></value></caption></field>
+<field name="Town" w="3.5in" h="0.5in" x="3.7in" y="2.8in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/><caption placement="top" reserve="0.2in"><para vAlign="middle"/><value><text>Town</text></value></caption></field>
+<field name="Code" w="3.5in" h="0.3in" x="0in" y="3.4in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/><caption placement="right" reserve="0.8in"><para vAlign="middle"/><value><text>Code</text></value></caption></field>
+<field name="Notes" w="3.5in" h="0.9in" x="3.7in" y="3.4in"><ui><textEdit multiLine="1"><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/><caption placement="bottom" reserve="0.2in"><para vAlign="middle"/><value><text>Notes</text></value></caption></field>
+<field name="Agree" w="2in" h="0.3in" x="0in" y="4in"><ui><checkButton size="4mm" shape="square"><border><edge stroke="lowered"/><fill/></border></checkButton></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/><caption placement="right" reserve="1.5in"><para vAlign="middle"/><value><text>I agree</text></value></caption><items><integer>1</integer><integer>0</integer></items></field>
+<field name="Refuse" w="2in" h="0.3in" x="0in" y="4.4in"><ui><checkButton size="4mm" shape="square"><border><edge stroke="lowered"/><fill/></border></checkButton></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/><caption placement="right" reserve="1.5in"><para vAlign="middle"/><value><text>I refuse</text></value></caption><items><integer>1</integer><integer>0</integer></items></field>
+<exclGroup name="Size" layout="lr-tb" x="0in" y="4.8in" w="3.5in"><field w="1in" h="0.3in"><ui><checkButton size="4mm" shape="round"><border><edge stroke="lowered"/><fill/></border></checkButton></ui><font typeface="Helvetica" size="9pt"/><caption placement="right" reserve="0.7in"><para vAlign="middle"/><value><text>Small</text></value></caption><items><text>s</text></items></field><field w="1in" h="0.3in"><ui><checkButton size="4mm" shape="round"><border><edge stroke="lowered"/><fill/></border></checkButton></ui><font typeface="Helvetica" size="9pt"/><caption placement="right" reserve="0.7in"><para vAlign="middle"/><value><text>Medium</text></value></caption><items><text>m</text></items></field><field w="1in" h="0.3in"><ui><checkButton size="4mm" shape="round"><border><edge stroke="lowered"/><fill/></border></checkButton></ui><font typeface="Helvetica" size="9pt"/><caption placement="right" reserve="0.7in"><para vAlign="middle"/><value><text>Large</text></value></caption><items><text>l</text></items></field></exclGroup>
+<field name="Country" w="3.5in" h="0.3in" x="3.7in" y="4.4in"><ui><choiceList><border><edge stroke="lowered"/></border></choiceList></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/><caption placement="left" reserve="0.8in"><para vAlign="middle"/><value><text>Country</text></value></caption><items><text>Kenya</text><text>Tanzania</text><text>Uganda</text></items></field>
+<field name="Secret" w="3.5in" h="0.3in" x="3.7in" y="4.8in"><ui><passwordEdit><border><edge stroke="lowered"/></border></passwordEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/><caption placement="left" reserve="0.8in"><para vAlign="middle"/><value><text>Password</text></value></caption></field>
+<field name="Go" x="0in" y="5.3in" w="1.2in" h="0.35in"><ui><button highlight="inverted"/></ui><font typeface="Helvetica" size="9pt"/><border hand="right"><edge stroke="raised"/><fill><color value="212,208,200"/></fill></border><bind match="none"/><caption reserve="1.2in" placement="inline"><para hAlign="center" vAlign="middle"/><value><text>Go</text></value></caption></field>
+</subform>
+</template>
+<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1><Name>Ada Lovelace</Name><Town>Nairobi</Town><Code>KE-01</Code><Notes>The notes run over more than one line of this multi-line field.</Notes><Agree>1</Agree><Refuse>0</Refuse><Size>m</Size><Country>Kenya</Country><Secret>hunter2</Secret></form1></xfa:data></xfa:datasets>
+</xdp:xdp>
+
+endstream
+endobj
+7 0 obj
+<< /Fields [] /XFA 6 0 R >>
+endobj
+8 0 obj
+<< /Title (XFA layout: draws and fields) /Producer (pdftools make_xfa_fixtures.py) >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000015 00000 n 
+0000000101 00000 n 
+0000000158 00000 n 
+0000000284 00000 n 
+0000000381 00000 n 
+0000000674 00000 n 
+0000008502 00000 n 
+0000008545 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R /Info 8 0 R >>
+startxref
+8646
+%%EOF

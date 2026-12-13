@@ -334,7 +334,8 @@ function isText(e) {
 export class FormEvents {
   /**
    * `app` is the editor: docId, info, serial(task), load(id, opts),
-   * status(msg), error(err), viewer, tools. `api` and `ui` are for tests.
+   * status(msg), error(err), warn(messages), viewer, tools. `api` and
+   * `ui` are for tests.
    */
   constructor(app, { api = defaultApi, ui = modalUi, clock = globalThis } = {}) {
     this.app = app;
@@ -550,6 +551,8 @@ export class FormEvents {
       this.setDisplay(reply.display);
     }
     if (reply.notes?.length) this.app.status?.(reply.notes.join('; '));
+    // E.g. a change the scripts made that a certification does not permit.
+    if (reply.info?.warnings?.length) this.app.warn?.(reply.info.warnings);
     await this.after(reply.script);
   }
 

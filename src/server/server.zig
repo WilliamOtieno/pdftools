@@ -155,6 +155,9 @@ pub const Server = struct {
         defer _ = s.active.fetchSub(1, .monotonic);
         defer stream.close(io);
         var recv_buf: [32 * 1024]u8 = undefined;
+        // Request bodies may carry secrets (POST sign): clear what was
+        // received once the connection ends.
+        defer std.crypto.secureZero(u8, &recv_buf);
         var send_buf: [64 * 1024]u8 = undefined;
         var sr: ConnReader = .init(io, stream, &recv_buf);
         var sw = stream.writer(io, &send_buf);
@@ -322,13 +325,20 @@ pub const Exchange = struct {
 
     /// Read the whole request body (at most `max_body` bytes).
     pub fn readBody(x: *Exchange, alloc: Allocator) BodyError![]u8 {
-        const max = x.server.opts.max_body;
+        return x.readBodyMax(alloc, x.server.opts.max_body);
+    }
+
+    /// Read the whole request body, at most `max` bytes (and `max_body`).
+    /// The transfer buffer is cleared afterwards: bodies may hold secrets.
+    pub fn readBodyMax(x: *Exchange, alloc: Allocator, max_in: usize) BodyError![]u8 {
+        const max = @min(max_in, x.server.opts.max_body);
         if (x.req.head.content_length) |len| if (len > max) {
             x.keep_alive = false;
             return error.BodyTooLarge;
         };
         x.body_read = true;
         var transfer: [4096]u8 = undefined;
+        defer std.crypto.secureZero(u8, &transfer);
         const r = x.req.readerExpectContinue(&transfer) catch |err| switch (err) {
             error.WriteFailed => return error.WriteFailed,
             error.HttpExpectationFailed => return error.HttpExpectationFailed,
@@ -758,4 +768,5 @@ test {
     _ = annots;
     _ = api;
     _ = assets;
+    _ = @import("secret.zig");
 }

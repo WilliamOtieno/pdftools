@@ -43,6 +43,7 @@
         <li><a href="#rendering">Rendering and colour</a></li>
         <li><a href="#signatures">Digital signatures</a>
           <ul>
+            <li><a href="#modifications">Changes after signing</a></li>
             <li><a href="#revocation">Revocation</a></li>
             <li><a href="#signing">Signing</a></li>
             <li><a href="#timestamps">Time stamps</a></li>
@@ -248,7 +249,8 @@ pdftools -density 300 -background white -flatten in.pdf[0] cover.png</pre>
         <h2>Form data</h2>
         <p><code>pdftools fill</code>, pdftk's <code>fill_form</code> and the editor's <code>fill</code> op read
           FDF, XFDF and JSON; the format is detected from the content.</p>
-<pre>pdftools fill in.pdf data.json -o out.pdf [--flatten] [--need-appearances] [--drop-xfa] [--no-scripts] [--password PW]</pre>
+<pre>pdftools fill in.pdf data.json -o out.pdf [--flatten] [--need-appearances] [--drop-xfa] [--no-scripts] [--click FIELD]
+    [--import-data FILE] [--export-data FILE] [--password PW]</pre>
         <p>Without <code>-o</code> the PDF goes to standard output. Names that match no field are reported on
           standard error. The form's scripts run as the values go in (see <a href="#acroform-js">Form
           scripts</a>); <code>--no-scripts</code> fills without them. The values also go into the data of an
@@ -393,7 +395,9 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
           <code>app.mailMsg</code> and the like are each reported as a note.</p>
         <p>All the scripts of one fill share one context, so the functions and variables of the document's
           scripts are there for the field scripts; on the command line nothing is kept from one fill to the
-          next. Scripts run in
+          next. The language is the same as in an XFA form's JavaScript (see
+          <a href="#xfa-javascript">below</a>); as a field's script runs again in the same context, its
+          top-level <code>let</code> and <code>const</code> may declare their names again. Scripts run in
           the same sandbox, with the same limits, as an XFA form's (see <a href="#xfa-scripts">below</a>):
           a script that fails or goes over a limit is reported with its field, event and line, and the fill
           goes on; scripts that change the form endlessly are stopped. Scripts see the current time in
@@ -488,39 +492,173 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
           the XFA template, so the PDF shows a "Please wait" page in viewers without XFA support.
           <code>pdftools fields</code> lists the XFA fields of such a form under the same kind of names, and
           <code>pdftools fill</code> fills them from FDF, XFDF or JSON; <code>[0]</code> may be left out
-          (<code>form1.Page1.Name</code>). Flattening an XFA-only form is refused.</p>
+          (<code>form1.Page1.Name</code>). Flattening an XFA-only form draws its pages (see below).</p>
 <pre>pdftools xfa export in.pdf [-o data.xml] [--xdp]
 pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
         <p><code>xfa export</code> writes the form data (the <code>datasets</code> packet), or with
           <code>--xdp</code> the whole XFA form as one XDP document. <code>xfa import</code> replaces the form
           data with a <code>datasets</code> packet, an XDP file or a bare data record (the XML Adobe Reader
           exports), runs the form's scripts on it, and sets the AcroForm fields of a hybrid form to match.</p>
+        <p id="xfa-render"><code>pdftools render</code> (and the <code>convert</code> syntax) lays an XFA-only
+          form out from its template and data and draws its pages instead of the "Please wait" page, after the
+          scripts that run when the form opens (<code>--no-scripts</code> skips them); <code>--pages</code>
+          counts the laid out pages. <code>pdftools flatten</code>, <code>fill --flatten</code> and pdftk's
+          <code>flatten</code> write those pages as ordinary PDF pages and remove the XFA (<code>/XFA</code>
+          and <code>/NeedsRendering</code>). <code>pdftools xfa layout in.pdf [-o boxes.json]
+          [--no-scripts]</code> writes where the pages put each named subform, field and draw: JSON with each
+          page's size and page area and the boxes on it, in points from the page's top left corner.</p>
+        <p id="xfa-layout">The layout follows XFA 3.3: positioned content (<code>x</code>, <code>y</code>,
+          <code>anchorType</code>) and the flowed layouts <code>tb</code>, <code>lr-tb</code>,
+          <code>rl-tb</code>, <code>table</code> (<code>columnWidths</code>, <code>colSpan</code>) and
+          <code>row</code>; subforms, fields and draws without a size grow to their content within
+          <code>minW</code>, <code>maxW</code>, <code>minH</code> and <code>maxH</code>; the page areas of the
+          page set in order, each as often as its <code>occur</code> allows (or by <code>pagePosition</code>
+          and <code>oddOrEven</code>), and their content areas in order, with what does not fit going on to
+          the next content area or page, or to its overflow target; <code>breakBefore</code>,
+          <code>breakAfter</code> and <code>break</code>; <code>keep</code> intact, next and previous.
+          Hidden and inactive objects take no space; invisible ones take space and are not drawn.
+          Presentation properties that scripts or the saved form state changed (captions, colours, fonts,
+          alignment, sizes, list items) are used. Drawn: borders and fills (a gradient as its first colour),
+          captions on any side, values (text wrapped in multi-line fields, check boxes and radio buttons, list
+          items, button captions, passwords as asterisks) and text, rich text (as plain text), rectangle,
+          line, arc and image (PNG, JPEG) draws. Text is set in the Standard 14 fonts (Times for serif
+          typefaces, Courier for monospaced ones, Helvetica for the rest, with their bold and italic forms) in
+          the WinAnsi character set. Not handled: leaders and trailers, text split across pages (a field or
+          draw taller than the space left goes on whole), rotation, barcodes and comb fields, and pages added
+          only for <code>occur</code> minimums. At most 1,000 pages are laid out; the rest is left out with a
+          warning.</p>
         <p id="xfa-scripts">Filling then runs the form's scripts, as an XFA viewer does when the form opens and
-          values are typed in: initialize events, calculations and validations, in FormCalc or JavaScript.
-          Calculated fields (totals, dates, names) get their values in the data, and in the AcroForm fields of
-          a hybrid form, with new appearances. Failed validations (required fields, patterns, validation
-          scripts), script errors with their field and line, and messages from scripts are reported on
-          standard error, or as the editor's notes; none of them stops the fill. Calculations run in document
-          order, again and again until no value changes (at most 10 passes). A value given for a calculated
-          field stands when its calculation may be overridden (<code>override</code> is
-          <code>warning</code>, <code>ignore</code> or <code>disabled</code>); otherwise the calculation
-          replaces it, with a note. <code>--no-scripts</code> fills as before without running anything;
-          pdftk's <code>fill_form</code> does not run an XFA form's scripts either. With <code>--flatten</code> or <code>--drop-xfa</code> the
-          scripts of a hybrid form still run, so that the AcroForm fields get their results.</p>
+          a user types the values in, in FormCalc or JavaScript:</p>
+        <ol>
+          <li>The form opens with its previous values: <code>initialize</code> and <code>indexChange</code>
+            events, calculations, then <code>ready</code> (form and layout) and <code>docReady</code>.</li>
+          <li>Each value given is entered in document order: the field's <code>enter</code> event,
+            <code>preOpen</code> and <code>postOpen</code> for a drop-down list, <code>change</code> when the
+            value differs, <code>full</code> when the text is longer than the field allows,
+            <code>click</code> for a check box or radio button, then <code>exit</code>. The other fields'
+            calculations run after each event that changed something.</li>
+          <li>With <code>--click FIELD</code> (a button, or any field with a click script, named as in
+            <code>pdftools fields</code>), the field is clicked: <code>mouseEnter</code>, <code>enter</code>,
+            <code>mouseDown</code>, <code>mouseUp</code>, <code>click</code>, <code>exit</code>,
+            <code>mouseExit</code>. A field the form does not have, or one without scripts, is an error.</li>
+          <li>Validations (required fields, patterns, validation scripts), then <code>preSave</code>; values
+            set by <code>preSave</code> are saved. <code>postSave</code> runs last; what it changes is not
+            saved, as in a viewer where the file was already written.</li>
+        </ol>
+        <p>Scripts see <code>xfa.event</code> (<code>$event</code> in FormCalc): <code>name</code>,
+          <code>target</code>, <code>change</code>, <code>prevText</code>, <code>newText</code>,
+          <code>fullText</code>, <code>selStart</code>, <code>selEnd</code>, <code>commitKey</code> and
+          <code>cancelAction</code>; a <code>change</code> script may rewrite <code>xfa.event.change</code>,
+          which changes the value entered (to upper case, say). An event script with a <code>ref</code> runs for
+          the events of the node it names. Calculated fields (totals, dates, names) get their values in the
+          data, and in the AcroForm fields of a hybrid form, with new appearances. Failed validations, script
+          errors with their field and line, and messages from scripts are reported on standard error, or as
+          the editor's notes; none of them stops the fill. Calculations run in document order, again and
+          again until no value changes (at most 10 passes). A value given for a calculated field stands when
+          its calculation may be overridden (<code>override</code> is <code>warning</code>,
+          <code>ignore</code> or <code>disabled</code>); otherwise the calculation replaces it, with a note.
+          <code>--no-scripts</code> fills as before without running anything; pdftk's
+          <code>fill_form</code> does not run an XFA form's scripts either. With <code>--flatten</code> or
+          <code>--drop-xfa</code> the scripts of a hybrid form still run, so that the AcroForm fields get their
+          results.</p>
+        <p id="xfa-instances">Repeating subforms (table rows, say) have instance managers, as
+          <code>_Row</code> or <code>Row.instanceManager</code>: <code>count</code>, <code>min</code>,
+          <code>max</code>, <code>occur</code>, <code>addInstance</code>, <code>insertInstance</code>,
+          <code>removeInstance</code>, <code>moveInstance</code> and <code>setInstances</code>. In an XFA-only
+          form these add, remove and reorder rows: each new row gets its own data group and its
+          <code>initialize</code> and <code>indexChange</code> events, SOM names such as
+          <code>Row[2]</code> follow the new order, and the rows are saved in the data, which is what viewers
+          draw the form from. Going below <code>min</code> or above <code>max</code> is a script error, and a
+          form has at most 10,000 added rows. In an XFA-only form, values given for rows the
+          form does not have yet (<code>form1.Items.Item[4].Qty</code>, or the records of an imported data
+          file) add the rows, which is noted. A hybrid (static) form's pages and AcroForm fields are fixed, so its scripts can read the
+          instance managers but adding, removing or moving rows is refused with a script error.</p>
+        <p id="xfa-actions">Buttons that act outside the form run the events around what they do. A submit
+          button checks the form first (calculations and validations; a failed validation stops it, as in
+          Adobe Reader), runs <code>preSubmit</code>, where a script may set
+          <code>xfa.event.cancelAction</code> to stop it, notes the submission it would make (the format and
+          the address), and runs <code>postSubmit</code>. Nothing is sent: pdftools has no network access,
+          as for the AcroForm <code>submitForm</code> action. An execute button runs <code>preExecute</code>
+          and <code>postExecute</code> around the web service call it names, which is not made, and a sign
+          button runs <code>preSign</code> and <code>postSign</code>. The editor runs <code>prePrint</code>
+          and <code>postPrint</code> around printing (the menu's Print…, which prints an XFA-only form's
+          laid out pages), <code>preSign</code> and
+          <code>postSign</code> around signing, and <code>docClose</code> when the document is closed (its
+          messages are shown; what it changes is not saved). The <code>xfa_event</code> op runs one of these
+          form events.</p>
+        <p>Some host calls are answered by the viewer once the scripts have run: <code>xfa.host.print</code>
+          opens the print dialog in the editor; <code>xfa.host.importData</code> asks for an XML or XDP file
+          there and imports it, and <code>xfa.host.exportData</code> downloads the form data (XML, or the whole
+          XDP when asked), with the XML handling of <code>pdftools xfa import</code> and
+          <code>export</code>. On the command line <code>pdftools fill</code> imports the file given with
+          <code>--import-data</code> and writes the data to <code>--export-data</code>; otherwise each is a
+          note. <code>xfa.form.remerge</code> merges the form with its data again (the values entered so far
+          go into the data first, and the merged form runs its <code>initialize</code> events and
+          calculations), at most 16 times in one run. <code>xfa.host.gotoURL</code> is noted: pdftools does
+          not open links from forms.</p>
+        <p id="xfa-state">Presence, captions, colours, borders, fonts, list items and the values of fields bound
+          to no data that scripts set are kept as Adobe Reader keeps them: when the form's root subform has
+          <code>restoreState="auto"</code> (Designer's default for dynamic forms), the state of the form is
+          saved in its <code>form</code> packet, and read back when the form is opened again, before its
+          scripts run, so a re-opened form shows what the scripts left. The packet has no checksum: Adobe
+          Reader then ignores it and runs the form's scripts again, which normally leads to the same state.
+          Without <code>restoreState="auto"</code> the form restores its look itself, and these changes last
+          only while the scripts run. <code>pdftools fields</code>, the document info and the editor's Form
+          tab follow the saved state: hidden, invisible and inactive fields are left out of the Form tab, and
+          read-only, protected and non-interactive ones cannot be changed there.</p>
+        <p id="xfa-prototypes">Forms made from Designer's styles and fragments use prototypes: an element with
+          <code>use="#id"</code> or a SOM expression (<code>use="$template.form1.#proto.Address"</code>), or
+          <code>usehref="#id"</code> or <code>usehref=".#som(...)"</code>, takes what it does not say itself
+          from that element: its attributes, its properties (font, border, caption, ui ...), which may in turn
+          say part of it again, and its fields, subforms and events after its own. Prototypes may use other
+          prototypes. Fragments kept in other files (<code>usehref="lib.xdp#Address"</code>) cannot be read,
+          and the element keeps only what it says itself. Attributes of the data are data values too, as XFA
+          loads them: a field reaches one through a data reference (<code>&lt;bind match="dataRef"
+          ref="$.id"/&gt;</code> for <code>&lt;Customer id="C-42"&gt;</code>) or by being a global field of
+          that name (normal binding passes them over), and filling it writes the attribute.</p>
+        <p>In the editor, filling a field of an XFA form runs its events, as above, and the page and the Form
+          tab show the result. The pages of an XFA-only form are drawn from the form (by PDF.js's XFA layer),
+          not from the PDF's placeholder page: its fields can be filled and its buttons clicked there, each
+          change runs as a <code>fill</code> or <code>xfa_click</code> op, and the pages are drawn again
+          from the new data (with added or removed rows), showing what the scripts set. The Form tab switches
+          between the drawn form and the PDF pages, which the thumbnails and page tools always show, and
+          also lists the form's fields by subform and row with its buttons. Buttons of a hybrid form that
+          have click scripts can be clicked with the Fill form tool. The <code>xfa</code> section of the
+          document info lists the fields; the <code>xfa_click</code>, <code>xfa_event</code> and
+          <code>xfa_import</code> ops click one, run a form event and import data, and
+          <code>GET /api/docs/:id/xfa</code> (<code>?xdp=1</code>) gives the form data.</p>
         <p>Scripts run in a sandbox: they see only the form (its fields, subforms and data, SOM names,
-          <code>xfa.resolveNode</code>, instance managers, script objects), cannot reach files or the network,
-          and each run is limited in steps, call depth, memory and string length; a script that goes over a
-          limit is stopped and reported. FormCalc's <code>Eval</code>, <code>Get</code>, <code>Post</code>
-          and <code>Put</code>, and JavaScript's <code>eval</code> and <code>Function</code>, are refused, and
-          <code>xfa.host.messageBox</code> becomes a note. Scripts see the current time in UTC and the
-          <code>en_US</code> locale. JavaScript is ES5 (no arrow functions, classes, template strings,
-          <code>JSON</code>, getters or setters). Not run: scripts of other events (click, change, exit),
-          scripts marked to run at the server, and scripts that add or remove subform instances (reported as
-          errors).</p>
-        <p>Not handled: template prototypes, and values bound to XML attributes. pdftk-syntax reports such as
-          <code>dump_data_fields</code> list only AcroForm fields, as pdftk does. An XFA form nested more
-          than 256 levels deep, or too large to merge (about a million fields and data nodes), is refused
-          with an error; filling a hybrid form then still fills its AcroForm fields.</p>
+          <code>xfa.resolveNode</code>, instance managers, script objects, list items, presentation
+          properties), cannot reach files or the network, and each run is limited in steps, call depth,
+          memory and string length; a script that goes over a limit, or events that set each other off more
+          than 8 deep, are stopped and reported. FormCalc's <code>Eval</code> runs its text as FormCalc.
+          FormCalc's <code>Get</code>, <code>Post</code> and <code>Put</code> are refused, as the sandbox
+          has no network; JavaScript's <code>eval</code> and <code>Function</code> work, with the code they
+          make held to the same limits.
+          <code>xfa.host.messageBox</code> becomes a note (and answers OK, or Yes when asked Yes or No).
+          Scripts see the current time in UTC and the <code>en_US</code> locale. Scripts marked
+          <code>runAt="server"</code> do not run: pdftools acts as the client, as Adobe Reader does. A value
+          longer than a field's <code>maxChars</code> is kept as given (with the <code>full</code> event), as
+          viewers keep imported data. A static (hybrid) form's rows are fixed, as in Adobe Reader.</p>
+        <p id="xfa-javascript">JavaScript is ECMAScript 5.1: strict mode, getters and setters and property
+          descriptors (<code>Object.defineProperty</code>, <code>Object.freeze</code> and the rest),
+          <code>with</code>, <code>eval</code>, <code>JSON</code>, regular expressions as the specification
+          has them (with the <code>y</code>, <code>s</code> and <code>u</code> flags of later editions),
+          and every built-in object and method of the specification. Of ES2015 it has arrow functions,
+          template literals (tagged too), <code>let</code> and <code>const</code>,
+          <code>for</code>&hellip;<code>of</code> over arrays, strings and their <code>keys()</code>,
+          <code>values()</code> and <code>entries()</code>, default and rest parameters, spread,
+          destructuring, and shorthand properties and methods; not classes, generators, symbols, modules,
+          or the newer built-in objects (<code>Map</code>, <code>Promise</code>&hellip;).
+          <code>localeCompare</code> finds canonically equivalent strings equal.
+          Acrobat's <code>util.printd</code>, <code>printx</code>, <code>printf</code> and
+          <code>scand</code>, <code>console.println</code> and <code>app.alert</code> (a note) are there too.
+          An array holds at most a million elements in a row (and as many more far apart), and a string a
+          million bytes.</p>
+        <p>pdftk-syntax reports such as <code>dump_data_fields</code> list only AcroForm fields, as pdftk
+          does. An XFA form nested more than 256 levels deep, or too large to merge (about a million fields
+          and data nodes), is refused with an error; filling a hybrid form then still fills its AcroForm
+          fields.</p>
       </section>
 
       <section id="text">
@@ -588,6 +726,35 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           through a precomputed table per profile and intent (per-channel curves and a matrix for
           matrix/TRC profiles, a 33&sup3; or 17&#8308; grid for tables), so colour management costs little
           time; profiles that describe sRGB itself are recognised and skipped.</p>
+        <p>Transparency follows the PDF imaging model (ISO 32000-2, section 11), with all sixteen blend modes,
+          constant alpha and soft masks:</p>
+        <table class="ref wrap">
+          <thead><tr><th>In the PDF</th><th>Rendering</th></tr></thead>
+          <tbody>
+            <tr><td>a transparency group's <code>/CS</code> (DeviceGray, DeviceRGB, DeviceCMYK, CalGray, CalRGB,
+              ICCBased)</td><td>the group blends in that space: what is painted into it is converted to it
+              (DeviceGray into DeviceCMYK as black ink alone), blend modes in CMYK work on the inks, and the
+              result is converted back to its parent's space. A non-isolated group blends in its parent's
+              space, as the standard says. The page's <code>/Group</code> applies when the page uses
+              transparency, as in Ghostscript; the page is composited over white in that space at the
+              end</td></tr>
+            <tr><td><code>/I</code> and <code>/K</code> of a group</td><td>non-isolated groups start from what
+              is below them, and their blend modes see it; knockout groups composite each object with the
+              group's backdrop instead of the objects before it</td></tr>
+            <tr><td>soft masks (<code>/SMask</code> in an ExtGState)</td><td>luminosity is taken in the mask
+              group's colour space (the Y of CalGray and CalRGB, the usual device formulas otherwise, also
+              for ICCBased spaces, as in Ghostscript), over the <code>/BC</code> backdrop; <code>/TR</code>
+              also applies outside the mask group; alpha masks use the group's opacity</td></tr>
+            <tr><td><code>/AIS</code>, <code>/TK</code>, paths filled and stroked</td><td>with the alpha
+              source flag the soft mask and constant alpha are shape, which matters in knockout groups
+              (Ghostscript ignores the flag there); text objects are knockout groups unless
+              <code>/TK</code> is false, so overlapping glyphs don't build up; <code>B</code> and
+              <code>b</code> with transparency don't show the fill through the stroke</td></tr>
+          </tbody>
+        </table>
+        <p>Overprint (<code>/OP</code>, <code>/op</code>, <code>/OPM</code>) is not simulated, as in
+          Ghostscript's and pdftoppm's RGB output. Pages and groups that use none of this draw as before, on a
+          fast path.</p>
       </section>
 
       <section id="signatures">
@@ -605,23 +772,28 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
   Integrity:    ok - the document digest matches and the signature verifies
   Coverage:     warning - the signature covers its revision (10522 of 18361 bytes); 1 incremental update(s) follow
                 later changes: 1 page; 1 annotation
+  Changes:      ok - changed since signing: page 1: a comment added
   Certificate:  ok - valid at the signing time (2025-01-01 00:00:00 UTC to 2027-12-31 23:59:59 UTC)
   Trust:        failed - root 'Example CA' is not trusted
+  LTV data:     DSS, with a VRI entry for this signature
   Revocation:   ok - not revoked at 2026-03-02 14:05:11 UTC (signingTime attribute; not trusted)
                 Ada Lovelace: good (OCSP, from the document, at 2026-03-02 13:58:40 UTC)</pre>
         <table class="ref">
           <thead><tr><th>Verdict</th><th>Meaning</th></tr></thead>
           <tbody>
             <tr><td>Integrity</td><td>the bytes in <code>/ByteRange</code> hash to the signed digest and the signature over the signed attributes verifies with the signer's certificate</td></tr>
-            <tr><td>Coverage</td><td>whether the signature covers the whole file; otherwise how many incremental updates were added after it and what kinds of objects they changed (pages, annotations, form fields, further signatures). For a certification signature that allows no changes, later updates are a warning</td></tr>
+            <tr><td>Coverage</td><td>whether the signature covers the whole file; otherwise how many incremental updates were added after it and what kinds of objects they changed (pages, annotations, form fields, further signatures)</td></tr>
+            <tr><td>Changes</td><td>what those updates changed, judged against what the signature permits; see <a href="#modifications">Changes after signing</a>. Failed when the document was changed in a way its certification or field lock does not permit</td></tr>
             <tr><td>Certificate</td><td>the signer's certificate was valid at the signing time: the time of a verified signature time stamp, else the signed <code>signingTime</code> attribute, else <code>/M</code>, which the signer can set freely</td></tr>
-            <tr><td>Trust</td><td>the certificate chains, through the certificates in the signature, to a root in the system's certificate store or a <code>--trust</code> file</td></tr>
+            <tr><td>Trust</td><td>the certificate chains, through the certificates in the signature, to a root in the system's certificate store or a <code>--trust</code> file. The store is the one the system provides (on Termux the <code>ca-certificates</code> package's, on FreeBSD <code>/etc/ssl/cert.pem</code>, the <code>ca_root_nss</code> bundle or the base system's <code>/etc/ssl/certs</code>). Without any trusted root, trust is unknown and the JSON report's <code>chain</code> lists the certificates as far as the signature's own go</td></tr>
             <tr><td>Revocation</td><td>no certificate of the chain was revoked at the signing time, by the CRLs and OCSP responses in the document (and from the CAs with <code>--online</code>); see <a href="#revocation">Revocation</a></td></tr>
+            <tr><td>LTV data</td><td>not a verdict: whether the document has a DSS (<code>/DSS</code>) and whether it holds a VRI entry for this signature (keyed by the SHA-1 of its <code>/Contents</code>), as <code>sign --ltv</code> adds; <code>--json</code> gives <code>"ltv": {dss, vri}</code></td></tr>
           </tbody>
         </table>
         <p>Each verdict is <code>ok</code>, <code>warning</code>, <code>failed</code> or <code>unknown</code>, so a
           self-signed signature reads "integrity ok, trust failed". The exit status is 1 when a signature is
-          broken (integrity or the byte range failed) or its certificate was revoked before the signing time.
+          broken (integrity or the byte range failed), the document was changed in a way its certification or
+          field lock does not permit, or its certificate was revoked before the signing time.
           Supported formats (<code>/SubFilter</code>) are
           <code>adbe.pkcs7.detached</code>, <code>ETSI.CAdES.detached</code>, <code>adbe.pkcs7.sha1</code> and
           document time stamps (<code>ETSI.RFC3161</code>), with RSA (PKCS#1 v1.5 and PSS) and ECDSA (P-256,
@@ -629,7 +801,37 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           <code>unknown</code>. Encrypted files need <code>--password</code> unless their user password is
           empty. <code>--json</code> prints the report as <code>{"signatures": [...]}</code> with zero-based
           pages and ISO 8601 times; <code>GET /api/docs/:id/signatures</code> returns the same for a document
-          open in the editor. Editing a document rewrites the file, so its signatures no longer verify.</p>
+          open in the editor, which shows it in its Signatures tab (see <a href="#editor-signatures">Signing
+          and checking signatures in the editor</a>).</p>
+        <h3 id="modifications">Changes after signing</h3>
+        <p>A signature covers the revision it signed; later incremental updates can change the document
+          without breaking it. pdftools compares the signed revision with the document as it is now, object
+          by object, and sorts each change (the analysis follows pyHanko's):</p>
+        <table class="ref">
+          <thead><tr><th>Kind</th><th>Changes</th></tr></thead>
+          <tbody>
+            <tr><td>Validation data</td><td>a DSS (<code>/DSS</code>, PAdES LT and LTA), document time stamps and their invisible fields, the document information dictionary, the document's XMP metadata, the catalog's <code>/Extensions</code> and <code>/Version</code>. Every signature permits these</td></tr>
+            <tr><td>Form filling</td><td>field values and their appearances, XFA form data (the <code>datasets</code> packet), form defaults (<code>/DR</code>, <code>/DA</code>, <code>/NeedAppearances</code>), signing an empty signature field, adding signature fields</td></tr>
+            <tr><td>Annotations</td><td>adding, changing and deleting comments and other annotations (not form fields)</td></tr>
+            <tr><td>Other</td><td>anything else: page content, rotation, size or resources, pages added, removed or reordered, form fields added or removed, field properties, a changed signature value, other catalog entries (bookmarks, actions, names), deleted objects. Instantiating page templates counts here too</td></tr>
+          </tbody>
+        </table>
+        <p>A certification signature (DocMDP, ISO 32000-2 12.8.2.2) says what may change after it:
+          <code>/P 1</code> nothing (validation data only), <code>/P 2</code> form filling and signing,
+          <code>/P 3</code> also annotations. A change beyond that makes the certification invalid, with the
+          changes named, as Acrobat reports a document "modified in a way not permitted":</p>
+<pre>  Certifies:    form filling and signing allowed
+  Changes:      failed - the document was modified in a way the certification does not permit (it allows form filling and signing): page 1 rotated</pre>
+        <p>A field lock (FieldMDP: the <code>/Lock</code> dictionary of a signature field, or the FieldMDP
+          transform of the signature, with <code>/Action</code> <code>All</code>, <code>Include</code> or
+          <code>Exclude</code> and <code>/Fields</code>) forbids changes to the fields it names once the field is
+          signed; a changed locked field makes that signature invalid. A PDF 2.0 lock's <code>/P</code> limits
+          later changes as a certification does. An approval signature without either permits any change, but
+          changes beyond form filling, signing and annotations are a warning. <code>--json</code> gives
+          <code>"modifications": {status, message, level, permitted, changes: [{level, change, count}],
+          notPermitted, lockedFieldsChanged, lock: {action, fields, p}}</code>, with the levels
+          <code>validationData</code>, <code>formFilling</code>, <code>annotations</code> and
+          <code>other</code>.</p>
         <h3 id="revocation">Revocation</h3>
         <p>Each certificate of the signer's chain, up to but not including the trusted root, is checked at the
           signature's time. That is the time of a verified signature time stamp, or of a valid document time
@@ -659,7 +861,8 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           timeSource, timeTrusted, certificates: [{subject, name, status, method, source, issued, revokedAt,
           reason, note}]}</code> for each signature.</p>
         <h3 id="signing">Signing</h3>
-<pre>pdftools sign in.pdf --cert cert.pem --key key.pem -o signed.pdf [--chain ca.pem]...
+<pre>pdftools sign in.pdf --key key.pem|id.p12 [--cert cert.pem] -o signed.pdf [--chain ca.pem]...
+              [--key-password-env NAME | --key-password-file FILE]
               [--field NAME] [--page N] [--rect 'x y w h'] [--image sig.png]
               [--name NAME] [--reason TEXT] [--location TEXT] [--contact TEXT] [--password PW]
               [--tsa URL [--tsa-user USER --tsa-password PW]] [--ltv]</pre>
@@ -679,16 +882,32 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           visible field shows "Digitally signed by", the signer's name (<code>--name</code>, by default the
           certificate's common name), the date, the reason and the location, or the <code>--image</code> (PNG or
           JPEG) scaled to fit.</p>
+        <p><code>--key</code> is the private key, RSA of 2048 to 4096 bits or EC P-256 or P-384, in one of
+          these forms:</p>
+        <table class="ref">
+          <thead><tr><th>Form</th><th>Details</th></tr></thead>
+          <tbody>
+            <tr><td>PEM or DER</td><td>PKCS#1 (<code>RSA PRIVATE KEY</code>), SEC1 (<code>EC PRIVATE KEY</code>) or PKCS#8 (<code>PRIVATE KEY</code>)</td></tr>
+            <tr><td>Encrypted PKCS#8</td><td><code>ENCRYPTED PRIVATE KEY</code>: PBES2 with PBKDF2 (HMAC-SHA-1 or SHA-2) and AES-128/256-CBC, DES-EDE3-CBC or RC2-CBC, as <code>openssl pkcs8 -topk8</code> and <code>openssl genpkey -aes256</code> write; also the older PKCS#12 and PBES1 schemes (3DES, RC2, RC4, DES)</td></tr>
+            <tr><td>Traditional encrypted PEM</td><td><code>Proc-Type: 4,ENCRYPTED</code> with <code>DEK-Info</code> AES-128-CBC, AES-256-CBC or DES-EDE3-CBC, as <code>openssl rsa -aes256</code> writes</td></tr>
+            <tr><td>PKCS#12 (.p12, .pfx)</td><td>the OpenSSL 3 default (PBES2, PBKDF2-HMAC-SHA-256, AES-256-CBC, SHA-256 MAC), the legacy form that older tools and Windows write (<code>pbeWithSHAAnd3-KeyTripleDES-CBC</code> keys, <code>pbeWithSHAAnd40BitRC2-CBC</code> certificates, SHA-1 MAC) and PBMAC1. Its certificates are used as the signer's certificate and chain</td></tr>
+          </tbody>
+        </table>
+        <p>The password comes from <code>--key-password-env NAME</code> (an environment variable) or
+          <code>--key-password-file FILE</code> (its first line), never from the command line, where other
+          users could see it; without either, pdftools asks for it when stdin is a terminal, with echo off.
+          A wrong password, a damaged file (a PKCS#12 MAC that does not match) and an unsupported scheme are
+          told apart. Key derivation is limited to a few million iterations, so a crafted file cannot make
+          pdftools work for minutes.</p>
         <p><code>--cert</code> holds the signer's certificate, optionally followed by its chain (PEM or DER);
+          it can be left out when the key file holds the certificate (a PKCS#12 file, or a PEM file with both).
           <code>--chain</code> adds certificates, typically intermediates, so that verifiers can build the
-          chain. <code>--key</code> is an unencrypted PEM private key: RSA of 2048 to 4096 bits (PKCS#1 or
-          PKCS#8) or EC P-256 or P-384 (SEC1 or PKCS#8). For an encrypted key or a PKCS#12 file, convert it
-          first: <code>openssl pkcs12 -in id.p12 -nodes -out id.pem</code> gives one file to pass to both
-          <code>--cert</code> and <code>--key</code>. Encrypted PDFs are signed with their encryption kept
+          chain. Encrypted PDFs are signed with their encryption kept
           (<code>--password</code> is the user or owner password). Files whose cross-reference data is damaged
           cannot be updated incrementally: rewrite them first, e.g. with <code>pdftools compress</code>. As in
           Acrobat, a document certified with no changes allowed (DocMDP <code>/P 1</code>) is not signed; one
-          that allows form filling and signing (<code>/P 2</code> or <code>3</code>) is.</p>
+          that allows form filling and signing (<code>/P 2</code> or <code>3</code>) is (see
+          <a href="#modifications">Changes after signing</a>).</p>
         <h3 id="timestamps">Time stamps</h3>
 <pre>pdftools sign in.pdf --cert cert.pem --key key.pem --tsa http://tsa.example/ -o signed.pdf
 pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER --tsa-password PW]</pre>
@@ -738,6 +957,53 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
         <div id="editor-content-table"></div>
         <h3 id="editor-images">Images, signatures, menus</h3>
         <div id="editor-images-table"></div>
+        <h3 id="editor-signatures">Signing and checking signatures</h3>
+        <p>A document with signature fields or document time stamps gets a <b>Signatures</b> tab in the
+          right-hand panel. It checks the current document as <code>pdftools signatures</code> does, against
+          the system's root certificates and those given with <code>serve --trust roots.pem</code>, and shows a summary, then each signature with its verdict and the
+          reasons for it: <b>Valid</b> (intact, by a trusted signer whose certificate was valid),
+          <b>Invalid</b> (changed after signing, changed later in a way its certification or field lock does
+          not permit, a certificate revoked before the signing time, or a certificate not valid then) or <b>Validity unknown</b> (intact, but the signer could not be
+          confirmed, e.g. a root that is not trusted). Each one lists the signer and issuer, the signing time
+          and whether a trusted time stamp backs it, the reason, location and contact, what it covers (the
+          whole document, or an earlier revision and the changes made after it, those it does not permit
+          first and in red), what a certification allows and which fields a signature locks, the checks with their
+          messages, revocation by certificate, whether the document holds LTV data for it (DSS, VRI), and the
+          certificate chain under <i>Certificate chain</i>. Clicking a signature's name scrolls to its field
+          and outlines it. Document time stamps and unsigned signature fields are listed after the
+          signatures.</p>
+        <p><b>Check online</b> checks again, also asking the certificate authorities about revocation (OCSP
+          and CRLs, as <code>signatures --online</code>): the pdftools server makes these requests, so they
+          only happen when you click it. For an encrypted file it checks the file as opened, which the
+          server keeps in memory for the session (cleared when the document is closed); if the file has a
+          user password, the editor asks for it again, as the password itself is not kept.</p>
+        <p>Edits of a signed document are appended as incremental updates, so its signatures stay valid for
+          the revision they signed, and the tab lists the edits under the changes made after signing (it
+          always describes the document as it is now, with its revision number). An edit that a
+          certification or a field lock does not permit (rotating a page of a document certified for form
+          filling, say, or changing a locked field) is made all the same, with a warning that it invalidates
+          that signature; undo restores it. So is an edit that takes signed fields out of the form, such as
+          flattening it. A file whose
+          cross-reference data is damaged can only be rewritten; the editor then warns that its signatures
+          no longer verify, and undo restores them. Downloading keeps the signatures unless Compress or
+          password protection is ticked, which rewrite the file; the download dialog says so. An encrypted
+          signed file is reported as it was opened: the editor works on a decrypted copy, which is not
+          signed.</p>
+        <p><b>Sign…</b> (in the tab, next to an unsigned field, or <b>Sign digitally…</b> in the More menu)
+          signs as <code>pdftools sign</code> does, in a new revision that can be undone: an unsigned
+          signature field, a new invisible signature, or a new visible one: choose <i>New visible signature
+          (draw its box)</i>, click <b>Draw the box on a page…</b> and drag a rectangle on any page (a click
+          gives the default size; <kbd>Esc</kbd> cancels). A visible signature shows the text lines that
+          <code>pdftools sign</code> draws ("Digitally signed by", the name, the date, the reason and the
+          location) or an image (PNG or JPEG), with a preview in the dialog. It takes the private key in any
+          form <code>pdftools sign</code> reads (PEM, DER, encrypted PEM or a PKCS#12 file) and its password, the
+          signer's certificate (not needed when the key file holds it), optional intermediate certificates,
+          name, reason, location and contact, a time-stamping authority URL with an optional user and
+          password, and LTV validation data. The key, its password and the TSA password are sent to the
+          pdftools server for that request only: it keeps them in memory that it clears when the request
+          ends, and never logs or stores them; the dialog clears its fields too.
+          "New signature…" and the Sign tool (<kbd>G</kbd>) are different: they place a picture of a
+          handwritten signature, not a digital signature.</p>
         <h3 id="editor-pages">Page thumbnails</h3>
         <div id="editor-pages-table"></div>
         <h3 id="editor-keys">Keyboard</h3>
@@ -760,18 +1026,20 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>GET /api/ops</code></td><td>the edit operation reference shown on this page</td></tr>
             <tr><td><code>GET /api/docs</code></td><td>open documents: <code>{docs: [{id, name, version, size, pageCount}]}</code></td></tr>
             <tr><td><code>POST /api/docs?name=&amp;password=</code></td><td>open a PDF sent as the raw request body; replies 201 with the document info (401 for a wrong password; encrypted files are stored decrypted)</td></tr>
-            <tr><td><code>GET /api/docs/:id</code></td><td>document info: pages, metadata, outline, attachments, form fields, annotations</td></tr>
-            <tr><td><code>DELETE /api/docs/:id</code></td><td>close the document</td></tr>
-            <tr><td><code>GET /api/docs/:id/pdf</code></td><td>the current PDF bytes, inline (header <code>x-pdf-version</code>)</td></tr>
+            <tr><td><code>GET /api/docs/:id</code></td><td>document info: pages, metadata, outline, attachments, form fields, annotations, and <code>signatures: {fields, signed, timestamps}</code> (signature fields, signed ones and document time stamps among them)</td></tr>
+            <tr><td><code>DELETE /api/docs/:id</code></td><td>close the document; an XFA form's <code>docClose</code> scripts run first, and <code>{ok, notes}</code> gives what they reported</td></tr>
+            <tr><td><code>GET /api/docs/:id/pdf</code></td><td>the current PDF bytes, inline (header <code>x-pdf-version</code>); with <code>print=1</code>, the PDF to print: an XFA-only form's pages drawn from the form, as <code>pdftools render</code> draws them</td></tr>
+            <tr><td><code>GET /api/docs/:id/xfa?xdp=1</code></td><td>an XFA form's data (the <code>datasets</code> packet), or with <code>xdp=1</code> the whole form, as <code>pdftools xfa export</code> writes them</td></tr>
             <tr><td><code>GET /api/docs/:id/download?object_streams=1&amp;uncompress=1&amp;name=</code></td><td>the PDF as an attachment</td></tr>
             <tr><td><code>POST /api/docs/:id/download</code></td><td>JSON <code>{object_streams, uncompress, name, encrypt: {user_password, owner_password, method (rc4_40, rc4_128, aes_128, aes_256), print, print_high, copy, modify, annotate, fill_forms, assemble, accessibility}}</code></td></tr>
-            <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below</td></tr>
+            <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below. Edits of a signed document are appended as an incremental update, so its signatures stay valid; the reply has <code>warnings</code> when the file is damaged and has to be rewritten, when the edit is a change a certification or field lock does not permit (<a href="#modifications">Changes after signing</a>), and when it takes signed fields out of the form</td></tr>
             <tr><td><code>POST /api/docs/:id/events</code></td><td>run the form's scripts for an event (focus, a click, a keystroke, a page, saving); see <a href="#api-events">Form events</a></td></tr>
             <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code>. The form's scripts go back with the document: the reply's <code>script</code> has the timers to set and those cleared (see <a href="#api-events">Form events</a>), and its <code>notes</code> say when the scripts' state of that step was not kept (too large, or dropped to save memory)</td></tr>
             <tr><td><code>GET /api/docs/:id/text?page=N</code></td><td><code>{page, text}</code>, or <code>{pages: [...]}</code> without <code>page</code></td></tr>
             <tr><td><code>GET /api/docs/:id/content?page=N</code></td><td>what page <code>N</code> (zero-based) draws itself: <code>{page, version, editable, objects: [{id, kind, bbox, lines?}]}</code>. <code>kind</code> is <code>text</code>, <code>path</code>, <code>image</code>, <code>form</code> (a form XObject, edited as a whole), <code>shading</code> or <code>group</code>; <code>lines</code> are <code>{id, text, font, base_font, size, color, origin, dir, bbox, editable, reason?, full_font}</code>. The ids are valid for that <code>version</code> only; see <a href="#editor-content">Editing page content</a></td></tr>
-            <tr><td><code>GET /api/docs/:id/render?page=N&amp;dpi=D</code></td><td>page <code>N</code> (zero-based, default 0) rendered as a PNG at <code>D</code> dpi (default 72, or <code>scale=F</code> for 72&times;F); <code>annots=0</code> leaves out annotations, <code>gray=1</code> gives grayscale. Pages over 50 megapixels get 422 <code>PageTooLarge</code></td></tr>
-            <tr><td><code>GET /api/docs/:id/signatures</code></td><td>signature fields and their verification, as <code>pdftools signatures --json</code> prints it (<a href="#signatures">Digital signatures</a>); trust is checked against the system's root certificates, and revocation with the data in the document only (at the current time when a signature states none)</td></tr>
+            <tr><td><code>GET /api/docs/:id/render?page=N&amp;dpi=D</code></td><td>page <code>N</code> (zero-based, default 0) rendered as a PNG at <code>D</code> dpi (default 72, or <code>scale=F</code> for 72&times;F); <code>annots=0</code> leaves out annotations, <code>gray=1</code> gives grayscale. Pages over 50 megapixels get 422 <code>PageTooLarge</code>. The pages of an XFA-only form are its laid out pages, as <code>pdftools render</code> draws them</td></tr>
+            <tr><td><code>GET /api/docs/:id/signatures?online=1</code></td><td>signature fields and their verification, as <code>pdftools signatures --json</code> prints it (<a href="#signatures">Digital signatures</a>), after what it describes: <code>version</code>, <code>edited</code> (not the file as opened), <code>rewritten</code> (an edit rewrote the signed file, so its signatures no longer verify), <code>decrypted</code> (checked on the encrypted file as opened), <code>needs_password</code> (checking that file online needs its password) and <code>online</code>. Trust is checked against the system's root certificates and the <code>serve --trust</code> files, and revocation with the data in the document (at the current time when a signature states none); <code>online=1</code> also asks the CAs, as <code>--online</code> does: network requests from the server. For an encrypted file as opened, <code>POST</code> with <code>online=1</code> and JSON <code>{password}</code> checks it online (422 <code>DocumentPasswordRequired</code> without the password, 422 <code>IncorrectPassword</code>); the password is used for that request only</td></tr>
+            <tr><td><code>POST /api/docs/:id/sign</code></td><td>sign, as <code>pdftools sign</code> does, in a new revision (an undo step). JSON <code>{key, key_password?, cert, chain?, field?, page?, rect?, image?, name?, reason?, location?, contact?, tsa?, tsa_user?, tsa_password?, ltv?, version?}</code>: <code>key</code>, <code>cert</code> and <code>chain</code> are PEM text or base64 of a PEM, DER or PKCS#12 file (<code>cert</code> may be left out when the key file holds it); <code>page</code> is zero-based and <code>rect</code> <code>[x0, y0, x1, y1]</code> for a new visible field; <code>image</code> is the base64 of a PNG or JPEG it shows instead of the text. Replies with the document info, <code>signedField</code>, <code>notes</code> and <code>warnings</code> (a lock the new signature breaks); 422 for an unusable key, image or certificate (<code>KeyPasswordRequired</code>, <code>WrongKeyPassword</code>, <code>KeyFileDamaged</code>, <code>UnsupportedKeyEncryption</code>, <code>KeyTooExpensive</code>, <code>UnsupportedKey</code>, <code>MissingCertificate</code>, <code>InvalidImage</code>, <code>KeyDoesNotMatchCertificate</code>…), 409 for a field signed already, a version conflict or a document certified with no changes allowed, 502 when the time-stamping authority fails. The key and passwords are used for this request only, in memory cleared afterwards, and never logged. Bodies are limited to 8 MB</td></tr>
             <tr><td><code>GET /api/docs/:id/attachments/:i</code></td><td>the bytes of an embedded file</td></tr>
             <tr><td><code>POST /api/blobs?name=</code></td><td>upload an image or PDF for later ops; replies <code>{id, size, name}</code> (the 32 most recent uploads are kept)</td></tr>
             <tr><td><code>GET /docs</code></td><td>this page</td></tr>
@@ -870,7 +1138,10 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           <code>value</code> and <code>selStart</code> the text and caret after it; <code>script</code> as for
           a fill (with <code>ask</code>, the event is to be sent again with the answers); and when the
           scripts changed the document, <code>changed</code> is true and <code>info</code> the new document
-          info (otherwise the reply to <code>Open</code> has <code>display</code>, as in the info). The changes of events that follow one another are one undo step. Timers are fired by the
+          info (otherwise the reply to <code>Open</code> has <code>display</code>, as in the info). As
+          with ops, the changes are an incremental update of a signed document, and
+          <code>info.warnings</code> tells when they invalidate a signature. The changes of events that
+          follow one another are one undo step. Timers are fired by the
           client: send <code>Timer</code> with the id after <code>ms</code> milliseconds (once, or every
           <code>ms</code> when <code>repeat</code>) until the id is in <code>cleared</code>; at most 16 are
           set at once, at least 200 ms apart, and 1000 firings in all per document.</p>

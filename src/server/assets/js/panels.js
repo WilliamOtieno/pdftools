@@ -1,10 +1,13 @@
 // Right-hand panel: document properties, form fields with the field
-// editor, bookmarks, attachments, and comments with the annotation editor.
+// editor, bookmarks, attachments, comments with the annotation editor, and
+// signatures (signatures.js).
 
 import { el, formatBytes, hexToRgb, icon, rgbToHex } from './util.js';
 import { api } from './api.js';
 import { KIND_LABELS } from './tools.js';
 import { select, selection } from './formevents.js';
+import { SignaturesTab } from './signatures.js';
+import { hasSignatureFields } from './sigreport.js';
 
 const TABS = [
   ['properties', 'Properties', 'info'],
@@ -12,6 +15,8 @@ const TABS = [
   ['bookmarks', 'Bookmarks', 'bookmark'],
   ['attachments', 'Files', 'paperclip'],
   ['comments', 'Comments', 'comment'],
+  // Shown when the document has signature fields (time stamps included).
+  ['signatures', 'Signatures', 'seal'],
 ];
 const STANDARD_KEYS = ['Title', 'Author', 'Subject', 'Keywords', 'Creator', 'Producer'];
 const DATE_KEYS = new Set(['CreationDate', 'ModDate']);
@@ -98,10 +103,11 @@ export class Panels {
     this.root = root;
     this.app = app;
     this.active = 'properties';
+    this.signatures = new SignaturesTab(app);
     this.tabBar = el('div', { class: 'tabs', role: 'tablist' });
     this.body = el('div', { class: 'panel-body' });
     for (const [id, label, ic] of TABS) {
-      const b = el('button', { class: 'tab', role: 'tab', dataset: { tab: id }, title: label }, icon(ic), el('span', {}, label));
+      const b = el('button', { class: 'tab', role: 'tab', dataset: { tab: id }, title: label, 'aria-label': label }, icon(ic), el('span', {}, label));
       b.addEventListener('click', () => this.show(id));
       this.tabBar.append(b);
     }
@@ -118,14 +124,23 @@ export class Panels {
   render() {
     const info = this.app.info;
     this.body.replaceChildren();
+    const signed = hasSignatureFields(info);
+    if (!signed && this.active === 'signatures') this.active = 'properties';
+    this.tabBar.classList.toggle('many', signed);
     for (const b of this.tabBar.children) {
       const id = b.dataset.tab;
+      b.classList.toggle('active', id === this.active);
       let n = 0;
       if (info && id === 'comments') n = this.comments(info).length;
       if (info && id === 'attachments') n = info.attachments?.length || 0;
       if (info && id === 'fields') n = new Set(this.widgets(info).map((a) => a.widget.name)).size;
+      if (info && id === 'signatures') {
+        b.hidden = !signed;
+        n = info.signatures?.fields || 0;
+      }
       b.querySelector('.badge')?.remove();
       if (n) b.append(el('span', { class: 'badge' }, String(n)));
+      b.setAttribute('aria-label', n ? `${b.title} (${n})` : b.title);
     }
     if (!info) {
       this.body.append(el('div', { class: 'empty' }, 'No document open.'));
@@ -137,6 +152,7 @@ export class Panels {
       bookmarks: () => this.renderBookmarks(info),
       attachments: () => this.renderAttachments(info),
       comments: () => this.renderComments(info),
+      signatures: () => this.signatures.render(this.body),
     }[this.active];
     fn();
   }
@@ -231,6 +247,8 @@ export class Panels {
       byName.get(a.widget.name).push(a);
     }
     const tools = this.app.tools;
+    // An XFA-only form has no fields on its pages: it is filled here.
+    if (!byName.size && info.xfa?.fields?.length) return this.renderXfaFields(info.xfa);
     const addFields = el('button', { class: `btn${byName.size ? '' : ' primary'}`, onclick: () => tools.setTool('prepare') }, icon('prepare'), 'Add fields');
     if (!byName.size) {
       this.body.append(el('div', { class: 'empty' }, 'This document has no form fields.'), el('div', { class: 'row-actions center' }, addFields));
@@ -276,6 +294,8 @@ export class Panels {
         control = w.multiline ? el('textarea', { rows: 2 }) : el('input', { type: 'text' });
         control.value = w.value || '';
         control.addEventListener('change', () => this.app.fillFields({ [name]: control.value }));
+      } else if (w.kind === 'button' && this.app.xfaClickable(name)) {
+        control = el('button', { type: 'button', class: 'btn', title: "Run the form's click script", onclick: () => this.app.xfaClick(name) }, 'Click');
       } else {
         control = el('span', { class: 'muted' }, w.kind);
       }
@@ -291,6 +311,78 @@ export class Panels {
       list.append(el('div', { class: `field-item${current ? ' selected' : ''}` }, head, control));
     }
     this.body.append(list);
+  }
+
+  /** The fields of an XFA-only form, by subform instance. A value sent
+   *  runs the field's enter, change and exit events; a button runs its
+   *  click event; then the form's calculations. Rows its scripts add or
+   *  remove show once the document comes back. */
+  renderXfaFields(xfa) {
+    const app = this.app;
+    const xv = app.xfaView;
+    const drawn = xfa.dynamic && xv?.enabled;
+    this.body.append(
+      el(
+        'p',
+        { class: 'muted' },
+        drawn
+          ? 'An XFA form: its pages are drawn from the form, and its fields can be filled there or here. Filling a field runs its scripts (change, exit); buttons run their click scripts.'
+          : "An XFA form: its pages are drawn by XFA viewers only, so its fields are filled here. Filling a field runs its scripts (change, exit); buttons run their click scripts.",
+      ),
+    );
+    if (xfa.dynamic && xv) {
+      this.body.append(
+        el('div', { class: 'row-actions' }, el('button', { type: 'button', class: 'btn', onclick: () => xv.setEnabled(!xv.enabled) }, xv.enabled ? 'Show the PDF pages' : 'Draw the form')),
+      );
+    }
+    this.body.append(el('h3', {}, `Fields (${xfa.fields.length + (xfa.more || 0)})`));
+    const list = el('div', { class: 'field-list' });
+    const short = (som) => som.replace(/\[0\]/g, '');
+    let group = null;
+    for (const f of xfa.fields) {
+      if (f.hidden) continue;
+      if (f.parent !== group) {
+        group = f.parent;
+        list.append(el('h4', { class: 'xfa-group' }, short(group)));
+      }
+      const send = (value) => app.fillFields({ [f.name]: value });
+      let control;
+      if (f.kind === 'button') {
+        if (!f.events.includes('click')) continue;
+        control = el('button', { type: 'button', class: 'btn', onclick: () => app.xfaClick(f.name) }, f.label || short(f.name).split('.').pop());
+      } else if (f.kind === 'checkbox') {
+        control = el('input', { type: 'checkbox' });
+        control.checked = f.value !== '' && f.value === f.states[0];
+        control.addEventListener('change', () => send(control.checked ? f.states[0] : 'Off'));
+      } else if (f.kind === 'radio' || f.kind === 'combo' || f.kind === 'list') {
+        const multi = f.kind === 'list' && f.multi_select;
+        control = el('select', multi ? { multiple: true, size: String(Math.min(6, Math.max(2, f.options.length))) } : {});
+        const opts = f.kind === 'radio' ? f.states.map((v, i) => ({ value: v, label: f.captions[i] || v })) : f.options.map((o) => ({ value: o.export_value, label: o.display }));
+        if (!multi) control.append(el('option', { value: f.kind === 'radio' ? 'Off' : '' }, '—'));
+        for (const o of opts) control.append(el('option', { value: o.value }, o.label));
+        if (multi) {
+          for (const o of control.options) o.selected = f.values.includes(o.value);
+          control.addEventListener('change', () => app.runOps([{ op: 'fill', values: [{ name: f.name, value: [...control.selectedOptions].map((o) => o.value) }] }]));
+        } else {
+          control.value = f.value || (f.kind === 'radio' ? 'Off' : '');
+          control.addEventListener('change', () => send(control.value));
+        }
+      } else if (f.kind === 'signature' || f.kind === 'image' || f.kind === 'barcode') {
+        control = el('span', { class: 'muted' }, f.kind);
+      } else {
+        control = f.multiline ? el('textarea', { rows: 2 }) : el('input', { type: f.kind === 'password' ? 'password' : 'text' });
+        control.value = f.value || '';
+        if (f.max_len) control.maxLength = f.max_len;
+        if (f.kind === 'date') control.placeholder = 'YYYY-MM-DD';
+        control.addEventListener('change', () => send(control.value));
+      }
+      if (f.read_only && control.tagName !== 'SPAN') control.disabled = true;
+      const label = f.label || short(f.name).split('.').pop();
+      const head = el('div', { class: 'field-head' }, el('span', { class: 'field-name', title: f.name }, f.kind === 'button' ? short(f.name).split('.').pop() : label), el('span', { class: 'tag' }, f.kind));
+      list.append(el('div', { class: 'field-item' }, head, control));
+    }
+    this.body.append(list);
+    if (xfa.more) this.body.append(el('div', { class: 'empty' }, `${xfa.more} more field(s) not listed.`));
   }
 
   async selectWidget(a) {

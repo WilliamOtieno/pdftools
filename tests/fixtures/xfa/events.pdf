@@ -1,0 +1,319 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 7 0 R /NeedsRendering true >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<<  /Length 241 >>
+stream
+BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL
+(Please wait...) Tj T*
+() Tj T*
+(If this message is not eventually replaced by the proper contents of the document, your PDF) Tj T*
+(viewer may not be able to display this type of document.) Tj T*
+ET
+
+endstream
+endobj
+6 0 obj
+<<  /Length 8978 >>
+stream
+<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/" timeStamp="2024-05-02T09:30:00Z" uuid="6c1f8a6e-3f0b-4a7d-9c42-1d2f3e4a5b6c">
+<config xmlns="http://www.xfa.org/schema/xci/3.1/">
+<agent name="designer">
+   <destination>pdf</destination>
+   <pdf>
+      <fontInfo/>
+   </pdf>
+</agent>
+<present>
+   <pdf>
+      <version>1.7</version>
+      <adobeExtensionLevel>8</adobeExtensionLevel>
+   </pdf>
+   <common/>
+   <xdp>
+      <packets>*</packets>
+   </xdp>
+</present>
+</config>
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" locale="en_US" restoreState="auto">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+<subform name="Customer" layout="tb" w="8in">
+<field name="Name" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Name</text>
+      </value>
+   </caption>
+   <event activity="change"><script contentType="application/x-javascript">xfa.event.change = xfa.event.change.toUpperCase();</script></event>
+   <event activity="exit"><script contentType="application/x-javascript">Greeting.rawValue = this.isNull ? null : "Hello, " + this.rawValue + "!";</script></event>
+</field>
+<field name="Greeting" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Greeting</text>
+      </value>
+   </caption>
+</field>
+<field name="Code" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Code</text>
+      </value>
+   </caption>
+   <value><text maxChars="5"/></value>
+   <event activity="full"><script contentType="application/x-javascript">xfa.host.messageBox("Codes have five characters");</script></event>
+</field>
+</subform>
+<subform name="Items" layout="tb" w="8in">
+<subform name="Item" layout="lr-tb" w="8in">
+   <occur min="1" max="10" initial="1"/>
+   <event activity="indexChange"><script contentType="application/x-javascript">No.rawValue = this.index + 1;</script></event>
+<field name="No" x="0mm" y="0mm" w="20mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>No</text>
+      </value>
+   </caption>
+   <value><integer/></value>
+</field>
+<field name="Description" x="0mm" y="0mm" w="60mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Item</text>
+      </value>
+   </caption>
+</field>
+<field name="Qty" x="0mm" y="0mm" w="25mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Qty</text>
+      </value>
+   </caption>
+   <value><integer/></value>
+</field>
+<field name="Price" x="0mm" y="0mm" w="30mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Price</text>
+      </value>
+   </caption>
+   <value><decimal fracDigits="2"/></value>
+</field>
+<field name="Amount" x="0mm" y="0mm" w="30mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Amount</text>
+      </value>
+   </caption>
+   <value><decimal fracDigits="2"/></value>
+   <calculate><script>if (HasValue(Qty) &amp; HasValue(Price)) then Qty * Price else null endif</script></calculate>
+</field>
+<field name="Remove" x="0mm" y="0mm" w="20mm" h="8mm">
+   <ui>
+      <button highlight="inverted"/>
+   </ui>
+   <font typeface="Helvetica"/>
+   <border hand="right">
+      <edge stroke="raised"/>
+      <fill>
+         <color value="212,208,200"/>
+      </fill>
+   </border>
+   <bind match="none"/>
+   <caption reserve="20mm" placement="inline">
+      <para hAlign="center" vAlign="middle"/>
+      <value>
+         <text>Remove</text>
+      </value>
+   </caption>
+   <event activity="click"><script contentType="application/x-javascript">var m = Items._Item;
+if (m.count &gt; m.min) m.removeInstance(this.parent.index);</script></event>
+</field>
+</subform>
+</subform>
+<field name="AddRow" x="0mm" y="0mm" w="30mm" h="8mm">
+   <ui>
+      <button highlight="inverted"/>
+   </ui>
+   <font typeface="Helvetica"/>
+   <border hand="right">
+      <edge stroke="raised"/>
+      <fill>
+         <color value="212,208,200"/>
+      </fill>
+   </border>
+   <bind match="none"/>
+   <caption reserve="30mm" placement="inline">
+      <para hAlign="center" vAlign="middle"/>
+      <value>
+         <text>Add row</text>
+      </value>
+   </caption>
+   <event activity="click"><script contentType="application/x-javascript">Items._Item.addInstance(true);</script></event>
+</field>
+<field name="Rows" x="0mm" y="0mm" w="50mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Rows</text>
+      </value>
+   </caption>
+   <value><integer/></value>
+   <event activity="exit"><script contentType="application/x-javascript">if (!this.isNull) Items._Item.setInstances(Math.max(1, Math.min(10, this.rawValue)));</script></event>
+</field>
+<field name="Count" x="0mm" y="0mm" w="50mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Rows now</text>
+      </value>
+   </caption>
+   <value><integer/></value>
+   <calculate><script>Items._Item.count</script></calculate>
+</field>
+<field name="Total" x="0mm" y="0mm" w="60mm" h="8mm">
+   <ui>
+      <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Total</text>
+      </value>
+   </caption>
+   <value><decimal fracDigits="2"/></value>
+   <calculate><script>Sum(Items.Item[*].Amount)</script></calculate>
+</field>
+<field name="Saved" x="0mm" y="0mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Saved</text>
+      </value>
+   </caption>
+   <event activity="preSave" ref="$host"><script contentType="application/x-javascript">this.rawValue = "saved with " + Count.rawValue + " item(s)";</script></event>
+</field>
+<proto/>
+</subform>
+</template>
+</xdp:xdp>
+
+endstream
+endobj
+7 0 obj
+<< /Fields [] /XFA 6 0 R >>
+endobj
+8 0 obj
+<< /Title (XFA form with events) /Producer (pdftools make_xfa_fixtures.py) >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000015 00000 n 
+0000000101 00000 n 
+0000000158 00000 n 
+0000000284 00000 n 
+0000000381 00000 n 
+0000000674 00000 n 
+0000009705 00000 n 
+0000009748 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R /Info 8 0 R >>
+startxref
+9841
+%%EOF

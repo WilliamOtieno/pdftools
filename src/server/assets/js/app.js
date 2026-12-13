@@ -3,7 +3,7 @@
 // is then reloaded into PDF.js in place.
 
 import { api } from './api.js';
-import { Viewer, loadPdf, destroyPdf, printDocument } from './viewer.js';
+import { Viewer, loadPdf, destroyPdf, pdfjsLib, printDocument } from './viewer.js';
 import { Thumbs } from './thumbs.js';
 import { Tools, TOOL_INFO, FIELD_TYPES, imageRect } from './tools.js';
 import { ContentEditor } from './content.js';
@@ -12,6 +12,9 @@ import { Panels } from './panels.js';
 import * as dialogs from './dialogs.js';
 import { $, $$, el, formatBytes, hydrateIcons, icon, isTyping, loadImage, pickFile, readFile, saveBlob, toast } from './util.js';
 import { themeButton } from './theme.js';
+import { viewerEvent } from './viewerevents.js';
+import { installXfaEvents, xfaRequests } from './xfaevents.js';
+import { XfaView } from './xfaview.js';
 
 const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5, 6, 8];
 
@@ -30,11 +33,15 @@ class App {
       },
     });
     this.viewer.onZoom = () => this.updateZoomUi();
+    // XFA-only forms: their pages drawn from the form.
+    this.xfaView = new XfaView(this, pdfjsLib.XfaLayer);
+    this.viewer.xfaLayer = this.xfaView;
     this.thumbs = new Thumbs($('#thumbs'), this);
     this.tools = new Tools(this);
     this.formEvents = new FormEvents(this);
     this.content = new ContentEditor(this);
     this.panels = new Panels($('#panel'), this);
+    installXfaEvents(this);
     this.find = new Find(this);
     hydrateIcons();
     this.bindToolbar();
@@ -70,7 +77,20 @@ class App {
     try {
       const inf = info || (await api.info(id));
       const bytes = await api.pdfBytes(id, inf.version);
+      // PDF.js takes the bytes it is given (to its worker): a copy for the
+      // XFA layout.
+      const xfaBytes = this.xfaView.wants(inf) ? bytes.slice(0) : null;
       const pdf = await loadPdf(bytes);
+      // The viewer draws an XFA-only form's own pages; the thumbnails and
+      // page tools keep the PDF's pages.
+      let shown = pdf;
+      if (xfaBytes) {
+        const xpdf = await loadPdf(xfaBytes, { xfa: true }).catch(() => null);
+        if (xpdf?.isPureXfa) shown = xpdf;
+        else if (xpdf) destroyPdf(xpdf);
+      }
+      const prevThumbs = this.thumbs.pdf;
+      const prevShown = this.viewer.pdf;
       const same = this.docId === id;
       if (!same) {
         this.tools.select(null);
@@ -81,8 +101,9 @@ class App {
       this.docId = id;
       this.info = inf;
       if (location.hash.slice(1) !== id) history.replaceState(null, '', `#${id}`);
-      await this.viewer.open(pdf, inf, { keepScroll: keepScroll && same });
+      await this.viewer.open(shown, inf, { keepScroll: keepScroll && same });
       this.thumbs.open(pdf, inf);
+      if (prevThumbs && prevThumbs !== prevShown && prevThumbs !== pdf) setTimeout(() => destroyPdf(prevThumbs), 0);
       this.find.invalidate();
       this.panels.render();
       this.updateUi();
@@ -152,9 +173,17 @@ class App {
   async closeDoc() {
     if (!this.docId) return;
     if (this.info?.canUndo && !(await dialogs.confirmDialog('Close document', `Close "${this.info.name}"? Unsaved edits live only on this server session; download first to keep them.`, 'Close', true))) return;
+    await this.opChain;
+    // The form's scripts that run when the document closes: AcroForm
+    // ones here (formevents.js), XFA ones (docClose) on the server, whose
+    // messages come back.
     await this.formEvents.docEvent('WillClose');
+    await viewerEvent('willClose', { id: this.docId });
     this.formEvents.closed();
-    await api.close(this.docId).catch(() => {});
+    const closed = await api.close(this.docId).catch(() => null);
+    if (closed?.notes?.length) toast(closed.notes.join('; '), 'info', 6000);
+    const thumbsPdf = this.thumbs.pdf;
+    if (thumbsPdf && thumbsPdf !== this.viewer.pdf) destroyPdf(thumbsPdf);
     this.viewer.close();
     this.thumbs.clear();
     this.docId = null;
@@ -193,7 +222,10 @@ class App {
         this.tools.selected = info.select || null;
         await this.load(this.docId, { keepScroll: true, info });
         this.status(info.notes?.length ? info.notes.join('; ') : `${info.undoLabel || 'Edit'} (rev ${info.version})`);
-        if (okMessage) toast(okMessage, 'ok', 2000);
+        // E.g. an edit that had to rewrite a signed file, or that a
+        // certification does not permit.
+        if (info.warnings?.length) this.warn(info.warnings);
+        else if (okMessage) toast(okMessage, 'ok', 2000);
       } catch (err) {
         this.error(err);
         if (err.status === 409 && err.code === 'VersionConflict') await this.load(this.docId, { keepScroll: true });
@@ -202,6 +234,8 @@ class App {
         this.busy(false);
       }
       await this.formEvents.after(info.script);
+      // What an XFA form's scripts asked for runs after this op.
+      if (info.requests?.length) setTimeout(() => xfaRequests(this, info.requests), 0);
       return true;
     };
     return this.serial(run);
@@ -383,24 +417,43 @@ class App {
     return this.runOps([{ op: 'fill', values }]);
   }
 
-  /** Print the document with the browser's print dialog; the form's
-   *  WillPrint and DidPrint scripts run around it. */
+  /** The XFA field (by SOM path) when clicking it runs a script: a button
+   *  or other field with a click event. */
+  xfaClickable(name) {
+    const f = this.info?.xfa?.fields?.find((x) => x.name === name);
+    return f?.events?.includes('click') ? f : null;
+  }
+
+  /** Click an XFA button: its click event runs on the server, then the
+   *  form's calculations, and the document (with any rows it added or
+   *  removed) is shown again. */
+  xfaClick(name) {
+    return this.runOps([{ op: 'xfa_click', name }]);
+  }
+
+  /** Print the document with the browser's print dialog (its pages drawn
+   *  with PDF.js; an XFA-only form's as the server lays them out). The
+   *  form's scripts run around it: WillPrint and DidPrint, and an XFA
+   *  form's prePrint, which may cancel, and postPrint. */
   async print() {
     if (!this.docId) return;
     await this.tools.commitPending?.();
     await this.opChain;
     await this.formEvents.docEvent('WillPrint');
+    const { cancel } = await viewerEvent('willPrint', { id: this.docId });
+    if (cancel) return toast('The form cancelled printing', 'info');
     await this.opChain;
     if (!this.docId) return;
     this.busy(true);
     try {
-      await printDocument(await api.pdfBytes(this.docId, this.info.version));
+      await printDocument(await api.printBytes(this.docId, this.info.version));
     } catch (err) {
       this.error(err);
     } finally {
       this.busy(false);
     }
     await this.formEvents.docEvent('DidPrint');
+    await viewerEvent('didPrint', { id: this.docId });
   }
 
   addAnnot(annot) {
@@ -463,7 +516,7 @@ class App {
   async download() {
     if (!this.docId) return;
     await this.tools.commitPending();
-    const opts = await dialogs.downloadDialog(this.info.name);
+    const opts = await dialogs.downloadDialog(this.info.name, { signed: (this.info.signatures?.signed || 0) > 0 });
     if (!opts) return;
     // The form's scripts run before and after a save, as in a viewer.
     await this.formEvents.docEvent('WillSave');
@@ -478,6 +531,47 @@ class App {
     } finally {
       this.busy(false);
     }
+  }
+
+  /** Sign with a certificate (POST /api/docs/:id/sign); `field` names
+   *  the unsigned signature field to preselect. */
+  async signDigitally(field = null) {
+    if (!this.docId) return;
+    await this.tools.commitPending();
+    await this.opChain;
+    let unsigned = [];
+    try {
+      const report = await this.panels.signatures.report();
+      const widgets = (this.info?.annotations || []).filter((a) => a.widget);
+      unsigned = (report.signatures || [])
+        .filter((s) => !s.signed)
+        .map((s) => ({ ...s, rect: widgets.find((a) => a.widget.name === s.field)?.rect }));
+    } catch (err) {
+      return this.error(err);
+    }
+    const info = await dialogs.digitalSignDialog({
+      fields: unsigned,
+      field,
+      page: this.viewer.current,
+      pageCount: this.info.pageCount,
+      pickBox: () => {
+        toast('Drag the signature box on a page, or click for the default size. Esc cancels.', 'info', 6000);
+        return this.tools.pickBox();
+      },
+      sign: (body) => {
+        body.version = this.info.version;
+        return api.sign(this.docId, body);
+      },
+    });
+    if (!info) return;
+    this.tools.selected = null;
+    await this.load(this.docId, { keepScroll: true, info });
+    this.togglePanel(true);
+    this.panels.show('signatures');
+    this.status(info.notes?.length ? info.notes.join('; ') : `Signed ${info.signedField}`);
+    // E.g. a signature in a field that another signature locks.
+    if (info.warnings?.length) toast(info.warnings.join('; '), 'error', 9000);
+    else toast(`Signed ${info.signedField}`, 'ok', 2500);
   }
 
   async showText() {
@@ -499,6 +593,11 @@ class App {
 
   status(msg) {
     $('#status-msg').textContent = msg;
+  }
+
+  /** Warnings of an edit, e.g. one that invalidates a signature. */
+  warn(warnings) {
+    toast(warnings.join('; '), 'error', 9000);
   }
 
   error(err) {
@@ -686,6 +785,7 @@ class App {
       ['Flatten form fields', 'form', () => this.flatten()],
       ['Extract text of this page', 'text', () => this.showText()],
       ['New signature…', 'signature', () => this.tools.newSignature()],
+      ['Sign digitally…', 'seal', () => this.signDigitally()],
       [
         'Set author name…',
         'comment',

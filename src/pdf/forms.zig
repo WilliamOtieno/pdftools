@@ -53,6 +53,9 @@ pub const FillOptions = struct {
     xfa_scripts: bool = true,
     /// The time those scripts see, in milliseconds since 1970 (UTC).
     now: i64 = 0,
+    /// An XFA field (a button) to click once the values are entered, by
+    /// SOM path: its click event runs as when it is clicked in a viewer.
+    click: ?[]const u8 = null,
     /// The AcroForm's script context, when it outlives the fill (the
     /// editor keeps one for each document); else the fill makes one.
     session: ?*acrojs.Session = null,
@@ -85,6 +88,11 @@ pub const FillReport = struct {
     /// What the form's scripts reported (errors, failed validations,
     /// rejected values, messages).
     notes: []const xfa.Note = &.{},
+    /// The XFA field given as `click` was found and clicked.
+    clicked: bool = false,
+    /// What the XFA form's scripts asked the viewer to do (import or
+    /// export the data, print).
+    requests: []const xfa.Request = &.{},
     /// The AcroForm scripts' dialogs and timers (interactive). With
     /// `script.ask` the document is to be dropped: see acrojs.Result.
     script: acrojs.Result = .{},
@@ -2603,11 +2611,13 @@ pub fn setValues(doc: *Document, gpa: Allocator, values: []const FieldValue, opt
             } });
         };
     }
-    if (xfa_entries.items.len > 0) {
-        if (xfa.fill(doc, gpa, xfa_entries.items, .{ .scripts = xfa_scripts, .now = opts.now })) |res| {
+    if (xfa_entries.items.len > 0 or (opts.click != null and with_xfa)) {
+        if (xfa.fill(doc, gpa, xfa_entries.items, .{ .scripts = xfa_scripts, .now = opts.now, .click = opts.click })) |res| {
             report.filled += res.xfa_only;
-            report.xfa_updated = res.written > 0 or res.calculated > 0;
+            report.xfa_updated = res.written > 0 or res.calculated > 0 or res.added > 0 or res.script_added > 0 or res.script_removed > 0;
+            report.clicked = res.clicked;
             report.calculated += res.calculated;
+            report.requests = res.requests;
             try notes.appendSlice(a, res.notes);
             try unknown.appendSlice(a, res.unknown);
             try skipped.appendSlice(a, res.skipped);
