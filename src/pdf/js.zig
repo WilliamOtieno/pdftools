@@ -1033,6 +1033,15 @@ test "ES2015 syntax" {
     try t.expectNum(3, "function f(...rest) { return rest.length; } f(1, 2, 3)");
     try t.expectNum(6, "function f(a, b, c) { return a + b + c; } f(...[1, 2, 3])");
     try t.expectNum(10, "Math.max(...[1, 2], 3, ...[], 4, 10)");
+    // Array iterators.
+    try t.expectStr("0:a,1:undefined,2:c", "var r = []; for (var [k, v] of ['a', , 'c'].entries()) r.push(k + ':' + v); r.join()");
+    try t.expectStr("0,1,2|a,b", "[...[7, 8, 9].keys()].join() + '|' + [...['a', 'b'].values()].join()");
+    try t.expectStr("[object Array Iterator],true,1,", "var i = [1].values(); var a = i.next(), b = i.next(); " ++
+        "[Object.prototype.toString.call(i), b.done, a.value, i.next().value].join()");
+    try t.expectStr("closed", "var i = [1, 2, 3].values(), s = ''; i['return'] = function () { s = 'closed'; return {}; }; for (var x of i) break; s");
+    try t.expectStr("closed", "var i = [1, 2].values(), s = ''; i['return'] = function () { s = 'closed'; return {}; }; var [x] = i; s");
+    try t.expectStr("E", "var i = [1].values(); i.next = function () { throw 'E'; }; try { for (var x of i); } catch (e) { e }");
+    try t.expectStr("a", "var a = ['a'], i = a.values(); a.length = 0; i.next().done && (a.push('b'), i.next().done) ? 'a' : 'b'");
     try t.expectNum(5, "var a = [1, 2]; new Array(...a, ...a, 0).length");
     try t.expectStr("1,2,3,4", "[1, ...[2, 3], 4].join()");
     try t.expectStr("1,2,4", "var [a, b, , c = 4] = [1, 2, 3]; [a, b, c].join()");

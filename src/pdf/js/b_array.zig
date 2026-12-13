@@ -46,7 +46,64 @@ pub const proto = [_]Native{
     method("filter", filter, 1),
     method("reduce", reduce, 1),
     method("reduceRight", reduceRight, 1),
+    method("keys", keys, 0),
+    method("values", values, 0),
+    method("entries", entries, 0),
 };
+
+/// %ArrayIteratorPrototype% (ES2015 22.1.5.2).
+pub const iterator_proto = [_]Native{
+    method("next", iteratorNext, 0),
+};
+
+fn keys(it: *Interp, c: *const Call) Err!Value {
+    return makeIterator(it, c, .keys);
+}
+
+fn values(it: *Interp, c: *const Call) Err!Value {
+    return makeIterator(it, c, .values);
+}
+
+fn entries(it: *Interp, c: *const Call) Err!Value {
+    return makeIterator(it, c, .entries);
+}
+
+fn makeIterator(it: *Interp, c: *const Call, kind: I.IterKind) Err!Value {
+    const target = try it.toObject(c.this);
+    const o = try it.newObject(try it.intrinsic(.array_iterator_proto));
+    o.data = .{ .array_iter = .{ .target = target, .kind = kind } };
+    return .{ .object = o };
+}
+
+fn iteratorNext(it: *Interp, c: *const Call) Err!Value {
+    if (c.this != .object or c.this.object.data != .array_iter) return it.throwError(.type_error, "next called on an object that is not an array iterator", .{});
+    const st = &c.this.object.data.array_iter;
+    const o = st.target orelse return iterResult(it, .undefined, true);
+    const n = try it.lengthOf(o);
+    if (st.i >= n) {
+        st.target = null;
+        return iterResult(it, .undefined, true);
+    }
+    const i = st.i;
+    st.i += 1;
+    const v: Value = switch (st.kind) {
+        .keys => Value.num(@floatFromInt(i)),
+        .values => try it.get(o, .{ .idx = i }),
+        .entries => blk: {
+            const pair = [2]Value{ Value.num(@floatFromInt(i)), try it.get(o, .{ .idx = i }) };
+            break :blk .{ .object = try it.newArray(&pair) };
+        },
+    };
+    return iterResult(it, v, false);
+}
+
+/// CreateIterResultObject.
+pub fn iterResult(it: *Interp, v: Value, done: bool) Err!Value {
+    const o = try it.newPlain();
+    _ = try o.props.add(it.a, .{ .key = "value", .value = v, .attrs = Attrs.all });
+    _ = try o.props.add(it.a, .{ .key = "done", .value = Value.bool_(done), .attrs = Attrs.all });
+    return .{ .object = o };
+}
 
 pub fn construct(it: *Interp, c: *const Call) Err!Value {
     if (c.args.len == 1 and c.args[0] == .number) {

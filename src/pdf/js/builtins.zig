@@ -166,6 +166,10 @@ pub fn setup(it: *Interp, which: Intrinsic, o: *Object) Err!void {
             o.proto = try it.intrinsic(.object_proto);
             o.lazy = &b_acrobat.list;
         },
+        .array_iterator_proto => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &b_array.iterator_proto;
+        },
     }
     if (o.data == .func and o.proto == null) o.proto = try it.intrinsic(.function_proto);
 }
@@ -593,7 +597,12 @@ fn objToString(it: *Interp, c: *const Call) Err!Value {
     return switch (c.this) {
         .undefined => Value.str("[object Undefined]"),
         .null => Value.str("[object Null]"),
-        else => Value.str(try std.fmt.allocPrint(it.a, "[object {s}]", .{className(try it.toObject(c.this))})),
+        else => blk: {
+            const o = try it.toObject(c.this);
+            // Array iterators as their @@toStringTag would have them.
+            const name = if (o.data == .array_iter or o == it.intrinsics[@backingInt(Intrinsic.array_iterator_proto)]) "Array Iterator" else className(o);
+            break :blk Value.str(try std.fmt.allocPrint(it.a, "[object {s}]", .{name}));
+        },
     };
 }
 

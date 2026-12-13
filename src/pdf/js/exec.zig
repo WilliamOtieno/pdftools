@@ -589,12 +589,25 @@ fn execFor(it: *Interp, env: *Env, f: anytype) Err!?Value {
 const Iter = struct {
     obj: ?*Object = null,
     str: []const u8 = "",
+    /// An iterator object (an array iterator) and its next method.
+    iter: ?*Object = null,
+    next_fn: Value = .undefined,
     i: usize = 0,
     done: bool = false,
 
     fn next(self: *Iter, it: *Interp) Err!?Value {
         if (self.done) return null;
         try it.step(1);
+        if (self.iter) |o| {
+            // Done also when next throws.
+            self.done = true;
+            const r = try it.call(self.next_fn, .{ .object = o }, &.{});
+            if (r != .object) return it.throwError(.type_error, "the iterator result is not an object", .{});
+            if (Interp.toBoolean(try it.get(r.object, .{ .str = "done" }))) return null;
+            const v = try it.get(r.object, .{ .str = "value" });
+            self.done = false;
+            return v;
+        }
         if (self.obj) |o| {
             const n = try it.lengthOf(o);
             if (self.i >= n) {
@@ -614,6 +627,28 @@ const Iter = struct {
         self.i += n;
         return v;
     }
+
+    /// IteratorClose, for a loop or pattern left before the end.
+    fn close(self: *Iter, it: *Interp) Err!void {
+        const o = self.iter orelse return;
+        if (self.done) return;
+        self.done = true;
+        const f = try it.get(o, .{ .str = "return" });
+        if (f == .undefined or f == .null) return;
+        const r = try it.call(f, .{ .object = o }, &.{});
+        if (r != .object) return it.throwError(.type_error, "the iterator result is not an object", .{});
+    }
+
+    /// IteratorClose on the way out of an exception, which stays the
+    /// exception.
+    fn closeQuiet(self: *Iter, it: *Interp, e: Err) void {
+        if (e != error.Throw or self.iter == null or self.done) return;
+        const thrown = it.thrown;
+        const line = it.throw_line;
+        self.close(it) catch {};
+        it.thrown = thrown;
+        it.throw_line = line;
+    }
 };
 
 pub fn iterate(it: *Interp, v: Value) Err!Iter {
@@ -622,7 +657,10 @@ pub fn iterate(it: *Interp, v: Value) Err!Iter {
         .object => |o| switch (o.class) {
             .array, .arguments, .list => return .{ .obj = o },
             .string => return .{ .str = o.data.prim.string },
-            else => {},
+            else => if (o.data == .array_iter) {
+                const f = try it.get(o, .{ .str = "next" });
+                return .{ .iter = o, .next_fn = f };
+            },
         },
         else => {},
     }
@@ -648,12 +686,10 @@ fn execForIn(it: *Interp, env: *Env, f: anytype) Err!?Value {
     var result: Value = .undefined;
     if (f.of) {
         var iter = try iterate(it, obj);
-        while (try iter.next(it)) |x| {
-            const r = try forBody(it, env, f, x) orelse continue;
-            if (r.stop) return r.v orelse result;
-            if (r.v) |y| result = y;
-        }
-        return result;
+        return forOf(it, env, f, &iter) catch |e| {
+            iter.closeQuiet(it, e);
+            return e;
+        };
     }
     if (obj == .undefined or obj == .null) return .undefined;
     const o = try it.toObject(obj);
@@ -663,6 +699,19 @@ fn execForIn(it: *Interp, env: *Env, f: anytype) Err!?Value {
         if (!try it.hasProperty(o, k)) continue;
         const r = try forBody(it, env, f, try it.keyValue(k)) orelse continue;
         if (r.stop) return r.v orelse result;
+        if (r.v) |y| result = y;
+    }
+    return result;
+}
+
+fn forOf(it: *Interp, env: *Env, f: anytype, iter: *Iter) Err!?Value {
+    var result: Value = .undefined;
+    while (try iter.next(it)) |x| {
+        const r = try forBody(it, env, f, x) orelse continue;
+        if (r.stop) {
+            try iter.close(it);
+            return r.v orelse result;
+        }
         if (r.v) |y| result = y;
     }
     return result;
@@ -882,6 +931,29 @@ fn initBinding(it: *Interp, env: *Env, name: []const u8, v: Value) Err!void {
     return it.throwError(.reference_error, "{s} is not defined", .{name});
 }
 
+fn bindArray(it: *Interp, env: *Env, arr: anytype, iter: *Iter, mode: BindMode) Err!void {
+    for (arr.elems) |el| {
+        const elem = el orelse {
+            _ = try iter.next(it);
+            continue;
+        };
+        const ref = try patLRef(it, env, elem.target, mode);
+        var x = (try iter.next(it)) orelse .undefined;
+        if (x == .undefined) if (elem.default) |d| {
+            x = try evalNamed(it, env, d, patternName(elem.target));
+        };
+        if (ref) |r| try putLRef(it, env, r, x) else try bindPattern(it, env, elem.target, x, mode);
+    }
+    if (arr.rest) |r| {
+        const ref = try patLRef(it, env, r, mode);
+        var rest: std.ArrayList(Value) = .empty;
+        while (try iter.next(it)) |x| try rest.append(it.a, x);
+        const ra: Value = .{ .object = try it.newArray(rest.items) };
+        if (ref) |lr| try putLRef(it, env, lr, ra) else try bindPattern(it, env, r, ra, mode);
+    }
+    try iter.close(it);
+}
+
 pub fn bindPattern(it: *Interp, env: *Env, pat: *const Pattern, v: Value, mode: BindMode) Err!void {
     try it.budget.checkStack();
     switch (pat.*) {
@@ -892,25 +964,10 @@ pub fn bindPattern(it: *Interp, env: *Env, pat: *const Pattern, v: Value, mode: 
         .expr => |e| try assignTo(it, env, e, v),
         .array => |arr| {
             var iter = try iterate(it, v);
-            for (arr.elems) |el| {
-                const elem = el orelse {
-                    _ = try iter.next(it);
-                    continue;
-                };
-                const ref = try patLRef(it, env, elem.target, mode);
-                var x = (try iter.next(it)) orelse .undefined;
-                if (x == .undefined) if (elem.default) |d| {
-                    x = try evalNamed(it, env, d, patternName(elem.target));
-                };
-                if (ref) |r| try putLRef(it, env, r, x) else try bindPattern(it, env, elem.target, x, mode);
-            }
-            if (arr.rest) |r| {
-                const ref = try patLRef(it, env, r, mode);
-                var rest: std.ArrayList(Value) = .empty;
-                while (try iter.next(it)) |x| try rest.append(it.a, x);
-                const ra: Value = .{ .object = try it.newArray(rest.items) };
-                if (ref) |lr| try putLRef(it, env, lr, ra) else try bindPattern(it, env, r, ra, mode);
-            }
+            bindArray(it, env, arr, &iter, mode) catch |e| {
+                iter.closeQuiet(it, e);
+                return e;
+            };
         },
         .object => |o| {
             if (v == .undefined or v == .null) return it.throwError(.type_error, "cannot destructure {s}", .{if (v == .null) "null" else "undefined"});

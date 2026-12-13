@@ -241,7 +241,12 @@ pub const Data = union(enum) {
     arguments: struct { env: *Env, map: []?u32 },
     host: HRef,
     list: []const HRef,
+    /// An array iterator (Array.prototype.keys, values, entries): its
+    /// array, null once done.
+    array_iter: struct { target: ?*Object, i: u32 = 0, kind: IterKind },
 };
+
+pub const IterKind = enum { keys, values, entries };
 
 pub const Object = struct {
     proto: ?*Object = null,
@@ -380,6 +385,7 @@ pub const Intrinsic = enum {
     util,
     app,
     list_proto,
+    array_iterator_proto,
 };
 
 pub fn errorProto(k: ErrorKind) Intrinsic {
