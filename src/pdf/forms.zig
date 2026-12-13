@@ -2652,6 +2652,8 @@ pub const FormEvent = struct {
     /// An item picked from a combo box's or list box's list: its export
     /// value (`change` is its text).
     change_ex: ?[]const u8 = null,
+    /// A new selection in a list box that takes several items.
+    picks: ?acrojs.Picks = null,
     timer: u32 = 0,
 };
 
@@ -2676,6 +2678,7 @@ pub fn runEvent(doc: *Document, gpa: Allocator, sess: *acrojs.Session, ev: FormE
         .sel_start = ev.sel_start,
         .sel_end = ev.sel_end,
         .change_ex = ev.change_ex,
+        .picks = ev.picks,
         .timer = ev.timer,
     };
     if (ev.field) |name| {

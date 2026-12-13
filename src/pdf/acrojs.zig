@@ -238,7 +238,20 @@ pub const EventIn = struct {
     /// A keystroke that picks an item of a combo box's or list box's list:
     /// the item's export value (event.changeEx; `change` is its text).
     change_ex: ?[]const u8 = null,
+    /// A new selection in a list box that takes several items.
+    picks: ?Picks = null,
     timer: u32 = 0,
+};
+
+/// A list box that takes several items (Ff MultiSelect) selected others:
+/// the text of the items selected before, and the text and export values
+/// of those selected now. Its keystroke script sees them as Acrobat gives
+/// them: event.value the text before, event.change and event.changeEx the
+/// items now, each a string for one item and an array for several.
+pub const Picks = struct {
+    before: []const []const u8 = &.{},
+    change: []const []const u8 = &.{},
+    change_ex: []const []const u8 = &.{},
 };
 
 /// Acrobat's JavaScript library for forms.
@@ -409,6 +422,10 @@ const Event = struct {
     value: HValue = .{ .string = "" },
     change: []const u8 = "",
     change_ex: []const u8 = "",
+    /// event.change and event.changeEx of a list box's selection of
+    /// several items (Picks).
+    changes: ?HValue = null,
+    changes_ex: ?HValue = null,
     will_commit: bool = false,
     rc: bool = true,
     sel_start: f64 = 0,
@@ -1200,8 +1217,13 @@ pub const Runner = struct {
         fi.before = try r.valueText(r.a, i);
         r.source = i;
         if (fi.kind != .text and fi.kind != .combo and fi.kind != .list) return fv;
-        if ((fi.k == null and fi.v == null) or fv.values.len > 1) return fv;
-        var value = if (fv.values.len == 1) fv.values[0] else fv.value;
+        if (fi.k == null and fi.v == null) return fv;
+        if (fv.values.len > 1) {
+            if (fi.kind == .list and (r.form.flags(i) catch 0) & forms.ff_multi_select != 0) return r.commitMany(i, fv);
+            // Lines of a text field; a single item of other choice fields.
+            if (fi.kind == .text) return fv;
+        }
+        var value = if (fv.values.len >= 1) fv.values[0] else fv.value;
         if (fi.k) |code| {
             r.holding = true;
             const ok = try r.fire(i, .keystroke, code, .{
@@ -1232,13 +1254,66 @@ pub const Runner = struct {
         return out;
     }
 
+    /// Several items given a list box that takes them: its keystroke
+    /// script (event.willCommit true) and validate script see them as an
+    /// array, as field.value gives them; the items to set, or null when a
+    /// script rejected them (noted).
+    fn commitMany(r: *Runner, i: usize, fv: forms.FieldValue) !?forms.FieldValue {
+        const fi = &r.fields[i];
+        var vals = fv.values;
+        if (fi.k) |code| {
+            r.holding = true;
+            const ok = try r.fire(i, .keystroke, code, .{
+                .source = i,
+                .value = try listItems(r.a, vals),
+                .will_commit = true,
+                .commit_key = 2,
+            });
+            r.holding = false;
+            if (ok) |accepted| {
+                if (!accepted) {
+                    try r.rejected(i, .keystroke, try std.mem.join(r.a, ",", vals));
+                    return null;
+                }
+                vals = try r.textsOf(r.ev.value);
+            }
+            r.where = .{ .field = .{ .i = i, .t = .keystroke } };
+            try r.flushAlerts();
+        }
+        if (fi.v) |code| {
+            if (!try r.validateAs(i, code, try std.mem.join(r.a, ",", vals), try listItems(r.a, vals), false)) return null;
+        }
+        var out = fv;
+        out.values = vals;
+        out.value = if (vals.len > 0) vals[0] else "";
+        return out;
+    }
+
+    /// The items of a value a script gave a list box (an array, or one
+    /// item), in the request's memory.
+    fn textsOf(r: *Runner, v: HValue) ![]const []const u8 {
+        const one = [1]HValue{v};
+        const list: []const HValue = if (v == .array) v.array else &one;
+        var out: std.ArrayList([]const u8) = .empty;
+        for (list) |x| {
+            const t = try r.textOf(r.a, x, 0);
+            if (t.len > 0 or v == .array) try out.append(r.a, try r.a.dupe(u8, t));
+        }
+        return out.items;
+    }
+
     /// Run a validate script on a new value; false when it was rejected
     /// (noted).
     fn validate(r: *Runner, i: usize, code: *Code, value: []const u8, calculated: bool) !bool {
+        return r.validateAs(i, code, value, typed(r.fields[i].kind, value), calculated);
+    }
+
+    /// validate, with the value as scripts see it given.
+    fn validateAs(r: *Runner, i: usize, code: *Code, value: []const u8, hv: HValue, calculated: bool) !bool {
         r.holding = true;
         const ok = try r.fire(i, .validate, code, .{
             .source = if (calculated) r.source else i,
-            .value = typed(r.fields[i].kind, value),
+            .value = hv,
             .will_commit = true,
         });
         r.holding = false;
@@ -1509,6 +1584,7 @@ pub const Runner = struct {
     fn keystroke(r: *Runner, i: usize, e: EventIn) !void {
         const fi = &r.fields[i];
         r.source = i;
+        if (e.picks) |p| return r.pickMany(i, p);
         var value = e.value;
         var from = @min(e.sel_start, units16(value));
         var to = std.math.clamp(e.sel_end, from, units16(value));
@@ -1543,6 +1619,22 @@ pub const Runner = struct {
             }
         }
         r.out = .{ .rc = any, .value = value, .sel_start = from, .sel_end = to };
+    }
+
+    /// A list box that takes several items selected others (Picks): its
+    /// keystroke script, which may refuse them.
+    fn pickMany(r: *Runner, i: usize, p: Picks) !void {
+        const code = r.fields[i].k orelse return;
+        const ok = try r.fire(i, .keystroke, code, .{
+            .source = i,
+            .value = try listItems(r.a, p.before),
+            .change = if (p.change.len > 0) p.change[0] else "",
+            .change_ex = if (p.change_ex.len > 0) p.change_ex[0] else "",
+            .changes = try listItems(r.a, p.change),
+            .changes_ex = try listItems(r.a, p.change_ex),
+            .will_commit = false,
+        });
+        r.out = .{ .rc = ok orelse true };
     }
 
     const Typed = struct { value: []const u8, caret: usize };
@@ -2185,8 +2277,8 @@ pub const Runner = struct {
         const ev = &r.ev;
         if (eql(name, "value")) return ev.value;
         if (eql(name, "rc")) return .{ .boolean = ev.rc };
-        if (eql(name, "change")) return str(ev.change);
-        if (eql(name, "changeEx")) return str(ev.change_ex);
+        if (eql(name, "change")) return ev.changes orelse str(ev.change);
+        if (eql(name, "changeEx")) return ev.changes_ex orelse str(ev.change_ex);
         if (eql(name, "willCommit")) return .{ .boolean = ev.will_commit };
         const on_field = if (ev.trigger) |t| t.onField() else false;
         if (eql(name, "name")) return str(if (ev.trigger) |t| t.eventName() else "Open");
@@ -2214,6 +2306,7 @@ pub const Runner = struct {
         }
         if (eql(name, "change")) {
             ev.change = if (v == .string) v.string else "";
+            ev.changes = null;
             return true;
         }
         if (eql(name, "selStart")) {
@@ -3319,6 +3412,15 @@ fn widgetArg(args: []const HValue, i: usize, count: usize) ?usize {
     return @intFromFloat(x);
 }
 
+/// Items of a list box as scripts see them: a string for one item (empty
+/// for none), an array for several.
+fn listItems(a: Allocator, list: []const []const u8) !HValue {
+    if (list.len <= 1) return .{ .string = if (list.len == 1) list[0] else "" };
+    const out = try a.alloc(HValue, list.len);
+    for (list, out) |x, *o| o.* = .{ .string = x };
+    return .{ .array = out };
+}
+
 /// A field's text as scripts see it: a number when it is one (text and
 /// choice fields), else the text.
 fn typed(kind: forms.Kind, s: []const u8) HValue {
@@ -4222,6 +4324,50 @@ test "keystrokes of combo boxes and list boxes: typed, and items picked from the
     try testing.expectEqual(@as(usize, 1), r.rejected);
     r = try forms.setValues(doc, gpa, &.{.{ .name = "size", .value = "Medium" }}, .{ .session = ed.sess, .interactive = true });
     try testing.expectEqualStrings("Size: Medium", ed.sess.displayText("size", "Medium").?);
+}
+
+test "a list box that takes several items: its scripts see arrays, as Acrobat gives them" {
+    const gpa = testing.allocator;
+    const log = "this.getField(\"log\").value = [typeof event.value, event.value, typeof event.change, event.change, event.changeEx, event.willCommit].join(\"|\");";
+    const fields = [_]TestField{
+        .{ .name = "log" },
+        .{
+            .name = "top",
+            .ft = "/FT /Ch /Ff 2097152",
+            .extra = "/Opt [[(ch) (Cheese)] [(ol) (Olives)] [(an) (Anchovies)]]",
+            .k = "if (event.willCommit) { this.getField(\"log\").value = \"commit \" + typeof event.value + \" \" + event.value; if (event.value.length == 3) event.value = [\"ch\", \"ol\"]; } else if (typeof event.changeEx == \"object\" && event.changeEx.length > 2) event.rc = false; else " ++ log,
+            .v = "var v = [].concat(event.value); if (v.indexOf(\"an\") >= 0 && v.indexOf(\"ch\") >= 0) event.rc = false;",
+        },
+    };
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, null, &.{}), .{});
+    defer ed.deinit();
+    // Several items selected: event.change and event.changeEx are arrays.
+    var res = try ed.event(.{ .kind = .keystroke, .field = "top", .picks = .{ .before = &.{"Cheese"}, .change = &.{ "Cheese", "Olives" }, .change_ex = &.{ "ch", "ol" } } }, &.{});
+    try testing.expect(res.rc);
+    try testing.expectEqualStrings("string|Cheese|object|Cheese,Olives|ch,ol|false", try ed.value("log"));
+    res = try ed.event(.{ .kind = .keystroke, .field = "top", .picks = .{ .before = &.{ "Cheese", "Olives" }, .change = &.{ "Cheese", "Olives", "Anchovies" }, .change_ex = &.{ "ch", "ol", "an" } } }, &.{});
+    try testing.expect(!res.rc);
+    // One item: strings; none: empty.
+    res = try ed.event(.{ .kind = .keystroke, .field = "top", .picks = .{ .before = &.{ "Cheese", "Olives" }, .change = &.{"Olives"}, .change_ex = &.{"ol"} } }, &.{});
+    try testing.expectEqualStrings("object|Cheese,Olives|string|Olives|ol|false", try ed.value("log"));
+    res = try ed.event(.{ .kind = .keystroke, .field = "top", .picks = .{ .before = &.{"Olives"} } }, &.{});
+    try testing.expectEqualStrings("string|Olives|string|||false", try ed.value("log"));
+
+    // The fill: the keystroke script (willCommit) and validate see the
+    // export values as an array; what the keystroke script leaves is set.
+    const doc = try Document.open(gpa, ed.bytes, .{});
+    defer doc.deinit();
+    var r = try forms.setValues(doc, gpa, &.{.{ .name = "top", .value = "ch", .values = &.{ "ch", "ol", "an" } }}, .{ .session = ed.sess, .interactive = true });
+    try testing.expectEqual(@as(usize, 0), r.rejected);
+    try testing.expectEqualStrings("commit object ch,ol,an", try testValue(doc, "log"));
+    const list = try forms.listFields(doc, doc.allocator());
+    for (list) |f| if (eql(f.name, "top")) {
+        try testing.expectEqual(@as(usize, 2), f.values.len);
+        try testing.expectEqualStrings("ol", f.values[1]);
+    };
+    r = try forms.setValues(doc, gpa, &.{.{ .name = "top", .value = "ch", .values = &.{ "ch", "an" } }}, .{ .session = ed.sess, .interactive = true });
+    try testing.expectEqual(@as(usize, 1), r.rejected);
+    try testing.expectEqualStrings("ol", (try forms.listFields(doc, doc.allocator()))[1].values[1]);
 }
 
 test "timers fire in the editor, within their limits" {

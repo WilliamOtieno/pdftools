@@ -1058,7 +1058,7 @@ pub const op_docs = [_]OpDoc{
     .{ .name = "merge", .label = "Append document", .fields = "blob | doc | data" },
     .{ .name = "insert_blank", .label = "Insert blank page", .fields = "at?, size? [w, h] (default: the size of the neighbouring page)" },
     .{ .name = "set_info", .label = "Edit properties", .fields = "info: {Key: \"value\" | null}" },
-    .{ .name = "fill", .label = "Fill form", .fields = "values: {name: value} | [{name, value}], need_appearances?, flatten?, scripts?" },
+    .{ .name = "fill", .label = "Fill form", .fields = "values: {name: value | [values]} | [{name, value}], need_appearances?, flatten?, scripts?" },
     .{ .name = "flatten", .label = "Flatten form", .fields = "annotations? (also draw annotations, images and signatures into the page content)" },
     .{ .name = "add_field", .label = "Add form field", .fields = "field: {type (text, checkbox, radio, combo, list, signature), page, rect, name?, group? (radio group to join), " ++
         "tooltip?, required?, read_only?, multiline?, password?, comb?, max_len?, multi_select?, editable?, options? ([\"a\", ...] or [{value, label}]), " ++
@@ -1236,8 +1236,15 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
         return x.sendError(.bad_request, "InvalidEvent", "unknown event (Open, Keystroke, Focus, Blur, MouseEnter, MouseExit, MouseDown, MouseUp, PageOpen, PageClose, WillSave, DidSave, WillClose, WillPrint, DidPrint, Timer)");
     const answers = (try parseAnswers(arena, root.object.get("answers"))) orelse
         return x.sendError(.bad_request, "InvalidJson", "'answers' must be an array of at most 64 numbers, strings or nulls");
-    if (req.value.len > max_event_text or req.change.len > max_event_text or (if (req.changeEx) |c| c.len else 0) > max_event_text)
-        return x.sendError(.bad_request, "InvalidEvent", "the value or change is too long");
+    // Texts, or for a list box that takes several items, arrays of them.
+    var budget: usize = max_event_text + 1;
+    const value = eventTexts(arena, req.value, &budget) catch
+        return x.sendError(.bad_request, "InvalidEvent", "'value' must be a string or an array of strings");
+    const change = eventTexts(arena, req.change, &budget) catch
+        return x.sendError(.bad_request, "InvalidEvent", "'change' must be a string or an array of strings");
+    const change_ex: ?EventTexts = if (req.changeEx) |c| eventTexts(arena, c, &budget) catch
+        return x.sendError(.bad_request, "InvalidEvent", "'changeEx' must be a string or an array of strings") else null;
+    if (budget == 0) return x.sendError(.bad_request, "InvalidEvent", "the value or change is too long");
 
     sess.mutex.lockUncancelable(x.io());
     defer sess.mutex.unlock(x.io());
@@ -1259,12 +1266,17 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
         .kind = kind,
         .field = req.field,
         .page = req.page orelse 0,
-        .value = req.value,
-        .change = req.change,
+        .value = value.one(),
+        .change = change.one(),
         .sel_start = req.selStart,
         .sel_end = req.selEnd,
-        .change_ex = req.changeEx,
+        .change_ex = if (change_ex) |c| c.one() else null,
         .timer = req.timer,
+    };
+    if (value == .many or change == .many or (change_ex != null and change_ex.? == .many)) ev.picks = .{
+        .before = try value.list(arena),
+        .change = try change.list(arena),
+        .change_ex = try (change_ex orelse change).list(arena),
     };
     if (req.page != null and req.index != null) ev.annot = .{ .page = req.page.?, .index = req.index.? };
     const res = pdf.forms.runEvent(doc, gpa, scripts, ev, .{
@@ -1341,14 +1353,60 @@ const EventReq = struct {
     field: ?[]const u8 = null,
     page: ?usize = null,
     index: ?usize = null,
-    value: []const u8 = "",
-    change: []const u8 = "",
+    value: std.json.Value = .{ .string = "" },
+    change: std.json.Value = .{ .string = "" },
     selStart: usize = 0,
     selEnd: usize = 0,
-    changeEx: ?[]const u8 = null,
+    changeEx: ?std.json.Value = null,
     timer: u32 = 0,
     version: ?i64 = null,
 };
+
+/// A text of an event, or the texts of a list box's items (several
+/// selected).
+const EventTexts = union(enum) {
+    text: []const u8,
+    many: []const []const u8,
+
+    fn one(t: EventTexts) []const u8 {
+        return switch (t) {
+            .text => |s| s,
+            .many => |l| if (l.len > 0) l[0] else "",
+        };
+    }
+
+    fn list(t: EventTexts, a: Allocator) ![]const []const u8 {
+        return switch (t) {
+            .text => |s| if (s.len > 0) try a.dupe([]const u8, &.{s}) else &.{},
+            .many => |l| l,
+        };
+    }
+};
+
+/// `v` as EventTexts; their length comes off `budget` (0 when too long).
+fn eventTexts(a: Allocator, v: std.json.Value, budget: *usize) !EventTexts {
+    switch (v) {
+        .string => |s| {
+            budget.* -|= s.len;
+            return .{ .text = s };
+        },
+        .null => return .{ .text = "" },
+        .array => |arr| {
+            if (arr.items.len > max_event_items) return error.InvalidEvent;
+            const out = try a.alloc([]const u8, arr.items.len);
+            for (arr.items, out) |item, *o| {
+                if (item != .string) return error.InvalidEvent;
+                budget.* -|= item.string.len + 1;
+                o.* = item.string;
+            }
+            return .{ .many = out };
+        },
+        else => return error.InvalidEvent,
+    }
+}
+
+/// Most items an event's value or change may list.
+const max_event_items = 10_000;
 
 fn allPages(a: Allocator, n: usize) ![]u32 {
     const out = try a.alloc(u32, n);
@@ -1614,18 +1672,31 @@ fn fieldValues(c: *ApplyCtx, v: std.json.Value) ![]pdf.forms.FieldValue {
     switch (v) {
         .object => |obj| {
             var it = obj.iterator();
-            while (it.next()) |e| try out.append(arena, .{ .name = e.key_ptr.*, .value = try scalarString(c, e.value_ptr.*) });
+            while (it.next()) |e| try out.append(arena, try fieldValue(c, e.key_ptr.*, e.value_ptr.*));
         },
         .array => |arr| for (arr.items) |item| {
             if (item != .object) return c.fail("'values' entries must be {{name, value}} objects", .{});
             const n = item.object.get("name") orelse return c.fail("'values' entry without 'name'", .{});
             if (n != .string) return c.fail("field names must be strings", .{});
             const val = item.object.get("value") orelse .null;
-            try out.append(arena, .{ .name = n.string, .value = try scalarString(c, val) });
+            try out.append(arena, try fieldValue(c, n.string, val));
         },
         else => return c.fail("'values' must be an object or an array", .{}),
     }
     return out.toOwnedSlice(arena);
+}
+
+/// A field's value: a string, number or boolean, or for a list box that
+/// takes several items, an array of them.
+fn fieldValue(c: *ApplyCtx, name: []const u8, v: std.json.Value) !pdf.forms.FieldValue {
+    if (v != .array) return .{ .name = name, .value = try scalarString(c, v) };
+    const items = v.array.items;
+    const vals = try c.x.arena.alloc([]const u8, items.len);
+    for (items, vals) |item, *o| {
+        if (item == .array or item == .object) return c.fail("the items of a field's value must be strings or numbers", .{});
+        o.* = try scalarString(c, item);
+    }
+    return .{ .name = name, .value = if (vals.len > 0) vals[0] else "", .values = vals };
 }
 
 fn scalarString(c: *ApplyCtx, v: std.json.Value) ![]const u8 {
