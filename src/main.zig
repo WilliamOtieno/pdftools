@@ -160,7 +160,7 @@ fn foreignSyntax(args: []const []const u8) Syntax {
 }
 
 fn isImagePath(arg: []const u8) bool {
-    const exts = [_][]const u8{ ".png", ".jpg", ".jpeg", ".jpe", ".jfif" };
+    const exts = [_][]const u8{ ".png", ".jpg", ".jpeg", ".jpe", ".jfif", ".gif", ".bmp", ".dib", ".tif", ".tiff" };
     for (exts) |e| if (std.ascii.endsWithIgnoreCase(arg, e)) return true;
     return false;
 }
@@ -227,6 +227,8 @@ test foreignSyntax {
     try t.expectEqual(Syntax.jam, foreignSyntax(@as(S, &.{ "--a4paper", "in.pdf" })));
     try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "-", "-alpha", "off", "pdf:-" })));
     try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "in.png", "out.pdf" })));
+    try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "scan.TIF", "out.pdf" })));
+    try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "a.gif", "b.bmp", "out.pdf" })));
     try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "-", "out.pdf", "+matte" })));
     try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "in.pdf", "out.png" })));
     try t.expectEqual(Syntax.convert, foreignSyntax(@as(S, &.{ "in.pdf[0]", "page.png" })));

@@ -761,7 +761,7 @@ pub const PlaceImageOptions = struct {
     upright: bool = true,
 };
 
-/// Embed a PNG/JPEG and draw it on a page (e.g. a signature).
+/// Embed an image (PNG, JPEG, GIF, BMP, TIFF) and draw it on a page (e.g. a signature).
 pub fn placeImage(doc: *Document, image_bytes: []const u8, opts: PlaceImageOptions) !void {
     const img = try image.embedImage(doc, image_bytes, .{ .alpha_off = opts.alpha_off });
     try drawImage(doc, img.ref, img.width, img.height, opts);

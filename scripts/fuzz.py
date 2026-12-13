@@ -6,7 +6,8 @@ uncompressed by pdftools itself) and runs the read-only commands, plus
 merge/split/rotate/flatten/unpack into a temporary directory, on each mutant.
 --kind content mutates the same seeds and lists and edits their page
 content (content --delete, --move, --transform, --set-text).
---kind image mutates the PNG and JPEG fixtures for convert and stamp,
+--kind image mutates the PNG, JPEG, GIF, BMP and TIFF fixtures for
+convert and stamp,
 --kind data FDF and XFDF exported from the form fixtures (and a JSON
 sample) for fill, --kind pem the DER inside the signing fixtures'
 certificates and keys for sign and signatures --trust, --kind
@@ -178,6 +179,22 @@ DER_TOKENS = [b"\x30\x80", b"\x24\x80", b"\x00\x00", b"\x30\x84\xff\xff\xff\xff"
               b"\x02\x09\x7f\xff\xff\xff\xff\xff\xff\xff\xff", b"\x02\x01\x00",
               b"\x06\x03\x55\x1d\x13", b"\x01\x01\xff", b"\x03\x01\x00", b"\x04\x00",
               b"\xa0\x03\x02\x01\x7f", b"\x17\x0d991231235959Z"]
+
+# GIF blocks, BMP header fields and TIFF entries (tag, type, count) with
+# extreme values, for --kind image.
+IMAGE_TOKENS = [b"\x21\xf9\x04\x01\x00\x00\x00\x00", b"\x2c\x00\x00\x00\x00\xff\xff\xff\xff\x40",
+                b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x87", b"\x0c", b"\x3b", b"\xff\x00",
+                b"\x28\x00\x00\x00", b"\x7c\x00\x00\x00", b"\x0c\x00\x00\x00", b"\x01\x00\x20\x00\x03\x00\x00\x00",
+                b"\x01\x00\x08\x00\x01\x00\x00\x00", b"\x00\x00\x00\xff", b"\x00\x02\xff\xff",
+                b"\x03\x01\x03\x00\x01\x00\x00\x00\x05\x00\x00\x00",
+                b"\x03\x01\x03\x00\x01\x00\x00\x00\x07\x00\x00\x00",
+                b"\x16\x01\x04\x00\x01\x00\x00\x00\x01\x00\x00\x00",
+                b"\x42\x01\x03\x00\x01\x00\x00\x00\x10\x00\x00\x00",
+                b"\x15\x01\x03\x00\x01\x00\x00\x00\x04\x00\x00\x00",
+                b"\x1c\x01\x03\x00\x01\x00\x00\x00\x02\x00\x00\x00",
+                b"\x3d\x01\x03\x00\x01\x00\x00\x00\x02\x00\x00\x00",
+                b"\x11\x01\x04\x00\xff\xff\x00\x00\x08\x00\x00\x00",
+                b"\xff\xff\xff\xff", b"\x7f\xff\xff\xff", b"\x00\x00\x00\x80", b"\x00\x00", b"\x01\x00"]
 
 # JPEG 2000 markers (some with plausible lengths), box types and extremes.
 JPX_TOKENS = [b"\xff\x4f", b"\xff\x51", b"\xff\x52\x00\x0c", b"\xff\x53\x00\x09", b"\xff\x5c\x00\x05",
@@ -597,7 +614,7 @@ def dss_bases(fixtures):
 def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem,
     and (globals, (width, height)) for --kind jbig2."""
-    exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
+    exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff"), "data": (".pdf",),
             "script": (".pdf",), "xfa": (".pdf",), "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
     files = []
     for s in dirs:
@@ -732,7 +749,7 @@ def main():
     seeds = load_seeds(args.kind, binary, args.seeds or [args.fixtures], work)
     if not seeds:
         sys.exit("no seeds found")
-    tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS,
+    tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS + IMAGE_TOKENS, "data": DATA_TOKENS + TOKENS,
               "script": SCRIPT_TOKENS, "xfa": LAYOUT_TOKENS, "pem": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
     bases = dss_bases(args.fixtures) if args.kind == "revocation" else []
     raw = [d for _, d in seeds]
