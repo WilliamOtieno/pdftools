@@ -433,7 +433,8 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
           <li>A page's open and close scripts run as you move from page to page, the document's
             <code>WillSave</code> and <code>DidSave</code> scripts around a download, and
             <code>WillClose</code> when you close it, and <code>WillPrint</code> and <code>DidPrint</code>
-            around printing (<b>More ▸ Print…</b>: what <code>WillPrint</code> changes is printed).</li>
+            around printing (<b>More ▸ Print…</b>: what <code>WillPrint</code> changes is printed; the
+            pages are drawn as the editor draws them and printed with the browser's print dialog).</li>
           <li>Alerts are shown with their message, title and buttons, and <code>app.response</code> asks its
             question, with its title, label and default answer; the script gets the button you press or
             the text you give, as in Acrobat. (A script stopped at a question is run again from the
@@ -445,12 +446,15 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
             their context is kept while it is open (for the variables of the document's scripts, timers and
             <code>event.source</code>), up to 32 MB. Changes the scripts make one after the other are one
             step to undo. Undo and redo take the scripts back with the document, to the state they had
-            then: all they reach from the global scope (their variables and functions, objects and arrays,
-            objects made by constructors with their prototypes, functions with the variables they close
-            over, dates, regular expressions, and what scripts added to the built-in prototypes) is as it
+            then: all they reach from the global scope (their variables, <code>let</code> and
+            <code>const</code> and functions, objects and arrays, sparse ones too, objects made by
+            constructors with their prototypes, functions with the variables they close over, those
+            <code>eval</code> and the <code>Function</code> constructor made, getters and setters, each
+            property's attributes, so that frozen and sealed objects stay so, dates, regular expressions,
+            what scripts added to the built-in objects, and where <code>Math.random</code> is) is as it
             was, with the same objects shared as before; variables and functions defined since are gone,
             and a function defined again is the one of then. Field and document objects are kept as
-            references (to the same fields), not copied. Timers set since stop, and those stopped since
+            references (to the same fields), not copied, with the properties scripts set on them. Timers set since stop, and those stopped since
             run again. A run dropped at a question changes nothing of them.</li>
           <li>A state is kept whole or not at all: up to 65536 values (objects, scopes, properties,
             array elements and variables) and 4 MB of text (strings, names, and the source of the scripts
@@ -580,9 +584,9 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           the address), and runs <code>postSubmit</code>. Nothing is sent: pdftools has no network access,
           as for the AcroForm <code>submitForm</code> action. An execute button runs <code>preExecute</code>
           and <code>postExecute</code> around the web service call it names, which is not made, and a sign
-          button runs <code>preSign</code> and <code>postSign</code>. The editor runs <code>prePrint</code>
-          and <code>postPrint</code> around printing (the menu's Print…, which prints an XFA-only form's
-          laid out pages), <code>preSign</code> and
+          button runs <code>preSign</code> and <code>postSign</code>. The editor runs <code>prePrint</code>,
+          which may cancel printing, and <code>postPrint</code> around printing (the menu's Print…, which
+          prints an XFA-only form's laid out pages with the browser's print dialog), <code>preSign</code> and
           <code>postSign</code> around signing, and <code>docClose</code> when the document is closed (its
           messages are shown; what it changes is not saved). The <code>xfa_event</code> op runs one of these
           form events.</p>
