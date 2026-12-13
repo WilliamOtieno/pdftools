@@ -270,7 +270,7 @@ LAYOUT_VALUES = [b"0", b"-1", b"1", b"2", b"1in", b"-5in", b"1e9in", b"99999in",
                  b"hidden", b"invisible", b"inactive", b"pageArea", b"contentArea", b"pageOdd", b"#Page1", b"Page1",
                  b"1in 2in -1", b"-1 -1 -1", b"0 0 0 0 0", b"duplexPaginated", b"simplexPaginated", b"rest", b"even",
                  b"landscape", b"Times New Roman Bold", b"ZapfDingbats", b"bottom", b"inline",
-                 b"90", b"-90", b"270", b"45", b"36000", b"#OrdersHead", b"#Head #Foot nothing", b"Head", b"Table.Head[0]",
+                 b"90", b"-90", b"270", b"45", b"3600", b"#OrdersHead", b"#Head #Foot nothing", b"Head", b"Table.Head[0]",
                  b"$template.form1.#subform[0]", b"#form1", b"pageEven", b"first", b"last", b"only", b"blank", b"notBlank", b"open"]
 LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakAfter targetType="contentArea" startNew="1"/>',
                  b'<break before="pageArea" beforeTarget="#Page1" overflowTarget="Page1"/>', b'<overflow target="x"/>',
