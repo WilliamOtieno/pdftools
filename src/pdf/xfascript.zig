@@ -3064,6 +3064,7 @@ fn isGroup(d: *const xfa.DNode) bool {
 }
 
 fn dataText(a: Allocator, d: *const xfa.DNode) ![]const u8 {
+    if (d.attr_owner) |owner| return owner.attr(d.attr_name) orelse "";
     const el = d.el orelse return "";
     return el.textContent(a);
 }

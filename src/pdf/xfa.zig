@@ -28,9 +28,13 @@
 //! over a form DOM built while binding, when the template has any; the
 //! values they change go into the data and the AcroForm fields.
 //!
-//! Not modelled: prototypes (`use`, `usehref`), the `consumeData` and
-//! `matchTemplate` merge modes beyond the default, data descriptions and
-//! values bound to XML attributes.
+//! Prototypes (`use`, `usehref`) are applied first (xfaproto.zig). XML
+//! attributes of data elements are data values too, as XFA loads them
+//! (`contains="metaData"`): normal binding passes them over, data
+//! references and global fields reach them.
+//!
+//! Not modelled: the `consumeData` and `matchTemplate` merge modes beyond
+//! the default, and data descriptions.
 //!
 //! Scratch memory comes from an arena over `gpa`; what stays attached to
 //! the document is allocated from the document arena.
@@ -44,6 +48,7 @@ const document = @import("document.zig");
 const forms = @import("forms.zig");
 const xfascript = @import("xfascript.zig");
 const xfastate = @import("xfastate.zig");
+const xfaproto = @import("xfaproto.zig");
 const Document = document.Document;
 const Object = obj.Object;
 const Array = obj.Array;
@@ -441,6 +446,10 @@ pub const DNode = struct {
     ds_known: bool = false,
     /// Taken out of the data (with its subform instance).
     removed: bool = false,
+    /// A data value that is attribute `attr_name` of element `attr_owner`
+    /// (`el` is null).
+    attr_owner: ?*xml.Node = null,
+    attr_name: []const u8 = "",
 };
 
 /// The children of one data node that share a name, in order, with
@@ -596,7 +605,8 @@ pub const Form = struct {
                 }
             },
         }
-        if (template) |t| f.template = try buildTemplate(a, t);
+        // Prototypes (use, usehref) are applied to a copy of the template.
+        if (template) |t| f.template = try buildTemplate(a, try xfaproto.expand(a, t));
         if (f.datasets) |ds| for (ds.children.items) |c| if (c.is(null, "data")) {
             data.el = c;
             try wrapChildren(a, data, c, 0);
@@ -615,6 +625,13 @@ pub const Form = struct {
             const n = try a.create(DNode);
             n.* = .{ .name = c.localName(), .el = c, .parent = d, .depth = d.depth + 1 };
             try d.children.append(a, n);
+            // Its attributes (without a prefix) come first.
+            for (c.attrs.items) |at| {
+                if (std.mem.indexOfScalar(u8, at.name, ':') != null or std.mem.eql(u8, at.name, "xmlns")) continue;
+                const v = try a.create(DNode);
+                v.* = .{ .name = at.name, .parent = n, .depth = n.depth + 1, .attr_owner = c, .attr_name = at.name };
+                try n.children.append(a, v);
+            }
             try wrapChildren(a, n, c, depth + 1);
         }
     }
@@ -973,6 +990,8 @@ pub const Form = struct {
             .global => (try f.bindGlobal(name, scope)) orelse return null,
             .once => (try f.findOnce(name, scope, value)) orelse (try f.virtualChild(scope, name)) orelse return null,
         };
+        // A subform does not bind to an attribute.
+        if (!value and d.attr_owner != null) return null;
         if (!value and d.el == null) d.group = true;
         return d;
     }
@@ -1001,14 +1020,18 @@ pub const Form = struct {
     fn bindGlobal(f: *Form, name: []const u8, scope: *DNode) Error!?*DNode {
         if (f.globals.get(name)) |g| return g;
         var found: ?*DNode = null;
-        var s: ?*DNode = scope;
-        search: while (s) |sn| : (s = sn.parent) {
-            try f.spend(1);
-            if (try f.named(sn, name)) |list| for (list.nodes.items) |d| if (kindFits(d, true)) {
-                found = d;
-                break :search;
-            };
-            if (sn.is_data) break;
+        // A data value of that name, else an attribute (as PDF.js does).
+        for ([_]bool{ false, true }) |attrs| {
+            var s: ?*DNode = scope;
+            search: while (s) |sn| : (s = sn.parent) {
+                try f.spend(1);
+                if (try f.named(sn, name)) |list| for (list.nodes.items) |d| if (if (attrs) d.attr_owner != null else kindFits(d, true)) {
+                    found = d;
+                    break :search;
+                };
+                if (sn.is_data) break;
+            }
+            if (found != null) break;
         }
         const g = found orelse (try f.virtualChild(scope, name)) orelse return null;
         g.consumed = true;
@@ -1127,7 +1150,8 @@ pub const Form = struct {
     /// A data node whose element is created when a value is written to it
     /// (or below it); null where it would nest too deeply.
     fn virtualChild(f: *Form, parent: *DNode, name: []const u8) Error!?*DNode {
-        if (parent.depth >= max_data_depth) return null;
+        // Nothing goes below an attribute.
+        if (parent.depth >= max_data_depth or parent.attr_owner != null) return null;
         try f.spend(1);
         const d = try f.a.create(DNode);
         d.* = .{ .name = name, .parent = parent, .consumed = true, .depth = parent.depth + 1 };
@@ -1248,7 +1272,7 @@ pub const Form = struct {
         var chain: std.ArrayList(*DNode) = .empty;
         var cur = d;
         while (cur.el == null) {
-            if (cur.removed) return error.InvalidXfa;
+            if (cur.removed or cur.attr_owner != null) return error.InvalidXfa;
             try chain.append(f.a, cur);
             if (cur.is_data) break;
             cur = cur.parent.?;
@@ -1420,6 +1444,16 @@ pub const Form = struct {
     }
 
     pub fn setValue(f: *Form, d: *DNode, v: XValue) Error!void {
+        if (d.attr_owner) |owner| {
+            const s = switch (v) {
+                .one => |x| x,
+                .many => |list| try std.mem.join(f.a, "\n", list),
+            };
+            if (std.mem.eql(u8, owner.attr(d.attr_name) orelse "", s)) return;
+            try owner.setAttr(f.a, d.attr_name, try f.a.dupe(u8, s));
+            f.changed = true;
+            return;
+        }
         const existed = d.el != null;
         const el = try f.materialize(d);
         switch (v) {
@@ -1467,6 +1501,7 @@ pub const Form = struct {
 
     /// The current value of a field: its data, or the template default.
     pub fn current(f: *Form, inst: *const Inst) ![]const []const u8 {
+        if (inst.data) |d| if (d.attr_owner) |owner| return f.a.dupe([]const u8, &.{owner.attr(d.attr_name) orelse ""});
         if (inst.data) |d| if (d.el) |el| {
             var vals: std.ArrayList([]const u8) = .empty;
             if (el.hasElementChildren()) {
@@ -1504,6 +1539,8 @@ fn ancestorsDatasetsPrefix(el: *const xml.Node) ?[]const u8 {
 /// A data value or (with element children other than `<value>` or XHTML)
 /// a data group; nodes still to be created fit either.
 fn kindFits(d: *const DNode, value: bool) bool {
+    // Attributes are left to data references and global fields.
+    if (d.attr_owner != null) return false;
     const el = d.el orelse return true;
     if (el.attrLocal("dataNode")) |kind| {
         if (std.mem.eql(u8, kind, "dataGroup")) return !value;
@@ -2882,4 +2919,53 @@ test "formView: instances, values and the display picture" {
     defer names.deinit(gpa);
     for (v.root.children) |c| try names.print(gpa, "{s} ", .{c.el.attr("name") orelse "-"});
     try std.testing.expect(std.mem.indexOf(u8, names.items, "Customer Items") != null);
+}
+
+test "data values from attributes: data references and global fields, not normal binding" {
+    const gpa = testing.allocator;
+    const doc = try testDoc(gpa, &.{.{
+        "",
+        \\<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+        \\<subform name="form1"><subform name="Person">
+        \\ <field name="Id"><bind match="dataRef" ref="$.id"/></field>
+        \\ <field name="Kind"><bind match="global"/></field>
+        \\ <field name="code"/>
+        \\</subform></subform></template>
+        \\<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1 Kind="staff"><Person id="42" code="c1"><Name>Ann</Name></Person></form1></xfa:data></xfa:datasets>
+        \\</xdp:xdp>
+    }});
+    defer doc.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const info = (try formInfo(doc, arena.allocator())).?;
+    var got: std.ArrayList(u8) = .empty;
+    for (info.fields) |fld| try got.print(arena.allocator(), "{s}={s};", .{ fld.name, fld.value });
+    try testing.expectEqualStrings("form1[0].Person[0].Id[0]=42;form1[0].Person[0].Kind[0]=staff;form1[0].Person[0].code[0]=;", got.items);
+    // Filling writes the attribute back.
+    _ = try fill(doc, gpa, &.{.{ .value = .{ .name = "form1.Person.Id", .value = "7" } }}, .{});
+    const out = try exportXml(doc, gpa, false);
+    defer gpa.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "<Person id=\"7\" code=\"c1\">") != null);
+}
+
+test "prototypes shape the form: fields and their properties from proto elements" {
+    const gpa = testing.allocator;
+    const doc = try testDoc(gpa, &.{.{
+        "",
+        \\<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+        \\<subform name="form1">
+        \\ <proto><subform id="row"><occur min="2" max="5"/><field name="A"><ui><choiceList/></ui><items><text>x</text><text>y</text></items></field></subform>
+        \\  <field id="num"><ui><numericEdit/></ui><value><integer/></value><calculate><script>2 + 3</script></calculate></field></proto>
+        \\ <subform name="Rows"><subform name="Row" use="#row"/></subform>
+        \\ <field name="Five" usehref="#num"/>
+        \\</subform></template></xdp:xdp>
+    }});
+    defer doc.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    _ = try fill(doc, gpa, &.{}, .{});
+    const info = (try formInfo(doc, arena.allocator())).?;
+    var got: std.ArrayList(u8) = .empty;
+    for (info.fields) |fld| try got.print(arena.allocator(), "{s}:{s}:{s}:{d};", .{ fld.name, fld.kind, fld.value, fld.options.len });
+    try testing.expectEqualStrings("form1[0].Rows[0].Row[0].A[0]:combo::2;form1[0].Rows[0].Row[1].A[0]:combo::2;form1[0].Five[0]:numeric:5:0;", got.items);
 }
