@@ -427,6 +427,10 @@ pub const Interp = struct {
     templates: std.AutoHashMapUnmanaged(usize, *Object) = .empty,
     seed: u64 = 0x2545F4914F6CDD1D,
     unit_cache: UnitCache = .{},
+    /// The scripts of a Context: a top-level let or const may declare
+    /// again a name an earlier script declared (as consoles allow), so a
+    /// script can run more than once.
+    redeclare: bool = false,
 
     pub fn init(a: Allocator, host: Host, budget: *sandbox.Budget, d: *Diag) Err!*Interp {
         const it = try a.create(Interp);
@@ -1430,6 +1434,24 @@ pub const Interp = struct {
                 break :blk .{ .object = o };
             },
             .script => |so| .{ .object = try exec.scriptObject(it, so.key, so.text, so.javascript) },
+            .array => |items| blk: {
+                try it.step(items.len / 16);
+                const o = try it.newArray(&.{});
+                if (items.len > it.budget.limits.max_array) return it.throwError(.range_error, "array too long", .{});
+                try o.elems.ensureTotalCapacityPrecise(it.a, items.len);
+                for (items) |x| try o.elems.append(it.a, try it.fromHost(x));
+                o.length = @intCast(items.len);
+                break :blk .{ .object = o };
+            },
+            .object => |members| blk: {
+                try it.step(members.len / 16);
+                const o = try it.newPlain();
+                for (members) |m| {
+                    const key = Key.of(try ustr.fromUtf8(it.a, m.key));
+                    _ = try it.defineOwn(o, key, Desc.data(try it.fromHost(m.value), Attrs.all), true);
+                }
+                break :blk .{ .object = o };
+            },
         };
     }
 
@@ -1447,9 +1469,46 @@ pub const Interp = struct {
                     .host => |m| .{ .method = .{ .obj = m.obj, .name = m.name } },
                     else => .{ .string = try ustr.toUtf8(it.a, try it.toString(v)) },
                 },
-                else => .{ .string = try ustr.toUtf8(it.a, try it.toString(v)) },
+                else => if (it.host.vt.structured and (o.class == .array or o.class == .object))
+                    try it.toHostStructured(o, 0)
+                else
+                    .{ .string = try ustr.toUtf8(it.a, try it.toString(v)) },
             },
         };
+    }
+
+    /// An array or plain object by value, for hosts that take them
+    /// (VTable.structured); nested ones down to a depth of 8 (deeper
+    /// ones, and cycles, end as undefined). An object gives its own
+    /// enumerable properties in order.
+    fn toHostStructured(it: *Interp, o: *Object, depth: usize) Err!HValue {
+        if (depth >= 8) return .undefined;
+        if (o.class == .array) {
+            const n = o.length;
+            if (n > it.budget.limits.max_array) return it.throwError(.range_error, "array too long", .{});
+            try it.step(1 + n / 16);
+            const out = try it.a.alloc(HValue, n);
+            for (out, 0..) |*y, i| y.* = try it.elementToHost(try it.get(o, .{ .idx = @intCast(i) }), depth + 1);
+            return .{ .array = out };
+        }
+        const keys = try it.ownKeys(o, true);
+        try it.step(1 + keys.len / 16);
+        const out = try it.a.alloc(sandbox.Member, keys.len);
+        for (keys, out) |k, *m| {
+            var buf: [10]u8 = undefined;
+            const text = switch (k) {
+                .str => |t| try ustr.toUtf8(it.a, t),
+                .idx => try it.a.dupe(u8, k.text(&buf)),
+            };
+            m.* = .{ .key = text, .value = try it.elementToHost(try it.get(o, k), depth + 1) };
+        }
+        return .{ .object = out };
+    }
+
+    fn elementToHost(it: *Interp, v: Value, depth: usize) Err!HValue {
+        if (v == .object and (v.object.class == .array or v.object.class == .object))
+            return it.toHostStructured(v.object, depth);
+        return it.toHost(v);
     }
 };
 

@@ -24,7 +24,8 @@
 //! budget, calls and native stack are bounded, strings and arrays have
 //! length caps, and all memory comes from the allocator given to `run`
 //! (an arena with a ceiling; there is no garbage collection within a
-//! run).
+//! run). A Context keeps one global scope for many runs (AcroForm
+//! documents), its memory from the allocator given to it.
 //!
 //! The parts: lex.zig and parse.zig make the syntax tree of ast.zig;
 //! interp.zig has values, objects and calls, exec.zig statements and
@@ -87,6 +88,12 @@ pub fn run(a: Allocator, script: Script, host: Host, budget: *sandbox.Budget, d:
         error.Throw => error.ScriptError,
         else => |x| x,
     };
+    return runChecked(it, script);
+}
+
+/// Run a script, its errors described in the interpreter's diag.
+fn runChecked(it: *Interp, script: Script) Error!HValue {
+    const d = it.d;
     return runIn(it, script) catch |e| switch (e) {
         error.Throw => {
             d.message = describeThrown(it);
@@ -143,6 +150,45 @@ fn describeCesu(it: *Interp) []const u8 {
         },
     }
 }
+
+/// An interpreter whose global scope outlives one script, for hosts that
+/// run many scripts against one document: Acrobat runs a document's
+/// scripts once, and its field scripts later call the functions and see
+/// the variables they defined. Everything comes from the allocator given
+/// to `init` for as long as the context is used (there is no garbage
+/// collection); the caller starts the budget's run before each `run`.
+/// A top-level let or const may declare again a name an earlier script
+/// declared, so the same script can run again.
+pub const Context = struct {
+    it: *Interp,
+
+    pub fn init(a: Allocator, host: Host, budget: *sandbox.Budget, d: *Diag) error{OutOfMemory}!*Context {
+        // Making the global scope only allocates.
+        const it = Interp.init(a, host, budget, d) catch return error.OutOfMemory;
+        it.redeclare = true;
+        const ctx = try a.create(Context);
+        ctx.* = .{ .it = it };
+        return ctx;
+    }
+
+    /// Run a parsed script in the context's global scope, `this` from the
+    /// host; its value and errors as for `run`. An error leaves the
+    /// context usable.
+    pub fn run(ctx: *Context, script: Script) Error!HValue {
+        const it = ctx.it;
+        it.flow = .normal;
+        it.label = null;
+        it.ret = .undefined;
+        it.thrown = .undefined;
+        it.line = 0;
+        it.throw_line = 0;
+        it.strict = false;
+        it.in_params = false;
+        it.var_env = it.global_obj_env;
+        it.this_val = .{ .object = it.global };
+        return runChecked(it, script);
+    }
+};
 
 /// Compile and run `src` in one go (tests, and scripts run once).
 pub fn eval(a: Allocator, src: []const u8, host: Host, budget: *sandbox.Budget, d: *Diag) Error!HValue {
@@ -642,6 +688,99 @@ test "host objects" {
     // The value of the script is a host value.
     const r = try js.eval(arena.allocator(), "field", h.host(), &budget, &d);
     try testing.expect(r == .ref);
+}
+
+test "context and structured host values" {
+    // A host that takes arrays and objects: `echo` hands back what it got.
+    const H = struct {
+        d: Diag = .{},
+        got: usize = 0,
+
+        fn host(self: *@This()) Host {
+            return .{ .ctx = self, .vt = &vt };
+        }
+        fn me(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        const vt: Host.VTable = blk: {
+            var t = sandbox.NullHost.vt;
+            t.structured = true;
+            t.now = struct {
+                fn f(_: *anyopaque) i64 {
+                    return 0;
+                }
+            }.f;
+            t.note = struct {
+                fn f(_: *anyopaque, _: []const u8) void {}
+            }.f;
+            t.lookup = struct {
+                fn f(_: *anyopaque, _: Allocator, name: []const u8, _: sandbox.Index) sandbox.Error!?HValue {
+                    const o: *anyopaque = @ptrCast(@constCast(&vt));
+                    if (std.mem.eql(u8, name, "echo")) return .{ .method = .{ .obj = .{ .ptr = o }, .name = "echo" } };
+                    return null;
+                }
+            }.f;
+            t.call = struct {
+                fn f(ctx: *anyopaque, _: Allocator, _: Ref, _: []const u8, args: []const HValue) sandbox.Error!?HValue {
+                    me(ctx).got += 1;
+                    return if (args.len > 0) args[0] else .undefined;
+                }
+            }.f;
+            t.diag = struct {
+                fn f(ctx: *anyopaque) *Diag {
+                    return &me(ctx).d;
+                }
+            }.f;
+            break :blk t;
+        };
+    };
+    var h: H = .{};
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget: sandbox.Budget = .{};
+    var d: Diag = .{};
+    const ctx = try Context.init(a, h.host(), &budget, &d);
+    var pd: Diag = .{};
+    budget.begin();
+    _ = try ctx.run(try parse(a, "var n = 1; function inc() { return ++n; }", &pd));
+    budget.begin();
+    const v = try ctx.run(try parse(a, "inc(); inc()", &pd));
+    try testing.expectEqual(@as(f64, 3), v.number);
+    budget.begin();
+    const e = try ctx.run(try parse(a, "var a = [1, ['x', 'y'], {k: 'v'}]; a.push(a); var b = echo(a); " ++
+        "b.length + ':' + b[1][1] + ':' + b[2].k + ':' + (b[3][3] === undefined) + ':' + echo({cMsg: 'hi'}).cMsg", &pd));
+    try testing.expectEqualStrings("4:y:v:false:hi", e.string);
+    // Holes, getters, keys in order and non-BMP text cross too; functions
+    // and other objects as their text.
+    budget.begin();
+    const f = try ctx.run(try parse(a, "var o = {b: 1, 2: 'two', a: [, 3]}; Object.defineProperty(o, 'g', {get: function () { return n; }, enumerable: true}); " ++
+        "var r = echo(o); Object.keys(r).join() + ':' + r.g + ':' + (0 in r.a) + ':' + r.a[1] + ':' + echo(['\\ud83d\\ude00'])[0].length + ':' + typeof echo(inc) + ':' + echo(new Date(0)).slice(0, 3)", &pd));
+    try testing.expectEqualStrings("2,b,a,g:3:true:3:2:string:Thu", f.string);
+    // A script with top-level let and const runs again.
+    const twice = try parse(a, "let t = n; const c = t * 2; c", &pd);
+    budget.begin();
+    try testing.expectEqual(@as(f64, 6), (try ctx.run(twice)).number);
+    budget.begin();
+    _ = try ctx.run(try parse(a, "inc()", &pd));
+    budget.begin();
+    try testing.expectEqual(@as(f64, 8), (try ctx.run(twice)).number);
+    // Errors leave the context usable, strict code included.
+    budget.begin();
+    try testing.expectError(error.ScriptError, ctx.run(try parse(a, "null.x", &pd)));
+    try testing.expectEqualStrings("TypeError: cannot read property 'x' of null", d.message);
+    budget.begin();
+    try testing.expectError(error.ScriptError, ctx.run(try parse(a, "'use strict'; (function () { throw 1; })()", &pd)));
+    budget.begin();
+    const after = try ctx.run(try parse(a, "undeclared = inc(); this === globalThis && undeclared", &pd));
+    try testing.expectEqual(@as(f64, 5), after.number);
+    // A let may not take the name of a var.
+    budget.begin();
+    try testing.expectError(error.ScriptError, ctx.run(try parse(a, "let n = 0;", &pd)));
+    budget.begin();
+    try testing.expectError(error.StepLimit, ctx.run(try parse(a, "for (;;) {}", &pd)));
+    budget.begin();
+    try testing.expectEqual(@as(f64, 6), (try ctx.run(try parse(a, "inc()", &pd))).number);
 }
 
 // ECMAScript 5.1 (cases after test262, BSD-3-Clause, rewritten)

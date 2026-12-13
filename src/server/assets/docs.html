@@ -35,6 +35,7 @@
         </li>
         <li><a href="#formdata">Form data</a>
           <ul>
+            <li><a href="#acroform-js">Form scripts</a></li>
             <li><a href="#xfa">XFA forms</a></li>
           </ul>
         </li>
@@ -161,7 +162,8 @@ CONVERT_BIN=/usr/local/bin/pdftools</pre>
               (default <code>pg_%04d.pdf</code>); also writes <code>doc_data.txt</code></td></tr>
             <tr><td><code>rotate</code></td><td>page ranges with a rotation; the other pages are kept as they are</td></tr>
             <tr><td><code>fill_form</code></td><td>an FDF, XFDF or JSON file, or <code>-</code>; combine with
-              <code>flatten</code> or <code>need_appearances</code></td></tr>
+              <code>flatten</code> or <code>need_appearances</code>. The form's AcroForm JavaScript runs (see
+              <a href="#acroform-js">Form scripts</a>); an XFA form's scripts do not</td></tr>
             <tr><td><code>generate_fdf</code></td><td>the current field values as FDF (default output: stdout)</td></tr>
             <tr><td><code>background</code>, <code>multibackground</code></td><td>a PDF drawn behind the pages
               (first page on every page, or page by page)</td></tr>
@@ -248,9 +250,10 @@ pdftools -density 300 -background white -flatten in.pdf[0] cover.png</pre>
           FDF, XFDF and JSON; the format is detected from the content.</p>
 <pre>pdftools fill in.pdf data.json -o out.pdf [--flatten] [--need-appearances] [--drop-xfa] [--no-scripts] [--password PW]</pre>
         <p>Without <code>-o</code> the PDF goes to standard output. Names that match no field are reported on
-          standard error. The values also go into the data of an XFA form, and its scripts run (see
-          <a href="#xfa">XFA forms</a>); <code>--drop-xfa</code> removes the XFA instead. <code>pdftools fdf in.pdf [--xfdf]</code> exports the
-          current values.</p>
+          standard error. The form's scripts run as the values go in (see <a href="#acroform-js">Form
+          scripts</a>); <code>--no-scripts</code> fills without them. The values also go into the data of an
+          XFA form, and its scripts run (see <a href="#xfa">XFA forms</a>); <code>--drop-xfa</code> removes the
+          XFA instead. <code>pdftools fdf in.pdf [--xfdf]</code> exports the current values.</p>
         <p>Field names are fully qualified (<code>person.name.first</code>). For check boxes and radio buttons
           the value is the on-state name (often <code>Yes</code>), or <code>Off</code>. Unlike pdftk, a check box
           also accepts <code>Yes</code>, <code>On</code>, <code>true</code> and <code>1</code> whatever its
@@ -301,6 +304,142 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
         </table>
         <p>A list of entries is accepted too: <code>[{"name": "person.first", "value": "Ann"},
           {"name": "langs", "values": ["English", "fr"]}]</code>.</p>
+        <h3 id="acroform-js">Form scripts</h3>
+        <p>Forms made in Acrobat and similar tools carry JavaScript in their fields: keystroke scripts that
+          check what is typed, validate scripts, calculations (totals, dates) and format scripts that show a
+          value as currency, a date or a phone number. Filling runs them as Acrobat does when the values are
+          typed in, so the filled PDF has the calculated values and formatted appearances:</p>
+        <ol>
+          <li>The document-level scripts (<code>/Names /JavaScript</code>, in name order) run, then the
+            document's open action when it is JavaScript.</li>
+          <li>Each value given goes through its field's keystroke script, run as when the value is committed
+            (<code>event.willCommit</code> is true and <code>event.value</code> the whole value), then its
+            validate script. Either may change the value or reject it (<code>event.rc = false</code>): a
+            rejected value is not set, the field keeps its own, and a warning names the field, the value and
+            what the script alerted. A check box or radio button the fill turns on or off runs its mouse-up
+            script, as a click does.</li>
+          <li>Once the values are in, each calculate script runs once, in the form's calculation order
+            (<code>/CO</code>; fields with a calculation it leaves out follow in field order). A calculated
+            value goes through the field's validate script before it is set.</li>
+          <li>Format scripts set the text drawn in the appearance of each field whose value changed, while the
+            value itself stays as it is (<code>1234.5</code> is shown as <code>$1,234.50</code>). The fields
+            the scripts changed get new appearances.</li>
+        </ol>
+        <p>Scripts see the parts of Acrobat's JavaScript API that forms use:</p>
+        <table class="ref">
+          <thead><tr><th>Object</th><th>What is there</th></tr></thead>
+          <tbody>
+            <tr><td>the document (<code>this</code>)</td><td><code>getField</code> (also
+              <code>"name.0"</code> for one widget and a parent's name for its fields, with
+              <code>getArray</code>), <code>getNthFieldName</code>, <code>numFields</code>,
+              <code>numPages</code>, <code>pageNum</code>, <code>documentFileName</code> and
+              <code>path</code> (the file's name, without its folders: <code>/form.pdf</code>),
+              <code>calculateNow</code>, <code>calculate</code>,
+              <code>resetForm</code>, <code>info</code> and <code>title</code>, <code>author</code> and the
+              other information entries (setting them changes the document information),
+              <code>getPageBox</code>, <code>getPageRotation</code>, <code>getPageLabel</code>,
+              <code>setAction</code> and <code>addScript</code> (written into the document)</td></tr>
+            <tr><td>fields</td><td><code>value</code>, <code>valueAsString</code>, <code>defaultValue</code>,
+              <code>name</code>, <code>type</code>, <code>display</code>, <code>hidden</code>,
+              <code>print</code>, <code>readonly</code>, <code>required</code>, <code>multiline</code>,
+              <code>password</code>, <code>comb</code>, <code>charLimit</code>, <code>alignment</code>,
+              <code>textSize</code>, <code>textFont</code>, <code>textColor</code>, <code>fillColor</code>,
+              <code>strokeColor</code>, <code>borderStyle</code>, <code>lineWidth</code>, <code>rect</code>,
+              <code>page</code>, <code>userName</code>, <code>rotation</code>, <code>style</code>,
+              <code>numItems</code>, <code>currentValueIndices</code>, <code>exportValues</code>,
+              <code>calcOrderIndex</code>, <code>getItemAt</code>, <code>setItems</code>,
+              <code>insertItemAt</code>, <code>deleteItemAt</code>, <code>clearItems</code>,
+              <code>checkThisBox</code>, <code>isBoxChecked</code>, <code>isDefaultChecked</code>,
+              <code>setAction</code>, <code>buttonGetCaption</code>, <code>buttonSetCaption</code>,
+              <code>setFocus</code>. A text or choice field's value is a number when its text is
+              one.</td></tr>
+            <tr><td><code>event</code></td><td><code>value</code>, <code>rc</code>, <code>change</code>,
+              <code>changeEx</code>, <code>willCommit</code>, <code>target</code>, <code>targetName</code>,
+              <code>source</code>, <code>name</code>, <code>type</code>, <code>commitKey</code>,
+              <code>selStart</code>, <code>selEnd</code>, <code>keyDown</code>, <code>modifier</code>,
+              <code>shift</code></td></tr>
+            <tr><td><code>app</code>, <code>util</code>, <code>console</code></td><td><code>app.alert</code>,
+              <code>app.response</code>, <code>console.println</code>, <code>app.beep</code>,
+              <code>app.setTimeOut</code>, <code>app.setInterval</code>, <code>app.clearTimeOut</code>,
+              <code>app.clearInterval</code>, <code>app.platform</code>,
+              <code>app.viewerType</code>, <code>app.viewerVersion</code>; <code>util.printf</code>,
+              <code>util.printd</code>, <code>util.printx</code>, <code>util.scand</code>,
+              <code>util.crackURL</code></td></tr>
+            <tr><td>constants</td><td><code>color</code> (with <code>convert</code> and
+              <code>equal</code>), <code>display</code>, <code>border</code>, <code>style</code>,
+              <code>highlight</code>, <code>position</code>, <code>scaleHow</code>, <code>scaleWhen</code>,
+              <code>zoomtype</code>, <code>font</code></td></tr>
+            <tr><td>AForm functions</td><td><code>AFNumber_Format</code>, <code>AFNumber_Keystroke</code>,
+              <code>AFPercent_Format</code>, <code>AFPercent_Keystroke</code>, <code>AFDate_Format</code>,
+              <code>AFDate_FormatEx</code>, <code>AFDate_Keystroke</code>, <code>AFDate_KeystrokeEx</code>,
+              <code>AFTime_Format</code>, <code>AFTime_FormatEx</code>, <code>AFTime_Keystroke</code>,
+              <code>AFSpecial_Format</code>, <code>AFSpecial_Keystroke</code>,
+              <code>AFSpecial_KeystrokeEx</code>, <code>AFSimple_Calculate</code>,
+              <code>AFRange_Validate</code>, <code>AFMakeNumber</code>, <code>AFMergeChange</code>,
+              <code>AFParseDateEx</code>, <code>AFExtractNums</code>, <code>AFParseTime</code> and the rest
+              of the family, written for pdftools from their documented behaviour</td></tr>
+          </tbody>
+        </table>
+        <p>A fill on the command line is not interactive. Alerts and console output are reported as notes;
+          an alert is answered with its first button (OK, or Yes) and <code>app.response</code> with
+          <code>null</code>, unless <code>pdftools fill --answers</code> gives the answers, in the order the
+          scripts ask: <code>--answers '["No", "Jane", null]'</code> answers a Yes/No alert with No, then a
+          question with Jane, then cancels the next question (a button is <code>"OK"</code>,
+          <code>"Cancel"</code>, <code>"No"</code>, <code>"Yes"</code> or its number 1 to 4; alerts with
+          only OK take no answer). Timers (<code>app.setTimeOut</code>, <code>app.setInterval</code>) do not
+          fire there. Nothing that would reach outside the document is performed: <code>submitForm</code>,
+          <code>mailDoc</code>, <code>print</code>, <code>saveAs</code>, <code>importDataObject</code>,
+          <code>importAnFDF</code>, <code>app.launchURL</code>, <code>app.openDoc</code>,
+          <code>app.mailMsg</code> and the like are each reported as a note.</p>
+        <p>All the scripts of one fill share one context, so the functions and variables of the document's
+          scripts are there for the field scripts; on the command line nothing is kept from one fill to the
+          next. The language is the same as in an XFA form's JavaScript (see
+          <a href="#xfa-javascript">below</a>); as a field's script runs again in the same context, its
+          top-level <code>let</code> and <code>const</code> may declare their names again. Scripts run in
+          the same sandbox, with the same limits, as an XFA form's (see <a href="#xfa-scripts">below</a>):
+          a script that fails or goes over a limit is reported with its field, event and line, and the fill
+          goes on; scripts that change the form endlessly are stopped. Scripts see the current time in
+          UTC.</p>
+        <p>In the editor, a form's scripts run as in a viewer, while you use the <b>Fill form</b> tool:</p>
+        <ul>
+          <li>Each change of a field goes through its keystroke and validate scripts, the calculations
+            run, and the appearances of the fields they change are drawn again; the editor's notes show
+            what the scripts reported. As you type in a text field, its keystroke script sees each change
+            (<code>event.willCommit</code> false, with <code>event.change</code>, <code>selStart</code> and
+            <code>selEnd</code>), and what it refuses, such as a letter in a number field, is taken out
+            again; text typed while a check is under way is kept.</li>
+          <li>Focus and blur scripts run when a field gets and loses the focus, and the mouse enter, exit,
+            down and up scripts with the mouse. Push buttons can be clicked: their action runs, whether
+            JavaScript, a form reset (<code>ResetForm</code>), hiding fields (<code>Hide</code>) or going to
+            another page (<code>NextPage</code>, <code>PrevPage</code>, <code>FirstPage</code>,
+            <code>LastPage</code>).</li>
+          <li>A page's open and close scripts run as you move from page to page, the document's
+            <code>WillSave</code> and <code>DidSave</code> scripts around a download, and
+            <code>WillClose</code> when you close it. The editor does not print, so
+            <code>WillPrint</code> and <code>DidPrint</code> run only when sent to the API.</li>
+          <li>Alerts are shown with their message, title and buttons, and <code>app.response</code> asks its
+            question, with its title, label and default answer; the script gets the button you press or
+            the text you give, as in Acrobat. (A script stopped at a question is run again from the
+            start, with the answers given so far, until it is done; a change is kept only then.)</li>
+          <li>Timers set by <code>app.setTimeOut</code> and <code>app.setInterval</code> fire: at most 16
+            at once, not more often than every 200 ms, and 1000 times in all; they stop when the document
+            is closed.</li>
+          <li>The document's scripts and open action run once, when the editor opens the document, and
+            their context is kept while it is open (for the variables of the document's scripts, timers and
+            <code>event.source</code>), up to 32 MB; when it is made again, they run again quietly, without
+            alerts or changes. Changes the scripts make one after the other are one step to undo.</li>
+          <li>When scripts change a push button's caption, colours or icon, or a check box's or radio
+            button's style or colours, their appearances are drawn again.</li>
+        </ul>
+        <p>The API's <code>fill</code> op takes <code>scripts: false</code> to fill without them; see
+          <a href="#api-events">form events</a> for the events and the answers to dialogs.</p>
+        <p>A hybrid form (AcroForm fields and an XFA form) has the same calculations in both; its XFA scripts
+          run, and its AcroForm JavaScript only when the XFA form has no scripts or they do not run (pdftk's
+          <code>fill_form</code> runs no XFA scripts). Values set by AcroForm scripts go into the XFA data
+          too.</p>
+        <p>On the command line, only the scripts of filling run: the keystroke scripts with the whole value
+          (committed), not the other events of the editor (focus, the mouse, pages, saving and
+          closing).</p>
         <h3 id="xfa">XFA forms</h3>
         <p>Forms made with Adobe LiveCycle or AEM Designer carry an XFA form: a template and its data, stored
           next to (or instead of) the AcroForm fields. Filling keeps the XFA and writes each value into its
@@ -331,8 +470,8 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           order, again and again until no value changes (at most 10 passes). A value given for a calculated
           field stands when its calculation may be overridden (<code>override</code> is
           <code>warning</code>, <code>ignore</code> or <code>disabled</code>); otherwise the calculation
-          replaces it, with a note. <code>--no-scripts</code> fills as before without running anything, as
-          does pdftk's <code>fill_form</code>. With <code>--flatten</code> or <code>--drop-xfa</code> the
+          replaces it, with a note. <code>--no-scripts</code> fills as before without running anything;
+          pdftk's <code>fill_form</code> does not run an XFA form's scripts either. With <code>--flatten</code> or <code>--drop-xfa</code> the
           scripts of a hybrid form still run, so that the AcroForm fields get their results.</p>
         <p>Scripts run in a sandbox: they see only the form (its fields, subforms and data, SOM names,
           <code>xfa.resolveNode</code>, instance managers, script objects), cannot reach files or the network,
@@ -605,6 +744,7 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>GET /api/docs/:id/download?object_streams=1&amp;uncompress=1&amp;name=</code></td><td>the PDF as an attachment</td></tr>
             <tr><td><code>POST /api/docs/:id/download</code></td><td>JSON <code>{object_streams, uncompress, name, encrypt: {user_password, owner_password, method (rc4_40, rc4_128, aes_128, aes_256), print, print_high, copy, modify, annotate, fill_forms, assemble, accessibility}}</code></td></tr>
             <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below</td></tr>
+            <tr><td><code>POST /api/docs/:id/events</code></td><td>run the form's scripts for an event (focus, a click, a keystroke, a page, saving); see <a href="#api-events">Form events</a></td></tr>
             <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code></td></tr>
             <tr><td><code>GET /api/docs/:id/text?page=N</code></td><td><code>{page, text}</code>, or <code>{pages: [...]}</code> without <code>page</code></td></tr>
             <tr><td><code>GET /api/docs/:id/content?page=N</code></td><td>what page <code>N</code> (zero-based) draws itself: <code>{page, version, editable, objects: [{id, kind, bbox, lines?}]}</code>. <code>kind</code> is <code>text</code>, <code>path</code>, <code>image</code>, <code>form</code> (a form XObject, edited as a whole), <code>shading</code> or <code>group</code>; <code>lines</code> are <code>{id, text, font, base_font, size, color, origin, dir, bbox, editable, reason?, full_font}</code>. The ids are valid for that <code>version</code> only; see <a href="#editor-content">Editing page content</a></td></tr>
@@ -637,9 +777,65 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           (<code>w</code>, <code>h</code>, <code>rotate</code>, <code>mediaBox</code>, <code>cropBox</code>),
           <code>info</code>, <code>outline</code>, <code>attachments</code>, <code>fields</code> and
           <code>annotations</code>. It also carries <code>notes</code> (messages such as the number of filled
-          fields, and what an XFA form's scripts reported) and, for ops that create or move an annotation or field, <code>select: {page, index}</code>
+          fields, and what the form's scripts reported) and, for ops that create or move an annotation or field, <code>select: {page, index}</code>
           with its new address. A section that cannot be read is <code>null</code>, with the reason in
-          <code>&lt;section&gt;Error</code>.</p>
+          <code>&lt;section&gt;Error</code>. A widget in <code>annotations</code> lists the events it has
+          actions for in <code>actions</code> (<code>K</code>, <code>V</code>, <code>C</code>,
+          <code>F</code>, <code>Fo</code>, <code>Bl</code>, <code>E</code>, <code>X</code>, <code>D</code>,
+          <code>U</code>, and <code>A</code> for its action) and a push button its <code>caption</code>; a
+          page in <code>pages</code> has <code>actions</code> (<code>O</code>, <code>C</code>) when it has
+          open or close actions, and <code>formScripts: {open, actions}</code> tells whether the document
+          has scripts to run when it opens, and which of <code>WS</code>, <code>DS</code>, <code>WC</code>,
+          <code>WP</code>, <code>DP</code> it has.</p>
+        <p>A fill runs the form's scripts (<a href="#acroform-js">Form scripts</a>). With
+          <code>"interactive": true</code> in the request, their alerts come back in
+          <code>script.dialogs</code> (<code>{kind, message, title, icon, buttons}</code>; buttons 0 OK,
+          1 OK and Cancel, 2 Yes and No, 3 Yes, No and Cancel) rather than as notes, and a script that
+          asks (an alert with a choice, <code>app.response</code>) stops the fill: the reply is the
+          unchanged document with <code>script.ask</code>, the question (<code>{kind: "alert" |
+          "response", message, title, icon, buttons, default, label, password}</code>). Send the same
+          request again with <code>answers</code>: one for each of <code>script.dialogs</code> (1, OK), then
+          the answer (a button number, 1 OK, 2 Cancel, 3 No, 4 Yes, or the text of a response, or
+          <code>null</code> to cancel it), after those given before. The scripts run again from the start
+          and take the answers in order, until they finish. <code>script</code> also has the timers set
+          (<code>timers: [{id, ms, repeat}]</code>, see <a href="#api-events">Form events</a>) and cleared
+          (<code>cleared</code>), the field a script gave the focus (<code>focus</code>) and the page it
+          went to (<code>page</code>).</p>
+
+        <h3 id="api-events">Form events</h3>
+        <p><code>POST /api/docs/:id/events</code> runs the AcroForm scripts of one event, as the editor's
+          Fill form tool sends them:</p>
+<pre>{"event": "MouseUp", "field": "calc", "page": 0, "index": 4, "answers": [], "version": 7}</pre>
+        <table class="ref">
+          <thead><tr><th>Field</th><th>Meaning</th></tr></thead>
+          <tbody>
+            <tr><td><code>event</code></td><td><code>Open</code> (the document is shown; it runs its scripts
+              once a session, and gives back its timers), <code>Focus</code>, <code>Blur</code>,
+              <code>MouseEnter</code>, <code>MouseExit</code>, <code>MouseDown</code>, <code>MouseUp</code>
+              (with a push button's action), <code>Keystroke</code>, <code>PageOpen</code>,
+              <code>PageClose</code>, <code>WillSave</code>, <code>DidSave</code>, <code>WillClose</code>,
+              <code>WillPrint</code>, <code>DidPrint</code>, <code>Timer</code></td></tr>
+            <tr><td><code>field</code>, <code>page</code>, <code>index</code></td><td>the field of a field
+              event, and its widget: its page and its index in the page's annotations (the first widget
+              without them); <code>page</code> alone for the page events. An unknown field gets 404</td></tr>
+            <tr><td><code>value</code>, <code>change</code>, <code>selStart</code>,
+              <code>selEnd</code></td><td>a keystroke: the text before it, what is typed or pasted, and the
+              part of the text it replaces (in UTF-16 code units, as in the browser)</td></tr>
+            <tr><td><code>timer</code></td><td>the id of the timer that fired</td></tr>
+            <tr><td><code>answers</code></td><td>answers to the dialogs, as for a fill</td></tr>
+            <tr><td><code>version</code></td><td>optional: 409 <code>VersionConflict</code> when the
+              document has changed since</td></tr>
+          </tbody>
+        </table>
+        <p>The reply is <code>{event: {rc, value?, selStart, selEnd}, script, notes, version, changed,
+          info?}</code>: for a keystroke, <code>rc</code> false when the script refused it, and
+          <code>value</code> and <code>selStart</code> the text and caret after it; <code>script</code> as for
+          a fill (with <code>ask</code>, the event is to be sent again with the answers); and when the
+          scripts changed the document, <code>changed</code> is true and <code>info</code> the new document
+          info. The changes of events that follow one another are one undo step. Timers are fired by the
+          client: send <code>Timer</code> with the id after <code>ms</code> milliseconds (once, or every
+          <code>ms</code> when <code>repeat</code>) until the id is in <code>cleared</code>; at most 16 are
+          set at once, at least 200 ms apart, and 1000 firings in all per document.</p>
 
         <h3 id="api-opref">Op reference</h3>
         <p>Fields marked <code>?</code> are optional; <code>pages</code> are zero-based page indices.</p>

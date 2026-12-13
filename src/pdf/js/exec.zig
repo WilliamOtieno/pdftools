@@ -41,7 +41,7 @@ fn globalDeclarations(it: *Interp, vars: []const []const u8, funcs: []const *ast
     const g = it.global;
     const f: struct { vars: @TypeOf(vars), funcs: @TypeOf(funcs), lex: @TypeOf(lex) } = .{ .vars = vars, .funcs = funcs, .lex = lex };
     for (f.lex) |l| {
-        if (it.global_env.find(l.name) != null) return it.throwError(.syntax_error, "redeclaration of '{s}'", .{l.name});
+        if (it.global_env.find(l.name) != null and !it.redeclare) return it.throwError(.syntax_error, "redeclaration of '{s}'", .{l.name});
         if (try it.getOwn(g, Key.of(l.name))) |p| if (!p.attrs.configurable)
             return it.throwError(.syntax_error, "redeclaration of '{s}'", .{l.name});
     }
@@ -74,7 +74,13 @@ fn globalDeclarations(it: *Interp, vars: []const []const u8, funcs: []const *ast
         if (try it.hasOwn(g, key)) continue;
         _ = try it.defineOwn(g, key, Desc.data(.undefined, .{ .writable = true, .enumerable = true, .configurable = from_eval }), true);
     }
-    for (f.lex) |l| _ = try it.global_env.add(it.a, .{ .name = l.name, .init = false, .mutable = l.kind != .const_, .lexical = true });
+    for (f.lex) |l| {
+        const b: Binding = .{ .name = l.name, .init = false, .mutable = l.kind != .const_, .lexical = true };
+        // Declared again (Interp.redeclare): the binding starts over.
+        if (it.global_env.find(l.name)) |i| {
+            it.global_env.binds.items[i] = b;
+        } else _ = try it.global_env.add(it.a, b);
+    }
 }
 
 const Saved = struct { this: Value, strict: bool, var_env: *Env, in_params: bool };
