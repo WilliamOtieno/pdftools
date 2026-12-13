@@ -1,14 +1,38 @@
-//! JPEG 2000 decoder for JPXDecode image streams (ISO/IEC 15444-1).
+//! JPEG 2000 decoder for JPXDecode image streams: Part 1 (ISO/IEC 15444-1),
+//! the Part 2 extensions (15444-2, JPX) and HTJ2K (Part 15).
 //!
-//! Reads raw codestreams (J2K) and JP2/JPX files. In a file the boxes are
-//! walked for the colour specification (enumerated sRGB, greyscale, sYCC
-//! and CMYK; ICC profiles are handed to the caller), palettes (pclr with
-//! cmap), channel definitions (cdef: channel order and opacity) and the
-//! first contiguous codestream box; other boxes are ignored.
+//! Input is a raw codestream, or a JP2, JPX or JPH file. Of a file the
+//! first compositing layer is decoded (one image; other layers and
+//! codestreams are not composited):
+//!   - its codestream: the first one its Codestream Registration box names
+//!     (the first codestream without one), from a Contiguous Codestream box
+//!     or put together from a Fragment Table box whose fragments are in the
+//!     file itself (data reference 0);
+//!   - palette and component mapping from that codestream's Codestream
+//!     Header box, else the JP2 Header box's; channel definitions from the
+//!     Compositing Layer Header box, else the JP2 Header box's;
+//!   - opacity from the layer's Opacity box (the last channel, straight or
+//!     premultiplied, or a chroma key that becomes an opacity channel), else
+//!     from the channel definitions;
+//!   - colour: of the colour specifications in the layer's Colour Group box
+//!     (else the JP2 Header box), the supported one of highest precedence,
+//!     the first on a tie. Supported are ICC profiles (restricted and any,
+//!     handed to the caller); enumerated sRGB, greyscale, both bi-levels,
+//!     CMYK, sYCC, YCbCr(1), (2) and (3), YPbPr(1125/60) and (1250/50),
+//!     PhotoYCC, CMY, YCCK, CIELab (with its ranges, offsets and illuminant),
+//!     ROMM-RGB and e-sRGB, converted to sRGB, CMYK or grey; and the
+//!     parameterized (H.273) colourspaces with the identity, BT.709, FCC,
+//!     BT.601, SMPTE 240M or BT.2020 matrix at full or video range, their
+//!     primaries and transfer characteristics taken as sRGB's. Not
+//!     supported (the components come as they are, Space.unknown): CIEJab,
+//!     e-sYCC, vendor colour (method 4) and the other H.273 matrices.
+//! Cross-Reference boxes stand for the box their fragments put together;
+//! reader requirements and all other boxes are ignored.
 //!
 //! The codestream decoder implements Part 1: any image, tile and component
 //! geometry (offsets, sub-sampled components), signed and unsigned
-//! components of 1 to 16 bits, tiles and tile-parts in any order, COD, COC,
+//! components of 1 to 38 bits (deeper than 16 bits returned scaled to 16),
+//! up to 16384 components, tiles and tile-parts in any order, COD, COC,
 //! QCD, QCC, RGN and POC in the main and tile-part headers, packed packet
 //! headers (PPM, PPT), the five progression orders and progression order
 //! changes, custom precinct sizes, SOP and EPH markers, every code-block
@@ -25,9 +49,23 @@
 //! layers (the last one with an HT cleanup segment is decoded), and HT and
 //! Part 1 code-blocks mixed in a tile-component. CAP and CPF are skipped.
 //!
-//! Part 2 extensions (custom component transforms and wavelet kernels) are
-//! not implemented and components deeper than 16 bits return
-//! error.Unsupported.
+//! Part 2, every marker segment and coding option that changes samples:
+//! DC offsets (DCO); variable deadzones (VSQ) and trellis coded
+//! quantisation (TCQ: Annex D's reconstruction when every bit-plane is
+//! there, the approximation of D.4.2 otherwise and for HT code-blocks);
+//! visual masking (VMS, for irreversible wavelets as Annex E applies it);
+//! arbitrary decompositions (DFS, ADS); arbitrary wavelet kernels (ATK:
+//! reversible and irreversible, whole-sample symmetric or arbitrary, any
+//! number of lifting steps and taps); single sample overlap within and
+//! across tiles (SSO, TSSO); code-block anchor points; precinct dependent
+//! quantisation (QPD, QPC); rectangular and elliptic regions of interest
+//! (the extended RGN); multiple component transforms (MCT, MCC, MCO: matrix
+//! decorrelation and dependency, reversible and irreversible, and wavelet
+//! based, in any number of stages), with CBD for the output components;
+//! non-linearities (NLT: gamma, look-up table, and Part 15's binary
+//! complement); and the 16-bit tile-part indices of SOT. The COD flag for
+//! "TBDWT", which Part 2 does not define, is ignored. Lower resolutions
+//! are only decoded down to the first level that does not split both ways.
 //!
 //! Options.reduce_to decodes large images at a lower resolution: wavelet
 //! levels that would only make the image larger than the caller needs are
@@ -45,7 +83,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const htj2k = @import("htj2k.zig");
 
-pub const Error = error{ InvalidJpx, Unsupported, ImageTooLarge } || Allocator.Error;
+pub const Error = error{ InvalidJpx, ImageTooLarge } || Allocator.Error;
 
 /// Components of a codestream (the format's limit; SIZ allows no more).
 pub const max_components = 16384;
@@ -1450,7 +1488,7 @@ const Decoder = struct {
         while (pos + 2 <= b.len and b[pos] == 0xFF and b[pos + 1] != 0x90 and b[pos + 1] != 0xD9) {
             const seg = segment(b, &pos) orelse break;
             d.marker(&d.main, seg) catch |err| switch (err) {
-                error.OutOfMemory, error.Unsupported => return err,
+                error.OutOfMemory => return err,
                 else => {}, // a damaged segment: skip it
             };
         }
@@ -1689,7 +1727,7 @@ const Decoder = struct {
                     if (seg.marker == 0x61) {
                         if (seg.body.len >= 1) try h.ppt.append(d.arena, seg.body[1..]);
                     } else d.marker(&h.params, seg) catch |err| switch (err) {
-                        error.OutOfMemory, error.Unsupported => return err,
+                        error.OutOfMemory => return err,
                         else => {},
                     };
                 }

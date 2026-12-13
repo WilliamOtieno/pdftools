@@ -477,7 +477,6 @@ fn decodeJpx(ctx: Ctx, d: *const Dict, data: []const u8, interpolate: bool, targ
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ImageTooLarge => return error.ImageTooLarge,
-        error.Unsupported => return error.UnsupportedImage,
         error.InvalidJpx => return error.InvalidImage,
     };
     defer img.deinit(ctx.gpa);
