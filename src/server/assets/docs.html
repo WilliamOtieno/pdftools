@@ -486,12 +486,14 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
         <p id="xfa-javascript">JavaScript is ECMAScript 5.1: strict mode, getters and setters and property
           descriptors (<code>Object.defineProperty</code>, <code>Object.freeze</code> and the rest),
           <code>with</code>, <code>eval</code>, <code>JSON</code>, regular expressions as the specification
-          has them, and every built-in object and method of the specification. Of ES2015 it has arrow
-          functions, template literals (tagged too), <code>let</code> and <code>const</code>,
-          <code>for</code>&hellip;<code>of</code> over arrays and strings, default and rest parameters,
-          spread, destructuring, and shorthand properties and methods; not classes, generators, symbols,
-          modules, iterators of other objects, the <code>u</code> flag of regular expressions, or the newer
-          built-in objects (<code>Map</code>, <code>Promise</code>&hellip;).
+          has them (with the <code>y</code>, <code>s</code> and <code>u</code> flags of later editions),
+          and every built-in object and method of the specification. Of ES2015 it has arrow functions,
+          template literals (tagged too), <code>let</code> and <code>const</code>,
+          <code>for</code>&hellip;<code>of</code> over arrays, strings and their <code>keys()</code>,
+          <code>values()</code> and <code>entries()</code>, default and rest parameters, spread,
+          destructuring, and shorthand properties and methods; not classes, generators, symbols, modules,
+          or the newer built-in objects (<code>Map</code>, <code>Promise</code>&hellip;).
+          <code>localeCompare</code> finds canonically equivalent strings equal.
           Acrobat's <code>util.printd</code>, <code>printx</code>, <code>printf</code> and
           <code>scand</code>, <code>console.println</code> and <code>app.alert</code> (a note) are there too.
           An array holds at most a million elements in a row (and as many more far apart), and a string a

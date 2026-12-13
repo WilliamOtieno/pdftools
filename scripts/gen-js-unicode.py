@@ -110,10 +110,17 @@ def canon(cp, upper_runs, upper_multi):
     return u
 
 
+# Status S foldings that are not lowercase mappings (CaseFolding.txt;
+# Unicode 14 made these pairs equivalent).
+SIMPLE_FOLD_EXTRA = {0x1FD3: 0x0390, 0x1FE3: 0x03B0, 0xFB05: 0xFB06}
+
+
 def simple_fold(cp):
     """Simple case folding (CaseFolding.txt, statuses C and S): the
     one-character full folding, else a one-character lowercase that
     status S gives where the full folding has more characters."""
+    if cp in SIMPLE_FOLD_EXTRA:
+        return SIMPLE_FOLD_EXTRA[cp]
     c = chr(cp)
     f = c.casefold()
     if len(f) == 1:

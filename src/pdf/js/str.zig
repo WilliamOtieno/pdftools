@@ -147,6 +147,14 @@ pub fn cpAt(s: []const u8, i: usize) struct { u21, usize } {
     return .{ u, n };
 }
 
+/// The code point at unit `i` of UTF-16 and its length in units.
+pub fn cpAt16(s: []const u16, i: usize) struct { u21, usize } {
+    const u = s[i];
+    if (u >= 0xD800 and u < 0xDC00 and i + 1 < s.len and s[i + 1] >= 0xDC00 and s[i + 1] < 0xE000)
+        return .{ 0x10000 + ((@as(u21, u) - 0xD800) << 10) + (s[i + 1] - 0xDC00), 2 };
+    return .{ u, 1 };
+}
+
 /// UTF-8 (lenient: an invalid byte stands for U+FFFD; WTF-8 surrogates
 /// are kept) to CESU-8. Returns `s` itself when it is already canonical.
 pub fn fromUtf8(a: Allocator, s: []const u8) ![]const u8 {

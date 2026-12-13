@@ -35,6 +35,7 @@ pub const proto = [_]Native{
     .{ .name = "multiline", .get = flagGetter('m'), .attrs = .{ .configurable = true } },
     .{ .name = "dotAll", .get = flagGetter('s'), .attrs = .{ .configurable = true } },
     .{ .name = "sticky", .get = flagGetter('y'), .attrs = .{ .configurable = true } },
+    .{ .name = "unicode", .get = flagGetter('u'), .attrs = .{ .configurable = true } },
 };
 
 fn newRegExp(it: *Interp, re: *const regex.Regex, source: []const u8, flags: []const u8) Err!*Object {
@@ -134,14 +135,14 @@ fn getSource(it: *Interp, c: *const Call) Err!Value {
 
 fn canonicalFlags(it: *Interp, flags: []const u8) Err![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    for ("gimsy") |f| if (std.mem.indexOfScalar(u8, flags, f) != null) try out.append(it.a, f);
+    for ("gimsuy") |f| if (std.mem.indexOfScalar(u8, flags, f) != null) try out.append(it.a, f);
     return out.items;
 }
 
 fn getFlags(it: *Interp, c: *const Call) Err!Value {
     if (c.this != .object) return it.throwError(.type_error, "RegExp.prototype.flags getter called on a non-object", .{});
     var out: std.ArrayList(u8) = .empty;
-    const names = [_]struct { u8, []const u8 }{ .{ 'g', "global" }, .{ 'i', "ignoreCase" }, .{ 'm', "multiline" }, .{ 's', "dotAll" }, .{ 'y', "sticky" } };
+    const names = [_]struct { u8, []const u8 }{ .{ 'g', "global" }, .{ 'i', "ignoreCase" }, .{ 'm', "multiline" }, .{ 's', "dotAll" }, .{ 'u', "unicode" }, .{ 'y', "sticky" } };
     for (names) |n| if (Interp.toBoolean(try it.get(c.this.object, .{ .str = n[1] }))) try out.append(it.a, n[0]);
     return Value.str(ustr.fit(u8, it.a, &out));
 }
@@ -268,7 +269,7 @@ pub fn match(it: *Interp, s: []const u8, v: Value) Err!Value {
         const st: usize = @intCast(caps[0]);
         const e: usize = @intCast(caps[1]);
         try found.append(it.a, Value.str(subj.sub(st, e)));
-        i = if (e == st) e + 1 else e;
+        i = if (e == st) regex.advance(re, subj.units, e) else e;
     }
     try it.put(ro, .{ .str = "lastIndex" }, Value.num(0), true);
     if (found.items.len == 0) return .null;
@@ -376,7 +377,7 @@ pub fn replace(it: *Interp, s: []const u8, search_v: Value, repl: Value) Err!Val
                 try out.appendSlice(it.a, subj.sub(last, st));
                 try replaceOne(it, &out, repl, repl_str, subj, caps, re.ngroups);
                 last = e;
-                i = if (e == st) e + 1 else e;
+                i = if (e == st) regex.advance(re, subj.units, e) else e;
             }
             try it.put(ro, .{ .str = "lastIndex" }, Value.num(0), true);
         } else {
@@ -441,11 +442,11 @@ pub fn split(it: *Interp, s: []const u8, sep: Value, limit: Value) Err!Value {
     while (q != size) {
         try it.step(1);
         const e = (try Match.at(it, re, subj, sep_units, q, caps)) orelse {
-            q += 1;
+            q = if (re) |r| regex.advance(r, subj.units, q) else q + 1;
             continue;
         };
         if (e == p) {
-            q += 1;
+            q = if (re) |r| regex.advance(r, subj.units, q) else q + 1;
             continue;
         }
         try out.append(it.a, Value.str(subj.sub(p, q)));

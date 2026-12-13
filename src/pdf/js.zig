@@ -8,13 +8,14 @@
 //! eval (direct and indirect) and the Function constructor, JSON, every
 //! built-in of the specification (Array extras, String.prototype.trim,
 //! Date.prototype.toISOString, Date.now ...), regular expressions as
-//! the specification has them (with the web syntax of Annex B), and
-//! automatic semicolon insertion. Of ES2015 it has arrow functions,
-//! template literals, let and const (block scoped, with the temporal
-//! dead zone), for-of over arrays and strings, default parameters, rest
-//! parameters and spread, destructuring, and shorthand properties and
-//! methods; not classes, generators, symbols, modules or the newer
-//! built-in objects. Acrobat's util (printd, printx, printf, scand),
+//! the specification has them (with the web syntax of Annex B, and the
+//! y, s and u flags of later editions), and automatic semicolon
+//! insertion. Of ES2015 it has arrow functions, template literals, let
+//! and const (block scoped, with the temporal dead zone), for-of over
+//! arrays, strings and array iterators (keys, values, entries), default
+//! parameters, rest parameters and spread, destructuring, and shorthand
+//! properties and methods; not classes, generators, symbols, modules or
+//! the newer built-in objects. Acrobat's util (printd, printx, printf, scand),
 //! console.println and app.alert are there too (recorded through the
 //! host as notes). Local time is UTC and Math.random is seeded the same
 //! way every run, so a run depends on nothing outside it.
@@ -951,6 +952,16 @@ test "built-ins of ES5.1" {
 test "regular expressions as ES5 has them" {
     var t = T.init();
     defer t.deinit();
+    // The u flag: code points, \u{...}, simple case folding, strict syntax.
+    try t.expectStr("true,false,true,true,false", "[/^.$/u.test('\\ud834\\udf06'), /^.$/.test('\\ud834\\udf06'), /\\u{1d306}/u.test('\\ud834\\udf06'), " ++
+        "/^[\\ud834\\udf06]$/u.test('\\ud834\\udf06'), /^[^\\u{1f600}]$/u.test('\\ud83d\\ude00')].join()");
+    try t.expectStr("true,true,false,false,true", "[/\\u212a/iu.test('k'), /[\\u212a]/iu.test('K'), /\\u212a/i.test('k'), /\\w/iu.test('\\u2129'), /\\W/iu.test('\\u212b')].join()");
+    try t.expectStr("true,true,true", "[/[\\u0390]/ui.test('\\u1fd3'), /\\u1e9e/ui.test('\\u00df'), /(.+)\\1/u.test('\\ud800\\udc00\\ud800\\udc00')].join()");
+    try t.expectStr("false,3", "[/(.+).*\\1/u.test('\\ud800\\udc00\\ud800'), 'a\\ud83d\\ude00b'.split(/(?:)/u).length].join()");
+    try t.expectStr("SyntaxError,SyntaxError,SyntaxError,SyntaxError,SyntaxError", "['\\\\a', '{', '(?=a)*', '[\\\\d-z]', '\\\\1'].map(function (p) { " ++
+        "try { new RegExp(p, 'u'); return 'ok'; } catch (e) { return e.name; } }).join()");
+    try t.expectStr("gimsuy,true,true", "var r = /x/yusmig; [r.flags, r.unicode, r.sticky].join()");
+    try t.expectStr("a,a|null1,8", "var r = /a/y, s = 'aab'; [r.exec(s), r.exec(s)].join() + '|' + r.exec('ba') + (r.lastIndex = 1, r.test('ba') ? 1 : 0) + ',' + 'a\\ud83d\\ude00b'.replace(/(?:)/gu, '-').length");
     try t.expectStr("zaacbbbcac,z,ac,a,,c", "String(/(z)((a+)?(b+)?(c))*/.exec('zaacbbbcac')).replace(/,,/g, ',,')");
     try t.expectStr(",", "String(/(a*)*/.exec('b'))");
     try t.expectStr("b,", "String(/(a*)b\\1+/.exec('baaaac'))");
