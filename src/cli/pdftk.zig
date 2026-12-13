@@ -469,6 +469,7 @@ fn runBurst(ctx: *Ctx, cmd: *Command) !void {
     const gpa = ctx.gpa;
     const src = cmd.inputs.items[0].doc.?;
     const pattern = cmd.output orelse "pg_%04d.pdf";
+    try checkPattern(ctx, pattern);
     const n = try src.pageCount();
     for (0..n) |p| {
         const out = try pdf.ops.assemble(gpa, &.{src}, &.{.{ .page = @intCast(p) }});
@@ -485,7 +486,20 @@ fn runBurst(ctx: *Ctx, cmd: *Command) !void {
     try ctx.writeOutput(try std.fs.path.join(ctx.arena, &.{ dir, "doc_data.txt" }), aw.written());
 }
 
-/// Expand a printf-style %d / %0Nd in `pattern` with `n`.
+/// The widest a pattern's number may be padded (%0255d): a longer name
+/// cannot be made on common file systems.
+pub const max_pattern_width = 255;
+
+/// Fails when `pattern` pads its number wider than max_pattern_width.
+pub fn checkPattern(ctx: *Ctx, pattern: []const u8) !void {
+    _ = formatPattern(ctx.arena, pattern, 1) catch |err| switch (err) {
+        error.PatternTooWide => return ctx.fail("the output name pattern '{s}' pads its number to more than {d} characters", .{ pattern, max_pattern_width }),
+        else => |e| return e,
+    };
+}
+
+/// Expand a printf-style %d / %0Nd in `pattern` with `n`
+/// (error.PatternTooWide for a width over max_pattern_width).
 pub fn formatPattern(alloc: std.mem.Allocator, pattern: []const u8, n: usize) ![]u8 {
     const pct = std.mem.indexOfScalar(u8, pattern, '%') orelse
         return std.fmt.allocPrint(alloc, "{s}_{d:0>4}.pdf", .{ std.mem.trimEnd(u8, pattern, ".pdf"), n });
@@ -496,8 +510,9 @@ pub fn formatPattern(alloc: std.mem.Allocator, pattern: []const u8, n: usize) ![
         j += 1;
     }
     var width: usize = 0;
-    while (j < pattern.len and std.ascii.isDigit(pattern[j])) : (j += 1) width = @min(width * 10 + (pattern[j] - '0'), 1 << 12);
+    while (j < pattern.len and std.ascii.isDigit(pattern[j])) : (j += 1) width = @min(width * 10 + (pattern[j] - '0'), max_pattern_width + 1);
     if (j >= pattern.len or pattern[j] != 'd') return alloc.dupe(u8, pattern);
+    if (width > max_pattern_width) return error.PatternTooWide;
     var num_buf: [32]u8 = undefined;
     const digits = std.fmt.bufPrint(&num_buf, "{d}", .{n}) catch unreachable;
     var out: std.ArrayList(u8) = .empty;
@@ -597,8 +612,24 @@ test "formatPattern" {
     const t = try formatPattern(a, "page%d.pdf", 12);
     defer a.free(t);
     try std.testing.expectEqualStrings("page12.pdf", t);
-    // A huge width neither overflows nor allocates gigabytes.
-    const u = try formatPattern(a, "%99999999999999999999999d", 1);
+    // A huge width neither overflows nor allocates: it is refused.
+    try std.testing.expectError(error.PatternTooWide, formatPattern(a, "%99999999999999999999999d", 1));
+    try std.testing.expectError(error.PatternTooWide, formatPattern(a, "%0256d.pdf", 1));
+    const u = try formatPattern(a, "%0255d", 1);
     defer a.free(u);
-    try std.testing.expectEqual(@as(usize, 1 << 12), u.len);
+    try std.testing.expectEqual(@as(usize, 255), u.len);
+    // Not a %d: kept as it is, whatever the digits.
+    const v = try formatPattern(a, "%999999999x.pdf", 1);
+    defer a.free(v);
+    try std.testing.expectEqualStrings("%999999999x.pdf", v);
+}
+
+test "burst refuses a pattern padded wider than a file name" {
+    var tc: common.TestCtx = undefined;
+    tc.init();
+    defer tc.deinit();
+    try std.testing.expectError(error.CommandFailed, checkPattern(&tc.ctx, "%999999999d.pdf"));
+    try std.testing.expect(std.mem.indexOf(u8, tc.errors(), "more than 255 characters") != null);
+    try checkPattern(&tc.ctx, "pg_%04d.pdf");
+    try checkPattern(&tc.ctx, "no-number.pdf");
 }

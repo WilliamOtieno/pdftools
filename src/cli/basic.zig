@@ -204,6 +204,7 @@ pub fn runSplit(ctx: *Ctx, args: []const []const u8) anyerror!void {
     defer doc.deinit();
     const n = try doc.pageCount();
     const pat = pattern orelse try std.fmt.allocPrint(ctx.arena, "{s}_%03d.pdf", .{std.fs.path.stem(in_path)});
+    try pdftk.checkPattern(ctx, pat);
 
     // Each part is a list of page selections.
     var parts: std.ArrayList([]pdf.ops.PageSel) = .empty;
