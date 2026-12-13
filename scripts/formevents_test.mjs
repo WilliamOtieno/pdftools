@@ -457,3 +457,18 @@ test('print: WillPrint and DidPrint when the document has them; what WillPrint c
   await fe.docEvent('WillSave');
   assert.deepEqual(calls.map((c) => c.event), ['WillPrint', 'DidPrint']);
 });
+
+test('undo and redo: the timers follow the revision', () => {
+  const { fe, clock } = editor([]);
+  fe.docId = 'd1';
+  fe.timers.set([{ id: 1, ms: 1000, repeat: true }]);
+  assert.equal(clock.live.size, 1);
+  fe.moved({ id: 'd1', script: { timers: [], cleared: [1] } });
+  assert.equal(clock.live.size, 0, 'undo: the timer set since is cleared');
+  fe.moved({ id: 'd1', script: { timers: [{ id: 1, ms: 1000, repeat: true }], cleared: [] } });
+  assert.equal(clock.live.size, 1, 'redo: set again');
+  fe.moved({ id: 'd2', script: { cleared: [1] } });
+  assert.equal(clock.live.size, 1, 'another document');
+  fe.moved({ id: 'd1' });
+  assert.equal(clock.live.size, 1, 'nothing changed');
+});

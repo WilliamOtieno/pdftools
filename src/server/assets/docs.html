@@ -431,7 +431,11 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
           <li>The document's scripts and open action run once, when the editor opens the document, and
             their context is kept while it is open (for the variables of the document's scripts, timers and
             <code>event.source</code>), up to 32 MB; when it is made again, they run again quietly, without
-            alerts or changes. Changes the scripts make one after the other are one step to undo.</li>
+            alerts or changes, and get back the data the scripts' variables held. Changes the scripts make
+            one after the other are one step to undo. Undo and redo take the scripts back with the
+            document: their variables hold what they held then (the data in them: numbers, strings, dates,
+            and arrays and objects of them; functions stay as they are), timers set since stop and those
+            stopped since run again. A run dropped at a question changes no variable.</li>
           <li>A text field with a format script shows its formatted text (<code>$1,234.50</code>) while
             it does not have the focus, and its value (<code>1234.5</code>) while you edit it; the value is
             what is filled in.</li>
@@ -740,7 +744,7 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>POST /api/docs/:id/download</code></td><td>JSON <code>{object_streams, uncompress, name, encrypt: {user_password, owner_password, method (rc4_40, rc4_128, aes_128, aes_256), print, print_high, copy, modify, annotate, fill_forms, assemble, accessibility}}</code></td></tr>
             <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below</td></tr>
             <tr><td><code>POST /api/docs/:id/events</code></td><td>run the form's scripts for an event (focus, a click, a keystroke, a page, saving); see <a href="#api-events">Form events</a></td></tr>
-            <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code></td></tr>
+            <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code>. The form's scripts go back with the document: the reply's <code>script</code> has the timers to set and those cleared (see <a href="#api-events">Form events</a>)</td></tr>
             <tr><td><code>GET /api/docs/:id/text?page=N</code></td><td><code>{page, text}</code>, or <code>{pages: [...]}</code> without <code>page</code></td></tr>
             <tr><td><code>GET /api/docs/:id/content?page=N</code></td><td>what page <code>N</code> (zero-based) draws itself: <code>{page, version, editable, objects: [{id, kind, bbox, lines?}]}</code>. <code>kind</code> is <code>text</code>, <code>path</code>, <code>image</code>, <code>form</code> (a form XObject, edited as a whole), <code>shading</code> or <code>group</code>; <code>lines</code> are <code>{id, text, font, base_font, size, color, origin, dir, bbox, editable, reason?, full_font}</code>. The ids are valid for that <code>version</code> only; see <a href="#editor-content">Editing page content</a></td></tr>
             <tr><td><code>GET /api/docs/:id/render?page=N&amp;dpi=D</code></td><td>page <code>N</code> (zero-based, default 0) rendered as a PNG at <code>D</code> dpi (default 72, or <code>scale=F</code> for 72&times;F); <code>annots=0</code> leaves out annotations, <code>gray=1</code> gives grayscale. Pages over 50 megapixels get 422 <code>PageTooLarge</code></td></tr>

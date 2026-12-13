@@ -430,6 +430,20 @@ resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"
 grep -q '"ask":{"kind":"alert","message":"'"'"'bob'"'"' has no @. Keep it?"' <<< "$resp" || fail "serve fill: no question"
 resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"interactive":true,"answers":[3]}' "$url/api/docs/$id/ops")
 grep -q "email: 'bob' was rejected by its validate script" <<< "$resp" || fail "serve fill: the answer No was not used"
+# Undo takes the scripts' variables and timers back with the document.
+id=$(curl -sf --data-binary "@$events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+event '{"event":"Open"}' > /dev/null
+event '{"event":"MouseUp","field":"count"}' > /dev/null
+curl -sf -H "$json" -d '{"op":"fill","values":{"name":"Ann"}}' "$url/api/docs/$id/ops" > /dev/null
+event '{"event":"MouseUp","field":"count"}' > /dev/null
+grep -q '^FieldValue: clicked 2 time(s)$' <<< "$(event_fields)" || fail "serve events: the counter did not count"
+curl -sf -X POST "$url/api/docs/$id/undo" > /dev/null
+grep -q '^FieldValue: clicked 1 time(s)$' <<< "$(event_fields)" || fail "serve undo: the counter's field was not undone"
+event '{"event":"MouseUp","field":"count"}' > /dev/null
+grep -q '^FieldValue: clicked 2 time(s)$' <<< "$(event_fields)" || fail "serve undo: the scripts' variable was not taken back"
+grep -q '"timers":\[{"id":1,"ms":1000,"repeat":true}\]' <<< "$(event '{"event":"MouseUp","field":"clock"}')" || fail "serve events: no timer"
+grep -q '"script":{"dialogs":\[\],"timers":\[\],"cleared":\[1\]}' <<< "$(curl -sf -X POST "$url/api/docs/$id/undo")" || fail "serve undo: the timer set since was not cleared"
+grep -q '"script":{"dialogs":\[\],"timers":\[{"id":1,"ms":1000,"repeat":true}\],"cleared":\[\]}' <<< "$(curl -sf -X POST "$url/api/docs/$id/redo")" || fail "serve redo: the timer was not set again"
 # A first event that is not Open: the document's scripts run before it, and
 # the answers are the event's.
 id=$(curl -sf --data-binary "@$events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
