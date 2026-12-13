@@ -193,7 +193,7 @@ fn writeNode(a: Allocator, w: *std.Io.Writer, n: *const FNode, depth: usize) Wri
     if (n.presence) |v| try attr(w, "presence", v);
     if (n.access) |v| try attr(w, "access", v);
     var it = n.props.iterator();
-    while (it.next()) |e| if (std.mem.indexOfScalar(u8, e.key_ptr.*, '.') == null) try attr(w, e.key_ptr.*, e.value_ptr.*);
+    while (it.next()) |e| if (std.mem.indexOfScalar(u8, e.key_ptr.*, '.') == null and validName(e.key_ptr.*)) try attr(w, e.key_ptr.*, e.value_ptr.*);
     try w.writeAll(">");
 
     // Properties held by elements of the node.
@@ -385,4 +385,12 @@ test "a form packet round trip" {
     try testing.expectEqualStrings("New", fields2[1].props.get("caption.value.text.value").?);
     try testing.expectEqualStrings("255,0,0", fields2[1].props.get("border.fill.color.value").?);
     try testing.expectEqualStrings("20mm", fields2[1].props.get("w").?);
+
+    // Names scripts made up are left out; the packet stays well formed.
+    try fields[0].props.put(a, "a<b", "x");
+    try fields[0].props.put(a, "caption.x y", "1");
+    try fields[0].props.put(a, "bad>.value", "2");
+    const out2 = try write(a, &root);
+    try testing.expect(std.mem.indexOf(u8, out2, "a<b") == null and std.mem.indexOf(u8, out2, "bad>") == null and std.mem.indexOf(u8, out2, "x y") == null);
+    _ = try xml.parse(a, out2);
 }

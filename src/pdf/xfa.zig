@@ -26,7 +26,10 @@
 //!
 //! Once the values are written, the form's scripts run (xfascript.zig)
 //! over a form DOM built while binding, when the template has any; the
-//! values they change go into the data and the AcroForm fields.
+//! values they change go into the data and the AcroForm fields. With
+//! `restoreState="auto"` on the root subform, what they change in how the
+//! form looks is saved in the form packet and read back when the form is
+//! bound again (xfastate.zig).
 //!
 //! Prototypes (`use`, `usehref`) are applied first (xfaproto.zig). XML
 //! attributes of data elements are data values too, as XFA loads them

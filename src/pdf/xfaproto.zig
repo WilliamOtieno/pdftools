@@ -34,6 +34,10 @@ pub const Error = error{TooComplex} || Allocator.Error;
 pub const max_copied = 200_000;
 const max_chain = 32;
 const max_depth = 256;
+/// Most nested applications of prototypes at once (each a prototype of an
+/// element inside the last), and most attributes and children looked at.
+const max_nesting = 512;
+const max_work = 4_000_000;
 
 /// `template` (the `<template>` element) with its prototypes applied: a
 /// copy when it has any, else itself. Memory comes from `a`.
@@ -60,6 +64,8 @@ const Expander = struct {
     done: std.AutoHashMapUnmanaged(*const Node, void) = .empty,
     active: std.AutoHashMapUnmanaged(*const Node, void) = .empty,
     copied: usize = 0,
+    nesting: usize = 0,
+    work: usize = 0,
     root: ?*Node = null,
 
     fn clone(x: *Expander, n: *const Node, parent: ?*Node, depth: usize) Error!*Node {
@@ -102,6 +108,9 @@ const Expander = struct {
         if (x.done.contains(n)) return;
         const ref = refOf(n) orelse return;
         if (chain > max_chain or x.active.contains(n)) return;
+        x.nesting += 1;
+        defer x.nesting -= 1;
+        if (x.nesting > max_nesting) return error.TooComplex;
         try x.active.put(x.a, n, {});
         defer _ = x.active.remove(n);
         defer dropRefs(n);
@@ -116,6 +125,8 @@ const Expander = struct {
     /// Give `n` what it lacks of `proto`.
     fn inherit(x: *Expander, n: *Node, proto: *const Node, depth: usize) Error!void {
         if (depth > max_depth) return error.TooComplex;
+        x.work += proto.attrs.items.len * (n.attrs.items.len + 1) + proto.children.items.len * (n.children.items.len + 1);
+        if (x.work > max_work) return error.TooComplex;
         n.raw = null;
         for (proto.attrs.items) |at| {
             const local = localPart(at.name);
