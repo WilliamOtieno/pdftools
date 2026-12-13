@@ -355,10 +355,11 @@ const Tok = struct {
     br: bool = false,
 };
 
-/// Embedded field values (xfa:embed): the value a reference names.
+/// Embedded field values (xfa:embed): the value a reference names (null:
+/// none); error.TooComplex when the lookups have taken too much work.
 pub const Resolver = struct {
-    ctx: *const anyopaque,
-    resolve: *const fn (ctx: *const anyopaque, ref: []const u8, uri: bool, raw: bool) ?[]const u8,
+    ctx: *anyopaque,
+    resolve: *const fn (ctx: *anyopaque, ref: []const u8, uri: bool, raw: bool) Error!?[]const u8,
 };
 
 /// Lay out text in lines no wider than `wrap_w` (null: a line per
@@ -840,7 +841,9 @@ fn element(rb: *RichBuilder, c: *const xml.Node, st0: Font, para0: Para, depth: 
             const mode = c.attrLocal("embedMode") orelse "formatted";
             rb.embeds = true;
             const r = rb.resolver orelse return;
-            const v = r.resolve(r.ctx, ref, !eqlI(etype, "som"), eqlI(mode, "raw")) orelse return;
+            // Nothing more is shown past the limits: not looked up.
+            if (rb.count >= max_runs or rb.bytes >= max_text) return;
+            const v = (try r.resolve(r.ctx, ref, !eqlI(etype, "som"), eqlI(mode, "raw"))) orelse return;
             if (v.len == 0) return;
             try rb.addRun(.{ .text = v[0..@min(v.len, max_text)], .font = try rb.font(&st) });
             rb.space = v[v.len - 1] == ' ';
@@ -1246,7 +1249,7 @@ test "rich text: paragraphs, spans and styles" {
     var base = testFont();
     base.typeface = "Helvetica";
     const R = struct {
-        fn resolve(_: *const anyopaque, ref: []const u8, uri: bool, raw: bool) ?[]const u8 {
+        fn resolve(_: *anyopaque, ref: []const u8, uri: bool, raw: bool) Error!?[]const u8 {
             return if (std.mem.eql(u8, ref, "Name") and !uri and raw) "Ada" else null;
         }
     };
