@@ -60,23 +60,28 @@ export function verdict(sig) {
     for (const [key, label] of CHECKS.slice(0, 2)) if (check(key).status === 'failed') reasons.push(say(label, check(key)));
     if (!reasons.length) reasons.push(`The ${noun} does not match the document`);
   }
+  if (check('coverage').status === 'failed' && !sig.broken) reasons.push(say('Coverage', check('coverage')));
   if (check('modifications').status === 'failed') reasons.push(say('Changes', check('modifications')));
   if (sig.revoked) reasons.push(say('Revocation', check('revocation')));
   if (check('certificate').status === 'failed') reasons.push(say('Certificate', check('certificate')));
+  if (sig.timestamp && sig.timestamp.status === 'failed') reasons.push(`Time stamp: ${panelText(sig.timestamp.message) || 'failed'}`);
   if (reasons.length) return { kind: 'invalid', label: ts ? 'Invalid time stamp' : 'Invalid', reasons, notes };
 
-  // Unknown.
+  // Unknown: never valid while what was signed is not what is shown, or a
+  // check could not be made or found a weakness.
   if (check('integrity').status !== 'ok') reasons.push(say('Integrity', check('integrity')));
+  if (check('coverage').status === 'unknown') reasons.push(say('Coverage', check('coverage')));
+  const changes = check('modifications');
+  if (changes.status === 'warning' || (changes.status === 'unknown' && changes.message)) reasons.push(say('Changes', changes));
   if (check('certificate').status === 'unknown') reasons.push(say('Certificate', check('certificate')));
   if (check('trust').status !== 'ok') reasons.push(say('Trust', check('trust')));
 
   // What qualifies it either way.
   if (check('coverage').status === 'warning') notes.push(say('Coverage', check('coverage')));
-  if (check('modifications').status === 'warning') notes.push(say('Changes', check('modifications')));
   if (check('certificate').status === 'warning') notes.push(say('Certificate', check('certificate')));
   const rev = check('revocation');
   if (rev.status !== 'ok' && !sig.revoked) notes.push(say('Revocation', rev));
-  if (sig.timestamp && sig.timestamp.status !== 'ok') notes.push(`Time stamp: ${sig.timestamp.message || sig.timestamp.status}`);
+  if (sig.timestamp && sig.timestamp.status !== 'ok' && sig.timestamp.status !== 'failed') notes.push(`Time stamp: ${sig.timestamp.message || sig.timestamp.status}`);
   if (!ts && !timeBacked(sig) && sig.signingTime) notes.push(`Signing time: ${sig.signingTimeSource || 'claimed by the signer'}, not backed by a trusted time stamp`);
 
   if (reasons.length) return { kind: 'unknown', label: 'Validity unknown', reasons, notes };

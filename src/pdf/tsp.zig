@@ -95,6 +95,9 @@ pub const Client = struct {
     /// HTTP basic authentication.
     user: ?[]const u8 = null,
     password: ?[]const u8 = null,
+    /// The TSA may be at an address that is not public, or on another
+    /// port than its scheme's (`--online-private`).
+    allow_private: bool = false,
     problem_buf: [320]u8 = undefined,
     problem_len: usize = 0,
 
@@ -121,6 +124,7 @@ pub const Client = struct {
             .authorization = auth,
             .max_size = 1 << 20,
             .allow_https = true,
+            .allow_private = c.allow_private,
         }) catch |err| return c.fail("cannot reach the time-stamping authority: {s}", .{switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Timeout => "no answer in time",
@@ -128,6 +132,8 @@ pub const Client = struct {
             error.UnsupportedUrl => "unsupported URL (http: or https: only)",
             error.BadRedirect => "redirected",
             error.UnsupportedEncoding => "compressed answer",
+            error.RefusedAddress => "its address is not public, or its port not the default one (allow these with --online-private)",
+            error.ConcurrencyUnavailable => "requests cannot be given a time limit here",
             error.NetworkError, error.Canceled => "the connection failed",
         }});
         if (resp.status != 200) return c.fail("the time-stamping authority answered HTTP status {d}", .{resp.status});

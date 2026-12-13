@@ -511,6 +511,9 @@ pub const Store = struct {
     /// serve --fragments DIR: where the XFA forms of uploaded documents
     /// read their template fragments.
     fragments_root: ?[]const u8 = null,
+    /// serve --online-private: online checks and time-stamping authorities
+    /// may use hosts that are not public, and other ports.
+    online_private: bool = false,
     roots_mutex: Io.Mutex = .init,
 
     pub fn init(gpa: Allocator, io: Io) Store {

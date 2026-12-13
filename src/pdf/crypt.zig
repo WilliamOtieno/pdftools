@@ -73,7 +73,13 @@ pub const EncryptOptions = struct {
     io: ?std.Io = null,
 };
 
-pub const Error = error{ IncorrectPassword, UnsupportedEncryption } || Allocator.Error;
+pub const Error = error{
+    IncorrectPassword,
+    UnsupportedEncryption,
+    /// The system's secure random source failed: no key or IV is made
+    /// from anything weaker.
+    RandomUnavailable,
+} || Allocator.Error;
 
 /// How one class of data (strings, streams, embedded files) is encrypted.
 pub const CryptFilter = enum {
@@ -185,7 +191,7 @@ pub const Security = struct {
             },
         }
         if (s.revision >= 5) {
-            s.createV5(opts.user_password, opts.owner_password);
+            try s.createV5(opts.user_password, opts.owner_password);
         } else {
             s.createLegacy(id0, opts.user_password, opts.owner_password);
         }
@@ -288,12 +294,12 @@ pub const Security = struct {
                 var kb: [16]u8 = undefined;
                 _ = s.objectKey(ref, true, &kb);
                 var iv: [16]u8 = undefined;
-                s.ioOrGlobal().random(&iv);
+                try secureRandom(s.ioOrGlobal(), &iv);
                 return aesEncrypt(Aes128, alloc, kb, iv, data);
             },
             .aes_256 => {
                 var iv: [16]u8 = undefined;
-                s.ioOrGlobal().random(&iv);
+                try secureRandom(s.ioOrGlobal(), &iv);
                 return aesEncrypt(Aes256, alloc, s.key, iv, data);
             },
         }
@@ -589,15 +595,15 @@ pub const Security = struct {
         return std.mem.readInt(i32, plain[0..4], .little) == s.p;
     }
 
-    fn createV5(s: *Security, user_pw_in: []const u8, owner_pw_in: []const u8) void {
+    fn createV5(s: *Security, user_pw_in: []const u8, owner_pw_in: []const u8) error{RandomUnavailable}!void {
         const io = s.ioOrGlobal();
         const user_pw = user_pw_in[0..@min(user_pw_in.len, 127)];
         const owner_src = if (owner_pw_in.len == 0) user_pw_in else owner_pw_in;
         const owner_pw = owner_src[0..@min(owner_src.len, 127)];
         // File key and salts (validation salt, key salt) for user and owner.
-        secureRandom(io, &s.key);
+        try secureRandom(io, &s.key);
         var salts: [32]u8 = undefined;
-        secureRandom(io, &salts);
+        try secureRandom(io, &salts);
         var hash: [32]u8 = undefined;
         // Algorithm 8: /U and /UE.
         hashV5(s.revision, user_pw, salts[0..8], "", &hash);
@@ -617,7 +623,7 @@ pub const Security = struct {
         @memset(plain[4..8], 0xFF);
         plain[8] = if (s.encrypt_metadata) 'T' else 'F';
         @memcpy(plain[9..12], "adb");
-        io.random(plain[12..16]);
+        try secureRandom(io, plain[12..16]);
         Aes256.initEnc(s.key).encrypt(&s.perms, &plain);
     }
 };
@@ -763,8 +769,9 @@ fn hashV5(r: u8, pw: []const u8, salt: []const u8, udata: []const u8, out: *[32]
     out.* = k_buf[0..32].*;
 }
 
-fn secureRandom(io: std.Io, buf: []u8) void {
-    io.randomSecure(buf) catch io.random(buf);
+/// Keys, salts and IVs: from the system's secure source, or not at all.
+fn secureRandom(io: std.Io, buf: []u8) error{RandomUnavailable}!void {
+    io.randomSecure(buf) catch return error.RandomUnavailable;
 }
 
 // RC4
