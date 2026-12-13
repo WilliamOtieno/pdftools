@@ -455,7 +455,9 @@ expect "pdfjam nup" 5 "$(pages "$out/nup.pdf")"
 "$bin" "$letter" background "$out/scaled.pdf" output "$out/signed.pdf"
 expect "pdftk background" 1 "$(pages "$out/signed.pdf")"
 
-# Web server, on a free port that it picks and prints.
+# Web server, on a free port that it picks and prints. The log exists
+# before the loop reads it: the server's shell creates it only once it runs.
+: > "$out/serve.log"
 "$bin" serve --host 127.0.0.1 --port 0 --quiet > "$out/serve.log" 2>&1 &
 server=$!
 trap 'kill $server 2>/dev/null || true' EXIT
@@ -898,6 +900,7 @@ echo "ok   serve XFA fragments"
 # The memory of all documents' scripts (--script-memory, MB): past it, the
 # scripts of the document used least recently are unloaded, and loaded
 # again with their variables when it needs them; its reply says so.
+: > "$out/serve2.log"
 "$bin" serve --port 0 --quiet --script-memory 1 > "$out/serve2.log" 2>&1 &
 server2=$!
 trap 'kill $server $server2 2>/dev/null || true' EXIT
