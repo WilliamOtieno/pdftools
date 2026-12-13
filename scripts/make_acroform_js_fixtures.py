@@ -36,6 +36,33 @@ order.pdf: calculation order. a is given; c = b + 1 and b = a * 2 are
 in /Fields as c, b but /CO lists b, c; d = c * 10 has a calculate
 script and is not in /CO (it runs after those that are).
 
+events.pdf: the events of the editor's Fill form tool, on two pages.
+  Page 1:
+  qty, price        live keystrokes (AFNumber_Keystroke: letters are
+                    refused as they are typed); focus and blur scripts
+                    write into status
+  calc              push button "Calculate" (/A JavaScript): total =
+                    qty * price, the caption becomes "Recalculate" and the
+                    background green; mouse enter and exit write into
+                    status
+  reset             push button "Reset form" (/A /ResetForm, no script);
+                    mouse down writes into status
+  hello             push button "Say hello": app.response, then a Yes/No
+                    alert; Yes puts the name into name
+  email             its validate script asks (Yes/No) whether to keep an
+                    address without an @; No rejects it
+  star              push button: the check box agree turns to a red star
+  clock             push button: a timer (app.setInterval) ticks into
+                    ticks five times, once a second
+  next              push button: the Named action NextPage
+  saved             set by the document's WillSave script; DidSave alerts
+                    the file name (doc.documentFileName)
+  The document-level script "init" alerts a welcome (once per editor
+  session) and counts its runs into runs.
+  Page 2: its open action counts visits and sets a timer (setTimeOut,
+  2 s) that fills later; its close action fills left; file shows the
+  document's file name (calculated); prev goes back.
+
 Usage: python3 scripts/make_acroform_js_fixtures.py [out-dir]
 """
 import os
@@ -247,8 +274,157 @@ def order():
     f.write("order.pdf", co=["b", "c"])
 
 
+class Pages:
+    """Fields on several pages, placed by row."""
+
+    def __init__(self, title, n):
+        self.p = Pdf()
+        self.title = title
+        self.cat = self.p.add()
+        self.pages = self.p.add()
+        self.page_objs = [self.p.add() for _ in range(n)]
+        self.helv = self.p.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /Helv >>")
+        self.zadb = self.p.add("<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats /Name /ZaDb >>")
+        self.fields = []
+        self.annots = [[] for _ in range(n)]
+        self.labels = [[] for _ in range(n)]
+        self.page_aa = [None] * n
+        self.y = [700] * n
+
+    def _place(self, page, w, h, label):
+        y = self.y[page]
+        self.y[page] -= h + 12
+        if label:
+            self.labels[page].append((40, y + 5, label))
+        return [160, y, 160 + w, y + h]
+
+    def _add(self, page, d):
+        n = self.p.add(d)
+        self.fields.append(n)
+        self.annots[page].append(n)
+        return n
+
+    def text(self, page, name, label, aa=None, w=200, extra=""):
+        r = self._place(page, w, 18, label)
+        ap = self.p.add(self.p.stream("0.5 0.5 0.5 RG 0.5 0.5 %g 17 re s\n/Tx BMC\nEMC\n" % (w - 1),
+                                      "/Type /XObject /Subtype /Form /BBox [0 0 %g 18] /Resources << /Font << /Helv %d 0 R >> >>" % (w, self.helv)))
+        d = "<< /Type /Annot /Subtype /Widget /FT /Tx /T %s /Rect [%s] /F 4 /P %d 0 R /DA (/Helv 10 Tf 0 g)" % (
+            pstr(name), " ".join(str(v) for v in r), self.page_objs[page])
+        if aa:
+            d += " /AA << %s >>" % " ".join("/%s %s" % (k, js(v)) for k, v in aa.items())
+        return self._add(page, d + " %s /AP << /N %d 0 R >> >>" % (extra, ap))
+
+    def button(self, page, name, caption, action, aa=None, w=120):
+        r = self._place(page, w, 22, None)
+        tw = len(caption) * 5.0
+        ap = self.p.add(self.p.stream(
+            "q 0.85 g 0 0 %g 22 re f 0.4 G 1 w 0.5 0.5 %g 21 re S Q\nBT /Helv 10 Tf 0 g %g 7 Td %s Tj ET\n" % (w, w - 1, max(2, (w - tw) / 2), pstr(caption)),
+            "/Type /XObject /Subtype /Form /BBox [0 0 %g 22] /Resources << /Font << /Helv %d 0 R >> >>" % (w, self.helv)))
+        d = "<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T %s /Rect [%s] /F 4 /P %d 0 R /DA (/Helv 10 Tf 0 g)" % (
+            pstr(name), " ".join(str(v) for v in r), self.page_objs[page])
+        d += " /MK << /CA %s /BG [0.85] /BC [0.4] >> /BS << /W 1 /S /S >> /H /P /A %s" % (pstr(caption), action)
+        if aa:
+            d += " /AA << %s >>" % " ".join("/%s %s" % (k, js(v)) for k, v in aa.items())
+        return self._add(page, d + " /AP << /N %d 0 R >> >>" % ap)
+
+    def check(self, page, name, label):
+        r = self._place(page, 14, 14, label)
+        frame = "0.5 0.5 0.5 RG 0.5 0.5 13 13 re s\n"
+        on = self.p.add(self.p.stream(frame + "q BT 0 g /ZaDb 11 Tf 2 2.5 Td (4) Tj ET Q\n",
+                                      "/Type /XObject /Subtype /Form /BBox [0 0 14 14] /Resources << /Font << /ZaDb %d 0 R >> >>" % self.zadb))
+        off = self.p.add(self.p.stream(frame, "/Type /XObject /Subtype /Form /BBox [0 0 14 14]"))
+        d = "<< /Type /Annot /Subtype /Widget /FT /Btn /T %s /Rect [%s] /F 4 /P %d 0 R /DA (/ZaDb 0 Tf 0 g) /V /Off /AS /Off /MK << /CA (4) /BC [0.5] >> /BS << /W 1 >>" % (
+            pstr(name), " ".join(str(v) for v in r), self.page_objs[page])
+        return self._add(page, d + " /AP << /N << /Yes %d 0 R /Off %d 0 R >> >> >>" % (on, off))
+
+    def write(self, path, doc_scripts=None, doc_aa=None):
+        p = self.p
+        for i, page in enumerate(self.page_objs):
+            content = "BT /Helv 14 Tf 0 g 40 740 Td %s Tj ET\n" % pstr("%s, page %d" % (self.title, i + 1))
+            for x, y, label in self.labels[i]:
+                content += "BT /Helv 10 Tf 0 g %g %g Td %s Tj ET\n" % (x, y, pstr(label))
+            contents = p.add(p.stream(content))
+            d = "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Helv %d 0 R >> >> /Contents %d 0 R /Annots [%s]" % (
+                self.pages, self.helv, contents, " ".join("%d 0 R" % n for n in self.annots[i]))
+            if self.page_aa[i]:
+                d += " /AA << %s >>" % " ".join("/%s %s" % (k, js(v)) for k, v in self.page_aa[i].items())
+            p.set(page, d + " >>")
+        p.set(self.pages, "<< /Type /Pages /Kids [%s] /Count %d >>" % (" ".join("%d 0 R" % n for n in self.page_objs), len(self.page_objs)))
+        af = p.add("<< /Fields [%s] /DR << /Font << /Helv %d 0 R /ZaDb %d 0 R >> >> /DA (/Helv 0 Tf 0 g) >>" % (
+            " ".join("%d 0 R" % n for n in self.fields), self.helv, self.zadb))
+        cat = "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R" % (self.pages, af)
+        if doc_scripts:
+            names = " ".join("%s %d 0 R" % (pstr(k), p.add(js(v))) for k, v in sorted(doc_scripts.items()))
+            cat += " /Names << /JavaScript << /Names [%s] >> >>" % names
+        if doc_aa:
+            cat += " /AA << %s >>" % " ".join("/%s %s" % (k, js(v)) for k, v in doc_aa.items())
+        p.set(self.cat, cat + " >>")
+        p.write(os.path.join(OUT, os.path.basename(path)), self.cat, self.title)
+
+
+def events():
+    f = Pages("Form events", 2)
+    focus = lambda what: {"Fo": 'this.getField("status").value = "Editing the %s";' % what, "Bl": 'this.getField("status").value = "";'}
+    qty = dict(focus("quantity"), K='AFNumber_Keystroke(0, 0, 0, 0, "", true);')
+    f.text(0, "qty", "Quantity", qty)
+    price = dict(focus("price"), K=CURRENCY_K, F=CURRENCY_F)
+    f.text(0, "price", "Unit price", price)
+    f.text(0, "total", "Total", {"F": CURRENCY_F}, extra="/Ff 1")
+    f.text(0, "status", "Status", extra="/Ff 1")
+    f.button(0, "calc", "Calculate", js("""var q = this.getField("qty").value, p = this.getField("price").value;
+this.getField("total").value = q * p;
+var b = this.getField("calc");
+b.buttonSetCaption("Recalculate");
+b.fillColor = ["RGB", 0.75, 0.9, 0.75];"""), aa={
+        "E": 'this.getField("status").value = "Click to calculate the total";',
+        "X": 'this.getField("status").value = "";',
+    })
+    f.button(0, "reset", "Reset form", "<< /S /ResetForm >>", aa={"D": 'this.getField("status").value = "Resetting";'})
+    f.text(0, "name", "Name")
+    f.button(0, "hello", "Say hello", js("""var n = app.response({cQuestion: "What is your name?", cTitle: "Hello", cDefault: "World"});
+if (n !== null) {
+  var r = app.alert({cMsg: "Put " + n + " into the Name field?", cTitle: "Hello", nIcon: 2, nType: 2});
+  if (r == 4) this.getField("name").value = n;
+}"""))
+    f.text(0, "email", "Email", {"V": """if (event.value && event.value.indexOf("@") < 0 &&
+    app.alert("'" + event.value + "' has no @. Keep it?", 2, 2, "Email") != 4) event.rc = false;"""})
+    f.check(0, "agree", "I agree")
+    f.button(0, "star", "Star check box", js("""var c = this.getField("agree");
+c.style = style.st;
+c.strokeColor = color.red;
+c.textColor = color.red;"""))
+    f.text(0, "ticks", "Clock", extra="/Ff 1")
+    f.button(0, "clock", "Start clock", js("""if (!clock) {
+  ticks = 0;
+  clock = app.setInterval("ticks++; this.getField('ticks').value = 'tick ' + ticks; if (ticks >= 5) { app.clearInterval(clock); clock = null; }", 1000);
+}"""))
+    f.text(0, "saved", "Saved", extra="/Ff 1")
+    f.text(0, "runs", "Document scripts", extra="/Ff 1")
+    f.button(0, "next", "Next page", "<< /S /Named /N /NextPage >>")
+    f.text(1, "visits", "Visits to this page", extra="/Ff 1")
+    f.text(1, "later", "Two seconds later", extra="/Ff 1")
+    f.text(1, "left", "Left at", extra="/Ff 1")
+    f.text(1, "file", "File name", {"C": "event.value = this.documentFileName;"}, extra="/Ff 1")
+    f.button(1, "prev", "Previous page", "<< /S /Named /N /PrevPage >>")
+    f.page_aa[1] = {
+        "O": """this.getField("visits").value = Number(this.getField("visits").value) + 1;
+this.getField("later").value = "";
+app.setTimeOut("this.getField('later').value = 'Filled 2 seconds after page 2 opened';", 2000);""",
+        "C": 'this.getField("left").value = "Page " + (this.pageNum + 1) + " was left at " + util.printd("HH:MM:ss", new Date());',
+    }
+    init = """var ticks = 0, clock = null;
+var runs = (typeof runs == "number" ? runs : 0) + 1;
+this.getField("runs").value = "ran " + runs + " time(s)";
+app.alert("This form runs its scripts in the editor.", 3, 0, "Welcome");"""
+    f.write("events.pdf", doc_scripts={"init": init}, doc_aa={
+        "WS": 'this.getField("saved").value = "Saved on " + util.printd("yyyy-mm-dd HH:MM", new Date());',
+        "DS": 'app.alert("Saved as " + this.documentFileName + " (" + this.path + ").", 3);',
+    })
+
+
 if __name__ == "__main__":
     os.makedirs(OUT, exist_ok=True)
     invoice()
     formats()
     order()
+    events()
