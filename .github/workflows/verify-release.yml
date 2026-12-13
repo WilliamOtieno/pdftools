@@ -205,6 +205,17 @@ jobs:
           cp -R /src "$HOME/src"
           cd "$HOME/src"
           bash scripts/smoke.sh "$PREFIX/bin/pdftools"
+          # Termux on Android 10 and later can start programs through the
+          # system linker (termux-exec), which loads only position-independent
+          # executables. The container has the Android 9 linker, which cannot
+          # start programs.
+          linker=/system/bin/linker64
+          [ -e "$linker" ] || linker=/system/bin/linker
+          if [ "$("$linker" "$PREFIX/bin/echo" ok 2>&1)" = ok ]; then
+            test "$("$linker" "$PREFIX/bin/pdftools" version)" = "pdftools $VERSION"
+          else
+            echo "$linker cannot start programs: skipping the linker test"
+          fi
           EOF
           } > termux-verify.sh
           docker run --rm --privileged -v "$PWD:/src:ro" termux/termux-docker:${{ matrix.arch }} bash /src/termux-verify.sh

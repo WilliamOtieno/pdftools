@@ -676,6 +676,35 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           through a precomputed table per profile and intent (per-channel curves and a matrix for
           matrix/TRC profiles, a 33&sup3; or 17&#8308; grid for tables), so colour management costs little
           time; profiles that describe sRGB itself are recognised and skipped.</p>
+        <p>Transparency follows the PDF imaging model (ISO 32000-2, section 11), with all sixteen blend modes,
+          constant alpha and soft masks:</p>
+        <table class="ref wrap">
+          <thead><tr><th>In the PDF</th><th>Rendering</th></tr></thead>
+          <tbody>
+            <tr><td>a transparency group's <code>/CS</code> (DeviceGray, DeviceRGB, DeviceCMYK, CalGray, CalRGB,
+              ICCBased)</td><td>the group blends in that space: what is painted into it is converted to it
+              (DeviceGray into DeviceCMYK as black ink alone), blend modes in CMYK work on the inks, and the
+              result is converted back to its parent's space. A non-isolated group blends in its parent's
+              space, as the standard says. The page's <code>/Group</code> applies when the page uses
+              transparency, as in Ghostscript; the page is composited over white in that space at the
+              end</td></tr>
+            <tr><td><code>/I</code> and <code>/K</code> of a group</td><td>non-isolated groups start from what
+              is below them, and their blend modes see it; knockout groups composite each object with the
+              group's backdrop instead of the objects before it</td></tr>
+            <tr><td>soft masks (<code>/SMask</code> in an ExtGState)</td><td>luminosity is taken in the mask
+              group's colour space (the Y of CalGray and CalRGB, the usual device formulas otherwise, also
+              for ICCBased spaces, as in Ghostscript), over the <code>/BC</code> backdrop; <code>/TR</code>
+              also applies outside the mask group; alpha masks use the group's opacity</td></tr>
+            <tr><td><code>/AIS</code>, <code>/TK</code>, paths filled and stroked</td><td>with the alpha
+              source flag the soft mask and constant alpha are shape, which matters in knockout groups
+              (Ghostscript ignores the flag there); text objects are knockout groups unless
+              <code>/TK</code> is false, so overlapping glyphs don't build up; <code>B</code> and
+              <code>b</code> with transparency don't show the fill through the stroke</td></tr>
+          </tbody>
+        </table>
+        <p>Overprint (<code>/OP</code>, <code>/op</code>, <code>/OPM</code>) is not simulated, as in
+          Ghostscript's and pdftoppm's RGB output. Pages and groups that use none of this draw as before, on a
+          fast path.</p>
       </section>
 
       <section id="signatures">

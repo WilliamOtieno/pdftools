@@ -3,6 +3,7 @@ const std = @import("std");
 const pdf = @import("pdf");
 const common = @import("common.zig");
 const server = @import("../server/server.zig");
+const linker_exec = @import("../linker_exec.zig");
 const Ctx = common.Ctx;
 const eql = common.eql;
 
@@ -117,22 +118,92 @@ fn openBrowser(ctx: *Ctx, url: []const u8) void {
         // title; the empty argument is passed on as "".
         .windows => &.{&.{ "cmd", "/c", "start", "", url }},
         // Termux on Android has termux-open-url instead of xdg-open.
-        else => &.{ &.{ "xdg-open", url }, &.{ "termux-open-url", url } },
+        else => if (linker_exec.linker_path) |linker| termux: {
+            // Started through Android's system linker: Termux's files can
+            // only be run through it too, so run termux-open-url's shell
+            // script that way, as termux-exec does.
+            const prefix = ctx.getenv("PREFIX") orelse "/data/data/com.termux/files/usr";
+            const sh = std.fmt.allocPrint(ctx.arena, "{s}/bin/sh", .{prefix}) catch return;
+            const script = std.fmt.allocPrint(ctx.arena, "{s}/bin/termux-open-url", .{prefix}) catch return;
+            break :termux &.{&.{ std.mem.span(linker), sh, script, url }};
+        } else &.{ &.{ "xdg-open", url }, &.{ "termux-open-url", url } },
     };
     for (commands, 1..) |argv, n| {
-        var child = std.process.spawn(ctx.io, .{
-            .argv = argv,
-            .stdin = .ignore,
-            .stdout = .ignore,
-            .stderr = .ignore,
-        }) catch |err| {
+        runCommand(ctx, argv) catch |err| {
             if (err == error.FileNotFound and n < commands.len) continue;
             ctx.warn("cannot open a browser: {s}", .{@errorName(err)});
             return;
         };
-        _ = child.wait(ctx.io) catch {};
         return;
     }
+}
+
+/// Runs `argv` with its standard streams on the null device and waits for it.
+fn runCommand(ctx: *Ctx, argv: []const []const u8) !void {
+    if (@import("builtin").os.tag == .linux) return runLinux(ctx, argv);
+    var child = try std.process.spawn(ctx.io, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    _ = child.wait(ctx.io) catch {};
+}
+
+/// std.process.spawn starts the child with the fork system call and sets up
+/// its streams with dup2. Android's seccomp filter allows neither to 64-bit
+/// apps and kills Termux on x86_64 for them, so on Linux this uses clone and
+/// dup3, as bionic does.
+fn runLinux(ctx: *Ctx, argv: []const []const u8) !void {
+    const linux = std.os.linux;
+    const a = ctx.arena;
+    // Everything the child needs is made first: it only makes system calls.
+    const args = try a.allocSentinel(?[*:0]const u8, argv.len, null);
+    for (argv, args) |arg, *p| p.* = (try a.dupeSentinel(u8, arg, 0)).ptr;
+    const env = try ctx.environ.createPosixBlock(a, .{});
+    // The program, or each place on PATH it may be.
+    var paths: std.ArrayList([*:0]const u8) = .empty;
+    if (std.mem.indexOfScalar(u8, argv[0], '/') != null) {
+        try paths.append(a, args[0].?);
+    } else {
+        var dirs = std.mem.tokenizeScalar(u8, ctx.getenv("PATH") orelse "/usr/local/bin:/usr/bin:/bin", ':');
+        while (dirs.next()) |dir| try paths.append(a, try std.fmt.allocPrintSentinel(a, "{s}/{s}", .{ dir, argv[0] }, 0));
+    }
+
+    const null_rc = linux.openat(linux.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+    if (linux.errno(null_rc) != .SUCCESS) return error.NoDevice;
+    const null_fd: linux.fd_t = @intCast(null_rc);
+    defer _ = linux.close(null_fd);
+    // The child reports why exec failed through this pipe; exec closes it.
+    var pipe: [2]linux.fd_t = undefined;
+    if (linux.errno(linux.pipe2(&pipe, .{ .CLOEXEC = true })) != .SUCCESS) return error.SystemResources;
+    defer _ = linux.close(pipe[0]);
+
+    const pid = linux.syscall2(.clone, @backingInt(linux.SIG.CHLD), 0);
+    if (pid == 0) {
+        for ([_]linux.fd_t{ 0, 1, 2 }) |fd| _ = linux.dup3(null_fd, fd, 0);
+        var err: linux.E = .NOENT;
+        for (paths.items) |path| {
+            const e = linux.errno(linux.execve(path, args.ptr, env.slice.ptr));
+            // A reason other than "not here" is the one worth reporting.
+            if (e != .NOENT and e != .NOTDIR) err = e;
+        }
+        const code: u16 = @backingInt(err);
+        _ = linux.write(pipe[1], std.mem.asBytes(&code), @sizeOf(u16));
+        linux.exit_group(127);
+    }
+    _ = linux.close(pipe[1]);
+    if (linux.errno(pid) != .SUCCESS) return error.SystemResources;
+    var code: u16 = 0;
+    const got = linux.read(pipe[0], std.mem.asBytes(&code), @sizeOf(u16));
+    var status: i32 = 0;
+    _ = linux.wait4(@intCast(pid), &status, 0, null);
+    if (got != @sizeOf(u16)) return;
+    return switch (@as(linux.E, @fromBackingInt(@intCast(code)))) {
+        .NOENT, .NOTDIR => error.FileNotFound,
+        .ACCES, .PERM => error.AccessDenied,
+        else => error.Unexpected,
+    };
 }
 
 test {
