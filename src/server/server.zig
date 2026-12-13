@@ -935,6 +935,12 @@ pub const Conn = struct {
     /// with a deadline (socket timeouts do not apply to AFD requests, and
     /// std.Io's own socket reads and writes cannot be awaited with one).
     /// Without concurrency, a plain read or write.
+    ///
+    /// A write sends at most `max_send` bytes: Windows takes a send whole
+    /// into its buffers whenever they are not full yet (64 MiB in 4 ms to a
+    /// client that read nothing), so a larger one would let a client that
+    /// does not read make the system hold the whole reply. As on POSIX, the
+    /// socket then takes what fits and the next send waits.
     fn overlapped(c: *Conn, comptime what: enum { read, write }, dest: [][]u8, bytes: []const u8, deadline: Io.Clock.Timestamp) !usize {
         const piece: []u8 = for (dest) |d| {
             if (d.len > 0) break d;
@@ -942,7 +948,7 @@ pub const Conn = struct {
         if ((what == .read and piece.len == 0) or (what == .write and bytes.len == 0)) return 0;
         const result = c.afdRequest(switch (what) {
             .read => .{ .receive = piece },
-            .write => .{ .send = bytes },
+            .write => .{ .send = bytes[0..@min(bytes.len, max_send)] },
         }, deadline) catch |err| {
             if (err != error.ConcurrencyUnavailable) return err;
             const pieces = [1][]const u8{bytes};
@@ -955,11 +961,17 @@ pub const Conn = struct {
         return result;
     }
 
+    const max_send = 64 * 1024;
+
     const AfdRequest = union(enum) { receive: []u8, peek: []u8, send: []const u8 };
 
     /// One AFD receive (or peek) or send on the connection's socket, awaited
     /// until `deadline` and cancelled then (error.Timeout). Windows only.
     fn afdRequest(c: *Conn, req: AfdRequest, deadline: Io.Clock.Timestamp) !usize {
+        // Past the deadline, nothing is asked, as on POSIX, where the wait
+        // comes first: a request the socket can answer at once would
+        // otherwise succeed, so a client sending too slowly kept going.
+        if (deadline.durationFromNow(c.io).raw.nanoseconds <= 0) return error.Timeout;
         const windows = std.os.windows;
         const AFD = windows.AFD;
         const cap = std.math.maxInt(u32);
@@ -987,13 +999,24 @@ pub const Conn = struct {
             .code = code,
             .in = in,
         } });
-        batch.awaitConcurrent(c.io, .{ .deadline = deadline }) catch |err| {
+        const awaited = batch.awaitConcurrent(c.io, .{ .deadline = deadline });
+        if (batch.pending.head != .none) {
             // The request is cancelled, and done with its buffers, before
-            // they go out of scope.
-            batch.cancel(c.io);
-            return err;
+            // they go out of scope. Not with Batch.cancel, which on Windows
+            // waits for an APC before it cancels anything (Zig 0.17.1), so
+            // for as long as the request takes: NtCancelIoFile cancels the
+            // requests this thread made on the socket, which is this one.
+            var cancel_iosb: windows.IO_STATUS_BLOCK = undefined;
+            _ = windows.ntdll.NtCancelIoFile(c.stream.socket.handle, &cancel_iosb);
+            while (batch.pending.head != .none) Io.Threaded.waitForApcOrAlert();
+        }
+        awaited catch |err| switch (err) {
+            // A request that finished before it could be cancelled counts,
+            // so that what it received or sent is not lost.
+            error.Timeout => {},
+            else => return err,
         };
-        const iosb = batch.next().?.result.device_io_control;
+        const iosb = (batch.next() orelse return error.Timeout).result.device_io_control;
         return switch (iosb.u.Status) {
             .SUCCESS => iosb.Information,
             .CANCELLED => error.Timeout,
@@ -1016,7 +1039,13 @@ pub const Conn = struct {
             // (then cancelled) when neither.
             var byte: [1]u8 = undefined;
             const deadline = Io.Clock.Timestamp.fromNow(c.io, .{ .raw = .fromMilliseconds(5), .clock = .awake });
-            const n = c.afdRequest(.{ .peek = &byte }, deadline) catch |err| return err == error.ConnectionResetByPeer;
+            const n = c.afdRequest(.{ .peek = &byte }, deadline) catch |err| {
+                // A task cancelled during the peek is cancelled at its next
+                // cancelation point instead: error.Canceled is given once,
+                // and this function cannot return it.
+                if (err == error.Canceled) c.io.recancel();
+                return err == error.ConnectionResetByPeer;
+            };
             return n == 0;
         }
         const posix = std.posix;
