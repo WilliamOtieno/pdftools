@@ -100,7 +100,7 @@ function colorPicker(label, rgb, allowNone) {
 /** X, Y, width and height inputs in points for a PDF rectangle. */
 function positionInputs(rect) {
   const vals = [rect[0], rect[1], rect[2] - rect[0], rect[3] - rect[1]].map(r2);
-  const inputs = vals.map((v) => el('input', { type: 'number', step: '0.5', value: String(v) }));
+  const inputs = vals.map((v) => el('input', { type: 'number', step: 'any', value: String(v) }));
   const row = el(
     'div',
     { class: 'field' },
