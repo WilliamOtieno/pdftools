@@ -22,6 +22,9 @@
 //!   GET    /api/docs/:id/render?page=N&dpi=D  the page as PNG (`annots=0`, `gray=1`)
 //!   GET    /api/docs/:id/signatures           signature fields and verification verdicts
 //!   GET    /api/docs/:id/attachments/:i       embedded file bytes
+//!   POST   /api/docs/:id/images?name=         an image the XFA form names by a relative path
+//!                                             (raw body), as `xfa.missing_images` lists it, for
+//!                                             drawing its pages; the reply is the document info
 //!   GET    /api/docs/:id/xfa?xdp=1            the XFA form data as XML (as `pdftools xfa export`)
 //!   POST   /api/blobs?name=                   upload a resource (image/PDF) for later ops
 //!
@@ -31,6 +34,7 @@ const std = @import("std");
 const pdf = @import("pdf");
 const server = @import("server.zig");
 const session = @import("session.zig");
+const images = @import("images.zig");
 const annots = @import("annots.zig");
 const assets = @import("assets.zig");
 const Allocator = std.mem.Allocator;
@@ -102,6 +106,7 @@ pub fn handle(x: *Exchange) !void {
             return undoRedo(x, sess, eql(sub, "undo"));
         }
         if (eql(sub, "text")) return if (x.method == .GET) extractText(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "images")) return if (x.method == .POST) putImage(x, sess) else methodNotAllowed(x);
         if (eql(sub, "content")) return if (x.method == .GET) listContent(x, sess) else methodNotAllowed(x);
         if (eql(sub, "render")) return if (x.method == .GET) renderPage(x, sess) else methodNotAllowed(x);
         if (eql(sub, "signatures")) return if (x.method == .GET) signatures(x, sess) else methodNotAllowed(x);
@@ -375,7 +380,17 @@ fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, out: Outcome) !void {
 
     // The XFA form: its fields, buttons and events (pdf.xfa).
     if (pdf.xfa.formInfo(doc, arena)) |fi| {
-        if (fi) |form| {
+        if (fi) |info| {
+            var form = info;
+            // Images an XFA-only form names that cannot be read: the
+            // editor offers to upload them.
+            if (form.dynamic) {
+                var src: images.Source = .{ .im = &sess.images, .io = x.io() };
+                const iface = src.iface();
+                const base = sess.images.openBase(x.io());
+                defer if (base) |d| d.close(x.io());
+                form.missing_images = pdf.xfapages.missingImages(doc, arena, .{ .base_dir = base, .io = x.io(), .images = &iface }) catch &.{};
+            }
             try jw.objectField("xfa");
             try writePlain(jw, form, 0);
         }
@@ -501,7 +516,18 @@ fn sendPrintPdf(x: *Exchange, sess: *Session) !void {
         defer doc.deinit();
         if (!(pdf.xfa.isXfaOnly(doc) catch false)) break :drawn;
         const now = std.Io.Timestamp.now(x.io(), .real).toMilliseconds();
-        const res = pdf.xfapages.drawForm(doc, x.gpa(), .{ .now = now, .std_fonts = &render_fonts, .io = x.io(), .system_fonts = x.server.opts.system_fonts }) catch break :drawn;
+        var src: images.Source = .{ .im = &sess.images, .io = x.io() };
+        const iface = src.iface();
+        const base = sess.images.openBase(x.io());
+        defer if (base) |d| d.close(x.io());
+        const res = pdf.xfapages.drawForm(doc, x.gpa(), .{
+            .now = now,
+            .std_fonts = &render_fonts,
+            .io = x.io(),
+            .system_fonts = x.server.opts.system_fonts,
+            .base_dir = base,
+            .images = &iface,
+        }) catch break :drawn;
         if (res == null) break :drawn;
         const saved = pdf.writer.saveToBytes(doc, x.gpa(), .{}) catch break :drawn;
         defer x.gpa().free(saved);
@@ -734,12 +760,20 @@ fn renderPage(x: *Exchange, sess: *Session) !void {
     defer doc.deinit();
     // An XFA-only form: its pages laid out from the form, as pdftools
     // render draws them (the placeholder page when that fails).
-    if (pdf.xfa.isXfaOnly(doc) catch false) _ = pdf.xfapages.drawForm(doc, gpa, .{
-        .now = std.Io.Timestamp.now(x.io(), .real).toMilliseconds(),
-        .std_fonts = &render_fonts,
-        .io = x.io(),
-        .system_fonts = x.server.opts.system_fonts,
-    }) catch null;
+    if (pdf.xfa.isXfaOnly(doc) catch false) {
+        var src: images.Source = .{ .im = &sess.images, .io = x.io() };
+        const iface = src.iface();
+        const base = sess.images.openBase(x.io());
+        defer if (base) |d| d.close(x.io());
+        _ = pdf.xfapages.drawForm(doc, gpa, .{
+            .now = std.Io.Timestamp.now(x.io(), .real).toMilliseconds(),
+            .std_fonts = &render_fonts,
+            .io = x.io(),
+            .system_fonts = x.server.opts.system_fonts,
+            .base_dir = base,
+            .images = &iface,
+        }) catch null;
+    }
     const count = doc.pageCount() catch 0;
     if (pi >= count) return x.sendError(.bad_request, "PageOutOfRange", "page index out of range");
     var r = pdf.render.Renderer.init(gpa, doc, .{
@@ -800,6 +834,42 @@ fn exportXfa(x: *Exchange, sess: *Session) !void {
     try x.send(.ok, "application/xml", bytes, &.{
         .{ .name = "content-disposition", .value = try contentDisposition(x.arena, "attachment", name) },
     });
+}
+
+/// Keep an image the XFA form names by a relative path for this document
+/// (the session's, not the PDF's bytes): `name` is the path as
+/// `xfa.missing_images` lists it. Its pages are drawn with it (print,
+/// render); the reply is the document info.
+fn putImage(x: *Exchange, sess: *Session) !void {
+    const gpa = x.gpa();
+    const name = x.queryParam("name") orelse "";
+    if (std.mem.trim(u8, name, " \t\r\n").len == 0) return x.sendError(.bad_request, "NoName", "give the image's path as the form's href writes it: ?name=");
+    const path = (try pdf.xfapages.localImagePath(x.arena, name)) orelse
+        return x.sendError(.bad_request, "BadName", "the name is not a relative path to a file: URLs and absolute paths are never read");
+    if (x.req.head.content_length) |len| if (len > images.max_file_bytes) {
+        x.keep_alive = false;
+        return x.sendError(.payload_too_large, "TooLarge", "an image may have at most 16 MiB");
+    };
+    const body = try x.readBody(gpa);
+    if (body.len == 0 or body.len > images.max_file_bytes) {
+        gpa.free(body);
+        return if (body.len == 0)
+            x.sendError(.bad_request, "EmptyBody", "send the image file as the request body")
+        else
+            x.sendError(.payload_too_large, "TooLarge", "an image may have at most 16 MiB");
+    }
+    if (!images.isImage(body)) {
+        gpa.free(body);
+        return x.sendError(.unprocessable_entity, "NotAnImage", "not a PNG, JPEG, GIF, BMP or TIFF image");
+    }
+    const size = body.len;
+    sess.images.put(gpa, x.io(), path, body) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TooMany => x.sendError(.payload_too_large, "TooManyImages", "a document keeps at most 64 images"),
+        error.TooLarge => x.sendError(.payload_too_large, "TooLarge", "images may have 16 MiB each and 64 MiB in all"),
+    };
+    server.logLine("image '{s}' for {s} ({d} bytes)", .{ server.logSafe(x.arena, path), sess.idSlice(), size });
+    return sendInfo(x, sess, .ok, .{});
 }
 
 fn getAttachment(x: *Exchange, sess: *Session, index: usize) !void {

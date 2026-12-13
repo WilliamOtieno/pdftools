@@ -85,6 +85,8 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
         };
         defer srv.store.release(s);
         try ctx.stderr.print("loaded {s} (id {s})\n", .{ path, s.idSlice() });
+        // Images its XFA form names by relative paths: under its directory.
+        try s.images.setBase(ctx.gpa, ctx.io, std.fs.path.dirname(path) orelse ".");
     }
 
     srv.listen() catch |err| {

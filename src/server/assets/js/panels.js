@@ -1,7 +1,7 @@
 // Right-hand panel: document properties, form fields with the field
 // editor, bookmarks, attachments, and comments with the annotation editor.
 
-import { el, formatBytes, hexToRgb, icon, rgbToHex } from './util.js';
+import { el, formatBytes, hexToRgb, icon, pickFile, rgbToHex, toast } from './util.js';
 import { api } from './api.js';
 import { KIND_LABELS } from './tools.js';
 
@@ -230,6 +230,7 @@ export class Panels {
       byName.get(a.widget.name).push(a);
     }
     const tools = this.app.tools;
+    if (!byName.size) this.renderMissingImages(info);
     // An XFA-only form has no fields on its pages: it is filled here.
     if (!byName.size && info.xfa?.fields?.length) return this.renderXfaFields(info.xfa);
     const addFields = el('button', { class: `btn${byName.size ? '' : ' primary'}`, onclick: () => tools.setTool('prepare') }, icon('prepare'), 'Add fields');
@@ -360,6 +361,46 @@ export class Panels {
     }
     this.body.append(list);
     if (xfa.more) this.body.append(el('div', { class: 'empty' }, `${xfa.more} more field(s) not listed.`));
+  }
+
+  /** Images the XFA-only form names by file (href="logo.png") that could
+   *  not be read: each can be uploaded for this document, whose pages are
+   *  then drawn with it when printed. */
+  renderMissingImages(info) {
+    const missing = info.xfa?.missing_images;
+    if (!missing?.length) return;
+    const list = el('ul', { class: 'missing-images' });
+    for (const name of missing) {
+      // URLs and absolute paths are never read.
+      const local = !/[:<>"|?*]|^[\\/]/.test(name);
+      const upload = async () => {
+        const f = await pickFile('image/png,image/jpeg,image/gif,image/bmp,image/tiff');
+        if (!f) return;
+        try {
+          const inf = await api.image(info.id, name, f);
+          await this.app.load(info.id, { keepScroll: true, info: inf });
+          toast(`Read ${name}`, 'ok', 2000);
+        } catch (e) {
+          this.app.error(e);
+        }
+      };
+      list.append(
+        el(
+          'li',
+          {},
+          el('span', { class: 'missing-image-name' }, name),
+          local ? el('button', { type: 'button', class: 'btn', title: `Upload the image ${name}`, onclick: upload }, 'Upload…') : el('span', { class: 'muted' }, 'not a local file'),
+        ),
+      );
+    }
+    this.body.append(
+      el(
+        'div',
+        { class: 'empty warn' },
+        'This XFA form shows images from files that could not be read, so they are left out of its printed pages. Upload them to complete the form; the PDF is not changed.',
+      ),
+      list,
+    );
   }
 
   async selectWidget(a) {

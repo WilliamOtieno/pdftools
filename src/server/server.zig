@@ -757,4 +757,5 @@ test {
     _ = annots;
     _ = api;
     _ = assets;
+    _ = @import("images.zig");
 }

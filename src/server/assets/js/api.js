@@ -70,6 +70,11 @@ export const api = {
     );
     return res.blob();
   },
+  /** An image the XFA form names by a relative path (`name`, as info.xfa.missing_images lists it); returns the document info. */
+  async image(id, name, file) {
+    const res = await check(await fetch(`/api/docs/${id}/images?name=${enc(name)}`, { method: 'POST', body: file }));
+    return res.json();
+  },
   attachmentUrl: (id, index) => `/api/docs/${id}/attachments/${index}`,
   async blob(file, name) {
     const res = await check(

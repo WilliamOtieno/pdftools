@@ -418,6 +418,22 @@ grep -q '<Name>Imported</Name>' <<< "$(curl -sf "$url/api/docs/$id/xfa?xdp=1")" 
 grep -q 'message: Goodbye' <<< "$(curl -sf -X DELETE "$url/api/docs/$id")" || fail "serve close: docClose not run"
 echo "ok   serve XFA form events, import and export"
 
+# Images an uploaded XFA form names by file are listed as missing; an
+# upload stands in for one. URLs and absolute paths are never read.
+fills=$fx/xfa/layout-fills.pdf
+id=$(curl -sf --data-binary "@$fills" "$url/api/docs?name=fills.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: fills upload returned no id"
+grep -q '"missing_images":\["layout-fills-image.png","http://example.org/never-fetched.png"\]' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve: missing images not listed"
+resp=$(curl -sf --data-binary "@$fx/xfa/layout-fills-image.png" "$url/api/docs/$id/images?name=layout-fills-image.png")
+grep -q '"missing_images":\["http://example.org/never-fetched.png"\]' <<< "$resp" || fail "serve images: upload not used"
+expect "serve images (URL)" 400 "$(status --data-binary "@$fx/xfa/layout-fills-image.png" "$url/api/docs/$id/images?name=http://example.org/never-fetched.png")"
+expect "serve images (outside)" 400 "$(status --data-binary "@$fx/xfa/layout-fills-image.png" "$url/api/docs/$id/images?name=../x.png")"
+expect "serve images (not an image)" 422 "$(status --data-binary "@$book" "$url/api/docs/$id/images?name=layout-fills-image.png")"
+curl -sf "$url/api/docs/$id/render?page=0&dpi=72" -o "$out/served-fills.png"
+"$bin" render "$fills" -o "$out/fills.png"
+expect "serve images drawn" "$(cksum < "$out/fills.png")" "$(cksum < "$out/served-fills.png")"
+echo "ok   serve XFA images"
+
 # The Form panel's fields follow presence and access as the scripts left them.
 id=$(curl -sf --data-binary "@$state" "$url/api/docs?name=state.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
 [ -n "$id" ] || fail "serve: state upload returned no id"
