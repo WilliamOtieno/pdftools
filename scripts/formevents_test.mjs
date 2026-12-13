@@ -595,3 +595,37 @@ test('a rebuild keeps typed text in the focused input, not text the field alread
     globalThis.document = saved;
   }
 });
+
+// Printing (viewerevents.js): an AcroForm's WillPrint and DidPrint, and an
+// XFA form's prePrint (which may cancel) and postPrint, around the print.
+const { onViewerEvent, printWithEvents } = await import(pathToFileURL(`${dir}/viewerevents.js`).href);
+
+test('printing runs the form scripts around it, and an XFA prePrint can cancel it', async () => {
+  const seen = [];
+  let cancel = false;
+  const off = onViewerEvent(async (name) => {
+    seen.push(name);
+    if (name === 'willPrint' && cancel) return { cancel: true };
+  });
+  try {
+    const steps = {
+      docEvent: async (name) => seen.push(name),
+      ready: async () => true,
+      print: async () => seen.push('print'),
+    };
+    assert.equal(await printWithEvents({ id: 'd1' }, steps), 'printed');
+    assert.deepEqual(seen, ['WillPrint', 'willPrint', 'print', 'DidPrint', 'didPrint']);
+
+    seen.length = 0;
+    cancel = true;
+    assert.equal(await printWithEvents({ id: 'd1' }, steps), 'cancelled');
+    assert.deepEqual(seen, ['WillPrint', 'willPrint'], 'nothing printed, no DidPrint');
+
+    seen.length = 0;
+    cancel = false;
+    assert.equal(await printWithEvents({ id: 'd1' }, { ...steps, ready: async () => false }), 'gone');
+    assert.deepEqual(seen, ['WillPrint', 'willPrint']);
+  } finally {
+    off();
+  }
+});

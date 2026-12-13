@@ -12,7 +12,7 @@ import { Panels } from './panels.js';
 import * as dialogs from './dialogs.js';
 import { $, $$, el, formatBytes, hydrateIcons, icon, isTyping, loadImage, pickFile, readFile, saveBlob, toast } from './util.js';
 import { themeButton } from './theme.js';
-import { viewerEvent } from './viewerevents.js';
+import { printWithEvents, viewerEvent } from './viewerevents.js';
 import { installXfaEvents, xfaRequests } from './xfaevents.js';
 import { XfaView } from './xfaview.js';
 
@@ -439,21 +439,27 @@ class App {
     if (!this.docId) return;
     await this.tools.commitPending?.();
     await this.opChain;
-    await this.formEvents.docEvent('WillPrint');
-    const { cancel } = await viewerEvent('willPrint', { id: this.docId });
-    if (cancel) return toast('The form cancelled printing', 'info');
-    await this.opChain;
-    if (!this.docId) return;
-    this.busy(true);
-    try {
-      await printDocument(await api.printBytes(this.docId, this.info.version));
-    } catch (err) {
-      this.error(err);
-    } finally {
-      this.busy(false);
-    }
-    await this.formEvents.docEvent('DidPrint');
-    await viewerEvent('didPrint', { id: this.docId });
+    const done = await printWithEvents(
+      { id: this.docId },
+      {
+        docEvent: (name) => this.formEvents.docEvent(name),
+        ready: async () => {
+          await this.opChain;
+          return !!this.docId;
+        },
+        print: async () => {
+          this.busy(true);
+          try {
+            await printDocument(await api.printBytes(this.docId, this.info.version));
+          } catch (err) {
+            this.error(err);
+          } finally {
+            this.busy(false);
+          }
+        },
+      },
+    );
+    if (done === 'cancelled') toast('The form cancelled printing', 'info');
   }
 
   addAnnot(annot) {
