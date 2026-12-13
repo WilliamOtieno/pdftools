@@ -336,7 +336,21 @@ JS_TOKENS = [b"get x() { return this.x; }", b"set x(v) { this.x = v; }", b"Objec
              b"var p = {}; for (var i = 0; i < 1e5; i++) p = new Proxy(p, {}); p.x",
              b"Object.setPrototypeOf(Object.prototype, new Proxy({}, {}))",
              b"Reflect.ownKeys(", b"Reflect.apply(", b"Reflect.construct(", b"Reflect.get(", b"Reflect.set(", b"Reflect.defineProperty(",
-             b"Reflect.getPrototypeOf(", b"Reflect.setPrototypeOf({}, null)", b"Reflect.has(", b"Reflect.deleteProperty("]
+             b"Reflect.getPrototypeOf(", b"Reflect.setPrototypeOf({}, null)", b"Reflect.has(", b"Reflect.deleteProperty(",
+             # Binary data: ArrayBuffer, typed arrays and DataView.
+             b"new ArrayBuffer(1e9)", b"new ArrayBuffer(-1)", b"new Uint8Array(1e8)", b"new Float64Array(2 ** 32)",
+             b"var ab = new ArrayBuffer(16), u8 = new Uint8Array(ab), f64 = new Float64Array(ab), dv = new DataView(ab, 4);",
+             b"new Int16Array(new ArrayBuffer(7), 1)", b"new Uint32Array(new ArrayBuffer(8), 4, 9)",
+             b"new Uint8ClampedArray([300, -1, 1.5, NaN])", b"Int8Array.from({ length: 1e6 }, function (x, i) { return i; })",
+             b"Float32Array.of(1, 2, 3).map(Math.sqrt)", b"new Int32Array([3, 1, 2]).sort(function (a, b) { throw a; })",
+             b"u8.set([1, 2, 3], 14)", b"u8.set(f64, -1)", b"u8.subarray(-2, 1e9)", b"u8.copyWithin(1, 0)",
+             b"u8.fill({ valueOf: function () { return 7; } }, -3)", b"u8['-0'] = 1; u8['1.5'] = 2; u8[1e10] = 3;",
+             b"Object.defineProperty(u8, '0', { value: 1, writable: false })", b"delete u8[0]",
+             b"dv.setFloat64(0, Math.PI, true); dv.getUint32(4)", b"dv.getInt32(1e9)", b"dv.setBigInt64",
+             b"ab.slice(-4, 1e9)", b"Object.getPrototypeOf(Int8Array).prototype.values.call(u8)",
+             b"for (var e of new Uint16Array(1e5)) ", b"[...new Float64Array(8)]",
+             b"Object.setPrototypeOf(o, u8); o[0] = 9; o[100] = 9;",
+             b"new Uint8Array({ length: 1e9 })", b"new Uint8Array({ [Symbol.iterator]: function* () { yield 1; yield 2; } })"]
 
 # AcroForm JavaScript: Acrobat's objects and the AForm functions.
 ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'this.getField("a.0")', b"event.value = ",
