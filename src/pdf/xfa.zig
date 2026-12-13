@@ -214,10 +214,12 @@ fn fitsView(a: Allocator, n: *const xml.Node, stored: usize) Error!void {
     if (count.fullCount() > stored +| 2 * xfaproto.max_copied_bytes) return error.TooComplex;
 }
 
-/// Reads the image an href names, for inlineImages (null: nothing).
+/// Reads the image an href names, for inlineImages (null: nothing, or
+/// more than `limit` bytes). The same image read again should be the
+/// same bytes, not read (or decoded) again.
 pub const ImageReader = struct {
     ctx: *anyopaque,
-    readFn: *const fn (ctx: *anyopaque, a: Allocator, href: []const u8) Error!?[]const u8,
+    readFn: *const fn (ctx: *anyopaque, a: Allocator, href: []const u8, limit: usize) Error!?[]const u8,
 };
 
 /// Most base64 text inlineImages puts in, in all.
@@ -356,7 +358,10 @@ fn inlineTemplateImages(a: Allocator, t: *xml.Node, reader: ImageReader, budget:
 /// Put the image `href` names into element `el` (a template image, or an
 /// image field's data element) as base64.
 fn inlineImage(a: Allocator, el: *xml.Node, href: []const u8, reader: ImageReader, budget: *usize, in: Held) Error!bool {
-    const bytes = (try reader.readFn(reader.ctx, a, href)) orelse return false;
+    // Nothing is read that the budget has no room for as base64.
+    const room = budget.* / 4 * 3;
+    if (room == 0) return false;
+    const bytes = (try reader.readFn(reader.ctx, a, href, room)) orelse return false;
     return putImage(a, el, bytes, budget, in);
 }
 
@@ -415,7 +420,7 @@ fn atobDecodes(text: []const u8) bool {
 
 /// The content type of an image file PDF.js's XFA layer draws (by its
 /// signature); null for others.
-fn imageType(b: []const u8) ?[]const u8 {
+pub fn imageType(b: []const u8) ?[]const u8 {
     const sigs = [_]struct { []const u8, []const u8 }{
         .{ "\x89PNG\r\n\x1a\n", "image/png" }, .{ "\xff\xd8\xff", "image/jpeg" },
         .{ "GIF87a", "image/gif" },            .{ "GIF89a", "image/gif" },
