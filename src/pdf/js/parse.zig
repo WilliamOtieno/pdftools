@@ -43,6 +43,8 @@ pub const Options = struct {
     super_prop: bool = false,
     super_call: bool = false,
     new_target: bool = false,
+    /// Keep every function made in Script.funcs (see there).
+    name_funcs: bool = false,
 };
 
 const Label = struct { name: []const u8, loop: bool };
@@ -100,6 +102,8 @@ pub const Parser = struct {
     bc: *BlockCtx,
     /// Object literals with `{a = 1}` not yet used as a pattern.
     cover_init: u32 = 0,
+    /// The functions made, in order (Options.name_funcs).
+    funcs: ?std.ArrayList(*Func) = null,
     /// What the last cover-only construct was.
     cover_msg: []const u8 = "invalid shorthand property initializer",
     /// The constructor about to be parsed is a derived class's.
@@ -418,6 +422,8 @@ pub const Parser = struct {
         const src = p.lx.src[t.start..close.end];
         const f = ctor orelse blk: {
             const d = try p.a.create(Func);
+            // Named like the functions written (Options.name_funcs).
+            if (p.funcs) |*list| try list.append(p.a, d);
             d.* = .{ .name = name, .kind = .ctor, .params = &.{}, .body = &.{}, .strict = true, .simple = true, .param_names = &.{}, .vars = &.{}, .funcs = &.{}, .lex = &.{}, .uses_args = false, .has_eval = false, .line = t.line, .src = src, .length = 0, .derived = heritage != null, .implicit = true };
             break :blk d;
         };
@@ -1015,6 +1021,7 @@ pub const Parser = struct {
     fn makeFunc(p: *Parser, start: u32, end: u32, line: u32, name: ?[]const u8, kind: ast.FuncKind, is_expr: bool, params: Params, body: []const *Stmt) Error!*Func {
         const ctx = p.fc;
         const f = try p.a.create(Func);
+        if (p.funcs) |*list| try list.append(p.a, f);
         f.* = .{
             .name = name,
             .kind = kind,
@@ -1926,6 +1933,7 @@ fn newParser(a: Allocator, src: []const u8, d: *Diag, fc: *FnCtx, opts: Options)
         .budget = opts.budget,
         .fc = fc,
         .bc = fc.top,
+        .funcs = if (opts.name_funcs) .empty else null,
     };
 }
 
@@ -1951,12 +1959,13 @@ pub fn parse(a: Allocator, src: []const u8, d: *Diag, opts: Options) Error!ast.S
     const params: Parser.Params = .{ .list = &.{}, .rest = null, .names = &.{}, .simple = true, .length = 0, .line = 1 };
     const f = try p.makeFunc(0, @intCast(src.len), 1, null, .normal, false, params, body.items);
     f.uses_args = fc.uses_args;
-    return .{ .top = f };
+    return .{ .top = f, .funcs = if (p.funcs) |list| list.items else &.{}, .source = src };
 }
 
 /// The Function constructor (and GeneratorFunction's): parameters and
-/// body, each parsed on its own, then the whole as one function.
-pub fn parseFunction(a: Allocator, params_src: []const u8, body_src: []const u8, d: *Diag, budget: ?*const sandbox.Budget, generator: bool) Error!*Func {
+/// body, each parsed on its own, then the whole as one function. With
+/// `funcs`, every function made (Options.name_funcs).
+pub fn parseFunction(a: Allocator, params_src: []const u8, body_src: []const u8, d: *Diag, budget: ?*const sandbox.Budget, generator: bool, funcs: ?*[]const *Func) Error!*Func {
     if (params_src.len + body_src.len > max_source) {
         d.message = "the function is too long";
         return error.ScriptError;
@@ -1986,7 +1995,7 @@ pub fn parseFunction(a: Allocator, params_src: []const u8, body_src: []const u8,
     const top = try a.create(BlockCtx);
     top.* = .{ .parent = null, .top = true };
     var fc: FnCtx = .{ .parent = null, .strict = false, .is_fn = false, .top = top };
-    var p = newParser(a, src, d, &fc, .{ .budget = budget });
+    var p = newParser(a, src, d, &fc, .{ .budget = budget, .name_funcs = funcs != null });
     try p.advance();
     const t = p.tok;
     try p.advance();
@@ -1994,6 +2003,7 @@ pub fn parseFunction(a: Allocator, params_src: []const u8, body_src: []const u8,
     try p.advance(); // anonymous
     const f = try p.functionRest(t.start, 1, "anonymous", .normal, false, generator);
     if (p.tok.tag != .eof) return p.err("the end");
+    if (funcs) |out| out.* = p.funcs.?.items;
     return f;
 }
 

@@ -610,6 +610,9 @@ pub const Interp = struct {
     /// The promise jobs to run when the script is done, from `job_head`.
     jobs: std.ArrayList(b_promise.Job) = .empty,
     job_head: usize = 0,
+    /// A Context's: the code eval and the Function constructor parse,
+    /// with its functions (ast.Code), so that it can name them.
+    code_log: ?*std.ArrayList(ast.Code) = null,
 
     pub fn init(a: Allocator, host: Host, budget: *sandbox.Budget, d: *Diag) Err!*Interp {
         const it = try a.create(Interp);

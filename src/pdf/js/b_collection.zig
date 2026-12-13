@@ -113,7 +113,7 @@ pub const Coll = struct {
         for (c.entries.items, 0..) |e, i| try c.index.put(it.a, e.key, @intCast(i));
     }
 
-    fn register(c: *Coll, it: *Interp, st: *IterState) Err!void {
+    pub fn register(c: *Coll, it: *Interp, st: *IterState) Err!void {
         try c.iters.append(it.a, st);
     }
 

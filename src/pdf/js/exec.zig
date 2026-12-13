@@ -318,11 +318,12 @@ fn makeArguments(it: *Interp, fo: *Object, f: *const ast.Func, env: *Env, args: 
 pub fn evalScript(it: *Interp, src: []const u8) Err!Value {
     var d: sandbox.Diag = .{};
     try it.step(src.len / 32 + 1);
-    const script = parse.parse(it.a, src, &d, .{ .budget = it.budget }) catch |e| switch (e) {
+    const script = parse.parse(it.a, src, &d, .{ .budget = it.budget, .name_funcs = it.code_log != null }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooDeep => return error.TooDeep,
         error.ScriptError => return it.throwError(.syntax_error, "{s}", .{stripPrefix(d.message)}),
     };
+    try logCode(it, .script, src, "", script.funcs);
     const saved = save(it);
     defer restore(it, saved);
     it.this_val = .{ .object = it.global };
@@ -333,17 +334,20 @@ pub fn evalScript(it: *Interp, src: []const u8) Err!Value {
 pub fn evalCode(it: *Interp, env0: *Env, src: []const u8, direct: bool) Err!Value {
     var d: sandbox.Diag = .{};
     try it.step(src.len / 32 + 1);
+    const strict = direct and it.strict;
     const script = parse.parse(it.a, src, &d, .{
-        .strict = direct and it.strict,
+        .strict = strict,
         .budget = it.budget,
         .super_prop = direct and it.home != null,
         .super_call = direct and it.this_cell != null,
         .new_target = direct and it.in_fn,
+        .name_funcs = it.code_log != null,
     }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooDeep => return error.TooDeep,
         error.ScriptError => return it.throwError(.syntax_error, "{s}", .{stripPrefix(d.message)}),
     };
+    try logCode(it, if (strict) .strict_eval else .eval, src, "", script.funcs);
     const f = script.top;
     const saved = save(it);
     defer restore(it, saved);
@@ -397,6 +401,14 @@ pub fn evalCode(it: *Interp, env0: *Env, src: []const u8, direct: bool) Err!Valu
     const r = try execList(it, lex_env, f.body);
     it.flow = .normal;
     return r orelse .undefined;
+}
+
+/// Code parsed in a Context, for it to name the functions (only code
+/// with functions other than its top level).
+pub fn logCode(it: *Interp, kind: ast.Code.Kind, text: []const u8, params: []const u8, funcs: []const *ast.Func) error{OutOfMemory}!void {
+    const log = it.code_log orelse return;
+    if (funcs.len < 2 and kind != .function and kind != .generator_function) return;
+    try log.append(it.a, .{ .kind = kind, .text = text, .params = params, .funcs = funcs });
 }
 
 fn stripPrefix(msg: []const u8) []const u8 {
@@ -481,7 +493,7 @@ pub const Gen = struct {
 pub const Resume = enum { next, throw_, return_ };
 
 /// The constructs that keep state across a yield.
-const Site = enum {
+pub const Site = enum {
     body,
     list,
     block,
@@ -520,7 +532,7 @@ const Site = enum {
 
 /// What a construct (`node` at `site`) had done when a yield inside it
 /// stopped the generator; each construct uses the fields it needs.
-const Frame = struct {
+pub const Frame = struct {
     node: *const anyopaque = undefined,
     site: Site = undefined,
     i: usize = 0,
@@ -1681,7 +1693,7 @@ pub fn bindPattern(it: *Interp, env: *Env, pat: *const Pattern, v: Value, mode: 
 }
 
 /// An assignment target evaluated before the value it gets.
-const LRef = union(enum) {
+pub const LRef = union(enum) {
     ident: struct { ref: Ref, name: []const u8 },
     prop: struct { base: Value, key: Value },
     super_: SuperRef,
@@ -2112,7 +2124,7 @@ fn thisValue(it: *Interp) Err!Value {
 
 /// A super property reference: the prototype of the home object, the
 /// key (its value until first used), and the `this` it is used with.
-const SuperRef = struct { base: ?*Object, kv: Value, key: ?Key = null, this: Value };
+pub const SuperRef = struct { base: ?*Object, kv: Value, key: ?Key = null, this: Value };
 
 /// The this binding, then the key's value, then the base (GetSuperBase).
 /// The key is made a property key when the reference is first used, so

@@ -409,7 +409,22 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
             what the scripts reported. As you type in a text field, its keystroke script sees each change
             (<code>event.willCommit</code> false, with <code>event.change</code>, <code>selStart</code> and
             <code>selEnd</code>), and what it refuses, such as a letter in a number field, is taken out
-            again; text typed while a check is under way is kept.</li>
+            again; text typed while a check is under way is kept. A combo box that can be typed into
+            does the same, and shows its list as you type; an item picked from the list of a combo box
+            or list box is one keystroke, with the item's text in <code>event.change</code> and its
+            export value in <code>event.changeEx</code>, and the selection goes back when the script
+            refuses it. A list box that takes several items (<i>Multiple selection</i>) selects them
+            with Ctrl-click (Cmd-click on a Mac) and Shift-click; its value is then an array of export
+            values, and its scripts see the items as Acrobat gives them: as you select, the keystroke
+            script has the text of the items selected before in <code>event.value</code>, and those
+            selected now in <code>event.change</code> with their export values in
+            <code>event.changeEx</code>, each a string for one item and an array for several; on the
+            commit, <code>event.value</code> is the array of export values, as
+            <code>field.value</code> gives it. A list box shows its items, the selected ones
+            highlighted, also in the appearance drawn for other viewers: it has no formatted text, as in
+            Acrobat. Then the value is committed: its keystroke script with
+            <code>event.willCommit</code> true, its validate script, the calculations and its format
+            script run.</li>
           <li>Focus and blur scripts run when a field gets and loses the focus, and the mouse enter, exit,
             down and up scripts with the mouse. Push buttons can be clicked: their action runs, whether
             JavaScript, a form reset (<code>ResetForm</code>), hiding fields (<code>Hide</code>) or going to
@@ -417,8 +432,9 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
             <code>LastPage</code>).</li>
           <li>A page's open and close scripts run as you move from page to page, the document's
             <code>WillSave</code> and <code>DidSave</code> scripts around a download, and
-            <code>WillClose</code> when you close it. The editor does not print, so
-            <code>WillPrint</code> and <code>DidPrint</code> run only when sent to the API.</li>
+            <code>WillClose</code> when you close it, and <code>WillPrint</code> and <code>DidPrint</code>
+            around printing (<b>More ▸ Print…</b>: what <code>WillPrint</code> changes is printed; the
+            pages are drawn as the editor draws them and printed with the browser's print dialog).</li>
           <li>Alerts are shown with their message, title and buttons, and <code>app.response</code> asks its
             question, with its title, label and default answer; the script gets the button you press or
             the text you give, as in Acrobat. (A script stopped at a question is run again from the
@@ -428,8 +444,29 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
             is closed.</li>
           <li>The document's scripts and open action run once, when the editor opens the document, and
             their context is kept while it is open (for the variables of the document's scripts, timers and
-            <code>event.source</code>), up to 32 MB; when it is made again, they run again quietly, without
-            alerts or changes. Changes the scripts make one after the other are one step to undo.</li>
+            <code>event.source</code>), up to 32 MB. Changes the scripts make one after the other are one
+            step to undo. Undo and redo take the scripts back with the document, to the state they had
+            then: all they reach from the global scope (their variables, <code>let</code> and
+            <code>const</code> and functions, objects and arrays, sparse ones too, objects made by
+            constructors with their prototypes, functions with the variables they close over, those
+            <code>eval</code> and the <code>Function</code> constructor made, getters and setters, each
+            property's attributes, so that frozen and sealed objects stay so, dates, regular expressions,
+            what scripts added to the built-in objects, and where <code>Math.random</code> is) is as it
+            was, with the same objects shared as before; variables and functions defined since are gone,
+            and a function defined again is the one of then. Field and document objects are kept as
+            references (to the same fields), not copied, with the properties scripts set on them. Timers set since stop, and those stopped since
+            run again. A run dropped at a question changes nothing of them.</li>
+          <li>A state is kept whole or not at all: up to 65536 values (objects, scopes, properties,
+            array elements and variables) and 4 MB of text (strings, names, and the source of the scripts
+            whose functions are kept; the editor's own script library is not copied). Past that, the
+            state of that step is not kept, and undoing or redoing to it leaves the scripts' variables as
+            they are, which the status line says. The scripts of all open documents, with the states undo
+            keeps for them, take up to 256 MB (<code>serve --script-memory</code>): past it, the oldest
+            states undo keeps are dropped first (undoing to their steps says so, and leaves the
+            variables as they are), then the scripts of the documents used least recently are unloaded,
+            and loaded again when you go back to them, which the status line says. When a context is
+            made again, the document's scripts run again quietly, without alerts or changes, and the
+            state is put back.</li>
           <li>A text field with a format script shows its formatted text (<code>$1,234.50</code>) while
             it does not have the focus, and its value (<code>1234.5</code>) while you edit it; the value is
             what is filled in.</li>
@@ -547,9 +584,9 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           the address), and runs <code>postSubmit</code>. Nothing is sent: pdftools has no network access,
           as for the AcroForm <code>submitForm</code> action. An execute button runs <code>preExecute</code>
           and <code>postExecute</code> around the web service call it names, which is not made, and a sign
-          button runs <code>preSign</code> and <code>postSign</code>. The editor runs <code>prePrint</code>
-          and <code>postPrint</code> around printing (the menu's Print…, which prints an XFA-only form's
-          laid out pages), <code>preSign</code> and
+          button runs <code>preSign</code> and <code>postSign</code>. The editor runs <code>prePrint</code>,
+          which may cancel printing, and <code>postPrint</code> around printing (the menu's Print…, which
+          prints an XFA-only form's laid out pages with the browser's print dialog), <code>preSign</code> and
           <code>postSign</code> around signing, and <code>docClose</code> when the document is closed (its
           messages are shown; what it changes is not saved). The <code>xfa_event</code> op runs one of these
           form events.</p>
@@ -1011,7 +1048,7 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>POST /api/docs/:id/download</code></td><td>JSON <code>{object_streams, uncompress, name, encrypt: {user_password, owner_password, method (rc4_40, rc4_128, aes_128, aes_256), print, print_high, copy, modify, annotate, fill_forms, assemble, accessibility}}</code></td></tr>
             <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below. Edits of a signed document are appended as an incremental update, so its signatures stay valid; the reply has <code>warnings</code> when the file is damaged and has to be rewritten, when the edit is a change a certification or field lock does not permit (<a href="#modifications">Changes after signing</a>), and when it takes signed fields out of the form</td></tr>
             <tr><td><code>POST /api/docs/:id/events</code></td><td>run the form's scripts for an event (focus, a click, a keystroke, a page, saving); see <a href="#api-events">Form events</a></td></tr>
-            <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code></td></tr>
+            <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code>. The form's scripts go back with the document: the reply's <code>script</code> has the timers to set and those cleared (see <a href="#api-events">Form events</a>), and its <code>notes</code> say when the scripts' state of that step was not kept (too large, or dropped to save memory)</td></tr>
             <tr><td><code>GET /api/docs/:id/text?page=N</code></td><td><code>{page, text}</code>, or <code>{pages: [...]}</code> without <code>page</code></td></tr>
             <tr><td><code>GET /api/docs/:id/content?page=N</code></td><td>what page <code>N</code> (zero-based) draws itself: <code>{page, version, editable, objects: [{id, kind, bbox, lines?}]}</code>. <code>kind</code> is <code>text</code>, <code>path</code>, <code>image</code>, <code>form</code> (a form XObject, edited as a whole), <code>shading</code> or <code>group</code>; <code>lines</code> are <code>{id, text, font, base_font, size, color, origin, dir, bbox, editable, reason?, full_font}</code>. The ids are valid for that <code>version</code> only; see <a href="#editor-content">Editing page content</a></td></tr>
             <tr><td><code>GET /api/docs/:id/render?page=N&amp;dpi=D</code></td><td>page <code>N</code> (zero-based, default 0) rendered as a PNG at <code>D</code> dpi (default 72, or <code>scale=F</code> for 72&times;F); <code>annots=0</code> leaves out annotations, <code>gray=1</code> gives grayscale. Pages over 50 megapixels get 422 <code>PageTooLarge</code>. The pages of an XFA-only form are its laid out pages, as <code>pdftools render</code> draws them</td></tr>
@@ -1028,7 +1065,11 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
         <p>Limits: up to 512 connections at once (more get 503); a request's headers must arrive within
           30 seconds, and an idle connection is closed then; a client may not pause for more than 60 seconds
           while it sends a body (these two timeouts do not apply on Windows yet); up to 256 documents can be
-          open (more get 503 <code>TooManyDocuments</code>).</p>
+          open (more get 503 <code>TooManyDocuments</code>); the form scripts of each take up to 32 MB, and
+          of all up to 256 MB with the states undo keeps for them (<code>serve --script-memory</code>),
+          past which the oldest states undo keeps are dropped first (the undo or redo reply that comes to
+          their step has a note), then the scripts of the documents used least recently are unloaded and
+          loaded again when needed (the reply that loads them has a note).</p>
 
         <h3 id="api-ops">Edit operations</h3>
         <p><code>POST /api/docs/:id/ops</code> takes one op object or a batch:</p>
@@ -1063,10 +1104,11 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           asks (an alert with a choice, <code>app.response</code>) stops the fill: the reply is the
           unchanged document with <code>script.ask</code>, the question (<code>{kind: "alert" |
           "response", message, title, icon, buttons, default, label, password}</code>). Send the same
-          request again with <code>answers</code>: one for each of <code>script.dialogs</code> (1, OK), then
-          the answer (a button number, 1 OK, 2 Cancel, 3 No, 4 Yes, or the text of a response, or
-          <code>null</code> to cancel it), after those given before. The scripts run again from the start
-          and take the answers in order, until they finish. <code>script</code> also has the timers set
+          request again with <code>answers</code>: the answers given before, then this one (a button
+          number, 1 OK, 2 Cancel, 3 No, 4 Yes, or the text of a response, or <code>null</code> to cancel
+          it). Alerts with only OK take no answer. The scripts run again from the start and take the
+          answers in order, until they finish; <code>script.dialogs</code> has the alerts of the whole run
+          each time, so a client shows only those it has not shown yet. <code>script</code> also has the timers set
           (<code>timers: [{id, ms, repeat}]</code>, see <a href="#api-events">Form events</a>) and cleared
           (<code>cleared</code>), the field a script gave the focus (<code>focus</code>) and the page it
           went to (<code>page</code>).</p>
@@ -1079,7 +1121,9 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           <thead><tr><th>Field</th><th>Meaning</th></tr></thead>
           <tbody>
             <tr><td><code>event</code></td><td><code>Open</code> (the document is shown; it runs its scripts
-              once a session, and gives back its timers), <code>Focus</code>, <code>Blur</code>,
+              once a session, and gives back its timers; when the first event of a session is another,
+              the document's scripts run before it, as when a viewer loads the document, their questions
+              take the default answer, and the answers are for the event's own scripts), <code>Focus</code>, <code>Blur</code>,
               <code>MouseEnter</code>, <code>MouseExit</code>, <code>MouseDown</code>, <code>MouseUp</code>
               (with a push button's action), <code>Keystroke</code>, <code>PageOpen</code>,
               <code>PageClose</code>, <code>WillSave</code>, <code>DidSave</code>, <code>WillClose</code>,
@@ -1090,6 +1134,13 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>value</code>, <code>change</code>, <code>selStart</code>,
               <code>selEnd</code></td><td>a keystroke: the text before it, what is typed or pasted, and the
               part of the text it replaces (in UTF-16 code units, as in the browser)</td></tr>
+            <tr><td><code>changeEx</code></td><td>a keystroke that picks an item from a combo box's or list
+              box's list: the item's export value (<code>change</code> is its text, and
+              <code>selStart</code>, <code>selEnd</code> the whole text before it); the script sees it as
+              <code>event.changeEx</code>. For a list box that takes several items, <code>value</code>,
+              <code>change</code> and <code>changeEx</code> are arrays: the texts of the items selected
+              before, and the texts and export values of those selected now (the script sees one item as
+              a string, several as an array)</td></tr>
             <tr><td><code>timer</code></td><td>the id of the timer that fired</td></tr>
             <tr><td><code>answers</code></td><td>answers to the dialogs, as for a fill</td></tr>
             <tr><td><code>version</code></td><td>optional: 409 <code>VersionConflict</code> when the

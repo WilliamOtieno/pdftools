@@ -877,7 +877,8 @@ pub fn dynamicFunction(it: *Interp, c: *const Call, generator: bool) Err!Value {
     }
     var d: @import("../sandbox.zig").Diag = .{};
     try it.step((params.items.len + body.len) / 32 + 1);
-    const f = parse.parseFunction(it.a, params.items, body, &d, it.budget, generator) catch |e| switch (e) {
+    var funcs: []const *ast.Func = &.{};
+    const f = parse.parseFunction(it.a, params.items, body, &d, it.budget, generator, if (it.code_log != null) &funcs else null) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooDeep => return error.TooDeep,
         error.ScriptError => {
@@ -886,6 +887,7 @@ pub fn dynamicFunction(it: *Interp, c: *const Call, generator: bool) Err!Value {
             return it.throwError(.syntax_error, "{s}", .{if (std.mem.startsWith(u8, msg, p)) msg[p.len..] else msg});
         },
     };
+    try exec.logCode(it, if (generator) .generator_function else .function, body, params.items, funcs);
     const fo = try it.newClosure(f, it.global_env, null);
     if (c.new_target) |nt| fo.proto = try it.protoFromCtor(nt, if (generator) .generator_function_proto else .function_proto);
     return .{ .object = fo };

@@ -48,16 +48,16 @@ pub const Job = union(enum) {
 };
 
 /// The shared alreadyResolved of a promise's resolve functions.
-const Resolving = struct { promise: *Object, done: bool = false };
+pub const Resolving = struct { promise: *Object, done: bool = false };
 
 /// The state of an element function of Promise.all.
-const AllElement = struct {
+pub const AllElement = struct {
     called: bool = false,
     index: usize,
     all: *AllState,
 };
 
-const AllState = struct {
+pub const AllState = struct {
     values: std.ArrayList(Value) = .empty,
     remaining: usize = 1,
     cap: *Capability,
@@ -161,7 +161,7 @@ fn ctxOf(comptime T: type, c: *const Call) *T {
     return @ptrCast(@alignCast(c.callee.data.func.native.ctx.?));
 }
 
-fn resolveFunction(it: *Interp, c: *const Call) Err!Value {
+pub fn resolveFunction(it: *Interp, c: *const Call) Err!Value {
     const st = ctxOf(Resolving, c);
     if (st.done) return .undefined;
     st.done = true;
@@ -169,7 +169,7 @@ fn resolveFunction(it: *Interp, c: *const Call) Err!Value {
     return .undefined;
 }
 
-fn rejectFunction(it: *Interp, c: *const Call) Err!Value {
+pub fn rejectFunction(it: *Interp, c: *const Call) Err!Value {
     const st = ctxOf(Resolving, c);
     if (st.done) return .undefined;
     st.done = true;
@@ -234,7 +234,7 @@ fn newCapability(it: *Interp, c: Value) Err!*Capability {
 }
 
 /// GetCapabilitiesExecutor Functions.
-fn capabilityExecutor(it: *Interp, c: *const Call) Err!Value {
+pub fn capabilityExecutor(it: *Interp, c: *const Call) Err!Value {
     const cap = ctxOf(Capability, c);
     if (cap.resolve != .undefined) return it.throwError(.type_error, "the promise's resolve is already set", .{});
     if (cap.reject != .undefined) return it.throwError(.type_error, "the promise's reject is already set", .{});
@@ -355,7 +355,7 @@ fn performAll(it: *Interp, ctor: Value, res: Value, cap: *Capability, iter: *exe
     return cap.promise;
 }
 
-fn allElement(it: *Interp, c: *const Call) Err!Value {
+pub fn allElement(it: *Interp, c: *const Call) Err!Value {
     const el = ctxOf(AllElement, c);
     if (el.called) return .undefined;
     el.called = true;
