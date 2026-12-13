@@ -150,12 +150,16 @@ const cell_cost = 16;
 /// per row, however narrow), one per row and eight pixels drawn with a
 /// combination operator, and one per bit of memory kept from one segment to
 /// the next (bitmaps, symbol lists, tables, retained contexts), so these
-/// never take more than an eighth of the budget in bytes. Sixteen times the
-/// image area leaves room for dictionaries shared with other pages; the
-/// floor serves small images with large global dictionaries.
+/// never take more than an eighth of the budget in bytes. A page with one
+/// generic region covering it costs about twice its area (the page and the
+/// region bitmaps, and drawing one into the other); four times the image
+/// area leaves room for dictionaries shared with other pages, and the floor
+/// serves small images with large global dictionaries. A unit is a few
+/// nanoseconds of decoding, so a hostile image costs about as much time as
+/// a real one twice its size.
 fn workBudget(opts: Options) u64 {
     const area = @as(u64, opts.width) * opts.height;
-    return std.math.clamp(area *| 16, 1 << 26, 1 << 30);
+    return std.math.clamp(area *| 4, 1 << 26, 1 << 30);
 }
 
 // Bitmaps
@@ -2434,6 +2438,22 @@ test "sizes and counts that cannot be met are refused without allocating" {
     // A text region with four billion instances and no symbols ends at
     // the first.
     try expectBlank(comptime page ++ testSegment(1, Kind.text_immediate, &.{}, &(testRegionInfo(16, 8, 0, 0, 0) ++ [_]u8{ 0, 0 } ++ be32(0xFFFFFFFF))), &.{}, 16, 8, 1);
+}
+
+test "the work budget is four times the image area" {
+    try testing.expectEqual(1 << 26, workBudget(.{}));
+    try testing.expectEqual(1 << 28, workBudget(.{ .width = 8192, .height = 8192 }));
+    try testing.expectEqual(1 << 30, workBudget(.{ .width = 1 << 16, .height = 1 << 16 }));
+    // A generic region of 32768 x 32000 pixels coded in a few bytes, on a
+    // page of 8192 x 8192: within sixteen times the area it was decoded,
+    // pixel by pixel, for eight seconds. Now it is skipped at once.
+    const gpa = testing.allocator;
+    const data = comptime testPageInfo(8192, 8192, 0) ++
+        testSegment(1, Kind.generic_intermediate, &.{}, &(testRegionInfo(32768, 32000, 0, 0, 0) ++ [_]u8{ 0, 3, 0xFF, 0xFD, 0xFF, 2, 0xFE, 0xFE, 0xFE }));
+    const damaged = damaged_segments;
+    var img = try decode(gpa, data, &.{}, .{ .width = 8192, .height = 8192 });
+    img.deinit(gpa);
+    try testing.expectEqual(damaged + 1, damaged_segments);
 }
 
 test "damaged data: what decodes stays, the rest is white" {
