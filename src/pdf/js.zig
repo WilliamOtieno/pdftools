@@ -456,7 +456,7 @@ test "exceptions" {
     try t.expectError(error.ScriptError, "x is not a function", "var x = 1; x();");
     try t.expectError(error.ScriptError, "SyntaxError", "eval('1 +')");
     try t.expectError(error.ScriptError, "syntax error", "var = 1;");
-    try t.expectError(error.ScriptError, "syntax error", "class A {}");
+    try t.expectError(error.ScriptError, "syntax error", "import a from \"b\";");
     // Errors report their line.
     t.d = .{};
     t.budget.begin();
@@ -1088,7 +1088,7 @@ test "ES2015 syntax" {
     try t.expectNum(5, "var k = 'x'; var o = { [k + 'y']: 5 }; o.xy");
     try t.expectStr("f", "var o = { f() {} }; o.f.name");
     try t.expectError(error.ScriptError, "TypeError", "var o = { m() {} }; new o.m();");
-    try t.expectError(error.ScriptError, "syntax error", "class A {}");
+    try t.expectError(error.ScriptError, "syntax error", "import a from \"b\";");
 }
 
 test "generators" {
@@ -1153,6 +1153,32 @@ test "symbols" {
     try t.expectStr("true,1,2,b", "var C = { [Symbol.hasInstance](v) { return v === 1; } }; var A = [1]; A[Symbol.isConcatSpreadable] = false; " ++
         "[1 instanceof C, [].concat(A).length, [].concat([1], [2]).length, 'ab'[Symbol.iterator]().next() && [...'ab'][1]].join()");
     try t.expectStr("𝟘,2", "var r = []; for (var c of '\\ud835\\udfd8') r.push(c); [r[0], '\\ud835\\udfd8'.length].join()");
+}
+
+test "classes" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("3,A,function,false", "class A { constructor(x) { this.x = x; } get y() { return this.x; } static of(x) { return new A(x); } } " ++
+        "[A.of(3).y, A.name, typeof A, Object.keys(A.prototype).length > 0].join()");
+    try t.expectStr("B:2:true:true", "class A { constructor(x) { this.x = x; } who() { return 'A'; } } class B extends A { constructor() { super(2); } who() { return 'B:' + this.x; } } " ++
+        "var b = new B(); [b.who(), b instanceof A, Object.getPrototypeOf(B) === A].join(':')");
+    try t.expectStr("A+B", "class A { m() { return 'A'; } } class B extends A { m() { return super.m() + '+B'; } } new B().m()");
+    try t.expectStr("C,undefined", "var t; function F() { t = new.target; } class C extends F {} new C(); var r = [t.name]; F(); r.push(String(t)); r.join()");
+    try t.expectStr("1,2,3", "class L extends Array {} var l = new L(); l.push(1, 2, 3); l instanceof L && l.join()");
+    try t.expectStr("e,true", "class E extends Error {} var e = new E('e'); [e.message, e instanceof E].join()");
+    // Derived constructors: `this` only after super(), and super() once.
+    try t.expectError(error.ScriptError, "ReferenceError", "class A {} class B extends A { constructor() { this.x = 1; super(); } } new B()");
+    try t.expectError(error.ScriptError, "ReferenceError", "class A {} class B extends A { constructor() { super(); super(); } } new B()");
+    try t.expectError(error.ScriptError, "TypeError", "class A {} A()");
+    try t.expectError(error.ScriptError, "TypeError", "class A extends 1 {}");
+    try t.expectError(error.ScriptError, "syntax error", "class A { constructor() { super(); } }");
+    try t.expectError(error.ScriptError, "syntax error", "class A { constructor() {} constructor() {} }");
+    try t.expectError(error.ScriptError, "syntax error", "function f() { super.x; }");
+    try t.expectError(error.ScriptError, "syntax error", "new.target");
+    try t.expectStr("1,k", "var o = { __proto__: { k() { return 'k'; } }, m() { return super.k(); } }; [1, o.m()].join()");
+    try t.expectStr("0,1", "class A { *g() { yield 0; yield 1; } } [...new A().g()].join()");
+    // A yield in a computed key of a class in a generator.
+    try t.expectStr("m", "function* g() { class C { [yield]() { return 'm'; } } return new C(); } var i = g(); i.next(); i.next('x').value.x()");
 }
 
 test "eval and Function stay inside the sandbox" {

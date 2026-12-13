@@ -48,6 +48,29 @@ pub const Expr = struct {
         /// `yield x` (or `yield* x`, delegating to an iterator) in a
         /// generator.
         yield_: struct { arg: ?*Expr, delegate: bool },
+        class_: *const Class,
+        /// `super.name`, `super[key]` and `super(args)`.
+        super_member: []const u8,
+        super_index: *Expr,
+        super_call: []const *Expr,
+        new_target,
+    };
+};
+
+/// A class definition.
+pub const Class = struct {
+    name: ?[]const u8,
+    heritage: ?*Expr,
+    /// The constructor: the one written or the default one (`implicit`).
+    ctor: *Func,
+    members: []const Member,
+    line: u32,
+
+    pub const Member = struct {
+        key: PropKey,
+        static: bool,
+        kind: PropKind,
+        f: *Func,
     };
 };
 
@@ -168,10 +191,12 @@ pub const Stmt = struct {
         labeled: struct { label: []const u8, body: *Stmt },
         with: struct { obj: *Expr, body: *Stmt },
         debugger,
+        class_: *const Class,
     };
 };
 
-pub const FuncKind = enum { normal, arrow, method, getter, setter };
+/// `ctor`: a class constructor (called only with new).
+pub const FuncKind = enum { normal, arrow, method, getter, setter, ctor };
 
 pub const Param = struct { target: *Pattern, default: ?*Expr };
 
@@ -207,6 +232,10 @@ pub const Func = struct {
     src: []const u8,
     /// The number of parameters before the first default or rest.
     length: u32,
+    /// A class constructor of a class with an `extends` clause.
+    derived: bool = false,
+    /// The default constructor of a class that has none written.
+    implicit: bool = false,
 };
 
 /// A parsed script: the top level as a function.

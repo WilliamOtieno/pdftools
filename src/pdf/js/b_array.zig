@@ -121,15 +121,23 @@ pub fn iterResult(it: *Interp, v: Value, done: bool) Err!Value {
 }
 
 pub fn construct(it: *Interp, c: *const Call) Err!Value {
+    const o = try constructArray(it, c);
+    if (c.new_target) |nt| if (nt != c.callee) {
+        o.proto = try it.protoFromCtor(nt, .array_proto);
+    };
+    return .{ .object = o };
+}
+
+fn constructArray(it: *Interp, c: *const Call) Err!*Object {
     if (c.args.len == 1 and c.args[0] == .number) {
         const x = c.args[0].number;
         const n = num.uint32(x);
         if (@as(f64, @floatFromInt(n)) != x) return it.throwError(.range_error, "invalid array length", .{});
         const o = try it.newArray(&.{});
         o.length = n;
-        return .{ .object = o };
+        return o;
     }
-    return .{ .object = try it.newArray(c.args) };
+    return it.newArray(c.args);
 }
 
 fn isArray(it: *Interp, c: *const Call) Err!Value {

@@ -85,14 +85,27 @@ fn globalDeclarations(it: *Interp, vars: []const []const u8, funcs: []const *ast
     }
 }
 
-const Saved = struct { this: Value, strict: bool, var_env: *Env, in_params: bool, flow: I.Flow, label: ?[]const u8, ret: Value };
+const Saved = struct {
+    this: Value,
+    strict: bool,
+    var_env: *Env,
+    in_params: bool,
+    flow: I.Flow,
+    label: ?[]const u8,
+    ret: Value,
+    this_cell: ?*I.ThisCell,
+    new_target: ?*Object,
+    active: ?*Object,
+    home: ?*Object,
+    in_fn: bool,
+};
 
 /// Save the running code's state for a call (or eval), which starts with
 /// no completion of its own: a call may come while a break, continue
 /// or return is on its way (closing an iterator), which it must not
 /// see or lose.
 fn save(it: *Interp) Saved {
-    const s: Saved = .{ .this = it.this_val, .strict = it.strict, .var_env = it.var_env, .in_params = it.in_params, .flow = it.flow, .label = it.label, .ret = it.ret };
+    const s: Saved = .{ .this = it.this_val, .strict = it.strict, .var_env = it.var_env, .in_params = it.in_params, .flow = it.flow, .label = it.label, .ret = it.ret, .this_cell = it.this_cell, .new_target = it.new_target, .active = it.active, .home = it.home, .in_fn = it.in_fn };
     it.flow = .normal;
     it.label = null;
     return s;
@@ -106,24 +119,50 @@ fn restore(it: *Interp, s: Saved) void {
     it.flow = s.flow;
     it.label = s.label;
     it.ret = s.ret;
+    it.this_cell = s.this_cell;
+    it.new_target = s.new_target;
+    it.active = s.active;
+    it.home = s.home;
+    it.in_fn = s.in_fn;
 }
+
+/// How a function is entered: with new (new.target), and for a derived
+/// constructor the cell its `this` will be in.
+pub const CallCtx = struct { new_target: ?*Object = null, cell: ?*I.ThisCell = null };
 
 /// Call a script function (ES5 10.4.3 and the declaration binding
 /// instantiation of 10.5, with ES2015 parameters).
 pub fn callScript(it: *Interp, fo: *Object, f: *const ast.Func, parent: *Env, this: Value, args: []const Value) Err!Value {
+    return callScriptIn(it, fo, f, parent, this, args, .{});
+}
+
+pub fn callScriptIn(it: *Interp, fo: *Object, f: *const ast.Func, parent: *Env, this: Value, args: []const Value, ctx: CallCtx) Err!Value {
     const saved = save(it);
     defer restore(it, saved);
     it.strict = f.strict;
     it.in_params = false;
     if (f.kind == .arrow) {
-        it.this_val = this;
-    } else if (f.strict) {
-        it.this_val = this;
-    } else it.this_val = switch (this) {
-        .undefined, .null => .{ .object = it.global },
-        .object => this,
-        else => .{ .object = try it.toObject(this) },
-    };
+        const l = fo.data.func.script.lex.?;
+        it.this_val = l.this;
+        it.this_cell = l.cell;
+        it.new_target = l.new_target;
+        it.active = l.active;
+        it.home = l.home;
+        it.in_fn = l.in_fn;
+    } else {
+        if (f.strict) {
+            it.this_val = this;
+        } else it.this_val = switch (this) {
+            .undefined, .null => .{ .object = it.global },
+            .object => this,
+            else => .{ .object = try it.toObject(this) },
+        };
+        it.this_cell = ctx.cell;
+        it.new_target = ctx.new_target;
+        it.active = fo;
+        it.home = fo.data.func.script.home;
+        it.in_fn = true;
+    }
     const env = try it.a.create(Env);
     env.* = .{ .parent = parent };
     const with_args = needsArguments(f);
@@ -294,7 +333,13 @@ pub fn evalScript(it: *Interp, src: []const u8) Err!Value {
 pub fn evalCode(it: *Interp, env0: *Env, src: []const u8, direct: bool) Err!Value {
     var d: sandbox.Diag = .{};
     try it.step(src.len / 32 + 1);
-    const script = parse.parse(it.a, src, &d, .{ .strict = direct and it.strict, .budget = it.budget }) catch |e| switch (e) {
+    const script = parse.parse(it.a, src, &d, .{
+        .strict = direct and it.strict,
+        .budget = it.budget,
+        .super_prop = direct and it.home != null,
+        .super_call = direct and it.this_cell != null,
+        .new_target = direct and it.in_fn,
+    }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooDeep => return error.TooDeep,
         error.ScriptError => return it.throwError(.syntax_error, "{s}", .{stripPrefix(d.message)}),
@@ -413,9 +458,12 @@ pub fn scriptObject(it: *Interp, key: *const anyopaque, text: []const u8, javasc
 pub const Gen = struct {
     state: enum { start, suspended, running, done } = .start,
     f: *const ast.Func,
-    /// The scope of the body, and its `this`.
+    /// The scope of the body, its `this`, and its function and home
+    /// object (for super).
     env: *Env,
     this: Value,
+    home: ?*Object = null,
+    active: ?*Object = null,
     /// Innermost first.
     frames: std.ArrayList(Frame) = .empty,
     /// How it is resumed: next(sent), throw(sent) or return(sent).
@@ -467,6 +515,7 @@ const Site = enum {
     bind_object,
     yield_point,
     delegate,
+    class_,
 };
 
 /// What a construct (`node` at `site`) had done when a yield inside it
@@ -533,7 +582,7 @@ fn lostTrack(it: *Interp) Err {
 /// Constructs that cannot hold a yield (met while resuming: lostTrack).
 fn checkRewind(it: *Interp, e: *const Expr) Err!void {
     switch (e.data) {
-        .num, .str, .true_, .false_, .null_, .this, .ident, .func, .regex => return lostTrack(it),
+        .num, .str, .true_, .false_, .null_, .this, .ident, .func, .regex, .new_target, .super_member => return lostTrack(it),
         else => {},
     }
 }
@@ -542,7 +591,7 @@ fn makeGenerator(it: *Interp, fo: *Object, f: *const ast.Func, env: *Env) Err!Va
     const pv = try it.get(fo, .{ .str = "prototype" });
     const proto = if (pv == .object) pv.object else try it.intrinsic(.generator_proto);
     const g = try it.a.create(Gen);
-    g.* = .{ .f = f, .env = env, .this = it.this_val };
+    g.* = .{ .f = f, .env = env, .this = it.this_val, .home = it.home, .active = it.active };
     const o = try it.newObject(proto);
     o.data = .{ .generator = g };
     return .{ .object = o };
@@ -572,6 +621,11 @@ pub fn resumeGen(it: *Interp, g: *Gen, mode: Resume, v: Value) Err!Value {
         it.rewinding = saved_rewinding;
     }
     it.this_val = g.this;
+    it.this_cell = null;
+    it.new_target = null;
+    it.active = g.active;
+    it.home = g.home;
+    it.in_fn = true;
     it.strict = g.f.strict;
     it.var_env = g.env;
     it.in_params = false;
@@ -905,6 +959,11 @@ fn execStmtIn(it: *Interp, env: *Env, s: *const Stmt) Err!?Value {
                 it.label = null;
             }
             return r;
+        },
+        .class_ => |c| {
+            const f = try evalClass(it, env, c, s, null);
+            try initBinding(it, env, c.name.?, .{ .object = f });
+            return null;
         },
         .with => |w| {
             var e: *Env = undefined;
@@ -1614,6 +1673,7 @@ pub fn bindPattern(it: *Interp, env: *Env, pat: *const Pattern, v: Value, mode: 
 const LRef = union(enum) {
     ident: struct { ref: Ref, name: []const u8 },
     prop: struct { base: Value, key: Value },
+    super_: SuperRef,
     other: *const Expr,
 };
 
@@ -1626,6 +1686,7 @@ fn evalLRef(it: *Interp, env: *Env, target: *const Expr) Err!LRef {
             const key = evalExpr(it, env, ix.key) catch |e| return saveFrame(it, e, target, .lref, .{ .a = base });
             break :blk .{ .prop = .{ .base = base, .key = key } };
         },
+        .super_member, .super_index => .{ .super_ = try superRef(it, env, target) },
         else => .{ .other = target },
     };
 }
@@ -1648,6 +1709,7 @@ fn putLRef(it: *Interp, env: *Env, ref: LRef, v: Value) Err!void {
             try checkCoercible(it, p.base, p.key);
             try it.putV(p.base, try it.toKey(p.key), v, it.strict);
         },
+        .super_ => |r| try putSuper(it, r, v),
         .other => |e| try assignTo(it, env, e, v),
     }
 }
@@ -1667,6 +1729,7 @@ fn assignTo(it: *Interp, env: *Env, target: *const Expr, v: Value) Err!void {
             try it.putV(base, try it.toKey(kv), v, it.strict);
         },
         .pattern => |p| try bindPattern(it, env, p, v, .assign),
+        .super_member, .super_index => try putSuper(it, try superRef(it, env, target), v),
         else => return it.throwError(.reference_error, "invalid assignment target", .{}),
     }
 }
@@ -1684,6 +1747,9 @@ fn checkCoercible(it: *Interp, base: Value, key: Value) Err!void {
 fn evalNamed(it: *Interp, env: *Env, e: *const Expr, name: ?[]const u8) Err!Value {
     if (name) |n| if (e.data == .func and e.data.func.name == null) {
         return .{ .object = try it.newClosure(e.data.func, env, n) };
+    };
+    if (name) |n| if (e.data == .class_ and e.data.class_.name == null) {
+        return .{ .object = try evalClass(it, env, e.data.class_, e, n) };
     };
     return evalExpr(it, env, e);
 }
@@ -1727,7 +1793,11 @@ pub fn evalExpr(it: *Interp, env: *Env, e: *const Expr) Err!Value {
         .true_ => return Value.bool_(true),
         .false_ => return Value.bool_(false),
         .null_ => return .null,
-        .this => return it.this_val,
+        .this => return thisValue(it),
+        .new_target => return if (it.new_target) |nt| .{ .object = nt } else .undefined,
+        .class_ => |c| return .{ .object = try evalClass(it, env, c, e, null) },
+        .super_member, .super_index => return getSuper(it, try superRef(it, env, e)),
+        .super_call => |args| return evalSuperCall(it, env, e, args),
         .ident => |name| return getIdent(it, env, name),
         else => {},
     }
@@ -1864,6 +1934,13 @@ pub fn evalExpr(it: *Interp, env: *Env, e: *const Expr) Err!Value {
                     try it.putV(base, key, Value.num(new), it.strict);
                     break :blk .{ old, new };
                 },
+                .super_member, .super_index => blk: {
+                    const r = try superRef(it, env, u.target);
+                    const old = try it.toNumber(try getSuper(it, r));
+                    const new = if (u.inc) old + 1 else old - 1;
+                    try putSuper(it, r, Value.num(new));
+                    break :blk .{ old, new };
+                },
                 else => {
                     _ = try evalExpr(it, env, u.target);
                     return it.throwError(.reference_error, "invalid increment target", .{});
@@ -1946,7 +2023,23 @@ fn evalAssign(it: *Interp, env: *Env, e: *const Expr, op: ?ast.BinOp, target: *c
             try putRef(it, ref, name, v);
             return v;
         },
-        .member, .index => {
+        .member, .index, .super_member, .super_index => {
+            if (op != null and (target.data == .super_member or target.data == .super_index)) {
+                var r: SuperRef = undefined;
+                var old: Value = undefined;
+                if (fr) |x| {
+                    r = .{ .base = if (x.a == .object) x.a.object else null, .key = x.key, .this = x.b };
+                    old = x.opt.?;
+                } else {
+                    r = try superRef(it, env, target);
+                    old = try getSuper(it, r);
+                }
+                const rv = evalExpr(it, env, value) catch |err|
+                    return saveFrame(it, err, e, .assign, .{ .a = if (r.base) |b| .{ .object = b } else .null, .key = r.key, .b = r.this, .opt = old });
+                const v = try binary(it, op.?, old, rv);
+                try putSuper(it, r, v);
+                return v;
+            }
             if (op) |o| {
                 var base: Value = undefined;
                 var key: Key = undefined;
@@ -1986,6 +2079,144 @@ fn evalAssign(it: *Interp, env: *Env, e: *const Expr, op: ?ast.BinOp, target: *c
 }
 
 /// The arguments of a call or `new` (`node`).
+// Classes and super
+
+/// `this`: in a derived constructor, only once super() has bound it.
+fn thisValue(it: *Interp) Err!Value {
+    if (it.this_cell) |c| {
+        if (!c.init) return it.throwError(.reference_error, "'this' before super() in a derived constructor", .{});
+        return c.value;
+    }
+    return it.this_val;
+}
+
+/// A super property reference: the prototype of the home object, the
+/// key, and the `this` it is used with.
+const SuperRef = struct { base: ?*Object, key: Key, this: Value };
+
+/// The this binding, then the key's value, then the base (GetSuperBase),
+/// then the key made a property key.
+fn superRef(it: *Interp, env: *Env, e: *const Expr) Err!SuperRef {
+    const this = try thisValue(it);
+    const kv: Value = switch (e.data) {
+        .super_member => |n| Value.str(n),
+        .super_index => |k| try evalExpr(it, env, k),
+        else => unreachable,
+    };
+    const home = it.home orelse return it.throwError(.syntax_error, "'super' outside a method", .{});
+    const base = try it.getProto(home);
+    return .{ .base = base, .key = try it.toKey(kv), .this = this };
+}
+
+fn getSuper(it: *Interp, r: SuperRef) Err!Value {
+    const b = r.base orelse {
+        var buf: [10]u8 = undefined;
+        return it.throwError(.type_error, "cannot read property '{s}' of null (super)", .{it.keyText(r.key, &buf)});
+    };
+    return it.getWith(b, r.key, r.this);
+}
+
+fn putSuper(it: *Interp, r: SuperRef, v: Value) Err!void {
+    const b = r.base orelse {
+        var buf: [10]u8 = undefined;
+        return it.throwError(.type_error, "cannot set property '{s}' of null (super)", .{it.keyText(r.key, &buf)});
+    };
+    if (!try it.setWith(b, r.key, v, r.this) and it.strict) _ = try it.reject(true, r.key, "assign to");
+}
+
+/// super(args): the parent class constructs `this`.
+fn evalSuperCall(it: *Interp, env: *Env, e: *const Expr, args_e: []const *Expr) Err!Value {
+    const active = it.active orelse return it.throwError(.syntax_error, "'super()' outside a constructor", .{});
+    const parent = try it.getProto(active);
+    const args = try evalArgs(it, env, args_e, e);
+    const p = parent orelse return it.throwError(.type_error, "the parent class is not a constructor", .{});
+    if (!p.isCtor()) return it.throwError(.type_error, "the parent class is not a constructor", .{});
+    const nt = it.new_target orelse return it.throwError(.syntax_error, "'super()' outside a constructor", .{});
+    const r = try it.constructWith(p, args, nt);
+    const cell = it.this_cell orelse return it.throwError(.syntax_error, "'super()' outside a constructor", .{});
+    if (cell.init) return it.throwError(.reference_error, "super() called twice", .{});
+    cell.value = r;
+    cell.init = true;
+    return r;
+}
+
+/// ClassDefinitionEvaluation (ES2015 14.5.14). Resumable: a yield may be
+/// in the heritage (phase 0) or a computed key (phase 1).
+fn evalClass(it: *Interp, env: *Env, c: *const ast.Class, node: *const anyopaque, name: ?[]const u8) Err!*Object {
+    const was_strict = it.strict;
+    it.strict = true;
+    defer it.strict = was_strict;
+    var phase: u8 = 0;
+    var cenv: *Env = undefined;
+    var f: *Object = undefined;
+    var proto: *Object = undefined;
+    var i: usize = 0;
+    if (resumed(it, node, .class_)) |fr| {
+        phase = fr.phase;
+        cenv = fr.env.?;
+        i = fr.i;
+        if (phase == 1) {
+            f = fr.a.object;
+            proto = fr.b.object;
+        }
+    } else {
+        cenv = try it.a.create(Env);
+        cenv.* = .{ .parent = env };
+        if (c.name) |n| _ = try cenv.add(it.a, .{ .name = n, .init = false, .mutable = false, .lexical = true });
+    }
+    if (phase == 0) {
+        var proto_parent: ?*Object = try it.intrinsic(.object_proto);
+        var ctor_parent = try it.intrinsic(.function_proto);
+        if (c.heritage) |h| {
+            const sv = evalExpr(it, cenv, h) catch |err| return saveFrame(it, err, node, .class_, .{ .env = cenv });
+            it.line = c.line;
+            if (sv == .null) {
+                proto_parent = null;
+            } else {
+                if (sv != .object or !sv.object.isCtor()) return it.throwError(.type_error, "a class can extend only a constructor or null", .{});
+                const pp = try it.get(sv.object, .{ .str = "prototype" });
+                if (pp == .object) {
+                    proto_parent = pp.object;
+                } else if (pp == .null) {
+                    proto_parent = null;
+                } else return it.throwError(.type_error, "the prototype of the parent class is neither an object nor null", .{});
+                ctor_parent = sv.object;
+            }
+        }
+        proto = try it.newObject(proto_parent);
+        f = try it.newClosure(c.ctor, cenv, name orelse c.name orelse "");
+        f.proto = ctor_parent;
+        f.data.func.script.home = proto;
+        try it.materialize(f);
+        _ = try f.props.add(it.a, .{ .key = "prototype", .value = .{ .object = proto }, .attrs = Attrs.none });
+        _ = try proto.props.add(it.a, .{ .key = "constructor", .value = .{ .object = f }, .attrs = Attrs.hidden });
+        phase = 1;
+    }
+    while (i < c.members.len) : (i += 1) {
+        const m = c.members[i];
+        const target = if (m.static) f else proto;
+        const key: Key = switch (m.key) {
+            .name => |n| Key.of(n),
+            .computed => |x| try it.toKey(evalExpr(it, cenv, x) catch |err|
+                return saveFrame(it, err, node, .class_, .{ .env = cenv, .phase = 1, .i = i, .a = .{ .object = f }, .b = .{ .object = proto } })),
+        };
+        const fo = try it.newClosure(m.f, cenv, if (m.key == .computed) try it.keyName(key) else null);
+        fo.data.func.script.home = target;
+        const d: Desc = switch (m.kind) {
+            .get => .{ .get = .{ .object = fo }, .enumerable = false, .configurable = true },
+            .set => .{ .set = .{ .object = fo }, .enumerable = false, .configurable = true },
+            else => .{ .value = .{ .object = fo }, .writable = true, .enumerable = false, .configurable = true },
+        };
+        _ = try it.defineOwn(target, key, d, true);
+    }
+    if (c.name) |n| {
+        const bi = cenv.find(n).?;
+        cenv.binds.items[bi].value = .{ .object = f };
+        cenv.binds.items[bi].init = true;
+    }
+    return f;
+}
+
 fn evalArgs(it: *Interp, env: *Env, args: []const *Expr, node: *const Expr) Err![]const Value {
     if (args.len == 0) return &.{};
     var out: std.ArrayList(Value) = .empty;
@@ -2037,6 +2268,11 @@ fn evalCall(it: *Interp, env: *Env, e: *const Expr) Err!Value {
                 f = try it.getV(base, key);
                 this = base;
             },
+            .super_member, .super_index => {
+                const r = try superRef(it, env, c.callee);
+                f = try getSuper(it, r);
+                this = r.this;
+            },
             .ident => |name| {
                 const ref = try resolve(it, env, name);
                 f = try getRef(it, ref, name);
@@ -2086,14 +2322,16 @@ fn evalObject(it: *Interp, env: *Env, props: []const ast.Prop, e: *const Expr) E
                     continue;
                 }
                 const name: ?[]const u8 = try it.keyName(key);
-                const v = if (p.method)
-                    Value{ .object = try it.newClosure(p.value.data.func, env, if (p.key == .computed) name else null) }
-                else
-                    evalNamed(it, env, p.value, name) catch |err| return saveFrame(it, err, e, .object, .{ .a = .{ .object = o }, .i = k, .phase = 1, .key = key });
+                const v = if (p.method) blk: {
+                    const fo = try it.newClosure(p.value.data.func, env, if (p.key == .computed) name else null);
+                    fo.data.func.script.home = o;
+                    break :blk Value{ .object = fo };
+                } else evalNamed(it, env, p.value, name) catch |err| return saveFrame(it, err, e, .object, .{ .a = .{ .object = o }, .i = k, .phase = 1, .key = key });
                 _ = try it.defineOwn(o, key, Desc.data(v, Attrs.all), false);
             },
             .get, .set => {
                 const f = try it.newClosure(p.value.data.func, env, if (p.key == .computed) try it.keyName(key) else null);
+                f.data.func.script.home = o;
                 var d: Desc = .{ .enumerable = true, .configurable = true };
                 if (p.kind == .get) d.get = .{ .object = f } else d.set = .{ .object = f };
                 _ = try it.defineOwn(o, key, d, false);
@@ -2120,6 +2358,10 @@ fn evalUnary(it: *Interp, env: *Env, op: ast.UnOp, x: *const Expr) Err!Value {
             return Value.str(I.Interp.typeOf(try evalExpr(it, env, x)));
         },
         .delete => switch (x.data) {
+            .super_member, .super_index => {
+                _ = try superRef(it, env, x);
+                return it.throwError(.reference_error, "cannot delete a super property", .{});
+            },
             .ident => |name| {
                 switch (try resolve(it, env, name)) {
                     .binding => |b| {

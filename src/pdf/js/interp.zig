@@ -270,14 +270,30 @@ pub const Native = struct {
     fname: ?[]const u8 = null,
 };
 
+/// The `this` of a derived class's constructor: none until super()
+/// binds it.
+pub const ThisCell = struct { value: Value = .undefined, init: bool = false };
+
+/// What an arrow function takes from the code it is defined in.
+pub const Lexical = struct {
+    this: Value,
+    cell: ?*ThisCell,
+    new_target: ?*Object,
+    active: ?*Object,
+    home: ?*Object,
+    in_fn: bool,
+};
+
 pub const Func = union(enum) {
     script: struct {
         f: *const ast.Func,
         env: *Env,
-        /// The `this` of an arrow function.
-        this: Value = .undefined,
         /// The name given by where an anonymous function was defined.
         name: ?[]const u8 = null,
+        /// The object a method is defined on ([[HomeObject]], for super).
+        home: ?*Object = null,
+        /// An arrow function's `this`, new.target and super.
+        lex: ?*const Lexical = null,
     },
     native: struct {
         f: NativeFn,
@@ -337,7 +353,7 @@ pub const Object = struct {
     pub fn isCtor(o: *const Object) bool {
         return switch (o.data) {
             .func => |f| switch (f) {
-                .script => |s| s.f.kind == .normal and !s.f.generator,
+                .script => |s| (s.f.kind == .normal or s.f.kind == .ctor) and !s.f.generator,
                 .native => |n| n.ctor,
                 .bound => |b| b.target.isCtor(),
                 .host => false,
@@ -515,6 +531,14 @@ pub const Interp = struct {
     /// on the way back to where it stopped (exec.zig).
     gen: ?*exec.Gen = null,
     rewinding: bool = false,
+    /// The running function's `this` when it is a derived constructor's,
+    /// its new.target, the function itself (for super()), its home
+    /// object (for super.x), and whether code runs in a function at all.
+    this_cell: ?*ThisCell = null,
+    new_target: ?*Object = null,
+    active: ?*Object = null,
+    home: ?*Object = null,
+    in_fn: bool = false,
     /// Every symbol, by number (its key); the well-known ones first.
     symbols: std.ArrayList(*Symbol) = .empty,
     /// Symbol.for's.
@@ -660,7 +684,12 @@ pub const Interp = struct {
     pub fn newClosure(it: *Interp, f: *const ast.Func, env: *Env, name: ?[]const u8) Err!*Object {
         const o = try it.newObject(try it.intrinsic(if (f.generator) .generator_function_proto else .function_proto));
         o.class = .function;
-        o.data = .{ .func = .{ .script = .{ .f = f, .env = env, .this = if (f.kind == .arrow) it.this_val else .undefined, .name = name } } };
+        o.data = .{ .func = .{ .script = .{ .f = f, .env = env, .name = name } } };
+        if (f.kind == .arrow) {
+            const l = try it.a.create(Lexical);
+            l.* = .{ .this = it.this_val, .cell = it.this_cell, .new_target = it.new_target, .active = it.active, .home = it.home, .in_fn = it.in_fn };
+            o.data.func.script.lex = l;
+        }
         o.fn_pending = true;
         return o;
     }
@@ -1149,6 +1178,31 @@ pub const Interp = struct {
         _ = try it.defineOwn(o, key, Desc.data(v, Attrs.all), throw);
     }
 
+    /// [[Set]](key, v, receiver) (ES2015 9.1.9): false when refused.
+    pub fn setWith(it: *Interp, o: *Object, key: Key, v: Value, receiver: Value) Err!bool {
+        var cur = o;
+        var n: usize = 0;
+        const own: Own = while (true) {
+            if (try it.getOwn(cur, key)) |p| break p;
+            cur = (try it.getProto(cur)) orelse break .{ .attrs = Attrs.all };
+            n += 1;
+            if (n % 64 == 0) try it.step(1);
+        };
+        if (own.attrs.accessor) {
+            const setter = own.setter orelse return false;
+            _ = try it.call(.{ .object = setter }, receiver, &.{v});
+            return true;
+        }
+        if (!own.attrs.writable) return false;
+        if (receiver != .object) return false;
+        const r = receiver.object;
+        if (try it.getOwn(r, key)) |ex| {
+            if (ex.attrs.accessor or !ex.attrs.writable) return false;
+            return it.defineOwn(r, key, .{ .value = v }, false);
+        }
+        return it.defineOwn(r, key, Desc.data(v, Attrs.all), false);
+    }
+
     /// PutValue on any base: primitives (ES5 8.7.2).
     pub fn putV(it: *Interp, base: Value, key: Key, v: Value, throw: bool) Err!void {
         switch (base) {
@@ -1510,8 +1564,13 @@ pub const Interp = struct {
     }
 
     pub fn construct(it: *Interp, f: *Object, args: []const Value) Err!Value {
+        return it.constructWith(f, args, f);
+    }
+
+    /// [[Construct]](args, newTarget).
+    pub fn constructWith(it: *Interp, f: *Object, args: []const Value, new_target: *Object) Err!Value {
         if (!f.isCtor()) return it.throwError(.type_error, "not a constructor", .{});
-        return it.callObj(f, .undefined, args, f);
+        return it.callObj(f, .undefined, args, new_target);
     }
 
     fn callObj(it: *Interp, fo: *Object, this: Value, args: []const Value, new_target: ?*Object) Err!Value {
@@ -1528,7 +1587,7 @@ pub const Interp = struct {
             },
             .bound => |b| {
                 const all = try std.mem.concat(it.a, Value, &.{ b.args, args });
-                if (new_target != null) return it.construct(b.target, all);
+                if (new_target) |nt| return it.constructWith(b.target, all, if (nt == fo) b.target else nt);
                 return it.callObj(b.target, b.this, all, null);
             },
             .host => |m| {
@@ -1540,13 +1599,28 @@ pub const Interp = struct {
             },
             .script => |s| {
                 if (new_target) |nt| {
-                    const pv = try it.get(nt, .{ .str = "prototype" });
-                    const proto = if (pv == .object) pv.object else try it.intrinsic(.object_proto);
+                    if (s.f.derived) {
+                        if (s.f.implicit) {
+                            // constructor(...args) { super(...args); }
+                            const parent = try it.getProto(fo);
+                            if (parent == null or !parent.?.isCtor()) return it.throwError(.type_error, "the parent class is not a constructor", .{});
+                            return it.constructWith(parent.?, args, nt);
+                        }
+                        const cell = try it.a.create(ThisCell);
+                        cell.* = .{};
+                        const r = try exec.callScriptIn(it, fo, s.f, s.env, .undefined, args, .{ .new_target = nt, .cell = cell });
+                        if (r == .object) return r;
+                        if (r != .undefined) return it.throwError(.type_error, "a derived constructor returned neither an object nor undefined", .{});
+                        if (!cell.init) return it.throwError(.reference_error, "a derived constructor must call super() before it returns", .{});
+                        return cell.value;
+                    }
+                    const proto = try it.protoFromCtor(nt, .object_proto);
                     const obj = try it.newObject(proto);
-                    const r = try exec.callScript(it, fo, s.f, s.env, .{ .object = obj }, args);
+                    const r = try exec.callScriptIn(it, fo, s.f, s.env, .{ .object = obj }, args, .{ .new_target = nt });
                     return if (r == .object) r else .{ .object = obj };
                 }
-                return exec.callScript(it, fo, s.f, s.env, if (s.f.kind == .arrow) s.this else this, args);
+                if (s.f.kind == .ctor) return it.throwError(.type_error, "a class constructor cannot be called without new", .{});
+                return exec.callScript(it, fo, s.f, s.env, this, args);
             },
         }
     }

@@ -125,7 +125,9 @@ pub fn construct(it: *Interp, c: *const Call) Err!Value {
             t = if (p == .string) parseDate(p.string) else timeClip(try it.toNumber(p));
         }
     } else t = try fromParts(it, c.args);
-    return .{ .object = try newDate(it, t) };
+    const o = try newDate(it, t);
+    o.proto = try it.protoFromCtor(c.new_target.?, .date_proto);
+    return .{ .object = o };
 }
 
 /// Date.parse: ISO 8601 (as toISOString writes) and the common US forms

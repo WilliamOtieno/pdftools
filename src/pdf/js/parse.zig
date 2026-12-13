@@ -37,6 +37,11 @@ pub const Options = struct {
     eval: bool = false,
     /// Checks the native stack while parsing (parsing during a run).
     budget: ?*const sandbox.Budget = null,
+    /// Eval code in a method (`super.x`), a derived constructor
+    /// (`super()`) or a function (`new.target`).
+    super_prop: bool = false,
+    super_call: bool = false,
+    new_target: bool = false,
 };
 
 const Label = struct { name: []const u8, loop: bool };
@@ -60,6 +65,11 @@ const FnCtx = struct {
     yield_kw: bool = false,
     /// ... and an error as an operator too (parameters).
     no_yield: bool = false,
+    /// `super.x` is allowed (methods and what is inside them), `super()`
+    /// (derived constructors), `new.target` (functions).
+    super_prop: bool = false,
+    super_call: bool = false,
+    new_target: bool = false,
 };
 
 const BlockCtx = struct {
@@ -91,6 +101,8 @@ pub const Parser = struct {
     cover_init: u32 = 0,
     /// What the last cover-only construct was.
     cover_msg: []const u8 = "invalid shorthand property initializer",
+    /// The constructor about to be parsed is a derived class's.
+    derived_ctor: bool = false,
 
     // Tokens
 
@@ -319,10 +331,99 @@ pub const Parser = struct {
             .kw_function => return p.functionDeclaration(false),
             .kw_const => return p.lexicalDeclaration(),
             .ident => if (p.isName("let") and try p.letStartsDeclaration()) return p.lexicalDeclaration(),
-            .kw_class => return p.fail("classes are not supported", .{}),
+            .kw_class => return p.classDeclaration(),
             else => {},
         }
         return p.statement(&.{});
+    }
+
+    fn classDeclaration(p: *Parser) Error!*Stmt {
+        const t = p.tok;
+        try p.advance();
+        if (p.tok.tag != .ident) return p.err("a class name");
+        const name = p.tok.name();
+        try p.checkClassName(name, p.tok.line);
+        try p.advance();
+        try p.declareLex(name, .class, t.line);
+        return p.newStmt(t.line, .{ .class_ = try p.classTail(t, name) });
+    }
+
+    /// A class's name binds in strict code.
+    fn checkClassName(p: *Parser, name: []const u8, line: u32) Error!void {
+        const was = p.fc.strict;
+        p.fc.strict = true;
+        defer p.fc.strict = was;
+        try p.checkBinding(name, line);
+    }
+
+    /// The heritage and body of a class (after its name), all strict.
+    fn classTail(p: *Parser, t: Token, name: ?[]const u8) Error!*const ast.Class {
+        const was_strict = p.fc.strict;
+        p.fc.strict = true;
+        defer p.fc.strict = was_strict;
+        var heritage: ?*Expr = null;
+        if (try p.eat(.kw_extends)) {
+            const before = p.cover_init;
+            var e = if (p.tok.tag == .kw_new) try p.newExpression() else try p.primary();
+            e = try p.callTail(e, true, before);
+            try p.checkCoverSince(before);
+            heritage = e;
+        }
+        _ = try p.expect(.lbrace, "{");
+        var members: std.ArrayList(ast.Class.Member) = .empty;
+        var ctor: ?*Func = null;
+        while (p.tok.tag != .rbrace) {
+            if (try p.eat(.semi)) continue;
+            var static = false;
+            if (p.tok.tag == .ident and !p.tok.escaped and std.mem.eql(u8, p.tok.name(), "static") and (try p.peek2()).tag != .lparen) {
+                try p.advance();
+                static = true;
+            }
+            const kt = p.tok;
+            var kind: ast.PropKind = .init;
+            var generator = false;
+            if (kt.tag == .ident and !kt.escaped and (std.mem.eql(u8, kt.name(), "get") or std.mem.eql(u8, kt.name(), "set")) and (try p.peek2()).tag != .lparen) {
+                try p.advance();
+                kind = if (std.mem.eql(u8, kt.name(), "get")) .get else .set;
+            } else if (kt.tag == .star) {
+                try p.advance();
+                generator = true;
+            }
+            const key = try p.propertyName();
+            if (p.tok.tag != .lparen) return p.err("(");
+            if (!static and key == .name and std.mem.eql(u8, key.name, "constructor")) {
+                if (kind != .init or generator) return p.fail("a class constructor that is an accessor or a generator", .{});
+                if (ctor != null) return p.fail("a second class constructor", .{});
+                p.derived_ctor = heritage != null;
+                const f = p.functionRest(kt.start, kt.line, name, .ctor, false, false) catch |e| {
+                    p.derived_ctor = false;
+                    return e;
+                };
+                p.derived_ctor = false;
+                f.derived = heritage != null;
+                ctor = f;
+                continue;
+            }
+            if (static and key == .name and std.mem.eql(u8, key.name, "prototype")) return p.fail("a static method named prototype", .{});
+            const fkind: ast.FuncKind = switch (kind) {
+                .get => .getter,
+                .set => .setter,
+                else => .method,
+            };
+            const f = try p.functionRest(kt.start, kt.line, keyName(key), fkind, false, generator);
+            try members.append(p.a, .{ .key = key, .static = static, .kind = kind, .f = f });
+        }
+        const close = try p.expect(.rbrace, "}");
+        const src = p.lx.src[t.start..close.end];
+        const f = ctor orelse blk: {
+            const d = try p.a.create(Func);
+            d.* = .{ .name = name, .kind = .ctor, .params = &.{}, .body = &.{}, .strict = true, .simple = true, .param_names = &.{}, .vars = &.{}, .funcs = &.{}, .lex = &.{}, .uses_args = false, .has_eval = false, .line = t.line, .src = src, .length = 0, .derived = heritage != null, .implicit = true };
+            break :blk d;
+        };
+        f.src = src;
+        const c = try p.a.create(ast.Class);
+        c.* = .{ .name = name, .heritage = heritage, .ctor = f, .members = try members.toOwnedSlice(p.a), .line = t.line };
+        return c;
     }
 
     fn letStartsDeclaration(p: *Parser) Error!bool {
@@ -436,7 +537,7 @@ pub const Parser = struct {
             },
             .kw_function => return p.fail("a function declaration here", .{}),
             .kw_class, .kw_const => return p.fail("a declaration here", .{}),
-            .kw_enum, .kw_export, .kw_import, .kw_super, .kw_extends => return p.fail("'{s}' is reserved", .{p.lx.src[t.start..t.end]}),
+            .kw_enum, .kw_export, .kw_import, .kw_extends => return p.fail("'{s}' is reserved", .{p.lx.src[t.start..t.end]}),
             .ident => {
                 if (p.isName("let")) {
                     const n = try p.peek2();
@@ -813,7 +914,12 @@ pub const Parser = struct {
         defer p.cover_init = outer_cover;
         const top = try p.a.create(BlockCtx);
         top.* = .{ .parent = null, .top = true };
-        var ctx: FnCtx = .{ .parent = p.fc, .strict = p.fc.strict, .is_fn = true, .top = top, .yield_kw = generator, .no_yield = generator };
+        var ctx: FnCtx = .{ .parent = p.fc, .strict = p.fc.strict, .is_fn = true, .top = top, .yield_kw = generator, .no_yield = generator, .new_target = true };
+        ctx.super_prop = switch (kind) {
+            .method, .getter, .setter, .ctor => true,
+            .normal, .arrow => false,
+        };
+        ctx.super_call = kind == .ctor and p.derived_ctor;
         const saved_fc = p.fc;
         const saved_bc = p.bc;
         p.fc = &ctx;
@@ -1108,7 +1214,7 @@ pub const Parser = struct {
                 if (p.strict() and (std.mem.eql(u8, name, "eval") or std.mem.eql(u8, name, "arguments")))
                     return p.failAt(line, "syntax error: cannot assign to eval or arguments in strict mode");
             },
-            .member, .index => {},
+            .member, .index, .super_member, .super_index => {},
             .call => if (p.strict()) return p.failAt(line, "syntax error: invalid assignment target"),
             else => return p.failAt(line, "syntax error: invalid assignment target"),
         }
@@ -1124,7 +1230,7 @@ pub const Parser = struct {
                 try p.checkSimpleTarget(e, e.line);
                 return p.newPat(.{ .ident = name });
             },
-            .member, .index => return p.newPat(.{ .expr = e }),
+            .member, .index, .super_member, .super_index => return p.newPat(.{ .expr = e }),
             .call => {
                 if (p.strict() or !for_head) return p.failAt(e.line, "syntax error: invalid assignment target");
                 return p.newPat(.{ .expr = e });
@@ -1241,7 +1347,7 @@ pub const Parser = struct {
         top.* = .{ .parent = null, .top = true };
         // `yield` in the parameters of an arrow function in a generator
         // is an error; its body is no generator.
-        var ctx: FnCtx = .{ .parent = p.fc, .strict = p.fc.strict, .is_fn = true, .arrow = true, .top = top, .yield_kw = p.fc.yield_kw, .no_yield = p.fc.yield_kw };
+        var ctx: FnCtx = .{ .parent = p.fc, .strict = p.fc.strict, .is_fn = true, .arrow = true, .top = top, .yield_kw = p.fc.yield_kw, .no_yield = p.fc.yield_kw, .super_prop = p.fc.super_prop, .super_call = p.fc.super_call, .new_target = p.fc.new_target };
         const saved_fc = p.fc;
         const saved_bc = p.bc;
         p.fc = &ctx;
@@ -1405,7 +1511,7 @@ pub const Parser = struct {
         switch (e.data) {
             .ident => |name| if (p.strict() and (std.mem.eql(u8, name, "eval") or std.mem.eql(u8, name, "arguments")))
                 return p.failAt(line, "syntax error: cannot modify eval or arguments in strict mode"),
-            .member, .index => {},
+            .member, .index, .super_member, .super_index => {},
             .call => if (p.strict()) return p.failAt(line, "syntax error: invalid increment target"),
             else => return p.failAt(line, "syntax error: invalid increment target"),
         }
@@ -1455,7 +1561,13 @@ pub const Parser = struct {
         try p.advance();
         try p.enter();
         defer p.leave();
-        if (p.tok.tag == .dot) return p.fail("new.target is not supported", .{});
+        if (p.tok.tag == .dot) {
+            try p.advance();
+            if (p.tok.tag != .ident or p.tok.escaped or !std.mem.eql(u8, p.tok.name(), "target")) return p.err("target");
+            if (!p.fc.new_target) return p.fail("new.target outside a function", .{});
+            try p.advance();
+            return p.newExpr(t.line, .new_target);
+        }
         // The callee: a member expression, itself possibly `new X()`.
         const before = p.cover_init;
         var callee: *Expr = undefined;
@@ -1618,8 +1730,38 @@ pub const Parser = struct {
             },
             .lbracket => return p.arrayLiteral(),
             .lbrace => return p.objectLiteral(),
-            .kw_class => return p.fail("classes are not supported", .{}),
-            .kw_super => return p.fail("super is not supported", .{}),
+            .kw_class => {
+                try p.advance();
+                var name: ?[]const u8 = null;
+                if (p.tok.tag == .ident) {
+                    name = p.tok.name();
+                    try p.checkClassName(name.?, p.tok.line);
+                    try p.advance();
+                }
+                return p.newExpr(t.line, .{ .class_ = try p.classTail(t, name) });
+            },
+            .kw_super => {
+                try p.advance();
+                switch (p.tok.tag) {
+                    .dot => {
+                        if (!p.fc.super_prop) return p.fail("'super' outside a method", .{});
+                        try p.advance();
+                        return p.newExpr(t.line, .{ .super_member = try p.memberName() });
+                    },
+                    .lbracket => {
+                        if (!p.fc.super_prop) return p.fail("'super' outside a method", .{});
+                        try p.advance();
+                        const k = try p.expression(false);
+                        _ = try p.expect(.rbracket, "]");
+                        return p.newExpr(t.line, .{ .super_index = k });
+                    },
+                    .lparen => {
+                        if (!p.fc.super_call) return p.fail("'super()' outside a derived class's constructor", .{});
+                        return p.newExpr(t.line, .{ .super_call = try p.arguments() });
+                    },
+                    else => return p.err(". [ or ( after super"),
+                }
+            },
             .kw_import => return p.fail("modules are not supported", .{}),
             else => return p.err("an expression"),
         }
@@ -1790,7 +1932,7 @@ pub fn parse(a: Allocator, src: []const u8, d: *Diag, opts: Options) Error!ast.S
     }
     const top = try a.create(BlockCtx);
     top.* = .{ .parent = null, .top = true };
-    var fc: FnCtx = .{ .parent = null, .strict = opts.strict, .is_fn = false, .top = top };
+    var fc: FnCtx = .{ .parent = null, .strict = opts.strict, .is_fn = false, .top = top, .super_prop = opts.super_prop, .super_call = opts.super_call, .new_target = opts.new_target };
     var p = newParser(a, src, d, &fc, opts);
     try p.advance();
     const prologue = try p.directives();
@@ -1816,7 +1958,7 @@ pub fn parseFunction(a: Allocator, params_src: []const u8, body_src: []const u8,
         // The parameters alone.
         const top = try a.create(BlockCtx);
         top.* = .{ .parent = null, .top = true };
-        var fc: FnCtx = .{ .parent = null, .strict = false, .is_fn = true, .top = top, .yield_kw = generator, .no_yield = generator };
+        var fc: FnCtx = .{ .parent = null, .strict = false, .is_fn = true, .top = top, .yield_kw = generator, .no_yield = generator, .new_target = true };
         var p = newParser(a, params_src, d, &fc, .{ .budget = budget });
         try p.advance();
         _ = try p.formalParameters(.eof);
@@ -1826,7 +1968,7 @@ pub fn parseFunction(a: Allocator, params_src: []const u8, body_src: []const u8,
         // The body alone.
         const top = try a.create(BlockCtx);
         top.* = .{ .parent = null, .top = true };
-        var fc: FnCtx = .{ .parent = null, .strict = false, .is_fn = true, .top = top, .yield_kw = generator };
+        var fc: FnCtx = .{ .parent = null, .strict = false, .is_fn = true, .top = top, .yield_kw = generator, .new_target = true };
         var p = newParser(a, body_src, d, &fc, .{ .budget = budget });
         try p.advance();
         _ = try p.directives();

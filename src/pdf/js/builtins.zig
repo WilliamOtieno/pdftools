@@ -506,6 +506,8 @@ const object_proto = [_]Native{
 };
 
 fn ctorObject(it: *Interp, c: *const Call) Err!Value {
+    // As the parent of a class: an object from new.target's prototype.
+    if (c.new_target) |nt| if (nt != c.callee) return .{ .object = try it.newObject(try it.protoFromCtor(nt, .object_proto)) };
     const v = c.arg(0);
     if (v == .undefined or v == .null) return .{ .object = try it.newPlain() };
     return .{ .object = try it.toObject(v) };
@@ -801,7 +803,9 @@ pub fn dynamicFunction(it: *Interp, c: *const Call, generator: bool) Err!Value {
             return it.throwError(.syntax_error, "{s}", .{if (std.mem.startsWith(u8, msg, p)) msg[p.len..] else msg});
         },
     };
-    return .{ .object = try it.newClosure(f, it.global_env, null) };
+    const fo = try it.newClosure(f, it.global_env, null);
+    if (c.new_target) |nt| fo.proto = try it.protoFromCtor(nt, if (generator) .generator_function_proto else .function_proto);
+    return .{ .object = fo };
 }
 
 fn thisFunction(it: *Interp, c: *const Call) Err!*Object {
@@ -889,7 +893,7 @@ fn nativeErrorProto(comptime kind: ErrorKind) [3]Native {
 fn errorCtor(comptime kind: ErrorKind) I.NativeFn {
     return struct {
         fn f(it: *Interp, c: *const Call) Err!Value {
-            const o = try it.newObject(try it.intrinsic(I.errorProto(kind)));
+            const o = try it.newObject(if (c.new_target) |nt| try it.protoFromCtor(nt, I.errorProto(kind)) else try it.intrinsic(I.errorProto(kind)));
             o.class = .error_;
             if (c.arg(0) != .undefined) {
                 const msg = try it.toString(c.arg(0));
@@ -923,7 +927,9 @@ const boolean_proto = [_]Native{
 fn ctorBoolean(it: *Interp, c: *const Call) Err!Value {
     const b = Value.bool_(Interp.toBoolean(c.arg(0)));
     if (c.new_target == null) return b;
-    return .{ .object = try it.toObject(b) };
+    const o = try it.toObject(b);
+    o.proto = try it.protoFromCtor(c.new_target.?, .boolean_proto);
+    return .{ .object = o };
 }
 
 fn thisBool(it: *Interp, c: *const Call) Err!bool {
@@ -974,7 +980,9 @@ const number_proto = [_]Native{
 fn ctorNumber(it: *Interp, c: *const Call) Err!Value {
     const x = Value.num(if (c.args.len == 0) 0 else try it.toNumber(c.arg(0)));
     if (c.new_target == null) return x;
-    return .{ .object = try it.toObject(x) };
+    const o = try it.toObject(x);
+    o.proto = try it.protoFromCtor(c.new_target.?, .number_proto);
+    return .{ .object = o };
 }
 
 fn numIsNaN(_: *Interp, c: *const Call) Err!Value {
