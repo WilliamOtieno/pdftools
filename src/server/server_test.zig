@@ -450,11 +450,13 @@ test "the password of an encrypted PDF goes in a header, never in the URL" {
     defer gpa.free(in_url);
     const in_header = try std.fmt.allocPrint(gpa, "X-PDF-Password: {s}\r\n", .{&pw});
     defer gpa.free(in_header);
+    const wrong = try std.fmt.allocPrint(gpa, "X-PDF-Password: {s}%41\r\n", .{&pw});
+    defer gpa.free(wrong);
     // Query, header, status, code.
     const cases = [_]struct { []const u8, []const u8, u16, ?[]const u8 }{
         .{ "", "", 401, "DocumentPasswordRequired" },
         .{ in_url, "", 400, "PasswordInUrl" },
-        .{ "", "X-PDF-Password: %41\r\n", 401, "IncorrectPassword" },
+        .{ "", wrong, 401, "IncorrectPassword" },
         .{ "", in_header, 201, null },
     };
     for (cases) |case| {

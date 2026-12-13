@@ -1251,6 +1251,11 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>GET /docs</code></td><td>this page</td></tr>
           </tbody>
         </table>
+        <p>Flags in the query (<code>print</code>, <code>xfa_view</code>, <code>xdp</code>, <code>online</code>,
+          <code>gray</code>, <code>object_streams</code>, <code>uncompress</code>) are on when given with any
+          value but <code>0</code>, <code>false</code> or <code>no</code>; <code>annots=0</code> (or
+          <code>false</code>, <code>no</code>) leaves annotations out of a rendered page. Query values are
+          percent-decoded, and names that are not UTF-8 are read with U+FFFD for the bytes that are not.</p>
         <p>Request bodies are limited by <code>serve --max-upload</code> (200 MB by default) for PDFs
           (<code>POST /api/docs</code>) and uploads (<code>/api/blobs</code>), and to what each endpoint
           takes elsewhere: 16 MiB for <code>ops</code> (files go through <code>/api/blobs</code>), 8 MiB for

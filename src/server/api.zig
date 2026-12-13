@@ -1444,12 +1444,6 @@ fn renderPage(x: *Exchange, sess: *Session) !void {
         dpi = 72 * (std.fmt.parseFloat(f64, s) catch return x.sendError(.bad_request, "BadScale", "scale must be a number"));
     }
     if (!(dpi > 0) or dpi > 2400) return x.sendError(.bad_request, "BadDpi", "dpi must be between 0 and 2400");
-    const flag = struct {
-        fn on(v: ?[]const u8) bool {
-            const s = v orelse return false;
-            return eql(s, "1") or eql(s, "true") or eql(s, "yes");
-        }
-    }.on;
     const annots_off = if (x.queryParam("annots")) |v| eql(v, "0") or eql(v, "false") or eql(v, "no") else false;
 
     // Render from a private copy so the session stays available and the
@@ -1497,7 +1491,7 @@ fn renderPage(x: *Exchange, sess: *Session) !void {
     };
     defer bm.deinit(gpa);
     // In the arena: the reply is written after this returns.
-    const png = try pdf.render.encodePng(x.arena, &bm, .{ .dpi = dpi, .gray = flag(x.queryParam("gray")) });
+    const png = try pdf.render.encodePng(x.arena, &bm, .{ .dpi = dpi, .gray = x.queryFlag("gray") });
     try x.send(.ok, "image/png", png, &.{
         .{ .name = "cache-control", .value = "no-store" },
         .{ .name = "x-pdf-version", .value = ver },
