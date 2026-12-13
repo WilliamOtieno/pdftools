@@ -360,9 +360,18 @@ echo "ok   signatures without roots"
 
 # Password-protected keys: PKCS #12 (OpenSSL 3 and legacy) and encrypted
 # PEM, the password from the environment or a file, never the command line.
-PDFTOOLS_SMOKE_PW=secret "$bin" sign "$sign/unsigned.pdf" --key "$sign/signer-ec.p12" --key-password-env PDFTOOLS_SMOKE_PW -o "$out/p12.pdf"
+# The test keys and pyhanko-encrypted.pdf have the password
+# tests/fixtures/sign/make.sh gives them. The wrong passwords and the
+# time-stamp login the checks send are made up on each run, so that no
+# credential-like value is written in this script.
+fixture_pw=secret
+made_up() { printf '%s-%s-%s' "$1" "$$" "$RANDOM"; }
+bad_key_pw=$(made_up key)
+bad_doc_pw=$(made_up doc)
+tsa_pw=$(made_up tsa)
+PDFTOOLS_SMOKE_PW=$fixture_pw "$bin" sign "$sign/unsigned.pdf" --key "$sign/signer-ec.p12" --key-password-env PDFTOOLS_SMOKE_PW -o "$out/p12.pdf"
 expect "sign PKCS#12" 1 "$("$bin" signatures "$out/p12.pdf" --trust "$sign/ca.pem" | tr -d '\r' | grep -c "^  Trust: *ok - chain to trusted root 'pdftools Test CA'")"
-printf 'secret\n' > "$out/key-pw.txt"
+printf '%s\n' "$fixture_pw" > "$out/key-pw.txt"
 "$bin" sign "$sign/unsigned.pdf" --key "$sign/signer-legacy.p12" --key-password-file "$out/key-pw.txt" -o "$out/p12-legacy.pdf"
 "$bin" sign "$sign/unsigned.pdf" --key "$(testkey encrypted-rsa-aes128.key)" --cert "$sign/signer-rsa.pem" --key-password-file "$out/key-pw.txt" -o "$out/enc-key.pdf"
 for f in p12-legacy enc-key; do
@@ -531,13 +540,13 @@ sign_body "$out/sign-mismatch.json" "$(testkey signer-ec.key)" "$sign/signer-rsa
 expect "serve sign with another key" "422 KeyDoesNotMatchCertificate" "$(sign_req "$sid" "$out/sign-mismatch.json") $(reply_code)"
 sign_body "$out/sign-encrypted.json" "$(testkey encrypted.key)" "$sign/signer-ec.pem"
 expect "serve sign encrypted key" "422 KeyPasswordRequired" "$(sign_req "$sid" "$out/sign-encrypted.json") $(reply_code)"
-printf '{"key":"%s","key_password":"wrong-key-pw"}' "$(b64 "$sign/signer.p12")" > "$out/sign-p12-bad.json"
+printf '{"key":"%s","key_password":"%s"}' "$(b64 "$sign/signer.p12")" "$bad_key_pw" > "$out/sign-p12-bad.json"
 expect "serve sign PKCS#12 wrong password" "422 WrongKeyPassword" "$(sign_req "$sid" "$out/sign-p12-bad.json") $(reply_code)"
 sign_body "$out/sign-old.json" "$rsa_key" "$sign/signer-rsa.pem" ',"version":99'
 expect "serve sign version conflict" "409 VersionConflict" "$(sign_req "$sid" "$out/sign-old.json") $(reply_code)"
 sign_body "$out/sign-ftp.json" "$rsa_key" "$sign/signer-rsa.pem" ',"tsa":"ftp://127.0.0.1/"'
 expect "serve sign TSA URL" "422 BadTsaUrl" "$(sign_req "$sid" "$out/sign-ftp.json") $(reply_code)"
-sign_body "$out/sign-tsa.json" "$rsa_key" "$sign/signer-rsa.pem" ',"tsa":"http://127.0.0.1:1/","tsa_user":"u","tsa_password":"tsa-secret-pw"'
+sign_body "$out/sign-tsa.json" "$rsa_key" "$sign/signer-rsa.pem" ',"tsa":"http://127.0.0.1:1/","tsa_user":"u","tsa_password":"'"$tsa_pw"'"'
 expect "serve sign TSA down" "502 TimeStampFailed" "$(sign_req "$sid" "$out/sign-tsa.json") $(reply_code)"
 grep -q '"version":1,' <<< "$(curl -sf "$url/api/docs/$sid")" || fail "serve sign: a refused request changed the document"
 # Sign the empty field, as the editor does.
@@ -577,11 +586,11 @@ report=$(curl -sf "$url/api/docs/$lid/signatures")
 grep -q '"chain":\["O=pdftools tests, CN=Grace Hopper","O=pdftools tests, CN=pdftools Test Intermediate"' <<< "$report" || fail "serve sign: chain: $report"
 # A visible signature with an image, from a legacy PKCS#12 file and its
 # password (the certificates come from the file); an encrypted PEM key.
-printf '{"key":"%s","key_password":"secret","page":0,"rect":[300,100,480,160],"field":"Visible","image":"%s"}' \
-	"$(b64 "$sign/signer-legacy.p12")" "$(b64 "$fx/images/go/go_opaque.png")" > "$out/sign-visible.json"
+printf '{"key":"%s","key_password":"%s","page":0,"rect":[300,100,480,160],"field":"Visible","image":"%s"}' \
+	"$(b64 "$sign/signer-legacy.p12")" "$fixture_pw" "$(b64 "$fx/images/go/go_opaque.png")" > "$out/sign-visible.json"
 expect "serve sign visible PKCS#12" 200 "$(sign_req "$lid" "$out/sign-visible.json")"
 grep -q '"signedField":"Visible"' "$out/sign-reply.json" || fail "serve sign: visible field"
-sign_body "$out/sign-enc-ok.json" "$(testkey encrypted-p384-aes256.key)" "$sign/signer-p384.pem" ',"key_password":"secret","page":0'
+sign_body "$out/sign-enc-ok.json" "$(testkey encrypted-p384-aes256.key)" "$sign/signer-p384.pem" ',"key_password":"'"$fixture_pw"'","page":0'
 expect "serve sign encrypted PEM" 200 "$(sign_req "$lid" "$out/sign-enc-ok.json")"
 report=$(curl -sf "$url/api/docs/$lid/signatures")
 expect "serve sign visible report" 3 "$(grep -o '"integrity":{"status":"ok"' <<< "$report" | wc -l | tr -d ' ')"
@@ -603,15 +612,15 @@ curl -sf -X POST "$url/api/docs/$did/undo" > /dev/null
 grep -q '"rewritten":false.*"broken":false' <<< "$(curl -sf "$url/api/docs/$did/signatures")" || fail "serve sign: undo did not restore"
 # An encrypted signed file is reported as opened; checking it online
 # needs its password again.
-eid=$(curl -sf --data-binary "@$sign/pyhanko-encrypted.pdf" "$url/api/docs?name=enc.pdf&password=secret" | json_str id)
+eid=$(curl -sf --data-binary "@$sign/pyhanko-encrypted.pdf" "$url/api/docs?name=enc.pdf&password=$fixture_pw" | json_str id)
 grep -q '"decrypted":true,"needs_password":true' <<< "$(curl -sf "$url/api/docs/$eid/signatures")" || fail "serve sign: decrypted not reported"
 expect "serve online on encrypted" 422 "$(status "$url/api/docs/$eid/signatures?online=1")"
-expect "serve online, wrong password" 422 "$(status -H 'Content-Type: application/json' -d '{"password":"wrong-doc-pw"}' "$url/api/docs/$eid/signatures?online=1")"
-online=$(curl -sf -H 'Content-Type: application/json' -d '{"password":"secret"}' "$url/api/docs/$eid/signatures?online=1")
+expect "serve online, wrong password" 422 "$(status -H 'Content-Type: application/json' -d "$(printf '{"password":"%s"}' "$bad_doc_pw")" "$url/api/docs/$eid/signatures?online=1")"
+online=$(curl -sf -H 'Content-Type: application/json' -d "$(printf '{"password":"%s"}' "$fixture_pw")" "$url/api/docs/$eid/signatures?online=1")
 grep -q '"online":true,"note":"checked on the encrypted file as opened' <<< "$online" || fail "serve: encrypted file not checked online"
 grep -q '"integrity":{"status":"ok"' <<< "$online" || fail "serve: encrypted file online integrity"
 # Nothing of the keys or the passwords reaches the log.
-for secret in 'PRIVATE KEY' 'LS0tLS1CRUdJTi' 'tsa-secret-pw' 'wrong-key-pw' 'wrong-doc-pw' 'secret"' "$(b64 "$rsa_key" | cut -c 40-80)" "$(b64 "$sign/signer-legacy.p12" | cut -c 40-80)"; do
+for secret in 'PRIVATE KEY' 'LS0tLS1CRUdJTi' "$tsa_pw" "$bad_key_pw" "$bad_doc_pw" "$fixture_pw\"" "$(b64 "$rsa_key" | cut -c 40-80)" "$(b64 "$sign/signer-legacy.p12" | cut -c 40-80)"; do
 	if grep -q -- "$secret" "$out/serve.log"; then fail "serve sign: '$secret' in the log"; fi
 done
 echo "ok   serve sign"
