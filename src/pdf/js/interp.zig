@@ -21,7 +21,10 @@ const HValue = sandbox.Value;
 const Diag = sandbox.Diag;
 
 pub const Error = sandbox.Error;
-pub const Err = sandbox.Error || error{Throw};
+/// Throw: an exception (in `thrown`). Yield and GenReturn are the
+/// inner workings of generators (exec.zig): a generator's body stops at
+/// a `yield`, or is resumed with a return; neither leaves the body.
+pub const Err = sandbox.Error || error{ Throw, Yield, GenReturn };
 
 pub const Value = union(enum) {
     undefined,
@@ -244,6 +247,8 @@ pub const Data = union(enum) {
     /// An array iterator (Array.prototype.keys, values, entries): its
     /// array, null once done.
     array_iter: struct { target: ?*Object, i: u32 = 0, kind: IterKind },
+    /// A generator object.
+    generator: *exec.Gen,
 };
 
 pub const IterKind = enum { keys, values, entries };
@@ -272,7 +277,7 @@ pub const Object = struct {
     pub fn isCtor(o: *const Object) bool {
         return switch (o.data) {
             .func => |f| switch (f) {
-                .script => |s| s.f.kind == .normal,
+                .script => |s| s.f.kind == .normal and !s.f.generator,
                 .native => |n| n.ctor,
                 .bound => |b| b.target.isCtor(),
                 .host => false,
@@ -386,6 +391,12 @@ pub const Intrinsic = enum {
     app,
     list_proto,
     array_iterator_proto,
+    /// %IteratorPrototype%, %GeneratorPrototype%, %GeneratorFunction.prototype%
+    /// and %GeneratorFunction%.
+    iterator_proto,
+    generator_proto,
+    generator_function_proto,
+    GeneratorFunction,
 };
 
 pub fn errorProto(k: ErrorKind) Intrinsic {
@@ -437,6 +448,10 @@ pub const Interp = struct {
     /// again a name an earlier script declared (as consoles allow), so a
     /// script can run more than once.
     redeclare: bool = false,
+    /// The generator whose body runs, and whether it is being resumed:
+    /// on the way back to where it stopped (exec.zig).
+    gen: ?*exec.Gen = null,
+    rewinding: bool = false,
 
     pub fn init(a: Allocator, host: Host, budget: *sandbox.Budget, d: *Diag) Err!*Interp {
         const it = try a.create(Interp);
@@ -531,7 +546,7 @@ pub const Interp = struct {
     }
 
     pub fn newClosure(it: *Interp, f: *const ast.Func, env: *Env, name: ?[]const u8) Err!*Object {
-        const o = try it.newObject(try it.intrinsic(.function_proto));
+        const o = try it.newObject(try it.intrinsic(if (f.generator) .generator_function_proto else .function_proto));
         o.class = .function;
         o.data = .{ .func = .{ .script = .{ .f = f, .env = env, .this = if (f.kind == .arrow) it.this_val else .undefined, .name = name } } };
         o.fn_pending = true;
@@ -563,7 +578,11 @@ pub const Interp = struct {
                 _ = try o.props.add(it.a, .{ .key = "length", .value = Value.num(len), .attrs = ro });
                 _ = try o.props.add(it.a, .{ .key = "name", .value = Value.str(name), .attrs = ro });
             }
-            if (f == .script and f.script.f.kind == .normal) {
+            if (f == .script and f.script.f.generator) {
+                // The prototype of its generator objects.
+                const p = try it.newObject(try it.intrinsic(.generator_proto));
+                _ = try o.props.add(it.a, .{ .key = "prototype", .value = .{ .object = p }, .attrs = .{ .writable = true } });
+            } else if (f == .script and f.script.f.kind == .normal) {
                 const p = try it.newPlain();
                 _ = try p.props.add(it.a, .{ .key = "constructor", .value = .{ .object = o }, .attrs = Attrs.hidden });
                 _ = try o.props.add(it.a, .{ .key = "prototype", .value = .{ .object = p }, .attrs = .{ .writable = true } });

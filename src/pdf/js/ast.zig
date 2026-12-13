@@ -45,6 +45,9 @@ pub const Expr = struct {
         spread: *Expr,
         /// A destructuring assignment target.
         pattern: *Pattern,
+        /// `yield x` (or `yield* x`, delegating to an iterator) in a
+        /// generator.
+        yield_: struct { arg: ?*Expr, delegate: bool },
     };
 };
 
@@ -98,7 +101,12 @@ pub const Decl = struct { target: *Pattern, init: ?*Expr };
 
 pub const LexKind = enum { let, const_, func, class };
 
-pub const LexName = struct { name: []const u8, kind: LexKind };
+pub const LexName = struct {
+    name: []const u8,
+    kind: LexKind,
+    /// A generator declaration (never declared twice in a block).
+    generator: bool = false,
+};
 
 /// The declarations of a block (or switch, or function body) made when
 /// it is entered.
@@ -170,6 +178,9 @@ pub const Param = struct { target: *Pattern, default: ?*Expr };
 pub const Func = struct {
     name: ?[]const u8,
     kind: FuncKind = .normal,
+    /// A generator (`function*`, `*method() {}`): a call makes a
+    /// generator object, which runs the body in steps.
+    generator: bool = false,
     /// A function expression with a name of its own (bound in a scope
     /// of its own).
     is_expr: bool = false,

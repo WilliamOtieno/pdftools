@@ -1,8 +1,8 @@
 //! The parser of the JavaScript interpreter: ECMAScript 5.1 with the
 //! early errors of the specification, and the ES2015 syntax forms
 //! commonly written in form scripts (arrow functions, template
-//! literals, let and const, for-of, default, rest and spread, and
-//! destructuring, shorthand properties and methods).
+//! literals, let and const, for-of, default, rest and spread,
+//! destructuring, shorthand properties and methods, and generators).
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -55,6 +55,11 @@ const FnCtx = struct {
     loops: u32 = 0,
     top: *BlockCtx,
     params: []const []const u8 = &.{},
+    /// `yield` is an operator here, not a name: the parameters and body
+    /// of a generator, and the parameters of an arrow function there.
+    yield_kw: bool = false,
+    /// ... and an error as an operator too (parameters).
+    no_yield: bool = false,
 };
 
 const BlockCtx = struct {
@@ -213,8 +218,14 @@ pub const Parser = struct {
 
     /// Check a name used as an identifier reference or binding.
     fn checkIdent(p: *Parser, name: []const u8, line: u32) Error!void {
+        return p.checkIdentIn(name, line, p.fc.yield_kw);
+    }
+
+    /// `yield_kw`: in a generator, where `yield` is no name.
+    fn checkIdentIn(p: *Parser, name: []const u8, line: u32, yield_kw: bool) Error!void {
         if (lex.keyword(name)) |_| return p.failAt(line, try std.fmt.allocPrint(p.a, "syntax error: '{s}' is a reserved word", .{name}));
         if (p.strict() and lex.strictReserved(name)) return p.failAt(line, try std.fmt.allocPrint(p.a, "syntax error: '{s}' is reserved in strict mode", .{name}));
+        if (yield_kw and std.mem.eql(u8, name, "yield")) return p.failAt(line, "syntax error: 'yield' is reserved in a generator");
     }
 
     fn checkBinding(p: *Parser, name: []const u8, line: u32) Error!void {
@@ -255,11 +266,17 @@ pub const Parser = struct {
     }
 
     fn declareLex(p: *Parser, name: []const u8, kind: ast.LexKind, line: u32) Error!void {
+        return p.declareLexGen(name, kind, line, false);
+    }
+
+    fn declareLexGen(p: *Parser, name: []const u8, kind: ast.LexKind, line: u32, generator: bool) Error!void {
         const b = p.bc;
         if (kind != .func and std.mem.eql(u8, name, "let")) return p.failAt(line, "syntax error: 'let' cannot be a lexically bound name");
         for (b.lex.items) |l| if (std.mem.eql(u8, l.name, name)) {
-            // Annex B: duplicate function declarations in sloppy blocks.
-            if (!(kind == .func and l.kind == .func and (!p.strict() or b.top)))
+            // Annex B: duplicate function declarations in sloppy blocks
+            // (not generators).
+            const twice_ok = b.top or (!p.strict() and !generator and !l.generator);
+            if (!(kind == .func and l.kind == .func and twice_ok))
                 return p.failAt(line, try std.fmt.allocPrint(p.a, "syntax error: redeclaration of '{s}'", .{name}));
         };
         for (b.vars.items) |v| if (std.mem.eql(u8, v, name)) {
@@ -270,7 +287,7 @@ pub const Parser = struct {
             return p.failAt(line, try std.fmt.allocPrint(p.a, "syntax error: redeclaration of '{s}'", .{name}));
         if (b.top and kind != .func) for (p.fc.params) |pn| if (std.mem.eql(u8, pn, name))
             return p.failAt(line, try std.fmt.allocPrint(p.a, "syntax error: redeclaration of '{s}'", .{name}));
-        try b.lex.append(p.a, .{ .name = name, .kind = kind });
+        try b.lex.append(p.a, .{ .name = name, .kind = kind, .generator = generator });
     }
 
     fn pushBlock(p: *Parser) Error!*BlockCtx {
@@ -442,6 +459,7 @@ pub const Parser = struct {
     /// function declaration too (as if in a block, Annex B).
     fn subStatement(p: *Parser, allow_fn: bool) Error!*Stmt {
         if (p.tok.tag == .kw_function and allow_fn and !p.strict()) {
+            if ((try p.peek2()).tag == .star) return p.fail("a generator declaration here", .{});
             const line = p.tok.line;
             const b = try p.pushBlock();
             const s = try p.functionDeclaration(false);
@@ -494,6 +512,7 @@ pub const Parser = struct {
         var body: *Stmt = undefined;
         if (p.tok.tag == .kw_function) {
             if (p.strict()) return p.fail("a labelled function in strict mode", .{});
+            if ((try p.peek2()).tag == .star) return p.fail("a labelled generator", .{});
             body = try p.functionDeclaration(false);
         } else body = try p.statement(more);
         return p.newStmt(t.line, .{ .labeled = .{ .label = name, .body = body } });
@@ -739,13 +758,13 @@ pub const Parser = struct {
     fn functionDeclaration(p: *Parser, _: bool) Error!*Stmt {
         const t = p.tok;
         try p.advance();
-        if (p.tok.tag == .star) return p.fail("generators are not supported", .{});
+        const generator = try p.eat(.star);
         if (p.tok.tag != .ident) return p.err("a function name");
         const name_tok = p.tok;
         const name = p.tok.name();
         try p.checkIdent(name, name_tok.line);
         try p.advance();
-        const f = try p.functionRest(t.start, t.line, name, .normal, false);
+        const f = try p.functionRest(t.start, t.line, name, .normal, false, generator);
         if (f.strict and (std.mem.eql(u8, name, "eval") or std.mem.eql(u8, name, "arguments")))
             return p.failAt(name_tok.line, "syntax error: a strict function cannot be named eval or arguments");
         // Where it is declared: the top of a function or script binds it
@@ -753,13 +772,13 @@ pub const Parser = struct {
         const b = p.bc;
         var annex_b = false;
         if (b.top) {
-            try p.declareLex(name, .func, t.line);
+            try p.declareLexGen(name, .func, t.line, generator);
             try addUnique(p.a, &p.fc.vars, name);
             try p.fc.funcs.append(p.a, f);
         } else {
-            try p.declareLex(name, .func, t.line);
+            try p.declareLexGen(name, .func, t.line, generator);
             try b.funcs.append(p.a, f);
-            if (!p.strict()) annex_b = try p.annexBVar(name);
+            if (!p.strict() and !generator) annex_b = try p.annexBVar(name);
         }
         return p.newStmt(t.line, .{ .func = .{ .f = f, .annex_b = annex_b } });
     }
@@ -787,14 +806,14 @@ pub const Parser = struct {
     }
 
     /// Parameters and body (at `(`).
-    fn functionRest(p: *Parser, start: u32, line: u32, name: ?[]const u8, kind: ast.FuncKind, is_expr: bool) Error!*Func {
+    fn functionRest(p: *Parser, start: u32, line: u32, name: ?[]const u8, kind: ast.FuncKind, is_expr: bool, generator: bool) Error!*Func {
         _ = try p.expect(.lparen, "(");
         const outer_cover = p.cover_init;
         p.cover_init = 0;
         defer p.cover_init = outer_cover;
         const top = try p.a.create(BlockCtx);
         top.* = .{ .parent = null, .top = true };
-        var ctx: FnCtx = .{ .parent = p.fc, .strict = p.fc.strict, .is_fn = true, .top = top };
+        var ctx: FnCtx = .{ .parent = p.fc, .strict = p.fc.strict, .is_fn = true, .top = top, .yield_kw = generator, .no_yield = generator };
         const saved_fc = p.fc;
         const saved_bc = p.bc;
         p.fc = &ctx;
@@ -805,7 +824,10 @@ pub const Parser = struct {
         }
         const params = try p.formalParameters(.rparen);
         _ = try p.expect(.rparen, ")");
-        return p.functionBody(start, line, name, kind, is_expr, params);
+        ctx.no_yield = false;
+        const f = try p.functionBody(start, line, name, kind, is_expr, params);
+        f.generator = generator;
+        return f;
     }
 
     const Params = struct {
@@ -1009,6 +1031,8 @@ pub const Parser = struct {
     fn assignment(p: *Parser, no_in: bool) Error!*Expr {
         try p.enter();
         defer p.leave();
+        if (p.fc.yield_kw and p.tok.tag == .ident and !p.tok.escaped and std.mem.eql(u8, p.tok.name(), "yield"))
+            return p.yieldExpression(no_in);
         // Arrow functions.
         if (p.tok.tag == .ident) {
             const n = try p.peek2();
@@ -1048,6 +1072,34 @@ pub const Parser = struct {
         }
         const rhs = try p.assignment(no_in);
         return p.newExpr(t.line, .{ .assign = .{ .op = op, .target = target, .value = rhs } });
+    }
+
+    /// `yield`, `yield x` or `yield* x` (at `yield`, in a generator).
+    fn yieldExpression(p: *Parser, no_in: bool) Error!*Expr {
+        const t = p.tok;
+        if (p.fc.no_yield) return p.fail("yield in parameters", .{});
+        try p.advance();
+        var arg: ?*Expr = null;
+        var delegate = false;
+        if (p.tok.tag == .star and !p.tok.nl) {
+            try p.advance();
+            delegate = true;
+            arg = try p.assignmentValue(no_in);
+        } else if (!p.tok.nl and startsExpression(p.tok.tag)) {
+            arg = try p.assignmentValue(no_in);
+        }
+        return p.newExpr(t.line, .{ .yield_ = .{ .arg = arg, .delegate = delegate } });
+    }
+
+    /// Whether a token may begin an expression (the operand of `yield`).
+    fn startsExpression(tag: Tag) bool {
+        return switch (tag) {
+            .ident, .num, .str, .template_full, .template_head, .slash, .slash_eq, .lparen, .lbracket, .lbrace => true,
+            .plus, .minus, .bang, .tilde, .inc, .dec => true,
+            .kw_function, .kw_new, .kw_this, .kw_null, .kw_true, .kw_false, .kw_typeof, .kw_void, .kw_delete => true,
+            .kw_class, .kw_super, .kw_import => true,
+            else => false,
+        };
     }
 
     fn checkSimpleTarget(p: *Parser, e: *const Expr, line: u32) Error!void {
@@ -1187,7 +1239,9 @@ pub const Parser = struct {
         const t = p.tok;
         const top = try p.a.create(BlockCtx);
         top.* = .{ .parent = null, .top = true };
-        var ctx: FnCtx = .{ .parent = p.fc, .strict = p.fc.strict, .is_fn = true, .arrow = true, .top = top };
+        // `yield` in the parameters of an arrow function in a generator
+        // is an error; its body is no generator.
+        var ctx: FnCtx = .{ .parent = p.fc, .strict = p.fc.strict, .is_fn = true, .arrow = true, .top = top, .yield_kw = p.fc.yield_kw, .no_yield = p.fc.yield_kw };
         const saved_fc = p.fc;
         const saved_bc = p.bc;
         p.fc = &ctx;
@@ -1214,6 +1268,8 @@ pub const Parser = struct {
         }
         if (p.tok.nl) return p.fail("a line break before =>", .{});
         _ = try p.expect(.arrow, "=>");
+        ctx.yield_kw = false;
+        ctx.no_yield = false;
         if (p.tok.tag == .lbrace) {
             return p.newExpr(t.line, .{ .func = try p.functionBody(t.start, t.line, null, .arrow, false, params) });
         }
@@ -1539,14 +1595,16 @@ pub const Parser = struct {
             },
             .kw_function => {
                 try p.advance();
-                if (p.tok.tag == .star) return p.fail("generators are not supported", .{});
+                const generator = try p.eat(.star);
                 var name: ?[]const u8 = null;
                 if (p.tok.tag == .ident) {
                     name = p.tok.name();
-                    try p.checkIdent(name.?, p.tok.line);
+                    // The name is bound inside: `yield` names no
+                    // generator expression, and any other function.
+                    try p.checkIdentIn(name.?, p.tok.line, generator);
                     try p.advance();
                 }
-                const f = try p.functionRest(t.start, t.line, name, .normal, name != null);
+                const f = try p.functionRest(t.start, t.line, name, .normal, name != null, generator);
                 if (name) |n| if (f.strict and (std.mem.eql(u8, n, "eval") or std.mem.eql(u8, n, "arguments")))
                     return p.failAt(t.line, "syntax error: a strict function cannot be named eval or arguments");
                 return p.newExpr(t.line, .{ .func = f });
@@ -1605,15 +1663,24 @@ pub const Parser = struct {
                         try p.advance();
                         const key = try p.propertyName();
                         const getter = std.mem.eql(u8, kt.name(), "get");
-                        const f = try p.functionRest(kt.start, kt.line, keyName(key), if (getter) .getter else .setter, false);
+                        const f = try p.functionRest(kt.start, kt.line, keyName(key), if (getter) .getter else .setter, false, false);
                         try props.append(p.a, .{ .kind = if (getter) .get else .set, .key = key, .value = try p.newExpr(kt.line, .{ .func = f }) });
                         if (p.tok.tag != .rbrace) _ = try p.expect(.comma, ", or }");
                         continue;
                     },
                 }
             }
-            if (kt.tag == .star) return p.fail("generators are not supported", .{});
             if (kt.tag == .ellipsis) return p.fail("object spread is not supported", .{});
+            if (kt.tag == .star) {
+                // A generator method.
+                try p.advance();
+                const key = try p.propertyName();
+                if (p.tok.tag != .lparen) return p.err("(");
+                const f = try p.functionRest(kt.start, kt.line, keyName(key), .method, false, true);
+                try props.append(p.a, .{ .kind = .init, .key = key, .value = try p.newExpr(kt.line, .{ .func = f }), .method = true });
+                if (p.tok.tag != .rbrace) _ = try p.expect(.comma, ", or }");
+                continue;
+            }
             const key = try p.propertyName();
             if (try p.eat(.colon)) {
                 const v = try p.assignment(false);
@@ -1627,7 +1694,7 @@ pub const Parser = struct {
                     }
                 }
             } else if (p.tok.tag == .lparen) {
-                const f = try p.functionRest(kt.start, kt.line, keyName(key), .method, false);
+                const f = try p.functionRest(kt.start, kt.line, keyName(key), .method, false, false);
                 try props.append(p.a, .{ .kind = .init, .key = key, .value = try p.newExpr(kt.line, .{ .func = f }), .method = true });
             } else {
                 // Shorthand `{a}` or a cover `{a = 1}`.
@@ -1738,9 +1805,9 @@ pub fn parse(a: Allocator, src: []const u8, d: *Diag, opts: Options) Error!ast.S
     return .{ .top = f };
 }
 
-/// The Function constructor: parameters and body, each parsed on its
-/// own, then the whole as one function.
-pub fn parseFunction(a: Allocator, params_src: []const u8, body_src: []const u8, d: *Diag, budget: ?*const sandbox.Budget) Error!*Func {
+/// The Function constructor (and GeneratorFunction's): parameters and
+/// body, each parsed on its own, then the whole as one function.
+pub fn parseFunction(a: Allocator, params_src: []const u8, body_src: []const u8, d: *Diag, budget: ?*const sandbox.Budget, generator: bool) Error!*Func {
     if (params_src.len + body_src.len > max_source) {
         d.message = "the function is too long";
         return error.ScriptError;
@@ -1749,7 +1816,7 @@ pub fn parseFunction(a: Allocator, params_src: []const u8, body_src: []const u8,
         // The parameters alone.
         const top = try a.create(BlockCtx);
         top.* = .{ .parent = null, .top = true };
-        var fc: FnCtx = .{ .parent = null, .strict = false, .is_fn = true, .top = top };
+        var fc: FnCtx = .{ .parent = null, .strict = false, .is_fn = true, .top = top, .yield_kw = generator, .no_yield = generator };
         var p = newParser(a, params_src, d, &fc, .{ .budget = budget });
         try p.advance();
         _ = try p.formalParameters(.eof);
@@ -1759,14 +1826,14 @@ pub fn parseFunction(a: Allocator, params_src: []const u8, body_src: []const u8,
         // The body alone.
         const top = try a.create(BlockCtx);
         top.* = .{ .parent = null, .top = true };
-        var fc: FnCtx = .{ .parent = null, .strict = false, .is_fn = true, .top = top };
+        var fc: FnCtx = .{ .parent = null, .strict = false, .is_fn = true, .top = top, .yield_kw = generator };
         var p = newParser(a, body_src, d, &fc, .{ .budget = budget });
         try p.advance();
         _ = try p.directives();
         _ = try p.statementList(.eof);
         if (p.tok.tag != .eof) return p.err("a statement");
     }
-    const src = try std.mem.concat(a, u8, &.{ "function anonymous(", params_src, "\n) {\n", body_src, "\n}" });
+    const src = try std.mem.concat(a, u8, &.{ if (generator) "function* anonymous(" else "function anonymous(", params_src, "\n) {\n", body_src, "\n}" });
     const top = try a.create(BlockCtx);
     top.* = .{ .parent = null, .top = true };
     var fc: FnCtx = .{ .parent = null, .strict = false, .is_fn = false, .top = top };
@@ -1774,8 +1841,9 @@ pub fn parseFunction(a: Allocator, params_src: []const u8, body_src: []const u8,
     try p.advance();
     const t = p.tok;
     try p.advance();
+    if (generator) try p.advance(); // *
     try p.advance(); // anonymous
-    const f = try p.functionRest(t.start, 1, "anonymous", .normal, false);
+    const f = try p.functionRest(t.start, 1, "anonymous", .normal, false, generator);
     if (p.tok.tag != .eof) return p.err("the end");
     return f;
 }

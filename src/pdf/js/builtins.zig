@@ -15,6 +15,7 @@ const b_regexp = @import("b_regexp.zig");
 const b_date = @import("b_date.zig");
 const b_json = @import("b_json.zig");
 const b_acrobat = @import("b_acrobat.zig");
+const b_generator = @import("b_generator.zig");
 
 const Interp = I.Interp;
 const Value = I.Value;
@@ -167,8 +168,23 @@ pub fn setup(it: *Interp, which: Intrinsic, o: *Object) Err!void {
             o.lazy = &b_acrobat.list;
         },
         .array_iterator_proto => {
-            o.proto = try it.intrinsic(.object_proto);
+            o.proto = try it.intrinsic(.iterator_proto);
             o.lazy = &b_array.iterator_proto;
+        },
+        // Its @@iterator (returning this) is what makes iterators of
+        // the objects that inherit from it (see exec.iterate).
+        .iterator_proto => o.proto = try it.intrinsic(.object_proto),
+        .generator_proto => {
+            o.proto = try it.intrinsic(.iterator_proto);
+            o.lazy = &b_generator.proto;
+        },
+        .generator_function_proto => {
+            o.proto = try it.intrinsic(.function_proto);
+            o.lazy = &b_generator.function_proto;
+        },
+        .GeneratorFunction => {
+            ctor(o, b_generator.construct, 1, "GeneratorFunction", &b_generator.statics);
+            o.proto = try it.intrinsic(.Function);
         },
     }
     if (o.data == .func and o.proto == null) o.proto = try it.intrinsic(.function_proto);
@@ -599,11 +615,28 @@ fn objToString(it: *Interp, c: *const Call) Err!Value {
         .null => Value.str("[object Null]"),
         else => blk: {
             const o = try it.toObject(c.this);
-            // Array iterators as their @@toStringTag would have them.
-            const name = if (o.data == .array_iter or o == it.intrinsics[@backingInt(Intrinsic.array_iterator_proto)]) "Array Iterator" else className(o);
+            const name = (try toStringTag(it, o)) orelse className(o);
             break :blk Value.str(try std.fmt.allocPrint(it.a, "[object {s}]", .{name}));
         },
     };
+}
+
+/// The @@toStringTag of the built-in prototypes that have one, the
+/// nearest on the chain (there are no symbols to give others one).
+fn toStringTag(it: *Interp, o: *Object) Err!?[]const u8 {
+    const tags = .{
+        .{ Intrinsic.generator_proto, "Generator" },
+        .{ Intrinsic.generator_function_proto, "GeneratorFunction" },
+        .{ Intrinsic.array_iterator_proto, "Array Iterator" },
+    };
+    var p: ?*Object = o;
+    var n: usize = 0;
+    while (p) |x| : (p = x.proto) {
+        inline for (tags) |t| if (it.intrinsics[@backingInt(t[0])] == x) return t[1];
+        n += 1;
+        if (n % 64 == 0) try it.step(1);
+    }
+    return null;
 }
 
 fn objToLocaleString(it: *Interp, c: *const Call) Err!Value {
@@ -654,6 +687,11 @@ const function_proto = [_]Native{
 };
 
 fn ctorFunction(it: *Interp, c: *const Call) Err!Value {
+    return dynamicFunction(it, c, false);
+}
+
+/// Function(p1, ..., body), and GeneratorFunction's.
+pub fn dynamicFunction(it: *Interp, c: *const Call, generator: bool) Err!Value {
     var params: std.ArrayList(u8) = .empty;
     var body: []const u8 = "";
     if (c.args.len > 0) {
@@ -665,7 +703,7 @@ fn ctorFunction(it: *Interp, c: *const Call) Err!Value {
     }
     var d: @import("../sandbox.zig").Diag = .{};
     try it.step((params.items.len + body.len) / 32 + 1);
-    const f = parse.parseFunction(it.a, params.items, body, &d, it.budget) catch |e| switch (e) {
+    const f = parse.parseFunction(it.a, params.items, body, &d, it.budget, generator) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooDeep => return error.TooDeep,
         error.ScriptError => {

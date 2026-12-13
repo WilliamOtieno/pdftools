@@ -11,11 +11,14 @@
 //! the specification has them (with the web syntax of Annex B, and the
 //! y, s and u flags of later editions), and automatic semicolon
 //! insertion. Of ES2015 it has arrow functions, template literals, let
-//! and const (block scoped, with the temporal dead zone), for-of over
-//! arrays, strings and array iterators (keys, values, entries), default
-//! parameters, rest parameters and spread, destructuring, and shorthand
-//! properties and methods; not classes, generators, symbols, modules or
-//! the newer built-in objects. Acrobat's util (printd, printx, printf, scand),
+//! and const (block scoped, with the temporal dead zone), generators
+//! (function*, generator methods, yield and yield*, GeneratorFunction),
+//! for-of over arrays, strings, generators and array iterators (keys,
+//! values, entries), default parameters, rest parameters and spread,
+//! destructuring, and shorthand properties and methods; not classes,
+//! symbols, modules or the newer built-in objects. Objects that inherit
+//! from %IteratorPrototype% iterate themselves, as its @@iterator would
+//! have it. Acrobat's util (printd, printx, printf, scand),
 //! console.println and app.alert are there too (recorded through the
 //! host as notes). Local time is UTC and Math.random is seeded the same
 //! way every run, so a run depends on nothing outside it.
@@ -26,7 +29,10 @@
 //! length caps, and all memory comes from the allocator given to `run`
 //! (an arena with a ceiling; there is no garbage collection within a
 //! run). A Context keeps one global scope for many runs (AcroForm
-//! documents), its memory from the allocator given to it.
+//! documents), its memory from the allocator given to it. A generator
+//! runs on the native stack like any call, and stops at a yield by
+//! unwinding it into frames kept in that memory (exec.zig), so one left
+//! suspended holds no stack or thread, only objects.
 //!
 //! The parts: lex.zig and parse.zig make the syntax tree of ast.zig;
 //! interp.zig has values, objects and calls, exec.zig statements and
@@ -87,7 +93,7 @@ pub fn parse(a: Allocator, src: []const u8, d: *Diag) (error{ ScriptError, OutOf
 /// (described in `d`) for an uncaught exception.
 pub fn run(a: Allocator, script: Script, host: Host, budget: *sandbox.Budget, d: *Diag) Error!HValue {
     const it = Interp.init(a, host, budget, d) catch |e| return switch (e) {
-        error.Throw => error.ScriptError,
+        error.Throw, error.Yield, error.GenReturn => error.ScriptError,
         else => |x| x,
     };
     return runChecked(it, script);
@@ -104,6 +110,12 @@ fn runChecked(it: *Interp, script: Script) Error!HValue {
         },
         error.ScriptError => {
             if (d.line == 0) d.line = it.line;
+            return error.ScriptError;
+        },
+        // Never out of a generator's body.
+        error.Yield, error.GenReturn => {
+            d.message = "internal error: a generator stopped outside its body";
+            d.line = it.line;
             return error.ScriptError;
         },
         else => |x| {
@@ -188,6 +200,8 @@ pub const Context = struct {
         it.in_params = false;
         it.var_env = it.global_obj_env;
         it.this_val = .{ .object = it.global };
+        it.gen = null;
+        it.rewinding = false;
         return runChecked(it, script);
     }
 };
@@ -793,6 +807,16 @@ test "context and structured host values" {
     try testing.expectError(error.StepLimit, ctx.run(try parse(a, "for (;;) {}", &pd)));
     budget.begin();
     try testing.expectEqual(@as(f64, 6), (try ctx.run(try parse(a, "inc()", &pd))).number);
+    // A generator suspended in one run goes on in the next; one a limit
+    // stopped is done.
+    budget.begin();
+    try testing.expectEqual(@as(f64, 1), (try ctx.run(try parse(a, "function* count() { var i = 0; for (;;) yield ++i; } var gi = count(); gi.next().value", &pd))).number);
+    budget.begin();
+    try testing.expectEqual(@as(f64, 2), (try ctx.run(try parse(a, "gi.next().value", &pd))).number);
+    budget.begin();
+    try testing.expectError(error.StepLimit, ctx.run(try parse(a, "function* spin() { for (;;) {} } var gs = spin(); gs.next()", &pd)));
+    budget.begin();
+    try testing.expectEqualStrings("true,3", (try ctx.run(try parse(a, "[gs.next().done, gi.next().value].join()", &pd))).string);
 }
 
 test "a script run from a script" {
@@ -1065,7 +1089,53 @@ test "ES2015 syntax" {
     try t.expectStr("f", "var o = { f() {} }; o.f.name");
     try t.expectError(error.ScriptError, "TypeError", "var o = { m() {} }; new o.m();");
     try t.expectError(error.ScriptError, "syntax error", "class A {}");
-    try t.expectError(error.ScriptError, "syntax error", "function* g() {}");
+}
+
+test "generators" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("1,2,3,true", "function* g() { yield 1; yield 2; return 3; } var i = g(); [i.next().value, i.next().value, i.next().value, i.next().done].join()");
+    try t.expectNum(30, "function* g() { var x = yield 1; var y = yield x + 1; return x + y; } var i = g(); i.next(); i.next(10); i.next(20).value");
+    try t.expectStr("0,1,2,3", "function* g(n) { for (var i = 0; i < n; i++) yield i; } [...g(4)].join()");
+    try t.expectNum(30, "function* g() { var s = 0; for (let i = 0; i < 3; i++) s += yield i; return s; } var i = g(), r = i.next(); while (!r.done) r = i.next(r.value * 10); r.value");
+    // Where a yield stops, what was done before it stays done.
+    try t.expectStr("AB-1-2", "function* g() { var o = { a: yield 1, b: [yield 2, ...(yield 3)] }; return o.a + o.b.join('-'); } " ++
+        "var i = g(); i.next(); i.next('A'); i.next('B'); i.next([1, 2]).value");
+    try t.expectStr("x1y2", "var n = 0; function f() { return ++n; } function* g() { return 'x' + f() + (yield) + f(); } var i = g(); i.next(); i.next('y').value");
+    try t.expectStr("d,7", "function* g() { var [a = yield 'd'] = []; return a; } var i = g(); [i.next().value, i.next(7).value].join()");
+    try t.expectStr("a,b,c|3", "function* g() { var s = []; outer: for (var k in { a: 1, b: 2, c: 3 }) { switch (yield k) { case 0: continue outer; default: s.push(k); } } return s.length; } " ++
+        "var i = g(), r = i.next(), out = []; while (!r.done) { out.push(r.value); r = i.next(1); } out.join() + '|' + r.value");
+    // for-of closes the generator it leaves early; return and throw.
+    try t.expectStr("1,closed", "var log = []; function* g() { try { yield 1; yield 2; } finally { log.push('closed'); } } for (var x of g()) { log.push(x); break; } log.join()");
+    try t.expectStr("f,false,5,true", "function* g() { try { yield 1; } finally { yield 'f'; } } var i = g(); i.next(); var r = i.return(5), s = i.next(); [r.value, r.done, s.value, s.done].join()");
+    try t.expectStr("caught x,true", "function* g() { try { yield 1; } catch (e) { yield 'caught ' + e; } } var i = g(); i.next(); [i.throw('x').value, i.next().done].join()");
+    try t.expectStr("E,true", "function* g() { yield 1; } var i = g(), e; try { i.throw('E'); } catch (x) { e = x; } [e, i.next().done].join()");
+    try t.expectStr("9,true", "function* g() { yield 1; } var r = g().return(9); [r.value, r.done].join()");
+    // yield* passes next, throw and return on.
+    try t.expectStr("1,r,2,3", "function* a() { yield 1; return 'r'; } function* b() { var v = yield* a(); yield v; yield* [2, 3]; } [...b()].join()");
+    try t.expectStr("in:t,out", "function* a() { try { yield 1; } catch (e) { yield 'in:' + e; } } function* b() { yield* a(); yield 'out'; } " ++
+        "var i = b(); i.next(); [i.throw('t').value, i.next().value].join()");
+    try t.expectStr("true,inner", "var log = ''; function* a() { try { yield 1; } finally { log = 'inner'; } } function* b() { yield* a(); } " ++
+        "var i = b(); i.next(); [i.return(2).done, log].join()");
+    // The objects.
+    try t.expectBool(true, "var o = { *m() { yield this === o; } }; o.m().next().value && o.m.name === 'm'");
+    try t.expectStr("[object Generator],[object GeneratorFunction]", "function* g() {} [Object.prototype.toString.call(g()), Object.prototype.toString.call(g)].join()");
+    try t.expectBool(true, "function* g() {} var G = Object.getPrototypeOf(g); Object.getPrototypeOf(g()) === g.prototype && " ++
+        "Object.getPrototypeOf(g.prototype) === G.prototype && !g.prototype.hasOwnProperty('constructor')");
+    try t.expectStr("3,6", "var GF = Object.getPrototypeOf(function* () {}).constructor; [...new GF('a', 'yield a; yield a * 2')(3)].join()");
+    try t.expectNum(3, "function* g() { yield arguments.length; } g(1, 2, 3).next().value");
+    try t.expectError(error.ScriptError, "TypeError", "function* g() {} new g();");
+    try t.expectError(error.ScriptError, "already running", "var i; function* g() { i.next(); } i = g(); i.next();");
+    try t.expectNum(5, "var yield = 5; yield");
+    try t.expectError(error.ScriptError, "syntax error", "function* g(a = yield) {}");
+    try t.expectError(error.ScriptError, "syntax error", "function* g() { var yield; }");
+    try t.expectError(error.ScriptError, "syntax error", "function* g() { yield\n* 1; }");
+    try t.expectError(error.ScriptError, "syntax error", "if (1) function* g() {}");
+    try t.expectError(error.ScriptError, "syntax error", "function* g() { () => { yield 1; }; }");
+    try t.expectError(error.ScriptError, "syntax error", "{ function* f() {} function f() {} }");
+    // Within the budget, however long it runs.
+    t.budget.limits.steps_per_run = 50_000;
+    try t.expectError(error.StepLimit, "", "function* g() { while (true) yield 1; } for (var x of g());");
 }
 
 test "eval and Function stay inside the sandbox" {
