@@ -262,12 +262,16 @@ SCRIPT_RE = re.compile(rb"(<script[^>]*>)(.*?)(</script>)", re.S)
 LAYOUT_ATTR_RE = re.compile(rb'\b(w|h|x|y|minW|minH|maxW|maxH|columnWidths|colSpan|layout|anchorType|presence|placement|'
                             rb'reserve|size|thickness|radius|startAngle|sweepAngle|targetType|target|startNew|min|max|initial|'
                             rb'hAlign|vAlign|lineHeight|textIndent|spaceAbove|topInset|leftInset|multiLine|short|long|'
-                            rb'orientation|relation|pagePosition|oddOrEven|intact|next|previous|typeface|aspect)="[^"]*"')
+                            rb'orientation|relation|pagePosition|oddOrEven|intact|next|previous|typeface|aspect|'
+                            rb'rotate|orphans|widows|leader|trailer|bookendLeader|bookendTrailer|overflowLeader|overflowTrailer|'
+                            rb'blankOrNotBlank|break)="[^"]*"')
 LAYOUT_VALUES = [b"0", b"-1", b"1", b"2", b"1in", b"-5in", b"1e9in", b"99999in", b"0.0001mm", b"nan", b"inf", b"",
                  b"tb", b"lr-tb", b"rl-tb", b"table", b"row", b"rl-row", b"position", b"middleCenter", b"bottomRight",
                  b"hidden", b"invisible", b"inactive", b"pageArea", b"contentArea", b"pageOdd", b"#Page1", b"Page1",
                  b"1in 2in -1", b"-1 -1 -1", b"0 0 0 0 0", b"duplexPaginated", b"simplexPaginated", b"rest", b"even",
-                 b"landscape", b"Times New Roman Bold", b"ZapfDingbats", b"bottom", b"inline"]
+                 b"landscape", b"Times New Roman Bold", b"ZapfDingbats", b"bottom", b"inline",
+                 b"90", b"-90", b"270", b"45", b"36000", b"#OrdersHead", b"#Head #Foot nothing", b"Head", b"Table.Head[0]",
+                 b"$template.form1.#subform[0]", b"#form1", b"pageEven", b"first", b"last", b"only", b"blank", b"notBlank", b"open"]
 LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakAfter targetType="contentArea" startNew="1"/>',
                  b'<break before="pageArea" beforeTarget="#Page1" overflowTarget="Page1"/>', b'<overflow target="x"/>',
                  b'<occur min="200" max="-1" initial="200"/>', b'<occur max="0"/>', b'<keep intact="contentArea" next="pageArea"/>',
@@ -283,7 +287,16 @@ LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakA
                  b'<subform layout="tb"><subform layout="tb"><subform layout="tb"><field h="11in"/></subform></subform></subform>',
                  b'<ui><checkButton size="99in" shape="round" mark="star"/></ui>', b'<font size="0pt"/>', b'<font size="9999pt"/>',
                  b'<para lineHeight="-5pt" textIndent="-9in" marginLeft="9in"/>', b'<medium short="0" long="1e9in"/>',
-                 b' presence="hidden"', b' presence="invisible"', b' minH="20in"', b' maxW="0.1pt"', b' anchorType="bottomRight"']
+                 b' presence="hidden"', b' presence="invisible"', b' minH="20in"', b' maxW="0.1pt"', b' anchorType="bottomRight"',
+                 b' rotate="90"', b' rotate="-270"', b'<keep intact="none"/>', b'<keep intact="pageArea" previous="contentArea"/>',
+                 b'<para orphans="9" widows="9"/>', b'<border break="open"><edge thickness="2pt"/></border>',
+                 b'<overflow leader="#Head" trailer="#Foot"/>', b'<overflow leader="" trailer=""/>',
+                 b'<bookend leader="#Head" trailer="#form1"/>', b'<breakBefore targetType="pageOdd" leader="#Head" trailer="#Foot"/>',
+                 b'<break after="pageEven" overflowLeader="#Head" bookendTrailer="#Foot"/>',
+                 b'<proto><subform name="Head" id="Head"><overflow leader="#Head"/><bookend trailer="#Foot"/><field h="12in"/></subform>'
+                 b'<subform name="Foot" id="Foot"><occur max="-1"/><breakAfter targetType="pageArea" startNew="1"/><field h="1in"/></subform></proto>',
+                 b'<pageArea name="B" blankOrNotBlank="blank" pagePosition="last" oddOrEven="even"><occur min="999"/>'
+                 b'<contentArea w="1in" h="1in"/></pageArea>', b'<pageSet relation="duplexPaginated"><occur min="500"/>']
 
 
 def mutate_layout(rng, xdp, seeds):
