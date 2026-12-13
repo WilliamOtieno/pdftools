@@ -343,15 +343,42 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           <code>breakAfter</code> and <code>break</code>; <code>keep</code> intact, next and previous.
           Hidden and inactive objects take no space; invisible ones take space and are not drawn.
           Presentation properties that scripts or the saved form state changed (captions, colours, fonts,
-          alignment, sizes, list items) are used. Drawn: borders and fills (a gradient as its first colour),
-          captions on any side, values (text wrapped in multi-line fields, check boxes and radio buttons, list
-          items, button captions, passwords as asterisks) and text, rich text (as plain text), rectangle,
-          line, arc and image (PNG, JPEG) draws. Text is set in the Standard 14 fonts (Times for serif
-          typefaces, Courier for monospaced ones, Helvetica for the rest, with their bold and italic forms) in
-          the WinAnsi character set. Not handled: leaders and trailers, text split across pages (a field or
-          draw taller than the space left goes on whole), rotation, barcodes and comb fields, and pages added
-          only for <code>occur</code> minimums. At most 1,000 pages are laid out; the rest is left out with a
-          warning.</p>
+          alignment, sizes, list items) are used. Drawn: borders and fills (solid, linear and radial gradients,
+          hatch patterns and stipple), captions on any side, values (text wrapped in multi-line fields, check
+          boxes and radio buttons, list items, button captions, passwords as asterisks, comb fields a
+          character a cell with the cell dividers), barcodes, unsigned signature fields, and text, rectangle,
+          line, arc and image draws.</p>
+        <p id="xfa-text">Text is set in the font the form names, with its weight and posture: the font
+          program the PDF holds (in the AcroForm's or a page's resources) when there is one, else a bundled
+          substitute (Liberation Sans for sans-serif typefaces, serif and monospaced Foxit fonts, Symbol and
+          Zapf Dingbats), measured with that font's own widths and line heights. A character the font lacks
+          is taken from another bundled font that has it. Flattened text uses the PDF's font again or embeds
+          a subset of the bundled one, as a Unicode font, so any character can be drawn and copied out again.
+          Paragraphs are aligned left, centre, right, justified (<code>justify</code>, <code>justifyAll</code>)
+          or on the radix point, with margins, indents, line height, tab stops (left, centre, right, decimal,
+          with leaders) and vertical alignment; fonts take underline, line-through and overline (single,
+          double, words only), baseline shift, letter spacing, horizontal and vertical scale and kerning.
+          Rich text (<code>exData</code> of type <code>text/html</code>) draws its paragraphs and spans with
+          the CSS properties of XFA's XHTML subset (fonts, sizes, weights, styles, colours, decoration,
+          vertical alignment, margins, indents, line height, alignment, tab stops) and its embedded field
+          references (<code>xfa:embed</code>, by id or SOM expression).</p>
+        <p id="xfa-barcodes">Barcode fields draw their value as the XFA barcode type says: code 128 (A, B, C,
+          GS1-128 and SSCC), code 39 and code 39 extended, LOGMARS, code 93, code 11, Codabar, 2 of 5
+          (interleaved, industrial, matrix), MSI, Plessey, Telepen, EAN-8, EAN-13, UPC-A and UPC-E (with
+          2- and 5-digit add-ons and price check digits), GS1 DataBar (omnidirectional, truncated, stacked,
+          limited), PDF417 and Macro PDF417, QR Code, Data Matrix, Aztec, POSTNET, Intelligent Mail, Royal
+          Mail and Australia Post 4-state and FIM; code 49, MaxiCode and DataBar Expanded are not drawn. They
+          take <code>moduleWidth</code>,
+          <code>moduleHeight</code>, <code>dataRowCount</code>, <code>dataColumnCount</code>,
+          <code>errorCorrectionLevel</code>, <code>wideNarrowRatio</code>, <code>checksum</code>,
+          <code>startChar</code>, <code>endChar</code> and <code>textLocation</code>; a value the type cannot
+          encode draws nothing. Images come from the element's content, or from its <code>href</code>: an
+          image the PDF holds by that name (<code>/XFAImages</code>), a <code>data:</code> URI, or a file named
+          relative to the PDF's folder (never outside it, and nothing from the network); PNG, JPEG, GIF, BMP
+          and TIFF are read.</p>
+        <p id="xfa-limits">Not handled: leaders and trailers, text split across pages (a field or draw taller
+          than the space left goes on whole), rotation, and pages added only for <code>occur</code> minimums.
+          At most 1,000 pages are laid out; the rest is left out with a warning.</p>
         <p id="xfa-scripts">Filling then runs the form's scripts, as an XFA viewer does when the form opens and
           a user types the values in, in FormCalc or JavaScript:</p>
         <ol>
