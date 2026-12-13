@@ -175,6 +175,26 @@ printf '{"form1.Customer.Id": "C-7"}' > "$out/prototypes.json"
 "$bin" fill "$prototypes" "$out/prototypes.json" -o "$out/prototypes.pdf" 2> /dev/null
 expect "fill (data attributes)" '<Customer id="C-7" Level="gold"/>' "$("$bin" xfa export "$out/prototypes.pdf" | grep -o '<Customer [^>]*>')"
 
+# XFA-only forms are laid out from their template: render and flatten
+# draw the form's pages instead of its "Please wait..." page.
+"$bin" render "$fx/xfa/layout-flow.pdf" --dpi 20 -o "$out/xfa_render_%d.png" 2> /dev/null
+expect "render (XFA-only pages)" 3 "$(find "$out" -name 'xfa_render_*.png' | wc -l | tr -d ' ')"
+"$bin" -density 20 "${dynamic}[0]" "$out/xfa_convert.png" 2> /dev/null
+expect "convert (XFA-only)" 89504e470d0a1a0a "$(od -An -tx1 -N8 "$out/xfa_convert.png" | tr -d ' \r\n')"
+expect "xfa layout" 3 "$("$bin" xfa layout "$fx/xfa/layout-flow.pdf" | grep -c '"pageArea"')"
+"$bin" flatten "$dynamic" -o "$out/dynamic_flat.pdf" 2> /dev/null
+flat_text=$("$bin" text "$out/dynamic_flat.pdf")
+grep -q 'Full name' <<< "$flat_text" || fail "flatten (XFA-only): captions not drawn"
+if grep -q 'Please wait' <<< "$flat_text"; then fail "flatten (XFA-only): placeholder page kept"; fi
+if "$bin" xfa export "$out/dynamic_flat.pdf" > /dev/null 2>&1; then fail "flatten (XFA-only): XFA kept"; fi
+echo "ok   flatten (XFA-only)"
+"$bin" fill "$dynamic" "$out/dyn.json" --flatten -o "$out/dynamic_fill_flat.pdf" 2> /dev/null
+grep -q 'Grace Hopper' <<< "$("$bin" text "$out/dynamic_fill_flat.pdf")" || fail "fill --flatten (XFA-only): value not drawn"
+echo "ok   fill --flatten (XFA-only)"
+"$bin" "$out/dynamic_filled.pdf" output "$out/dynamic_pdftk_flat.pdf" flatten 2> /dev/null
+grep -q 'Grace Hopper' <<< "$("$bin" text "$out/dynamic_pdftk_flat.pdf")" || fail "pdftk flatten (XFA-only): value not drawn"
+echo "ok   pdftk flatten (XFA-only)"
+
 # Signatures (made by pyHanko); a changed byte breaks one.
 "$bin" signatures "$sign/pyhanko-two.pdf" --trust "$sign/ca.pem" | tr -d '\r' > "$out/sigs.txt"
 expect signatures "2 signature field(s), 2 signed, 0 broken" "$(tail -n 1 "$out/sigs.txt")"
