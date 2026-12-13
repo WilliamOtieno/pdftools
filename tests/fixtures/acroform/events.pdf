@@ -337,7 +337,7 @@ EMC
 endstream
 endobj
 61 0 obj
-<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 0 /T (color) /Opt [[(R) (Red)] [(G) (Green)] [(B) (Blue)]] /Rect [160 516 360 562] /F 4 /P 4 0 R /DA (/Helv 10 Tf 0 g) /AA << /K << /S /JavaScript /JS (if \(!event.willCommit\) {\n  if \(event.change == "Green"\) { app.alert\("Green is sold out.", 1, 0, "Colour"\); event.rc = false; }\n  else this.getField\("picked"\).value = "Colour picked: " + event.change + " \(" + event.changeEx + "\)";\n}) >> >> /AP << /N 60 0 R >> >>
+<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 0 /T (color) /Opt [[(R) (Red)] [(G) (Green)] [(B) (Blue)]] /Rect [160 488 360 534] /F 4 /P 4 0 R /DA (/Helv 10 Tf 0 g) /AA << /K << /S /JavaScript /JS (if \(!event.willCommit\) {\n  if \(event.change == "Green"\) { app.alert\("Green is sold out.", 1, 0, "Colour"\); event.rc = false; }\n  else this.getField\("picked"\).value = "Colour picked: " + event.change + " \(" + event.changeEx + "\)";\n}) >> >> /AP << /N 60 0 R >> >>
 endobj
 62 0 obj
 << /Type /XObject /Subtype /Form /BBox [0 0 200 60] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
@@ -349,7 +349,7 @@ EMC
 endstream
 endobj
 63 0 obj
-<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 2097152 /T (toppings) /Opt [[(ch) (Cheese)] [(ol) (Olives)] [(pe) (Peppers)] [(an) (Anchovies)]] /Rect [160 458 360 518] /F 4 /P 4 0 R /DA (/Helv 10 Tf 0 g) /AA << /K << /S /JavaScript /JS (if \(!event.willCommit\) {\n  var n = typeof event.changeEx == "object" ? event.changeEx.length : \(event.changeEx ? 1 : 0\);\n  if \(n > 3\) { app.alert\("Three toppings at most.", 1, 0, "Toppings"\); event.rc = false; }\n  else this.getField\("picked"\).value = "Toppings: " + event.change;\n}) >> /V << /S /JavaScript /JS (var v = [].concat\(event.value\);\nif \(v.indexOf\("an"\) >= 0 && v.indexOf\("ch"\) >= 0\) { app.alert\("No anchovies with cheese.", 1, 0, "Toppings"\); event.rc = false; }) >> >> /AP << /N 62 0 R >> >>
+<< /Type /Annot /Subtype /Widget /FT /Ch /Ff 2097152 /T (toppings) /Opt [[(ch) (Cheese)] [(ol) (Olives)] [(pe) (Peppers)] [(an) (Anchovies)]] /Rect [160 416 360 476] /F 4 /P 4 0 R /DA (/Helv 10 Tf 0 g) /AA << /K << /S /JavaScript /JS (if \(!event.willCommit\) {\n  var n = typeof event.changeEx == "object" ? event.changeEx.length : \(event.changeEx ? 1 : 0\);\n  if \(n > 3\) { app.alert\("Three toppings at most.", 1, 0, "Toppings"\); event.rc = false; }\n  else this.getField\("picked"\).value = "Toppings: " + event.change;\n}) >> /V << /S /JavaScript /JS (var v = [].concat\(event.value\);\nif \(v.indexOf\("an"\) >= 0 && v.indexOf\("ch"\) >= 0\) { app.alert\("No anchovies with cheese.", 1, 0, "Toppings"\); event.rc = false; }) >> >> /AP << /N 62 0 R >> >>
 endobj
 64 0 obj
 << /Type /XObject /Subtype /Form /BBox [0 0 200 18] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
