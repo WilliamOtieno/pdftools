@@ -88,6 +88,15 @@ test('broken, revoked and expired signatures are invalid, with reasons', () => {
   assert.deepEqual(expired.reasons, ['Certificate: expired before the signing time']);
 });
 
+test('weak algorithms and forged time stamps', () => {
+  const sha1 = verdict(signed({ integrity: { status: 'warning', message: 'the document digest matches and the signature verifies, but it uses SHA-1, which is weak' } }));
+  assert.equal(sha1.kind, 'unknown');
+  assert.match(sha1.reasons[0], /SHA-1/);
+  const own = verdict(signed({ timestamp: { time: '2026-12-07T08:04:33Z', authority: 'Ada', status: 'failed', message: "the time stamp is signed with the signer's own key, not by a time-stamping authority" } }));
+  assert.equal(own.kind, 'invalid');
+  assert.match(own.reasons.join('\n'), /^Time stamp: the time stamp is signed with the signer's own key/m);
+});
+
 test('an untrusted signer gives an unknown verdict', () => {
   const v = verdict(signed({ trust: { status: 'failed', message: 'no chain to a trusted root', chain: [] } }));
   assert.equal(v.kind, 'unknown');
@@ -225,11 +234,17 @@ test('changes a certification or a field lock does not permit make a signature i
   assert.equal(lockText({ action: 'all', fields: [] }), 'every form field');
   assert.equal(lockText(null), '');
 
-  // An approval signature after which pages changed: valid, with a note.
+  // An approval signature after which pages changed: what is shown is
+  // not what was signed, so it is not valid.
   const approval = signed({ modifications: { status: 'warning', message: 'changed since signing beyond form filling, signing and comments: page 1 rotated', level: 'other', permitted: null, changes: [], notPermitted: [], lockedFieldsChanged: [], lock: null } });
   const av = verdict(approval);
-  assert.equal(av.kind, 'valid');
-  assert.match(av.notes.join('\n'), /^Changes: changed since signing beyond/m);
+  assert.equal(av.kind, 'unknown');
+  assert.match(av.reasons.join('\n'), /^Changes: changed since signing beyond/m);
+  // Nor when the changes could not be analyzed, or the file was repaired.
+  assert.equal(verdict(signed({ modifications: { status: 'unknown', message: 'the file is damaged', changes: [], notPermitted: [], lockedFieldsChanged: [] } })).kind, 'unknown');
+  assert.equal(verdict(signed({ coverage: { ...signed().coverage, status: 'unknown', message: 'the file is damaged' } })).kind, 'unknown');
+  // Bytes after the signed revision that no update accounts for.
+  assert.equal(verdict(signed({ coverage: { ...signed().coverage, status: 'failed', message: 'the file holds object 7 after the signature that no cross-reference section lists' } })).kind, 'invalid');
 
   // Permitted changes, and older reports without the analysis.
   assert.equal(verdict(signed({ modifications: { status: 'ok', message: 'changed since signing in ways the certification permits', level: 'formFilling', changes: [], notPermitted: [], lockedFieldsChanged: [] } })).kind, 'valid');

@@ -223,22 +223,27 @@ pub const PropMap = struct {
         return &m.list.items[n - 1];
     }
 
-    pub fn remove(m: *PropMap, a: Allocator, key: []const u8) !void {
-        const p = m.find(key) orelse return;
+    /// The bytes of the keys hashed again (when the deleted ones were
+    /// dropped), for the caller to count.
+    pub fn remove(m: *PropMap, a: Allocator, key: []const u8) !usize {
+        const p = m.find(key) orelse return 0;
         p.attrs.deleted = true;
         if (m.list.items.len > indexed) _ = m.index.remove(key);
         m.dead += 1;
+        var bytes: usize = 0;
         if (m.dead > 16 and m.dead * 2 > m.list.items.len) {
             var w: usize = 0;
             for (m.list.items) |q| if (!q.attrs.deleted) {
                 m.list.items[w] = q;
                 w += 1;
+                bytes += q.key.len;
             };
             m.list.items.len = w;
             m.dead = 0;
             m.index.clearRetainingCapacity();
             if (w > indexed) for (m.list.items, 0..) |q, i| try m.index.put(a, q.key, @intCast(i));
         }
+        return bytes;
     }
 };
 
@@ -405,8 +410,25 @@ pub const Env = struct {
     obj: ?*Object = null,
     with: bool = false,
     binds: std.ArrayList(Binding) = .empty,
+    /// The bindings by name once there are many (a scan for each name
+    /// would take time in proportion to them, a step's worth of work
+    /// many times over), covering binds[0..indexed]: add keeps it, and
+    /// reindex makes it again when binds is set some other way (until
+    /// then, find scans).
+    index: std.StringHashMapUnmanaged(u32) = .empty,
+    indexed: u32 = 0,
+
+    /// Environments with more bindings than this are indexed.
+    const scan_max = 8;
 
     pub fn find(e: *Env, name: []const u8) ?u32 {
+        const n = e.binds.items.len;
+        if (n > scan_max and e.indexed == n) {
+            const i = e.index.get(name) orelse return null;
+            const b = &e.binds.items[i];
+            // A binding deleted may have one of the same name after it.
+            if (!b.dead and std.mem.eql(u8, b.name, name)) return i;
+        }
         for (e.binds.items, 0..) |*b, i| {
             if (b.name.ptr == name.ptr and b.name.len == name.len and !b.dead) return @intCast(i);
         }
@@ -418,7 +440,32 @@ pub const Env = struct {
 
     pub fn add(e: *Env, a: Allocator, b: Binding) !u32 {
         try e.binds.append(a, b);
-        return @intCast(e.binds.items.len - 1);
+        const n: u32 = @intCast(e.binds.items.len);
+        if (n > scan_max) {
+            if (e.indexed + 1 == n) {
+                try e.indexOne(a, n - 1);
+                e.indexed = n;
+            } else try e.reindex(a);
+        }
+        return n - 1;
+    }
+
+    /// Index the bindings again, after binds was set other than by add.
+    pub fn reindex(e: *Env, a: Allocator) !void {
+        e.index.clearRetainingCapacity();
+        e.indexed = 0;
+        const n: u32 = @intCast(e.binds.items.len);
+        if (n <= scan_max) return;
+        try e.index.ensureTotalCapacity(a, n);
+        for (0..n) |i| try e.indexOne(a, @intCast(i));
+        e.indexed = n;
+    }
+
+    /// The first binding of a name that is not deleted is the one found.
+    fn indexOne(e: *Env, a: Allocator, i: u32) !void {
+        const b = &e.binds.items[i];
+        const gop = try e.index.getOrPut(a, b.name);
+        if (!gop.found_existing or e.binds.items[gop.value_ptr.*].dead) gop.value_ptr.* = i;
     }
 };
 
@@ -667,6 +714,66 @@ pub const Interp = struct {
         try it.budget.step(n);
     }
 
+    // Work in proportion to a string's length (comparing, hashing,
+    // converting, scanning) is counted in steps too, one for every 64
+    // bytes: else one step could hide a pass over a megabyte, and a
+    // script's runs of millions of steps take hours.
+
+    /// Steps for a pass over `n` bytes.
+    pub fn chargeBytes(it: *Interp, n: usize) Err!void {
+        if (n >= 64) try it.budget.step(n / 64);
+    }
+
+    /// Steps for hashing or comparing a key.
+    pub fn chargeKey(it: *Interp, k: Key) Err!void {
+        if (k == .str) try it.chargeBytes(k.str.len);
+    }
+
+    /// Byte equality of two strings, the bytes compared counted.
+    pub fn eqlStr(it: *Interp, x: []const u8, y: []const u8) Err!bool {
+        if (x.len != y.len) return false;
+        if (x.len < 256 or x.ptr == y.ptr) return std.mem.eql(u8, x, y);
+        // A piece at a time, to count only what is compared.
+        var i: usize = 0;
+        while (i < x.len) {
+            const j = @min(x.len, i + 4096);
+            if (!std.mem.eql(u8, x[i..j], y[i..j])) {
+                try it.chargeBytes(j);
+                return false;
+            }
+            i = j;
+        }
+        try it.chargeBytes(x.len);
+        return true;
+    }
+
+    /// Byte (code unit) order of two strings, the bytes compared counted.
+    pub fn orderStr(it: *Interp, x: []const u8, y: []const u8) Err!std.math.Order {
+        const n = @min(x.len, y.len);
+        var i: usize = 0;
+        while (n - i > 4096 and std.mem.eql(u8, x[i..][0..4096], y[i..][0..4096])) i += 4096;
+        try it.chargeBytes(i + @min(n - i, 4096));
+        return std.mem.order(u8, x[i..], y[i..]);
+    }
+
+    /// strictEquals, its work counted.
+    pub fn strictEq(it: *Interp, x: Value, y: Value) Err!bool {
+        if (x == .string and y == .string) return it.eqlStr(x.string, y.string);
+        return strictEquals(x, y);
+    }
+
+    /// sameValue, its work counted.
+    pub fn same(it: *Interp, x: Value, y: Value) Err!bool {
+        if (x == .string and y == .string) return it.eqlStr(x.string, y.string);
+        return sameValue(x, y);
+    }
+
+    /// sameValueZero, its work counted.
+    pub fn sameZero(it: *Interp, x: Value, y: Value) Err!bool {
+        if (x == .string and y == .string) return it.eqlStr(x.string, y.string);
+        return sameValueZero(x, y);
+    }
+
     // Objects
 
     pub fn intrinsic(it: *Interp, which: Intrinsic) Err!*Object {
@@ -832,6 +939,8 @@ pub const Interp = struct {
     // [[GetOwnProperty]]
 
     pub fn getOwn(it: *Interp, o: *Object, key: Key) Err!?Own {
+        // A long key is hashed or compared for each object asked.
+        if (key == .str and key.str.len >= 64) try it.chargeBytes(key.str.len);
         if (o.class == .proxy) return b_proxy.getOwn(it, o, key);
         if (o.fn_pending or o.lazy.len > 0) try it.materialize(o);
         switch (o.class) {
@@ -900,6 +1009,7 @@ pub const Interp = struct {
             // A typed array answers for all numeric keys.
             if (x.class == .typed_array and b_typed.numericIndex(key) != null) return .none;
             n += 1;
+            if (n % 64 == 0) try it.step(1);
             if (n > max_proto_chain) break;
         }
         return .none;
@@ -1091,7 +1201,7 @@ pub const Interp = struct {
             } else if (!ca.accessor) {
                 if (!ca.configurable and !ca.writable) {
                     if (desc.writable == true) return it.reject(throw, key, "redefine");
-                    if (desc.value) |v| if (!sameValue(v, cur.value)) return it.reject(throw, key, "redefine");
+                    if (desc.value) |v| if (!try it.same(v, cur.value)) return it.reject(throw, key, "redefine");
                 }
             } else if (!ca.configurable) {
                 if (desc.set) |s| if (!sameObj(s, cur.setter)) return it.reject(throw, key, "redefine");
@@ -1210,6 +1320,7 @@ pub const Interp = struct {
         if (o.elems.items.len > new_len) o.elems.items.len = new_len;
         if (o.index_props) {
             // Sparse elements past the new length, from the last.
+            try it.step(o.props.list.items.len / 16 + 1);
             var idx: std.ArrayList(u32) = .empty;
             for (o.props.list.items) |p| if (!p.attrs.deleted) if (num.arrayIndex(p.key)) |i| if (i >= new_len) try idx.append(it.a, i);
             std.mem.sort(u32, idx.items, {}, std.sort.desc(u32));
@@ -1221,7 +1332,7 @@ pub const Interp = struct {
                     o.length = i + 1;
                     return false;
                 }
-                try o.props.remove(it.a, k);
+                try it.chargeBytes(try o.props.remove(it.a, k));
             }
         }
         o.length = new_len;
@@ -1396,7 +1507,7 @@ pub const Interp = struct {
             else => {},
         }
         var buf: [10]u8 = undefined;
-        try o.props.remove(it.a, key.text(&buf));
+        try it.chargeBytes(try o.props.remove(it.a, key.text(&buf)));
         return true;
     }
 
@@ -1526,7 +1637,10 @@ pub const Interp = struct {
             .null => 0,
             .boolean => |b| if (b) 1 else 0,
             .number => |x| x,
-            .string => |s| num.stringToNumber(s),
+            .string => |s| blk: {
+                try it.chargeBytes(s.len);
+                break :blk num.stringToNumber(s);
+            },
             .symbol => it.throwError(.type_error, "cannot convert a Symbol value to a number", .{}),
             .object => it.toNumber(try it.toPrimitive(v, .number)),
         };
@@ -1616,7 +1730,11 @@ pub const Interp = struct {
                 if (x >= 0 and x < 4294967295.0 and @trunc(x) == x) return .{ .idx = @intFromFloat(x) };
                 return Key.of(try num.toString(it.a, x));
             },
-            .string => |s| return Key.of(s),
+            .string => |s| {
+                // Hashed and compared wherever it is looked up.
+                try it.chargeBytes(s.len);
+                return Key.of(s);
+            },
             .symbol => |sy| return .{ .str = sy.key },
             else => {
                 const p = try it.toPrimitive(v, .string);
@@ -1898,7 +2016,12 @@ pub const Interp = struct {
             .null => .null,
             .boolean => |b| .{ .boolean = b },
             .number => |x| .{ .number = x },
-            .string => |s| .{ .string = try ustr.fromUtf8(it.a, s) },
+            .string => |s| blk: {
+                // A pass over the text (and maybe a copy) for every value
+                // a host gives.
+                try it.chargeBytes(s.len);
+                break :blk .{ .string = try ustr.fromUtf8(it.a, s) };
+            },
             .ref => |r| .{ .object = try it.wrap(r) },
             .list => |refs| blk: {
                 const o = try it.newObject(try it.intrinsic(.list_proto));
@@ -1940,19 +2063,24 @@ pub const Interp = struct {
             .null => .null,
             .boolean => |b| .{ .boolean = b },
             .number => |x| .{ .number = x },
-            .string => |s| .{ .string = try ustr.toUtf8(it.a, s) },
+            .string => |s| blk: {
+                // A pass over the text (and maybe a copy) for every value
+                // handed to the host.
+                try it.chargeBytes(s.len);
+                break :blk .{ .string = try ustr.toUtf8(it.a, s) };
+            },
             .symbol => it.throwError(.type_error, "cannot convert a Symbol value to a string", .{}),
             .object => |o| switch (o.data) {
                 .host => |r| .{ .ref = r },
                 .list => |refs| .{ .list = refs },
                 .func => |f| switch (f) {
                     .host => |m| .{ .method = .{ .obj = m.obj, .name = m.name } },
-                    else => .{ .string = try ustr.toUtf8(it.a, try it.toString(v)) },
+                    else => try it.toHost(.{ .string = try it.toString(v) }),
                 },
                 else => if (it.host.vt.structured and (o.class == .array or o.class == .object))
                     try it.toHostStructured(o, 0)
                 else
-                    .{ .string = try ustr.toUtf8(it.a, try it.toString(v)) },
+                    try it.toHost(.{ .string = try it.toString(v) }),
             },
         };
     }

@@ -1044,7 +1044,7 @@ fn signatures(x: *Exchange, sess: *Session) !void {
     };
     defer doc.deinit();
     var http: pdf.net.Http = .{ .gpa = gpa, .io = x.io() };
-    var net_state: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = x.io() };
+    var net_state: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = x.io(), .allow_private = store.online_private };
     const note: ?[]const u8 = if (as_opened) "checked on the encrypted file as opened; the editor works on a decrypted copy, which is not signed" else null;
     const json = store.signatureReport(x.arena, doc, bytes, note, &net_state) catch |err| {
         return x.sendError(.internal_server_error, @errorName(err), "cannot read the signatures");
@@ -1232,7 +1232,7 @@ fn signDoc(x: *Exchange, sess: *Session) !void {
         const password = optText(req.tsa_password);
         if (password != null and user == null) return x.sendError(.bad_request, "BadTsaUser", "a TSA password needs a TSA user name");
         if (user) |u| if (std.mem.indexOfScalar(u8, u, ':') != null) return x.sendError(.bad_request, "BadTsaUser", "the TSA user name may not contain ':'");
-        tsa = .{ .fetcher = http.fetcher(), .io = io, .url = url, .user = user, .password = password };
+        tsa = .{ .fetcher = http.fetcher(), .io = io, .url = url, .user = user, .password = password, .allow_private = x.server.store.online_private };
         opts.tsa = &tsa;
     } else if (optText(req.tsa_user) != null or optText(req.tsa_password) != null) {
         return x.sendError(.bad_request, "BadTsaUser", "a TSA user name and password go with a TSA URL");
@@ -1278,7 +1278,7 @@ fn signDoc(x: *Exchange, sess: *Session) !void {
     if (req.ltv) {
         const d2 = pdf.Document.open(z, signed.bytes, .{ .borrow = true }) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse the signed document");
         defer d2.deinit();
-        var online: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = io };
+        var online: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = io, .allow_private = x.server.store.online_private };
         const data = pdf.sign.validationData(d2, d2.allocator(), signed.field, &online, opts.time) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return x.sendError(.internal_server_error, @errorName(err), "cannot read the new signature"),

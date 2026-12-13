@@ -55,6 +55,16 @@ pub const PrivateKey = union(enum) {
         d: []const u8,
     };
 
+    /// Overwrite the secret parts, which point into memory `load`
+    /// allocated (or into the text it was given, when that was DER), once
+    /// the key is no longer needed.
+    pub fn wipe(k: *const PrivateKey) void {
+        switch (k.*) {
+            .rsa => |r| for ([_][]const u8{ r.d, r.p, r.q, r.dp, r.dq, r.qinv }) |part| std.crypto.secureZero(u8, @constCast(part)),
+            .ec => |e| std.crypto.secureZero(u8, @constCast(e.d)),
+        }
+    }
+
     /// The signature algorithm used with SHA-256.
     pub fn scheme(k: PrivateKey) x509.Scheme {
         return switch (k) {
@@ -211,15 +221,24 @@ fn loadPkcs12(a: Allocator, bytes: []const u8, password: ?[]const u8) Error!Bund
     const contents = try pkcs12.parse(a, bytes, password);
     // The key whose certificate is in the file, else the first.
     var key: ?PrivateKey = null;
-    for (contents.keys) |pki| {
+    var used: ?usize = null;
+    // The decrypted keys that are not used are wiped.
+    defer for (contents.keys, 0..) |pki, i| if (used != i) std.crypto.secureZero(u8, @constCast(pki));
+    for (contents.keys, 0..) |pki, i| {
         const k = parsePkcs8(a, pki) catch |err| {
             if (key == null and contents.keys.len == 1) return err;
             continue;
         };
-        if (key == null) key = k;
+        if (key == null) {
+            key = k;
+            used = i;
+        }
         for (contents.certs) |c| {
             const cert = x509.Certificate.parse(c) catch continue;
-            if (k.matches(cert.public_key)) return .{ .key = k, .certs = try ownFirst(a, k, contents.certs) };
+            if (k.matches(cert.public_key)) {
+                used = i;
+                return .{ .key = k, .certs = try ownFirst(a, k, contents.certs) };
+            }
         }
     }
     const k = key orelse return error.InvalidKey;
@@ -236,10 +255,13 @@ fn keyBlock(a: Allocator, b: der.PemBlock, password: ?[]const u8) Error!PrivateK
     if (std.mem.indexOf(u8, b.headers, "ENCRYPTED") != null and std.mem.indexOf(u8, b.headers, "Proc-Type:") != null) {
         const buf = try a.dupe(u8, b.der);
         const plain = pbe.decryptPem(b.headers, buf, pw, &budget) catch |err| return wrong(password, err);
-        return plainKey(a, b.label, plain) catch |err| switch (err) {
-            // Valid padding by chance under a wrong password.
-            error.InvalidKey => wrong(password, error.WrongPassword),
-            else => |e| e,
+        return plainKey(a, b.label, plain) catch |err| {
+            std.crypto.secureZero(u8, buf);
+            return switch (err) {
+                // Valid padding by chance under a wrong password.
+                error.InvalidKey => wrong(password, error.WrongPassword),
+                else => |e| e,
+            };
         };
     }
     return plainKey(a, b.label, b.der);
@@ -272,10 +294,14 @@ fn decryptPkcs8(a: Allocator, bytes: []const u8, pw: []const u8, budget: *pbe.Bu
     const alg = r.expect(der.tag.sequence) catch return error.InvalidKey;
     const enc = r.expect(der.tag.octet_string) catch return error.InvalidKey;
     const bmp = try pbe.bmpString(a, pw, false);
+    defer std.crypto.secureZero(u8, bmp);
     const plain = try pbe.decrypt(a, alg, enc.body, .{ .utf8 = pw, .bmp = bmp }, budget);
-    return parsePkcs8(a, plain) catch |err| switch (err) {
-        error.InvalidKey => error.WrongPassword,
-        else => |e| e,
+    return parsePkcs8(a, plain) catch |err| {
+        std.crypto.secureZero(u8, plain);
+        return switch (err) {
+            error.InvalidKey => error.WrongPassword,
+            else => |e| e,
+        };
     };
 }
 

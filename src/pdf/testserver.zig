@@ -45,6 +45,8 @@ const World = struct {
     ca_cert: []const u8 = "",
     serial: std.atomic.Value(u32) = .init(1),
     requests: std.atomic.Value(u32) = .init(0),
+    /// Requests that carried an Authorization header.
+    with_authorization: std.atomic.Value(u32) = .init(0),
 
     fn load(w: *World, a: Allocator) !void {
         for ([_][]const u8{
@@ -73,6 +75,11 @@ const World = struct {
         if (std.mem.eql(u8, target, "/certs/ca.der")) return .{ .body = w.ca_cert, .content_type = "application/pkix-cert" };
         if (std.mem.eql(u8, target, "/moved")) return .{ .status = .found, .location = "/crl/ca.crl" };
         if (std.mem.eql(u8, target, "/moved-ftp")) return .{ .status = .found, .location = "ftp://crl.pdftools.test/ca.crl" };
+        if (std.mem.eql(u8, target, "/moved-loopback")) return .{ .status = .found, .location = "http://127.0.0.1/crl/ca.crl" };
+        if (std.mem.eql(u8, target, "/moved-metadata")) return .{ .status = .found, .location = "http://169.254.169.254/latest/meta-data/" };
+        if (std.mem.eql(u8, target, "/moved-port")) return .{ .status = .found, .location = "http://crl.example.test:8080/crl/ca.crl" };
+        if (std.mem.eql(u8, target, "/moved-elsewhere")) return .{ .status = .found, .location = "http://other.example.test/crl/ca.crl" };
+        if (std.mem.eql(u8, target, "/loop")) return .{ .status = .found, .location = "/loop" };
         if (std.mem.startsWith(u8, target, "/tsa/")) return w.tsaReply(a, body);
         return .{ .status = .not_found };
     }
@@ -212,6 +219,12 @@ const Server = struct {
         var hs: std.http.Server = .init(&sr.interface, &sw.interface);
         var req = try hs.receiveHead();
         const target = try a.dupe(u8, req.head.target);
+        {
+            var it = req.iterateHeaders();
+            while (it.next()) |h| {
+                if (std.ascii.eqlIgnoreCase(h.name, "authorization")) _ = s.world.with_authorization.fetchAdd(1, .monotonic);
+            }
+        }
         var authorized = true;
         if (s.world.tsa == .auth) {
             authorized = false;
@@ -264,6 +277,8 @@ const Redirect = struct {
         if (std.mem.endsWith(u8, host, suffix)) path = try std.mem.concat(a, u8, &.{ "/", host[0 .. host.len - suffix.len], path });
         var copy = req;
         copy.url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}{s}", .{ r.port, path });
+        // The server stands in for public hosts.
+        copy.allow_private = true;
         return r.http.fetch(a, copy);
     }
 };
@@ -429,8 +444,8 @@ test "online revocation: timeouts and oversized responses fail cleanly" {
     const sigs = try verify(a, good, &online);
     const v = sigs[0].revocation.certificates[0];
     try expectVerdict(v, .unknown, null, null);
-    try t.expect(std.mem.indexOf(u8, v.note.?, "no answer in time") != null);
-    try t.expect(std.mem.indexOf(u8, v.note.?, "too large") != null);
+    // Why is not told (it would map the network): one note per host.
+    try t.expectEqualStrings("the online check failed for ocsp.pdftools.test; the online check failed for crl.pdftools.test", v.note.?);
 
     // Without a content length, the limit holds too.
     rig.world.crl = .chunked_big;
@@ -440,10 +455,105 @@ test "online revocation: timeouts and oversized responses fail cleanly" {
     try t.expectError(error.Timeout, rig.fetcher().fetch(a, .{ .url = "http://ocsp.pdftools.test/ca", .method = .POST, .body = "x" }));
     // Redirects: followed to http:, refused to other schemes.
     rig.world.crl = .fixtures;
-    const moved = try rig.fetcher().fetch(a, .{ .url = "http://127.0.0.1/moved" });
+    const moved = try rig.fetcher().fetch(a, .{ .url = "http://moved.example.test/moved" });
     try t.expectEqual(@as(u16, 200), moved.status);
-    try t.expectError(error.BadRedirect, rig.fetcher().fetch(a, .{ .url = "http://127.0.0.1/moved-ftp" }));
+    try t.expectEqual(@as(u8, 1), moved.redirects);
+    try t.expectError(error.BadRedirect, rig.fetcher().fetch(a, .{ .url = "http://moved.example.test/moved-ftp" }));
     try t.expectError(error.UnsupportedUrl, rig.fetcher().fetch(a, .{ .url = "ldap://crl.pdftools.test/ca" }));
+}
+
+/// An `Http` that reaches the test server for every host name, as if each
+/// were a public host: the address rules apply as they do outside tests.
+fn routedHttp(rig: *Rig) net.Http {
+    return .{ .gpa = t.allocator, .io = t.io, .timeout = .fromSeconds(5), .test_route = Io.net.IpAddress.parse("127.0.0.1", rig.server.port()) catch unreachable };
+}
+
+test "online requests: only public hosts on default ports, unless allowed" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: Rig = .{};
+    try rig.start(a);
+    defer rig.stop();
+    const url = try std.fmt.allocPrint(a, "http://127.0.0.1:{d}/crl/ca.crl", .{rig.server.port()});
+
+    // Refused before any connection.
+    var h: net.Http = .{ .gpa = t.allocator, .io = t.io, .timeout = .fromSeconds(5) };
+    try t.expectError(error.RefusedAddress, h.fetcher().fetch(a, .{ .url = url }));
+    try t.expectError(error.RefusedAddress, h.fetch(a, .{ .url = url }));
+    try t.expectError(error.RefusedAddress, h.fetch(a, .{ .url = "http://localhost/crl/ca.crl" }));
+    try t.expectError(error.RefusedAddress, h.fetch(a, .{ .url = "http://2130706433/crl/ca.crl" }));
+    try t.expectEqual(@as(u32, 0), rig.world.requests.load(.monotonic));
+    // With the opt-in, the local server answers.
+    const ok = try h.fetch(a, .{ .url = url, .allow_private = true });
+    try t.expectEqual(@as(u16, 200), ok.status);
+    try t.expectEqual(@as(u32, 1), rig.world.requests.load(.monotonic));
+
+    // Every redirect is checked again: to a loopback, link-local or
+    // non-default port address it is refused, and not followed.
+    rig.world.requests.store(0, .monotonic);
+    var routed = routedHttp(&rig);
+    try t.expectEqual(@as(u16, 200), (try routed.fetch(a, .{ .url = "http://crl.example.test/moved" })).status);
+    try t.expectEqual(@as(u32, 2), rig.world.requests.load(.monotonic));
+    for ([_][]const u8{ "/moved-loopback", "/moved-metadata", "/moved-port" }) |path| {
+        rig.world.requests.store(0, .monotonic);
+        const u = try std.mem.concat(a, u8, &.{ "http://crl.example.test", path });
+        try t.expectError(error.RefusedAddress, routed.fetch(a, .{ .url = u }));
+        try t.expectEqual(@as(u32, 1), rig.world.requests.load(.monotonic));
+    }
+    // Redirects count against the limit.
+    rig.world.requests.store(0, .monotonic);
+    try t.expectError(error.BadRedirect, routed.fetch(a, .{ .url = "http://crl.example.test/loop", .max_redirects = 2 }));
+    try t.expectEqual(@as(u32, 3), rig.world.requests.load(.monotonic));
+}
+
+test "online requests: credentials are never sent where a redirect points" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: Rig = .{};
+    try rig.start(a);
+    defer rig.stop();
+    var routed = routedHttp(&rig);
+    const auth = try net.basicAuth(a, "user", "not-a-secret");
+    // A GET: the redirect is followed without the Authorization header,
+    // to the same host or another.
+    for ([_][]const u8{ "/moved", "/moved-elsewhere" }) |path| {
+        rig.world.requests.store(0, .monotonic);
+        rig.world.with_authorization.store(0, .monotonic);
+        _ = try routed.fetch(a, .{ .url = try std.mem.concat(a, u8, &.{ "http://tsa.example.test", path }), .authorization = auth });
+        try t.expectEqual(@as(u32, 1), rig.world.with_authorization.load(.monotonic));
+    }
+    // A POST (a time-stamp request) is not redirected at all.
+    rig.world.requests.store(0, .monotonic);
+    rig.world.with_authorization.store(0, .monotonic);
+    try t.expectError(error.BadRedirect, routed.fetch(a, .{ .url = "http://tsa.example.test/moved", .method = .POST, .body = "x", .authorization = auth }));
+    try t.expectEqual(@as(u32, 1), rig.world.requests.load(.monotonic));
+    try t.expectEqual(@as(u32, 1), rig.world.with_authorization.load(.monotonic));
+}
+
+test "online revocation: the CAs are asked only about trusted chains" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var rig: Rig = .{};
+    try rig.start(a);
+    defer rig.stop();
+    var online: revocation.Online = .{ .fetcher = rig.fetcher(), .io = t.io };
+    const good = try signFixture(a, "revocation/revocable.pem", "signer-rsa.key", &.{"ca.pem"}, null);
+    // Trusting another root: the chain does not verify.
+    const doc = try Document.open(t.allocator, good, .{ .borrow = true });
+    defer doc.deinit();
+    var failed: []const u8 = "";
+    var roots = try signature.Roots.load(t.allocator, t.io, false, &.{"tests/fixtures/sign/tsa.pem"}, &failed);
+    defer roots.deinit(t.allocator);
+    var opts = roots.options();
+    opts.online = &online;
+    const sigs = try signature.verify(doc, a, good, opts);
+    try t.expectEqual(signature.Status.failed, sigs[0].trust.status);
+    try t.expectEqual(signature.Status.unknown, sigs[0].revocation.check.status);
+    try t.expect(std.mem.indexOf(u8, sigs[0].revocation.check.message, "only about chains to a trusted root") != null);
+    try t.expectEqual(@as(u32, 0), rig.world.requests.load(.monotonic));
 }
 
 test "sign --tsa: a signature time stamp, then verify" {
@@ -603,4 +713,42 @@ test "sign --ltv: validation data in the DSS, then verify offline" {
     defer third.deinit();
     const dss3 = (try third.getDict(try third.catalog(), "DSS")).?;
     try t.expectEqual(@as(usize, 2), (try third.getArray(dss3, "OCSPs")).?.items.len);
+}
+
+/// A transport that counts what reaches it and answers nothing.
+const Counter = struct {
+    calls: usize = 0,
+
+    fn fetcher(c: *Counter) net.Fetcher {
+        return .{ .ptr = c, .fetchFn = fetch };
+    }
+
+    fn fetch(ptr: *anyopaque, a: Allocator, req: net.Request) net.Error!net.Response {
+        _ = a;
+        _ = req;
+        const c: *Counter = @ptrCast(@alignCast(ptr));
+        c.calls += 1;
+        return error.NetworkError;
+    }
+};
+
+test "online revocation: a document's local addresses are not contacted" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Its trusted signer's certificate names 127.0.0.1:18081 and
+    // localhost:18081 for OCSP, the CRL and its issuer.
+    const bytes = try fixture(a, "attack/attack-ssrf.pdf");
+    var counter: Counter = .{};
+    var online: revocation.Online = .{ .fetcher = counter.fetcher(), .io = t.io };
+    const sigs = try verify(a, bytes, &online);
+    try t.expectEqual(signature.Status.ok, sigs[0].trust.status);
+    try t.expectEqual(@as(usize, 0), counter.calls);
+    const v = sigs[0].revocation.certificates[0];
+    try t.expectEqual(revocation.State.unknown, v.state);
+    try t.expectEqualStrings("the online check failed for 127.0.0.1; the online check failed for localhost", v.note.?);
+    // With the opt-in, they are.
+    var allowed: revocation.Online = .{ .fetcher = counter.fetcher(), .io = t.io, .allow_private = true };
+    _ = try verify(a, bytes, &allowed);
+    try t.expect(counter.calls >= 2);
 }

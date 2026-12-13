@@ -403,6 +403,42 @@ for field in '"modifications": {' '"level": "other"' '"permitted": "formFilling"
 done
 echo "ok   signatures changes after signing"
 
+# Signatures that verify on documents that are not what was signed, and
+# forged, weak or misattributed ones (tests/fixtures/sign/make_attacks.sh).
+for f in repair objstm encrypt root-swap xref-quirk rollback dangling sigdict forged-ts weak-rsa512 esscert no-content-type; do
+	if "$bin" signatures "$sign/attack/attack-$f.pdf" --trust "$sign/ca.pem" --no-system-trust > "$out/attack.txt" 2>&1; then
+		fail "signatures: attack-$f.pdf passed: $(cat "$out/attack.txt")"
+	fi
+	if grep -q '^  Changes: *ok - no changes since signing' <<< "$(tr -d '\r' < "$out/attack.txt")"; then fail "signatures: attack-$f.pdf unchanged"; fi
+done
+"$bin" signatures "$sign/attack/attack-certified.pdf" --trust "$sign/ca.pem" --no-system-trust > "$out/attack.txt" 2>&1 || fail "signatures: the unattacked certification failed"
+expect "signatures weak RSA" 1 "$("$bin" signatures "$sign/attack/attack-weak-rsa1024.pdf" --trust "$sign/ca.pem" --no-system-trust | tr -d '\r' | grep -c '^  Integrity: *warning - .*an RSA key of 1024 bits, which is weak')"
+expect "signatures SHA-1" 1 "$("$bin" signatures "$sign/openssl-sha1.pdf" --trust "$sign/ca.pem" --no-system-trust | tr -d '\r' | grep -c '^  Integrity: *warning - .*SHA-1, which is weak')"
+echo "ok   signatures attacks"
+
+# Online checks contact no local address a document names, unless
+# allowed: a second server on port 18081 logs what reaches it.
+grep -q -- '--online-private' <<< "$("$bin" serve --help)" || fail "serve: no --online-private"
+if ! curl -s -o /dev/null "http://127.0.0.1:18081/" 2> /dev/null; then
+	: > "$out/probe.log"
+	"$bin" serve --host 127.0.0.1 --port 18081 > "$out/probe.log" 2>&1 &
+	probe=$!
+	for _ in $(seq 1 100); do
+		curl -s -o /dev/null "http://127.0.0.1:18081/api/version" && break
+		sleep 0.1
+	done
+	"$bin" signatures "$sign/attack/attack-ssrf.pdf" --trust "$sign/ca.pem" --no-system-trust --online > "$out/ssrf.txt" 2>&1 || true
+	if grep -q 'probe' "$out/probe.log"; then kill $probe; fail "signatures --online: a local address was contacted: $(cat "$out/probe.log")"; fi
+	grep -q 'the online check failed for 127.0.0.1' "$out/ssrf.txt" || { kill $probe; fail "signatures --online: no refusal in $(cat "$out/ssrf.txt")"; }
+	"$bin" signatures "$sign/attack/attack-ssrf.pdf" --trust "$sign/ca.pem" --no-system-trust --online --online-private > /dev/null 2>&1 || true
+	grep -q 'ocsp-probe' "$out/probe.log" || { kill $probe; fail "signatures --online-private: the local CA was not asked"; }
+	kill $probe
+	wait $probe 2> /dev/null || true
+	echo "ok   signatures online addresses"
+else
+	echo "skip signatures online addresses (port 18081 in use)"
+fi
+
 # Page content: list, retype, delete and move what a page draws.
 listing=$("$bin" content "$content" | tr -d '\r')
 grep -q '^  l3 LiberationSans-Bold 18.0pt: Example Health Plan$' <<< "$listing" || fail "content: title line not listed"
@@ -574,10 +610,10 @@ grep -q '"integrity":{"status":"ok"' <<< "$sigjson" || fail "serve: signatures"
 grep -q '"revocation":{"status":"unknown","message":"not checked (no revocation data; use --online)"' <<< "$sigjson" || fail "serve: signatures revocation"
 grep -q '^{"version":1,"edited":false,"rewritten":false,"decrypted":false,"needs_password":false,"online":false,"signatures":\[' <<< "$sigjson" || fail "serve: signatures state"
 grep -q '"ltv":{"dss":false,"vri":false}' <<< "$sigjson" || fail "serve: signatures LTV"
-# Online: the test certificates name no OCSP responder or CRL, so nothing is fetched.
+# Online: the test CA is not a trusted root here, so its CAs are not asked.
 sigjson=$(curl -sf "$url/api/docs/$id/signatures?online=1")
 grep -q '"online":true' <<< "$sigjson" || fail "serve: signatures online"
-grep -q '"message":"not checked (no revocation data in the document or from the CAs)"' <<< "$sigjson" || fail "serve: signatures online revocation"
+grep -q '"message":"not checked (no revocation data in the document; the CAs are asked only about chains to a trusted root)"' <<< "$sigjson" || fail "serve: signatures online revocation"
 echo "ok   serve signatures"
 
 # Signing in the editor. Keys and certificates go as base64 in JSON.
@@ -673,7 +709,8 @@ resp=$(curl -sf -H 'Content-Type: application/json' -d '{"op":"rotate","pages":[
 grep -q '"warnings":\["the document.s cross-reference data is damaged' <<< "$resp" || fail "serve sign: no rewrite warning"
 grep -q '"rewritten":true' <<< "$(curl -sf "$url/api/docs/$did/signatures")" || fail "serve sign: rewritten not reported"
 curl -sf -X POST "$url/api/docs/$did/undo" > /dev/null
-grep -q '"rewritten":false.*"broken":false' <<< "$(curl -sf "$url/api/docs/$did/signatures")" || fail "serve sign: undo did not restore"
+# The file had to be repaired: its signature's coverage fails.
+grep -q '"rewritten":false.*"broken":true' <<< "$(curl -sf "$url/api/docs/$did/signatures")" || fail "serve sign: undo did not restore"
 # An encrypted signed file is reported as opened; checking it online
 # needs its password again.
 expect "serve password in the URL" 400 "$(status --data-binary "@$sign/pyhanko-encrypted.pdf" "$url/api/docs?name=enc.pdf&password=$bad_doc_pw")"
@@ -958,6 +995,26 @@ printf '{"price": "1234.5"}' > "$out/price.json"
 id=$(curl -sf --data-binary "@$out/events_price.pdf" "$url/api/docs?name=price.pdf" | json_str id)
 grep -qF "\"display\":{\"price\":\"\$1,234.50\"}" <<< "$(event '{"event":"Open"}')" || fail "serve events: Open did not format the fields"
 echo "ok   serve form events"
+
+# Scripts that say a megabyte of text over and over, or give a value of
+# hundreds of megabytes: each run stays small and quick (a note, a script
+# error), and the server goes on. The form: one field, f, with the
+# document script $1 and the calculate script $2.
+js_form() {
+	printf '%%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DA (/Helv 0 Tf 0 g) >> /Names << /JavaScript << /Names [(init) << /S /JavaScript /JS (%s) >>] >> >> >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Annots [4 0 R] >> endobj\n4 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /T (f) /Rect [10 10 200 30] /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /C << /S /JavaScript /JS (%s) >> >> >> endobj\ntrailer << /Root 1 0 R >>\n%%%%EOF\n' "$1" "$2" > "$3"
+}
+js_form "var s = 'x'.repeat((1 << 20) - 100); for (var i = 0; i < 600; i++) { app.alert(s); this.submitForm(s); }" \
+	"var s = 'y'.repeat((1 << 20) - 100), a = []; for (var i = 0; i < 100; i++) a.push(s); event.value = a;" "$out/limits.pdf"
+printf '{"f": "1"}' > "$out/limits.json"
+"$bin" fill "$out/limits.pdf" "$out/limits.json" -o "$out/limits_out.pdf" 2> "$out/limits.err"
+grep -q "a value's text grew too long" "$out/limits.err" || fail "fill: a value of hundreds of megabytes not refused"
+expect "fill: one note for an alert said over and over" 1 "$(grep -c 'message: xxxx' "$out/limits.err")"
+id=$(curl -sf --data-binary "@$out/limits.pdf" "$url/api/docs?name=limits.pdf" | json_str id)
+[ -n "$id" ] || fail "serve: limits upload returned no id"
+expect "serve events: alerts of a megabyte over and over" 200 "$(status -m 60 -H "$json" -d '{"event":"Open"}' "$url/api/docs/$id/events")"
+expect "serve fill: a value of hundreds of megabytes" 200 "$(status -m 60 -H "$json" -d '{"op":"fill","values":{"f":"2"},"scripts":true}' "$url/api/docs/$id/ops")"
+grep -q '"pdftools"' <<< "$(curl -sf "$url/api/version")" || fail "serve: down after scripts that flood"
+echo "ok   serve scripts within their limits"
 
 # A change the form's scripts make to a signed document is an incremental
 # update: the signature stays valid for what it signed.

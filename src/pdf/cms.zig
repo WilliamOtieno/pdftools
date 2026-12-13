@@ -153,11 +153,67 @@ pub const Result = struct {
     problem: ?[]const u8 = null,
     /// signingTime signed attribute (claimed by the signer).
     signing_time: ?i64 = null,
+    /// The signed attributes are complete (contentType present) and their
+    /// signing-certificate attribute, if any, names the signer's
+    /// certificate.
+    attributes_ok: bool = true,
+    /// A signing-certificate or signing-certificate-v2 attribute was
+    /// found (and matches when `attributes_ok`).
+    cert_attribute: bool = false,
+    /// The digest algorithm is MD5 (or MD2), whose collisions let a
+    /// signature be moved to other content.
+    broken_digest: bool = false,
 
     pub fn ok(r: Result) bool {
-        return r.digest_ok and r.signature_ok;
+        return r.digest_ok and r.signature_ok and r.attributes_ok;
     }
 };
+
+const md5_oids = [_][]const u8{
+    der.oid("1.2.840.113549.2.5"), // md5
+    der.oid("1.2.840.113549.2.2"), // md2
+    der.oid("1.2.840.113549.1.1.4"), // md5WithRSAEncryption
+    der.oid("1.2.840.113549.1.1.2"), // md2WithRSAEncryption
+};
+
+/// Whether an AlgorithmIdentifier names MD5 or MD2 (as a digest or in a
+/// signature algorithm).
+pub fn isMd5(alg: Element) bool {
+    const o = alg.child(der.tag.oid) catch return false;
+    for (md5_oids) |m| if (std.mem.eql(u8, o.body, m)) return true;
+    return false;
+}
+
+/// Whether the signing-certificate (ESS, RFC 2634, SHA-1) or
+/// signing-certificate-v2 (RFC 5035) attribute value `v` names `cert`:
+/// its first ESSCertID's hash of the certificate, and issuer and serial
+/// number when given.
+fn namesCert(v: Element, v2: bool, cert: *const Certificate) bool {
+    if (v.tag != der.tag.sequence) return false;
+    var outer = v.reader();
+    var ids = (outer.expect(der.tag.sequence) catch return false).reader();
+    var id = (ids.expect(der.tag.sequence) catch return false).reader();
+    var hash: HashAlg = if (v2) .sha256 else .sha1;
+    if (v2) if (id.optional(der.tag.sequence) catch return false) |alg| {
+        hash = HashAlg.fromOid((alg.child(der.tag.oid) catch return false).body) orelse return false;
+    };
+    const cert_hash = id.expect(der.tag.octet_string) catch return false;
+    var buf: [HashAlg.max_len]u8 = undefined;
+    if (!std.mem.eql(u8, cert_hash.body, hash.digest(&.{cert.der}, &buf))) return false;
+    const issuer_serial = (id.optional(der.tag.sequence) catch return false) orelse return true;
+    var isr = issuer_serial.reader();
+    var names = (isr.expect(der.tag.sequence) catch return false).reader();
+    const serial = isr.expect(der.tag.integer) catch return false;
+    if (!std.mem.eql(u8, serial.body, cert.serial)) return false;
+    while (!names.atEnd()) {
+        const g = names.next() catch return false;
+        // directoryName [4] EXPLICIT Name
+        if (g.tag != der.tag.context(4, true)) continue;
+        const name = g.child(der.tag.sequence) catch return false;
+        if (std.mem.eql(u8, name.raw, cert.issuer)) return true;
+    }
+    return false;
+}
 
 /// Check signer `si` of `sd` over the content `parts` (concatenated).
 pub fn verifySigner(a: Allocator, sd: *const SignedData, si: *const SignerInfo, parts: []const []const u8) Error!Result {
@@ -166,6 +222,11 @@ pub fn verifySigner(a: Allocator, sd: *const SignedData, si: *const SignerInfo, 
         res.problem = "the signer's certificate is not included";
         return res;
     };
+    if (isMd5(si.digest_alg) or isMd5(si.sig_alg)) {
+        res.broken_digest = true;
+        res.problem = "the signature uses MD5, which is broken: it can be moved to other content";
+        return res;
+    }
     const digest_alg = HashAlg.fromOid((try si.digest_alg.child(der.tag.oid)).body) orelse {
         res.problem = try std.fmt.allocPrint(a, "unsupported digest algorithm {s}", .{try der.formatOid(a, (try si.digest_alg.child(der.tag.oid)).body)});
         return res;
@@ -189,10 +250,24 @@ pub fn verifySigner(a: Allocator, sd: *const SignedData, si: *const SignerInfo, 
             return res;
         };
         res.digest_ok = md.tag == der.tag.octet_string and std.mem.eql(u8, md.body, content_digest);
+        // RFC 5652 5.3: with signed attributes, contentType is required.
         if (try si.attribute(true, oids.content_type)) |ct| {
             if (!ct.isOid(sd.content_type)) {
                 res.digest_ok = false;
                 res.problem = "the contentType attribute does not match the content";
+            }
+        } else {
+            res.attributes_ok = false;
+            res.problem = "the contentType signed attribute is missing";
+        }
+        // The signing-certificate attributes bind the signature to one
+        // certificate, so another with the same key cannot stand in.
+        for ([_][]const u8{ oids.signing_certificate_v2, oids.signing_certificate }, [_]bool{ true, false }) |o, v2| {
+            const v = (try si.attribute(true, o)) orelse continue;
+            res.cert_attribute = true;
+            if (!namesCert(v, v2, res.cert.?)) {
+                res.attributes_ok = false;
+                res.problem = "the signing-certificate attribute names another certificate than the signer's";
             }
         }
         // The signature covers the attributes DER-encoded as a SET.
@@ -248,7 +323,12 @@ pub fn parseTimeStamp(a: Allocator, token: []const u8) Error!TimeStamp {
     _ = try r.optional(der.tag.sequence); // accuracy
     _ = try r.optional(der.tag.boolean); // ordering
     const nonce = try r.optional(der.tag.integer);
-    const result = try verifySigner(a, &sd, &sd.signers[0], &.{info});
+    var result = try verifySigner(a, &sd, &sd.signers[0], &.{info});
+    // RFC 3161 2.4.1 (and RFC 5816): a token names its TSA's certificate.
+    if (result.ok() and !result.cert_attribute) {
+        result.attributes_ok = false;
+        result.problem = "the time stamp has no signing-certificate attribute naming its authority's certificate";
+    }
     return .{
         .time = time,
         .imprint_alg = HashAlg.fromOid(alg.body),

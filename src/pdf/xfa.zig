@@ -166,7 +166,8 @@ pub fn inlineFragments(doc: *Document, gpa: Allocator) Error!bool {
     const src = (try source(doc)) orelse return false;
     switch (src) {
         .single => |s| {
-            const d = xml.parse(a, try doc.decodeStream(s)) catch |err| return mapXml(err);
+            const bytes = try doc.decodeStream(s);
+            const d = xml.parse(a, bytes) catch |err| return mapXml(err);
             const root = d.root() orelse return false;
             const t = root.child("template") orelse return false;
             const res = try xfaproto.expandForView(a, t, doc.xfa_fragments);
@@ -176,16 +177,19 @@ pub fn inlineFragments(doc: *Document, gpa: Allocator) Error!bool {
             const i = root.indexOf(t) orelse return false;
             root.children.items[i] = copy;
             copy.parent = root;
+            try fitsView(a, d.node, bytes.len);
             try s.setDecoded(da, try da.dupe(u8, try d.toBytes(a)));
         },
         .packets => |arr| {
             const s = (try packetStream(doc, arr, "template")) orelse return false;
-            const d = xml.parse(a, try doc.decodeStream(s)) catch |err| return mapXml(err);
+            const bytes = try doc.decodeStream(s);
+            const d = xml.parse(a, bytes) catch |err| return mapXml(err);
             const t = d.root() orelse return false;
             const res = try xfaproto.expandForView(a, t, doc.xfa_fragments);
             if (res.read == 0 and res.missing.len == 0) return false;
             const copy: *xml.Node = @constCast(res.template);
             try dropUses(copy, 0);
+            try fitsView(a, copy, bytes.len);
             var out: Writer.Allocating = .init(a);
             xml.writeNode(a, &out.writer, copy) catch return error.OutOfMemory;
             try s.setDecoded(da, try da.dupe(u8, out.written()));
@@ -194,10 +198,28 @@ pub fn inlineFragments(doc: *Document, gpa: Allocator) Error!bool {
     return true;
 }
 
-/// Reads the image an href names, for inlineImages (null: nothing).
+/// Whether `n` written out (the template with its prototypes applied)
+/// stays within what was stored (`stored` bytes) and twice
+/// xfaproto.max_copied_bytes, which the copies' text and attributes
+/// already keep to: escaped characters (`&` as `&amp;`) and tags make
+/// them longer written out. Measured without keeping what is written;
+/// error.TooComplex past it.
+fn fitsView(a: Allocator, n: *const xml.Node, stored: usize) Error!void {
+    var buf: [4096]u8 = undefined;
+    var count: Writer.Discarding = .init(&buf);
+    xml.writeNode(a, &count.writer, n) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.TooComplex,
+    };
+    if (count.fullCount() > stored +| 2 * xfaproto.max_copied_bytes) return error.TooComplex;
+}
+
+/// Reads the image an href names, for inlineImages (null: nothing, or
+/// more than `limit` bytes). The same image read again should be the
+/// same bytes, not read (or decoded) again.
 pub const ImageReader = struct {
     ctx: *anyopaque,
-    readFn: *const fn (ctx: *anyopaque, a: Allocator, href: []const u8) Error!?[]const u8,
+    readFn: *const fn (ctx: *anyopaque, a: Allocator, href: []const u8, limit: usize) Error!?[]const u8,
 };
 
 /// Most base64 text inlineImages puts in, in all.
@@ -336,7 +358,10 @@ fn inlineTemplateImages(a: Allocator, t: *xml.Node, reader: ImageReader, budget:
 /// Put the image `href` names into element `el` (a template image, or an
 /// image field's data element) as base64.
 fn inlineImage(a: Allocator, el: *xml.Node, href: []const u8, reader: ImageReader, budget: *usize, in: Held) Error!bool {
-    const bytes = (try reader.readFn(reader.ctx, a, href)) orelse return false;
+    // Nothing is read that the budget has no room for as base64.
+    const room = budget.* / 4 * 3;
+    if (room == 0) return false;
+    const bytes = (try reader.readFn(reader.ctx, a, href, room)) orelse return false;
     return putImage(a, el, bytes, budget, in);
 }
 
@@ -395,7 +420,7 @@ fn atobDecodes(text: []const u8) bool {
 
 /// The content type of an image file PDF.js's XFA layer draws (by its
 /// signature); null for others.
-fn imageType(b: []const u8) ?[]const u8 {
+pub fn imageType(b: []const u8) ?[]const u8 {
     const sigs = [_]struct { []const u8, []const u8 }{
         .{ "\x89PNG\r\n\x1a\n", "image/png" }, .{ "\xff\xd8\xff", "image/jpeg" },
         .{ "GIF87a", "image/gif" },            .{ "GIF89a", "image/gif" },
@@ -1072,7 +1097,7 @@ pub const Form = struct {
         // Prototypes (use, usehref) are applied to a copy of the template,
         // with fragment files from where the document says.
         if (template) |t| {
-            const expanded = try xfaproto.expandWith(a, t, doc.xfa_fragments);
+            const expanded = try xfaproto.expandWith(a, t, doc.xfa_fragments, .{ .used = &meter.bytes, .max = max_bytes });
             f.missing_fragments = expanded.missing;
             f.fragments_read = expanded.read;
             f.template = try buildTemplate(a, expanded.template);
@@ -3135,6 +3160,9 @@ pub const FormField = struct {
     events: []const []const u8 = &.{},
     /// The SOM path of the subform (instance) it is in.
     parent: []const u8 = "",
+    /// Its value is not listed (value and values are empty): the values
+    /// listed came to max_info_values. Filling it still sets it.
+    value_omitted: bool = false,
 };
 
 pub const FormInfo = struct {
@@ -3168,6 +3196,12 @@ pub const FormInfo = struct {
 
 /// Most fields formInfo lists.
 pub const max_info_fields = 2000;
+/// Most bytes of values formInfo lists, in all: a value bound to many
+/// fields (match="global") is listed for each, so 2,000 fields showing
+/// one 1 MB value would make a reply of GBs. Those of image fields
+/// (base64 images, which the editor does not show as text) are listed
+/// after all others, with what is left.
+pub const max_info_values: usize = 16 << 20;
 
 /// The fields and buttons of the XFA form with their values, events and
 /// subform instances; null without XFA. Memory belongs to `a`.
@@ -3232,6 +3266,21 @@ pub fn formInfo(doc: *Document, a: Allocator) Error!?FormInfo {
         fld.events = try xfascript.eventNames(a, t);
         try out.append(a, fld);
     }
+    // The values listed, within max_info_values: those of image fields last.
+    var left = max_info_values;
+    for ([_]bool{ false, true }) |images| for (out.items) |*fld| {
+        if (std.mem.eql(u8, fld.kind, "image") != images) continue;
+        var size: usize = 0;
+        for (fld.values) |v| size +|= v.len;
+        if (fld.values.len == 0) size = fld.value.len;
+        if (size <= left) {
+            left -= size;
+        } else {
+            fld.value = "";
+            fld.values = &.{};
+            fld.value_omitted = true;
+        }
+    };
     return .{
         .dynamic = f.dynamic,
         .scripts = if (f.template) |t| xfascript.hasScripts(t) else false,
@@ -3332,10 +3381,17 @@ pub fn formView(doc: *Document, a: Allocator, opts: ViewOptions) Error!?View {
         };
         notes = r.notes;
     }
-    return .{ .template = template_el, .root = try viewNode(f, a, root, 0), .notes = notes, .form = f };
+    // The view counts against the form's memory too.
+    return .{ .template = template_el, .root = try viewNode(f, f.a, root, 0), .notes = notes, .form = f };
 }
 
+/// Longest value formatted for display (with its picture, or as a list
+/// item's text): as much as a field shows (xfatext.max_text). A longer
+/// one is shown as it is, not copied.
+const max_display = 1 << 16;
+
 fn viewNode(f: *Form, a: Allocator, n: *xfascript.FNode, depth: usize) Error!*ViewNode {
+    if (f.tooLarge()) return error.TooComplex;
     const v = try a.create(ViewNode);
     v.* = .{ .el = n.t.el.?, .kind = n.t.kind, .som = n.som, .presence = n.presence, .access = n.access };
     if (n.props.count() > 0) {
@@ -3346,7 +3402,7 @@ fn viewNode(f: *Form, a: Allocator, n: *xfascript.FNode, depth: usize) Error!*Vi
     if (n.items) |items| v.items = items.display.items;
     if (n.t.holdsValue() or (n.parent != null and n.parent.?.t.kind == .excl_group)) {
         v.value = try viewValue(f, a, n);
-        v.display = try xfascript.displayText(a, n.t, v.value);
+        v.display = if (v.value.len > max_display) v.value else try xfascript.displayText(a, n.t, v.value);
         if (!n.loaded or std.mem.eql(u8, n.value, n.original)) v.rich = richValue(n);
     }
     if (n.t.ui == .image) if (n.inst) |inst| if (inst.data) |d| if (d.el) |el| {
@@ -3384,7 +3440,11 @@ fn viewValue(f: *Form, a: Allocator, n: *xfascript.FNode) Error![]const u8 {
     };
     if (n.loaded) return n.value;
     const inst = n.inst orelse return "";
-    return std.mem.join(a, "\n", try f.current(inst));
+    // One value (the usual case) as it is: a data value bound to many
+    // fields (match="global") is not copied for each.
+    const vals = try f.current(inst);
+    if (vals.len == 1) return vals[0];
+    return std.mem.join(a, "\n", vals);
 }
 
 /// The presence of a field when not visible, or its access when not
@@ -4109,6 +4169,68 @@ test "forms that would take too much memory are refused" {
         defer va.deinit();
         try testing.expectError(error.TooComplex, formView(doc, va.allocator(), .{ .gpa = gpa }));
     }
+}
+
+test "a value many fields show is not copied for each (formView)" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 300 fields bound (match="global") to one value of 1 MB: copied for
+    // each they would take 300 MB.
+    var t: std.ArrayList(u8) = .empty;
+    try t.appendSlice(a, "<template><subform name=\"form1\">");
+    for (0..300) |_| try t.appendSlice(a, "<field name=\"V\"><ui><textEdit/></ui><bind match=\"global\"/></field>");
+    try t.appendSlice(a, "</subform></template>");
+    var d: std.ArrayList(u8) = .empty;
+    try d.appendSlice(a, "<xfa:datasets xmlns:xfa=\"" ++ ns_datasets ++ "\"><xfa:data><form1><V>");
+    try d.appendNTimes(a, 'A', 1 << 20);
+    try d.appendSlice(a, "</V></form1></xfa:data></xfa:datasets>");
+    const doc = try testDoc(gpa, &.{ .{ "preamble", preamble }, .{ "template", t.items }, .{ "datasets", d.items }, .{ "postamble", postamble } });
+    defer doc.deinit();
+    var va: std.heap.ArenaAllocator = .init(gpa);
+    defer va.deinit();
+    const view = (try formView(doc, va.allocator(), .{ .gpa = gpa })).?;
+    const fields = view.root.children;
+    try testing.expectEqual(@as(usize, 300), fields.len);
+    for (fields) |v| {
+        try testing.expectEqual(@as(usize, 1 << 20), v.value.len);
+        try testing.expectEqual(fields[0].value.ptr, v.value.ptr);
+        try testing.expectEqual(v.value.ptr, v.display.ptr);
+    }
+    // The view counts against the form's memory.
+    try testing.expect(view.form.?.meter.bytes < 64 << 20);
+    // The form's info lists values up to max_info_values in all.
+    const info = (try formInfo(doc, a)).?;
+    try testing.expectEqual(@as(usize, 300), info.fields.len);
+    var listed: usize = 0;
+    for (info.fields) |fld| {
+        if (fld.value_omitted) {
+            try testing.expectEqual(@as(usize, 0), fld.value.len + fld.values.len);
+        } else {
+            try testing.expectEqual(@as(usize, 1 << 20), fld.value.len);
+            listed += 1;
+        }
+    }
+    try testing.expectEqual(max_info_values >> 20, listed);
+}
+
+test "inlineFragments: prototypes copied past their bytes are refused" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 20,000 copies of 8 KB of text: 160 MB written out.
+    var t: std.ArrayList(u8) = .empty;
+    try t.appendSlice(a, "<template><subform name=\"form1\"><proto><draw id=\"T\" w=\"7in\" h=\"0.2in\"><value><text>");
+    try t.appendNTimes(a, 'x', 8192);
+    try t.appendSlice(a, "</text></value></draw></proto><field name=\"F\" usehref=\"missing.xdp#X\"/>");
+    for (0..20_000) |_| try t.appendSlice(a, "<draw use=\"#T\"/>");
+    try t.appendSlice(a, "</subform></template>");
+    const doc = try testDoc(gpa, &.{ .{ "preamble", preamble }, .{ "template", t.items }, .{ "postamble", postamble } });
+    defer doc.deinit();
+    try testing.expectError(error.TooComplex, inlineFragments(doc, gpa));
+    try testing.expectError(error.TooComplex, listFields(doc, gpa));
 }
 
 test "the meter counts what an arena hands out" {
