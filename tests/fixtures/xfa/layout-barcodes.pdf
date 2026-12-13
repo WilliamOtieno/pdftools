@@ -1,0 +1,100 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 7 0 R /NeedsRendering true >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<<  /Length 241 >>
+stream
+BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL
+(Please wait...) Tj T*
+() Tj T*
+(If this message is not eventually replaced by the proper contents of the document, your PDF) Tj T*
+(viewer may not be able to display this type of document.) Tj T*
+ET
+
+endstream
+endobj
+6 0 obj
+<<  /Length 6430 >>
+stream
+<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/" timeStamp="2024-05-02T09:30:00Z" uuid="6c1f8a6e-3f0b-4a7d-9c42-1d2f3e4a5b6c">
+<config xmlns="http://www.xfa.org/schema/xci/3.1/">
+<agent name="designer">
+   <destination>pdf</destination>
+   <pdf>
+      <fontInfo/>
+   </pdf>
+</agent>
+<present>
+   <pdf>
+      <version>1.7</version>
+      <adobeExtensionLevel>8</adobeExtensionLevel>
+   </pdf>
+   <common/>
+   <xdp>
+      <packets>*</packets>
+   </xdp>
+</present>
+</config>
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" locale="en_US">
+<pageSet><pageArea name="Page1" id="Page1"><medium stock="letter" short="8.5in" long="11in"/><contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>
+<draw name="Title" x="0in" y="0in" w="7.5in" h="0.3in"><font typeface="Helvetica" size="14pt" weight="bold"/><value><text>Barcodes</text></value></draw>
+<field name="B0" x="0.00in" y="0.40in" w="2.3in" h="1.1in"><ui><barcode type="code128"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>code128</text></value></caption></field>
+<field name="B1" x="2.50in" y="0.40in" w="2.3in" h="1.1in"><ui><barcode type="code128A"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>code128A</text></value></caption></field>
+<field name="B2" x="5.00in" y="0.40in" w="2.3in" h="1.1in"><ui><barcode type="code128B"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>code128B</text></value></caption></field>
+<field name="B3" x="0.00in" y="2.00in" w="2.3in" h="1.1in"><ui><barcode type="code128C"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>code128C</text></value></caption></field>
+<field name="B4" x="2.50in" y="2.00in" w="2.3in" h="1.1in"><ui><barcode type="code3Of9"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>code3Of9</text></value></caption></field>
+<field name="B5" x="5.00in" y="2.00in" w="2.3in" h="1.1in"><ui><barcode type="code3Of9extended"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>code3Of9extended</text></value></caption></field>
+<field name="B6" x="0.00in" y="3.60in" w="2.3in" h="1.1in"><ui><barcode type="codabar" startChar="A" endChar="B"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>codabar</text></value></caption></field>
+<field name="B7" x="2.50in" y="3.60in" w="2.3in" h="1.1in"><ui><barcode type="code2Of5Interleaved"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>code2Of5Interleaved</text></value></caption></field>
+<field name="B8" x="5.00in" y="3.60in" w="2.3in" h="1.1in"><ui><barcode type="ean8"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>ean8</text></value></caption></field>
+<field name="B9" x="0.00in" y="5.20in" w="2.3in" h="1.1in"><ui><barcode type="ean13"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>ean13</text></value></caption></field>
+<field name="B10" x="2.50in" y="5.20in" w="2.3in" h="1.1in"><ui><barcode type="upcA"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>upcA</text></value></caption></field>
+<field name="B11" x="5.00in" y="5.20in" w="2.3in" h="1.1in"><ui><barcode type="upcE"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>upcE</text></value></caption></field>
+<field name="B12" x="0.00in" y="6.80in" w="1.4in" h="1.4in"><ui><barcode type="QRCode"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>QRCode</text></value></caption></field>
+<field name="B13" x="2.50in" y="6.80in" w="1.4in" h="1.4in"><ui><barcode type="dataMatrix"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>dataMatrix</text></value></caption></field>
+<field name="B14" x="5.00in" y="6.80in" w="3in" h="1.1in"><ui><barcode type="pdf417"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>pdf417</text></value></caption></field>
+<field name="B15" x="0.00in" y="8.40in" w="1.4in" h="1.4in"><ui><barcode type="aztec"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>aztec</text></value></caption></field>
+<field name="B16" x="2.50in" y="8.40in" w="2.3in" h="1.1in"><ui><barcode type="ean13add5"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>ean13add5</text></value></caption></field>
+<field name="B17" x="5.00in" y="8.40in" w="2.3in" h="0.5in"><ui><barcode type="postUSIMB"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>postUSIMB</text></value></caption></field>
+</subform>
+</template>
+<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1><B0>PDFTOOLS-128</B0><B1>ABC123</B1><B2>Hello 128</B2><B3>12345678</B3><B4>CODE39</B4><B5>Code39ext</B5><B6>40156</B6><B7>1234567890</B7><B8>9638507</B8><B9>590123412345</B9><B10>03600029145</B10><B11>0425261</B11><B12>https://example.org/pdftools</B12><B13>pdftools data matrix</B13><B14>PDF417 test 1234567890</B14><B15>Aztec pdftools</B15><B16>978020137962+51995</B16><B17>01234567094987654321</B17></form1></xfa:data></xfa:datasets>
+</xdp:xdp>
+
+endstream
+endobj
+7 0 obj
+<< /Fields [] /XFA 6 0 R /DR << /Font << >> >> >>
+endobj
+8 0 obj
+<< /Title (XFA layout: barcodes) /Producer (pdftools make_xfa_fixtures.py) >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000015 00000 n 
+0000000101 00000 n 
+0000000158 00000 n 
+0000000284 00000 n 
+0000000381 00000 n 
+0000000674 00000 n 
+0000007157 00000 n 
+0000007222 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R /Info 8 0 R >>
+startxref
+7315
+%%EOF

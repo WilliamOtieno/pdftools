@@ -34,7 +34,13 @@ const dir = resolve(pdfjsDir || resolve(dirname(fileURLToPath(import.meta.url)),
 const pdfjs = await import(pathToFileURL(dir + '/pdf.min.mjs').href);
 pdfjs.GlobalWorkerOptions.workerSrc = pathToFileURL(dir + '/pdf.worker.min.mjs').href;
 
-const task = pdfjs.getDocument({ data: new Uint8Array(readFileSync(pos[0])), enableXfa: true, verbosity: 0 });
+// The substitute fonts PDF.js measures XFA text with when the form has none.
+const task = pdfjs.getDocument({
+  data: new Uint8Array(readFileSync(pos[0])),
+  enableXfa: true,
+  verbosity: 0,
+  standardFontDataUrl: dir + '/standard_fonts/',
+});
 const doc = await task.promise;
 if (!doc.isPureXfa) {
   console.error('PDF.js did not accept the XFA form');
