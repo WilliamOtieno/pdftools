@@ -3,7 +3,7 @@
 // is then reloaded into PDF.js in place.
 
 import { api } from './api.js';
-import { Viewer, loadPdf, destroyPdf } from './viewer.js';
+import { Viewer, loadPdf, destroyPdf, printDocument } from './viewer.js';
 import { Thumbs } from './thumbs.js';
 import { Tools, TOOL_INFO, FIELD_TYPES, imageRect } from './tools.js';
 import { ContentEditor } from './content.js';
@@ -381,6 +381,26 @@ class App {
     return this.runOps([{ op: 'fill', values }]);
   }
 
+  /** Print the document with the browser's print dialog; the form's
+   *  WillPrint and DidPrint scripts run around it. */
+  async print() {
+    if (!this.docId) return;
+    await this.tools.commitPending?.();
+    await this.opChain;
+    await this.formEvents.docEvent('WillPrint');
+    await this.opChain;
+    if (!this.docId) return;
+    this.busy(true);
+    try {
+      await printDocument(await api.pdfBytes(this.docId, this.info.version));
+    } catch (err) {
+      this.error(err);
+    } finally {
+      this.busy(false);
+    }
+    await this.formEvents.docEvent('DidPrint');
+  }
+
   addAnnot(annot) {
     return this.runOps([{ op: 'add_annot', annot }]);
   }
@@ -672,6 +692,7 @@ class App {
           if (v != null) localStorage.setItem('pdftools.author', v.trim());
         },
       ],
+      ['Print…', 'print', () => this.print()],
       ['Documentation', 'help', () => window.open('/docs', '_blank', 'noopener')],
       ['Close document', 'close', () => this.closeDoc()],
     ];
