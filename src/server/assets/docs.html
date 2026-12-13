@@ -456,14 +456,22 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
             constructors with their prototypes, functions with the variables they close over, those
             <code>eval</code> and the <code>Function</code> constructor made, getters and setters, each
             property's attributes, so that frozen and sealed objects stay so, dates, regular expressions,
-            what scripts added to the built-in objects, and where <code>Math.random</code> is) is as it
+            what scripts added to the built-in objects, and where <code>Math.random</code> is; and of
+            ECMAScript 2015: symbols, those of <code>Symbol.for</code> too, classes with their
+            <code>super</code>, <code>Map</code> and <code>Set</code> with their entries in order and
+            their iterators, the entries of <code>WeakMap</code> and <code>WeakSet</code> whose keys are
+            kept, promises (settled or not, with what waits on them and the jobs not run yet), proxies,
+            revoked ones too, <code>ArrayBuffer</code>s with their bytes, typed arrays and
+            <code>DataView</code>s, generators where they stopped, and the strings objects of tagged
+            templates, which the same template gives again) is as it
             was, with the same objects shared as before; variables and functions defined since are gone,
             and a function defined again is the one of then. Field and document objects are kept as
             references (to the same fields), not copied, with the properties scripts set on them. Timers set since stop, and those stopped since
             run again. A run dropped at a question changes nothing of them.</li>
           <li>A state is kept whole or not at all: up to 65536 values (objects, scopes, properties,
             array elements and variables) and 4 MB of text (strings, names, and the source of the scripts
-            whose functions are kept; the editor's own script library is not copied). Past that, the
+            whose functions are kept, and the bytes of <code>ArrayBuffer</code>s; the editor's own
+            script library is not copied). Past that, or when a generator is running at that point, the
             state of that step is not kept, and undoing or redoing to it leaves the scripts' variables as
             they are, which the status line says. The scripts of all open documents, with the states undo
             keeps for them, take up to 256 MB (<code>serve --script-memory</code>): past it, the oldest
@@ -738,21 +746,31 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           <code>runAt="server"</code> do not run: pdftools acts as the client, as Adobe Reader does. A value
           longer than a field's <code>maxChars</code> is kept as given (with the <code>full</code> event), as
           viewers keep imported data. A static (hybrid) form's rows are fixed, as in Adobe Reader.</p>
-        <p id="xfa-javascript">JavaScript is ECMAScript 5.1: strict mode, getters and setters and property
-          descriptors (<code>Object.defineProperty</code>, <code>Object.freeze</code> and the rest),
-          <code>with</code>, <code>eval</code>, <code>JSON</code>, regular expressions as the specification
-          has them (with the <code>y</code>, <code>s</code> and <code>u</code> flags of later editions),
-          and every built-in object and method of the specification. Of ES2015 it has arrow functions,
-          template literals (tagged too), <code>let</code> and <code>const</code>,
-          <code>for</code>&hellip;<code>of</code> over arrays, strings and their <code>keys()</code>,
-          <code>values()</code> and <code>entries()</code>, default and rest parameters, spread,
-          destructuring, and shorthand properties and methods; not classes, generators, symbols, modules,
-          or the newer built-in objects (<code>Map</code>, <code>Promise</code>&hellip;).
+        <p id="xfa-javascript">JavaScript is ECMAScript 2015 (ES6), with everything of ECMAScript 5.1:
+          strict mode, getters and setters and property descriptors (<code>Object.defineProperty</code>,
+          <code>Object.freeze</code> and the rest), <code>with</code>, <code>eval</code>, <code>JSON</code>,
+          and regular expressions as the specification has them (with the <code>y</code>, <code>s</code>
+          and <code>u</code> flags). Of ES2015 it has classes (<code>extends</code>, <code>super</code>,
+          static members, getters and setters, <code>new.target</code>), arrow functions, template literals
+          (tagged too), <code>let</code> and <code>const</code>, generators (<code>function*</code>,
+          <code>yield</code> and <code>yield*</code>), symbols and the well-known symbols (an object with a
+          <code>Symbol.iterator</code> method works with <code>for</code>&hellip;<code>of</code>, spread
+          and destructuring), default and rest parameters, destructuring, computed and shorthand properties,
+          binary and octal literals, <code>Map</code>, <code>Set</code>, <code>WeakMap</code>,
+          <code>WeakSet</code>, <code>Promise</code>, <code>Proxy</code>, <code>Reflect</code>,
+          <code>ArrayBuffer</code>, <code>DataView</code> and the typed arrays (<code>Int8Array</code>
+          &hellip; <code>Float64Array</code>), and the new functions of <code>Object</code>,
+          <code>Array</code>, <code>String</code>, <code>Number</code>, <code>Math</code> and
+          <code>RegExp</code>. Form scripts are classic scripts, not modules, so <code>import</code> and
+          <code>export</code> are syntax errors in them.
+          A promise's callbacks run as soon as the current script finishes, before the next event, and
+          count against its limits. A generator left suspended keeps its place for later runs of
+          the same document, and what it does when resumed counts against the limits of that run.
           <code>localeCompare</code> finds canonically equivalent strings equal.
           Acrobat's <code>util.printd</code>, <code>printx</code>, <code>printf</code> and
           <code>scand</code>, <code>console.println</code> and <code>app.alert</code> (a note) are there too.
-          An array holds at most a million elements in a row (and as many more far apart), and a string a
-          million bytes.</p>
+          An array holds at most a million elements in a row (and as many more far apart), a string a
+          million bytes, and an <code>ArrayBuffer</code> no more than the script's memory.</p>
         <p>pdftk-syntax reports such as <code>dump_data_fields</code> list only AcroForm fields, as pdftk
           does. An XFA form is refused with an error when it nests more than 256 levels deep, or is too
           large to merge: about a million fields and data nodes; rows its data does not hold, from
@@ -1159,7 +1177,7 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>POST /api/docs/:id/download</code></td><td>JSON <code>{object_streams, uncompress, name, encrypt: {user_password, owner_password, method (rc4_40, rc4_128, aes_128, aes_256), print, print_high, copy, modify, annotate, fill_forms, assemble, accessibility}}</code></td></tr>
             <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below. Edits of a signed document are appended as an incremental update, so its signatures stay valid; the reply has <code>warnings</code> when the file is damaged and has to be rewritten, when the edit is a change a certification or field lock does not permit (<a href="#modifications">Changes after signing</a>), and when it takes signed fields out of the form</td></tr>
             <tr><td><code>POST /api/docs/:id/events</code></td><td>run the form's scripts for an event (focus, a click, a keystroke, a page, saving); see <a href="#api-events">Form events</a></td></tr>
-            <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code>. The form's scripts go back with the document: the reply's <code>script</code> has the timers to set and those cleared (see <a href="#api-events">Form events</a>), and its <code>notes</code> say when the scripts' state of that step was not kept (too large, or dropped to save memory)</td></tr>
+            <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code>. The form's scripts go back with the document: the reply's <code>script</code> has the timers to set and those cleared (see <a href="#api-events">Form events</a>), and its <code>notes</code> say when the scripts' state of that step was not kept (too large, a state that cannot be copied, or dropped to save memory)</td></tr>
             <tr><td><code>GET /api/docs/:id/text?page=N</code></td><td><code>{page, text}</code>, or <code>{pages: [...]}</code> without <code>page</code></td></tr>
             <tr><td><code>GET /api/docs/:id/content?page=N</code></td><td>what page <code>N</code> (zero-based) draws itself: <code>{page, version, editable, objects: [{id, kind, bbox, lines?}]}</code>. <code>kind</code> is <code>text</code>, <code>path</code>, <code>image</code>, <code>form</code> (a form XObject, edited as a whole), <code>shading</code> or <code>group</code>; <code>lines</code> are <code>{id, text, font, base_font, size, color, origin, dir, bbox, editable, reason?, full_font}</code>. The ids are valid for that <code>version</code> only; see <a href="#editor-content">Editing page content</a></td></tr>
             <tr><td><code>GET /api/docs/:id/render?page=N&amp;dpi=D</code></td><td>page <code>N</code> (zero-based, default 0) rendered as a PNG at <code>D</code> dpi (default 72, or <code>scale=F</code> for 72&times;F); <code>annots=0</code> leaves out annotations, <code>gray=1</code> gives grayscale. Pages over 50 megapixels get 422 <code>PageTooLarge</code>. The pages of an XFA-only form are its laid out pages, as <code>pdftools render</code> draws them</td></tr>

@@ -3,19 +3,21 @@
 //! sandbox.Host, which supplies the form's objects; the interpreter
 //! itself has no I/O and no access to anything else.
 //!
-//! The language is ECMAScript 5.1: strict mode, getters and setters and
-//! property descriptors (Object.defineProperty and the rest), `with`,
-//! eval (direct and indirect) and the Function constructor, JSON, every
-//! built-in of the specification (Array extras, String.prototype.trim,
-//! Date.prototype.toISOString, Date.now ...), regular expressions as
-//! the specification has them (with the web syntax of Annex B, and the
-//! y, s and u flags of later editions), and automatic semicolon
-//! insertion. Of ES2015 it has arrow functions, template literals, let
-//! and const (block scoped, with the temporal dead zone), for-of over
-//! arrays, strings and array iterators (keys, values, entries), default
-//! parameters, rest parameters and spread, destructuring, and shorthand
-//! properties and methods; not classes, generators, symbols, modules or
-//! the newer built-in objects. Acrobat's util (printd, printx, printf, scand),
+//! The language is ECMAScript 2015 for classic scripts: everything of
+//! ES5.1 (strict mode, property descriptors, `with`, direct and indirect
+//! eval and the Function constructor, JSON, regular expressions with the
+//! web syntax of Annex B and the y, s and u flags) and of ES2015 but
+//! modules, which classic scripts don't have: classes (extends, super,
+//! static members, accessors, new.target), arrow functions, template
+//! literals, let and const (block scoped, with the temporal dead zone),
+//! generators, symbols and the well-known symbols (Symbol.iterator
+//! drives for-of, spread and destructuring over any iterable), computed
+//! property names, binary and octal literals, default and rest
+//! parameters, spread and destructuring; Map, Set, WeakMap, WeakSet,
+//! Promise (its jobs run when a script is done, js.zig `runIn`), Proxy
+//! and Reflect, ArrayBuffer, the typed arrays and DataView, and the
+//! ES2015 functions of Object, Array, String, Number, Math and RegExp.
+//! Acrobat's util (printd, printx, printf, scand),
 //! console.println and app.alert are there too (recorded through the
 //! host as notes). Local time is UTC and Math.random is seeded the same
 //! way every run, so a run depends on nothing outside it.
@@ -26,7 +28,11 @@
 //! length caps, and all memory comes from the allocator given to `run`
 //! (an arena with a ceiling; there is no garbage collection within a
 //! run). A Context keeps one global scope for many runs (AcroForm
-//! documents), its memory from the allocator given to it.
+//! documents), its memory from the allocator given to it. A generator
+//! runs on the native stack like any call, and stops at a yield by
+//! unwinding it into frames kept in that memory (exec.zig), so one left
+//! suspended holds no stack or thread, only objects. Promise jobs are
+//! steps like any other, and the queue of pending ones is capped.
 //!
 //! The parts: lex.zig and parse.zig make the syntax tree of ast.zig;
 //! interp.zig has values, objects and calls, exec.zig statements and
@@ -42,6 +48,7 @@ const ast = @import("js/ast.zig");
 const parser = @import("js/parse.zig");
 const interp = @import("js/interp.zig");
 const exec = @import("js/exec.zig");
+const b_promise = @import("js/b_promise.zig");
 const num = @import("js/num.zig");
 const ustr = @import("js/str.zig");
 const b_date = @import("js/b_date.zig");
@@ -93,7 +100,7 @@ pub fn parse(a: Allocator, src: []const u8, d: *Diag) (error{ ScriptError, OutOf
 /// (described in `d`) for an uncaught exception.
 pub fn run(a: Allocator, script: Script, host: Host, budget: *sandbox.Budget, d: *Diag) Error!HValue {
     const it = Interp.init(a, host, budget, d) catch |e| return switch (e) {
-        error.Throw => error.ScriptError,
+        error.Throw, error.Yield, error.GenReturn => error.ScriptError,
         else => |x| x,
     };
     return runChecked(it, script);
@@ -112,6 +119,12 @@ fn runChecked(it: *Interp, script: Script) Error!HValue {
             if (d.line == 0) d.line = it.line;
             return error.ScriptError;
         },
+        // Never out of a generator's body.
+        error.Yield, error.GenReturn => {
+            d.message = "internal error: a generator stopped outside its body";
+            d.line = it.line;
+            return error.ScriptError;
+        },
         else => |x| {
             d.line = it.line;
             return x;
@@ -122,6 +135,8 @@ fn runChecked(it: *Interp, script: Script) Error!HValue {
 fn runIn(it: *Interp, script: Script) interp.Err!HValue {
     if (it.host.this()) |r| it.this_val = .{ .object = try it.wrap(r) };
     const v = try exec.runScript(it, script);
+    // Then the promise jobs the script queued.
+    try b_promise.drainJobs(it);
     // An object that cannot be made a string (Object.create(null)) is
     // still a value.
     return it.toHost(v) catch |e| switch (e) {
@@ -200,6 +215,14 @@ pub const Context = struct {
         return snapshot.restore(ctx.it, &ctx.names, ctx.serial, saved, tmp, hosts);
     }
 
+    /// The script of `text` the context knows already: one run in it, or
+    /// parsed again by a restore for the functions and template strings it
+    /// put back. Run again, its tagged templates give the strings objects
+    /// they gave (null: none known; parse it).
+    pub fn known(ctx: *Context, text: []const u8) error{OutOfMemory}!?Script {
+        return ctx.names.known(ctx.it.a, text);
+    }
+
     /// Run a parsed script in the context's global scope, `this` from the
     /// host; its value and errors as for `run`. An error leaves the
     /// context usable.
@@ -216,6 +239,8 @@ pub const Context = struct {
         it.in_params = false;
         it.var_env = it.global_obj_env;
         it.this_val = .{ .object = it.global };
+        it.gen = null;
+        it.rewinding = false;
         return runChecked(it, script);
     }
 };
@@ -226,6 +251,12 @@ pub const Context = struct {
 /// global ones, its errors exceptions of the script that called it.
 pub fn evalScript(it: *Interp, src: []const u8) interp.Err!Value {
     return exec.evalScript(it, src);
+}
+
+/// Detach an ArrayBuffer, for a host function that does (test262's
+/// $262.detachArrayBuffer); a TypeError for anything else.
+pub fn detachArrayBuffer(it: *Interp, v: Value) interp.Err!Value {
+    return @import("js/b_buffer.zig").detach(it, v);
 }
 
 /// Compile and run `src` in one go (tests, and scripts run once).
@@ -470,7 +501,7 @@ test "exceptions" {
     try t.expectError(error.ScriptError, "x is not a function", "var x = 1; x();");
     try t.expectError(error.ScriptError, "SyntaxError", "eval('1 +')");
     try t.expectError(error.ScriptError, "syntax error", "var = 1;");
-    try t.expectError(error.ScriptError, "syntax error", "class A {}");
+    try t.expectError(error.ScriptError, "syntax error", "import a from \"b\";");
     // Errors report their line.
     t.d = .{};
     t.budget.begin();
@@ -821,6 +852,16 @@ test "context and structured host values" {
     try testing.expectError(error.StepLimit, ctx.run(try parse(a, "for (;;) {}", &pd)));
     budget.begin();
     try testing.expectEqual(@as(f64, 6), (try ctx.run(try parse(a, "inc()", &pd))).number);
+    // A generator suspended in one run goes on in the next; one a limit
+    // stopped is done.
+    budget.begin();
+    try testing.expectEqual(@as(f64, 1), (try ctx.run(try parse(a, "function* count() { var i = 0; for (;;) yield ++i; } var gi = count(); gi.next().value", &pd))).number);
+    budget.begin();
+    try testing.expectEqual(@as(f64, 2), (try ctx.run(try parse(a, "gi.next().value", &pd))).number);
+    budget.begin();
+    try testing.expectError(error.StepLimit, ctx.run(try parse(a, "function* spin() { for (;;) {} } var gs = spin(); gs.next()", &pd)));
+    budget.begin();
+    try testing.expectEqualStrings("true,3", (try ctx.run(try parse(a, "[gs.next().done, gi.next().value].join()", &pd))).string);
 }
 
 test "a script run from a script" {
@@ -1092,8 +1133,199 @@ test "ES2015 syntax" {
     try t.expectNum(5, "var k = 'x'; var o = { [k + 'y']: 5 }; o.xy");
     try t.expectStr("f", "var o = { f() {} }; o.f.name");
     try t.expectError(error.ScriptError, "TypeError", "var o = { m() {} }; new o.m();");
-    try t.expectError(error.ScriptError, "syntax error", "class A {}");
-    try t.expectError(error.ScriptError, "syntax error", "function* g() {}");
+    try t.expectError(error.ScriptError, "syntax error", "import a from \"b\";");
+}
+
+test "generators" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("1,2,3,true", "function* g() { yield 1; yield 2; return 3; } var i = g(); [i.next().value, i.next().value, i.next().value, i.next().done].join()");
+    try t.expectNum(30, "function* g() { var x = yield 1; var y = yield x + 1; return x + y; } var i = g(); i.next(); i.next(10); i.next(20).value");
+    try t.expectStr("0,1,2,3", "function* g(n) { for (var i = 0; i < n; i++) yield i; } [...g(4)].join()");
+    try t.expectNum(30, "function* g() { var s = 0; for (let i = 0; i < 3; i++) s += yield i; return s; } var i = g(), r = i.next(); while (!r.done) r = i.next(r.value * 10); r.value");
+    // Where a yield stops, what was done before it stays done.
+    try t.expectStr("AB-1-2", "function* g() { var o = { a: yield 1, b: [yield 2, ...(yield 3)] }; return o.a + o.b.join('-'); } " ++
+        "var i = g(); i.next(); i.next('A'); i.next('B'); i.next([1, 2]).value");
+    try t.expectStr("x1y2", "var n = 0; function f() { return ++n; } function* g() { return 'x' + f() + (yield) + f(); } var i = g(); i.next(); i.next('y').value");
+    try t.expectStr("d,7", "function* g() { var [a = yield 'd'] = []; return a; } var i = g(); [i.next().value, i.next(7).value].join()");
+    try t.expectStr("a,b,c|3", "function* g() { var s = []; outer: for (var k in { a: 1, b: 2, c: 3 }) { switch (yield k) { case 0: continue outer; default: s.push(k); } } return s.length; } " ++
+        "var i = g(), r = i.next(), out = []; while (!r.done) { out.push(r.value); r = i.next(1); } out.join() + '|' + r.value");
+    // for-of closes the generator it leaves early; return and throw.
+    try t.expectStr("1,closed", "var log = []; function* g() { try { yield 1; yield 2; } finally { log.push('closed'); } } for (var x of g()) { log.push(x); break; } log.join()");
+    try t.expectStr("f,false,5,true", "function* g() { try { yield 1; } finally { yield 'f'; } } var i = g(); i.next(); var r = i.return(5), s = i.next(); [r.value, r.done, s.value, s.done].join()");
+    try t.expectStr("caught x,true", "function* g() { try { yield 1; } catch (e) { yield 'caught ' + e; } } var i = g(); i.next(); [i.throw('x').value, i.next().done].join()");
+    try t.expectStr("E,true", "function* g() { yield 1; } var i = g(), e; try { i.throw('E'); } catch (x) { e = x; } [e, i.next().done].join()");
+    try t.expectStr("9,true", "function* g() { yield 1; } var r = g().return(9); [r.value, r.done].join()");
+    // yield* passes next, throw and return on.
+    try t.expectStr("1,r,2,3", "function* a() { yield 1; return 'r'; } function* b() { var v = yield* a(); yield v; yield* [2, 3]; } [...b()].join()");
+    try t.expectStr("in:t,out", "function* a() { try { yield 1; } catch (e) { yield 'in:' + e; } } function* b() { yield* a(); yield 'out'; } " ++
+        "var i = b(); i.next(); [i.throw('t').value, i.next().value].join()");
+    try t.expectStr("true,inner", "var log = ''; function* a() { try { yield 1; } finally { log = 'inner'; } } function* b() { yield* a(); } " ++
+        "var i = b(); i.next(); [i.return(2).done, log].join()");
+    // The objects.
+    try t.expectBool(true, "var o = { *m() { yield this === o; } }; o.m().next().value && o.m.name === 'm'");
+    try t.expectStr("[object Generator],[object GeneratorFunction]", "function* g() {} [Object.prototype.toString.call(g()), Object.prototype.toString.call(g)].join()");
+    try t.expectBool(true, "function* g() {} var G = Object.getPrototypeOf(g); Object.getPrototypeOf(g()) === g.prototype && " ++
+        "Object.getPrototypeOf(g.prototype) === G.prototype && !g.prototype.hasOwnProperty('constructor')");
+    try t.expectStr("3,6", "var GF = Object.getPrototypeOf(function* () {}).constructor; [...new GF('a', 'yield a; yield a * 2')(3)].join()");
+    try t.expectNum(3, "function* g() { yield arguments.length; } g(1, 2, 3).next().value");
+    try t.expectError(error.ScriptError, "TypeError", "function* g() {} new g();");
+    try t.expectError(error.ScriptError, "already running", "var i; function* g() { i.next(); } i = g(); i.next();");
+    try t.expectNum(5, "var yield = 5; yield");
+    try t.expectError(error.ScriptError, "syntax error", "function* g(a = yield) {}");
+    try t.expectError(error.ScriptError, "syntax error", "function* g() { var yield; }");
+    try t.expectError(error.ScriptError, "syntax error", "function* g() { yield\n* 1; }");
+    try t.expectError(error.ScriptError, "syntax error", "if (1) function* g() {}");
+    try t.expectError(error.ScriptError, "syntax error", "function* g() { () => { yield 1; }; }");
+    try t.expectError(error.ScriptError, "syntax error", "{ function* f() {} function f() {} }");
+    // Within the budget, however long it runs.
+    t.budget.limits.steps_per_run = 50_000;
+    try t.expectError(error.StepLimit, "", "function* g() { while (true) yield 1; } for (var x of g());");
+}
+
+test "ES2015 library" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("1,2,3|2,4|a,b|0,1", "[Array.from([1, 2, 3]), Array.from({ length: 2, 0: 1, 1: 2 }, function (x) { return x * 2; }), Array.from('ab'), Array.from(new Array(2).keys())].join('|')");
+    try t.expectStr("3|7|3|-1|undefined", "[Array.of(1, 2, 3).length, Array.of(7)[0], [1, 2, 3, 4].find(function (x) { return x > 2; }), [1].findIndex(function (x) { return x > 1; }), typeof [].find(function () { return true; })].join('|')");
+    try t.expectStr("1,0,0,1|4,5,3,4,5", "[[1, 1, 1, 1].fill(0, 1, -1), [1, 2, 3, 4, 5].copyWithin(0, 3)].join('|')");
+    try t.expectStr("true,true,true,false", "[Number.parseInt === parseInt, Number.isSafeInteger(9007199254740991), Number.EPSILON > 0, Number.isInteger(0.5)].join()");
+    try t.expectStr("3,26,-5,5,1,0,2", "[Math.cbrt(27), Math.clz32(32), Math.imul(-1, 5), Math.hypot(3, 4), Math.sign(7), Math.trunc(0.9), Math.log2(4)].join()");
+    try t.expectStr("true,true,true", "[Math.fround(5.5) === 5.5, Math.fround(5.05) !== 5.05, Math.hypot(Infinity, NaN) === Infinity].join()");
+    try t.expectStr("\u{e9},e\u{301},fi,2", "['e\\u0301'.normalize(), '\\u00e9'.normalize('NFD'), '\\ufb01'.normalize('NFKC'), '\\u00b2'.normalize('NFKD')].join()");
+    try t.expectStr("RangeError", "try { 'a'.normalize('nope'); } catch (e) { e.name }");
+    try t.expectStr("gimuy|x-y-z|2|a,b,c|ab", "[/a/yumig.flags, 'x1y2z'.replace(/\\d/g, '-'), 'abcd'.search(/c/), 'a1b2c'.split(/\\d/), 'a1b'.replace('1', '')].join('|')");
+    // The argument's @@match, @@replace, @@search and @@split are used.
+    try t.expectStr("m:s|r:s,x|1|sp:s", "var o = { [Symbol.match](s) { return 'm:' + s; }, [Symbol.replace](s, r) { return 'r:' + s + ',' + r; }, " ++
+        "[Symbol.search]() { return 1; }, [Symbol.split](s) { return 'sp:' + s; } }; ['s'.match(o), 's'.replace(o, 'x'), 's'.search(o), 's'.split(o)].join('|')");
+    try t.expectStr("$1-b|a$b|aXc", "['ab'.replace(/(a)/, '$$1-'), 'a$b'.replace('x', 'y'), 'abc'.replace(/(?:b)/, function (m) { return m.toUpperCase() === 'B' ? 'X' : ''; })].join('|')");
+    try t.expectStr("true,true,false", "var r = /a/g; [RegExp(r) === r, RegExp[Symbol.species] === RegExp, new RegExp(r) === r].join()");
+    try t.expectStr("TypeError", "try { Object.setPrototypeOf(Object.prototype, {}); } catch (e) { e.name }");
+}
+
+test "symbols" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("symbol,Symbol(a),a,true,false", "var s = Symbol('a'); [typeof s, String(s), s.description, s === s, Symbol('a') === s].join()");
+    try t.expectStr("1,x,1", "var s = Symbol(), o = { [s]: 1, x: 2 }; [o[s], Object.keys(o), Object.getOwnPropertySymbols(o).length].join()");
+    try t.expectStr("true,k,", "[Symbol.for('k') === Symbol.for('k'), Symbol.keyFor(Symbol.for('k')), Symbol.keyFor(Symbol())].join()");
+    try t.expectStr("TypeError,TypeError", "var r = []; try { Symbol() + ''; } catch (e) { r.push(e.name); } try { new Symbol(); } catch (e) { r.push(e.name); } r.join()");
+    // Symbol.iterator drives for-of, spread and destructuring.
+    try t.expectStr("1,2,3|3", "var o = { [Symbol.iterator]() { var i = 0; return { next() { i++; return { value: i, done: i > 3 }; } }; } }; " ++
+        "var [a] = o; [...o].join() + '|' + (function () { var s = 0; for (var x of o) s += x; return s - a - 2; })()");
+    try t.expectStr("[object Foo],[object Symbol],[object Math],7", "var o = { [Symbol.toStringTag]: 'Foo' }; " ++
+        "[String(o), Object.prototype.toString.call(Symbol()), String(Math), +{ [Symbol.toPrimitive]: function (h) { return h === 'number' ? 7 : 0; } }].join()");
+    try t.expectStr("true,1,2,b", "var C = { [Symbol.hasInstance](v) { return v === 1; } }; var A = [1]; A[Symbol.isConcatSpreadable] = false; " ++
+        "[1 instanceof C, [].concat(A).length, [].concat([1], [2]).length, 'ab'[Symbol.iterator]().next() && [...'ab'][1]].join()");
+    try t.expectStr("𝟘,2", "var r = []; for (var c of '\\ud835\\udfd8') r.push(c); [r[0], '\\ud835\\udfd8'.length].join()");
+}
+
+test "classes" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("3,A,function,false", "class A { constructor(x) { this.x = x; } get y() { return this.x; } static of(x) { return new A(x); } } " ++
+        "[A.of(3).y, A.name, typeof A, Object.keys(A.prototype).length > 0].join()");
+    try t.expectStr("B:2:true:true", "class A { constructor(x) { this.x = x; } who() { return 'A'; } } class B extends A { constructor() { super(2); } who() { return 'B:' + this.x; } } " ++
+        "var b = new B(); [b.who(), b instanceof A, Object.getPrototypeOf(B) === A].join(':')");
+    try t.expectStr("A+B", "class A { m() { return 'A'; } } class B extends A { m() { return super.m() + '+B'; } } new B().m()");
+    try t.expectStr("C,undefined", "var t; function F() { t = new.target; } class C extends F {} new C(); var r = [t.name]; F(); r.push(String(t)); r.join()");
+    try t.expectStr("1,2,3", "class L extends Array {} var l = new L(); l.push(1, 2, 3); l instanceof L && l.join()");
+    try t.expectStr("e,true", "class E extends Error {} var e = new E('e'); [e.message, e instanceof E].join()");
+    // Derived constructors: `this` only after super(), and super() once.
+    try t.expectError(error.ScriptError, "ReferenceError", "class A {} class B extends A { constructor() { this.x = 1; super(); } } new B()");
+    try t.expectError(error.ScriptError, "ReferenceError", "class A {} class B extends A { constructor() { super(); super(); } } new B()");
+    try t.expectError(error.ScriptError, "TypeError", "class A {} A()");
+    try t.expectError(error.ScriptError, "TypeError", "class A extends 1 {}");
+    try t.expectError(error.ScriptError, "syntax error", "class A { constructor() { super(); } }");
+    try t.expectError(error.ScriptError, "syntax error", "class A { constructor() {} constructor() {} }");
+    try t.expectError(error.ScriptError, "syntax error", "function f() { super.x; }");
+    try t.expectError(error.ScriptError, "syntax error", "new.target");
+    try t.expectStr("1,k", "var o = { __proto__: { k() { return 'k'; } }, m() { return super.k(); } }; [1, o.m()].join()");
+    try t.expectStr("0,1", "class A { *g() { yield 0; yield 1; } } [...new A().g()].join()");
+    // A yield in a computed key of a class in a generator.
+    try t.expectStr("m", "function* g() { class C { [yield]() { return 'm'; } } return new C(); } var i = g(); i.next(); i.next('x').value.x()");
+}
+
+test "collections and promises" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("4,a,n,z,true,true,false,3", "var m = new Map([[1, 'a'], [2, 'b']]); m.set(NaN, 'n').set(-0, 'z'); " ++
+        "[m.size, m.get(1), m.get(NaN), m.get(0), m.has(2), m.delete(2), m.has(2), m.size].join()");
+    // Iteration is live: an entry added during it is visited, one
+    // deleted is not.
+    try t.expectStr("a1,c3", "var m = new Map([['a', 1], ['b', 2]]); var r = []; for (var [k, v] of m) { r.push(k + v); if (k === 'a') { m.delete('b'); m.set('c', 3); } } r.join()");
+    try t.expectStr("4,1-2-3-4,true,true,true", "var s = new Set([1, 2, 2, 3]); s.add(4); " ++
+        "[s.size, [...s].join('-'), s.has(2), Set.prototype.keys === Set.prototype.values, Set.prototype[Symbol.iterator] === Set.prototype.values].join()");
+    // An iterator keeps its place when the deleted entries are dropped.
+    try t.expectStr("90,10", "var s = new Set(); for (var i = 0; i < 100; i++) s.add(i); var it = s.values(); it.next(); " ++
+        "for (var i = 0; i < 90; i++) s.delete(i); [it.next().value, s.size].join()");
+    try t.expectStr("1,false,true,false,TypeError", "var k = {}, w = new WeakMap([[k, 1]]); var r = [w.get(k), w.has({}), w.delete(k), w.has(k)]; " ++
+        "try { w.set(1, 2); } catch (e) { r.push(e.name); } r.join()");
+    try t.expectStr("TypeError,[object Set Iterator],[object WeakSet],x", "var r = []; try { Map(); } catch (e) { r.push(e.name); } " ++
+        "r.push(Object.prototype.toString.call(new Set().values()), String(new WeakSet())); new Map().forEach(function () { r.push('no'); }); " ++
+        "new Set(['x']).forEach(function (v, k, s) { r.push(v); }); r.join()");
+    // The jobs run when the script is done, in order.
+    try t.expectStr("sync,end,a1,c3,b2", "var log = []; Promise.resolve(1).then(function (x) { log.push('a' + x); return 2; }).then(function (x) { log.push('b' + x); }); " ++
+        "new Promise(function (res) { log.push('sync'); res(3); }).then(function (x) { log.push('c' + x); }); log.push('end'); log");
+    try t.expectStr("x,y", "var log = []; Promise.reject(new Error('x')).catch(function (e) { log.push(e.message); }); " ++
+        "new Promise(function () { throw 'y'; }).then(null, function (e) { log.push(e); }); log");
+    try t.expectStr("r,1+2+3", "var log = []; Promise.all([1, Promise.resolve(2), { then: function (r) { r(3); } }]).then(function (v) { log.push(v.join('+')); }); " ++
+        "Promise.race([new Promise(function () {}), Promise.resolve('r')]).then(function (v) { log.push(v); }); log");
+    try t.expectStr("1,2,3", "var log = []; var p = Promise.resolve(1); p.then(function () { log.push(1); Promise.resolve().then(function () { log.push(3); }); }); " ++
+        "p.then(function () { log.push(2); }); log");
+    // An unhandled rejection is no error; jobs that make jobs forever
+    // stop at the step limit.
+    try t.expectStr("ok", "Promise.reject(1); 'ok'");
+    try t.expectError(error.StepLimit, "", "function f() { Promise.resolve().then(f); } f();");
+    try t.expectError(error.StepLimit, "", "var m = new Map(); for (var i = 0; ; i++) { m.set(i, i); m.delete(i); }");
+}
+
+test "proxy and reflect" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("get:a,1,set:b,2,has:c,true,del:a,true", "var log = []; var p = new Proxy({ a: 1 }, { " ++
+        "get(t, k, r) { log.push('get:' + k); return t[k]; }, set(t, k, v) { log.push('set:' + k); t[k] = v; return true; }, " ++
+        "has(t, k) { log.push('has:' + k); return true; }, deleteProperty(t, k) { log.push('del:' + k); return delete t[k]; } }); " ++
+        "log.push(p.a); p.b = 2; log.push(p.b === undefined ? 'no' : 2); log.pop(); log.pop(); log.push(2); log.push('c' in p); log.push(delete p.a); log.join()");
+    try t.expectStr("x,y", "Object.keys(new Proxy({}, { ownKeys() { return ['x', 'y']; }, getOwnPropertyDescriptor() { return { value: 1, enumerable: true, configurable: true }; } })).join()");
+    try t.expectStr("6,object,function", "var f = new Proxy(function (a, b) { return a + b; }, { apply(t, th, args) { return t(...args) * 2; } }); " ++
+        "[f(1, 2), typeof new Proxy({}, {}), typeof f].join()");
+    try t.expectStr("true,1", "var C = new Proxy(function () {}, { construct(t, args, nt) { return { n: args[0] }; } }); var o = new C(1); [o instanceof Object, o.n].join()");
+    try t.expectStr("true,TypeError", "var r = Proxy.revocable({}, {}); r.revoke(); var e; try { r.proxy.x; } catch (x) { e = x; } [Array.isArray(new Proxy([], {})), e.name].join()");
+    // Invariants: a trap may not report a non-configurable property away.
+    try t.expectError(error.ScriptError, "TypeError", "var o = {}; Object.defineProperty(o, 'k', { value: 1 }); 'k' in new Proxy(o, { has() { return false; } })");
+    try t.expectError(error.ScriptError, "TypeError", "var o = Object.freeze({ k: 1 }); new Proxy(o, { get() { return 2; } }).k");
+    try t.expectError(error.ScriptError, "TypeError", "Proxy({}, {})");
+    try t.expectStr("3,true,a,b,1,false", "var o = { a: 1 }; Reflect.set(o, 'b', 2); " ++
+        "[Reflect.apply(Math.max, null, [1, 3]), Reflect.has(o, 'a'), Reflect.ownKeys(o).join(), Reflect.get(o, 'a'), Reflect.defineProperty(Object.freeze({}), 'x', { value: 1 })].join()");
+    try t.expectStr("true,B", "class A {} class B {} var o = Reflect.construct(A, [], B); [o instanceof B, o.constructor.name].join()");
+    // A proxy on the prototype chain sees gets and sets of what is missing.
+    try t.expectStr("get:z,set:w,1", "var log = []; var o = Object.create(new Proxy({}, { get(t, k, r) { log.push('get:' + k); }, " ++
+        "set(t, k, v, r) { log.push('set:' + k); return Reflect.set(t, k, v, r); } })); o.z; o.w = 1; log.push(Object.prototype.hasOwnProperty.call(o, 'w') ? 1 : 0); log.join()");
+    // A proxy chain of any length ends within the bounds.
+    try t.expectError(error.StepLimit, "", "var p = {}; for (;;) p = new Proxy(p, {});");
+}
+
+test "binary data" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("8,0,0", "var b = new ArrayBuffer(8); [b.byteLength, new Uint8Array(b)[7], b.slice(2, 4).byteLength - 2].join()");
+    try t.expectStr("-1,255,255,0,-128", "var a = new Int8Array([255]), u = new Uint8Array([-1]), c = new Uint8ClampedArray([300, -5]); [a[0], u[0], c[0], c[1], new Int8Array([128])[0]].join()");
+    try t.expectStr("1,2,0.5", "var f = Float64Array.of(1, 2, 0.5); [f[0], f[1], f[2]].join()");
+    // Typed arrays read and write the same bytes, little-endian.
+    try t.expectStr("513,1,2", "var b = new ArrayBuffer(4), u16 = new Uint16Array(b), u8 = new Uint8Array(b); u8[0] = 1; u8[1] = 2; [u16[0], u8[0], u8[1]].join()");
+    try t.expectStr("258,513,-1", "var v = new DataView(new ArrayBuffer(4)); v.setUint16(0, 258); [v.getUint16(0), v.getUint16(0, true), (v.setInt16(2, -1), v.getInt16(2))].join()");
+    try t.expectStr("3,4,0,2,4,6", "var a = new Int32Array([1, 2, 3]); var m = a.map(function (x) { return x * 2; }); [a.length, a.byteOffset + 4, a.indexOf(9) + 1, m].join()");
+    // Integer-indexed: no new elements, numeric keys never reach the prototype.
+    try t.expectStr("undefined,undefined,false,0,1", "var a = new Uint8Array(1); a[5] = 1; a['-0'] = 1; Uint8Array.prototype[3] = 9; [String(a[5]), String(a[3]), 5 in a, Object.keys(a), a.length].join()");
+    try t.expectStr("1,2,3|1,2,3,", "var a = new Float32Array([3, 1, 2]); a.sort(); var s = ''; for (var x of a) s += x + ','; a.join() + '|' + s");
+    try t.expectStr("9,3,3,2", "var a = new Uint8Array([1, 2, 3, 4]); var s = a.subarray(1, 3); a[1] = 9; [s.join(), s.buffer === a.buffer ? s.length + 1 : 0, s.byteOffset + 1].join()");
+    try t.expectStr("[object Uint8Array],undefined,true", "[Object.prototype.toString.call(new Uint8Array(0)), String(new Uint8Array(0).constructor.prototype.__proto__[Symbol.toStringTag]), Uint8Array.prototype[Symbol.iterator] === Uint8Array.prototype.values].join()");
+    try t.expectStr("TypeError,TypeError,RangeError,RangeError", "var r = []; function t(f) { try { f(); r.push('none'); } catch (e) { r.push(e.name); } } " ++
+        "t(function () { Uint8Array(1); }); t(function () { new (Object.getPrototypeOf(Int8Array))(); }); t(function () { new Int16Array(new ArrayBuffer(3), 1); }); t(function () { new DataView(new ArrayBuffer(1)).getInt32(0); }); r.join()");
+    // Buffers are bounded by the run's memory.
+    try t.expectError(error.ScriptError, "too large", "new ArrayBuffer(1e12)");
+    try t.expectError(error.ScriptError, "too large", "new Float64Array(2e9)");
 }
 
 test "eval and Function stay inside the sandbox" {
@@ -1243,4 +1475,193 @@ test "a context's state is saved within limits, whole or not at all" {
     defer copy_arena.deinit();
     const copy = try whole.dupe(copy_arena.allocator(), a);
     try testing.expect(copy.eql(&whole));
+}
+
+/// The ES2015 objects a snapshot keeps (`es2015_setup`), what changes them
+/// (`es2015_change`), and what they give then (`es2015_check`, with
+/// Node's answers in `es2015_want`).
+const es2015_setup =
+    \\var log = [];
+    \\var m = new Map([['a', 1], ['b', 2], ['c', 3]]); m.delete('b'); m.set('d', 4);
+    \\var mi = m.entries(); mi.next();
+    \\var st = new Set([1, 2, 3]); st.delete(1); var sti = st.values();
+    \\var wkey = {k: 1}, wm = new WeakMap([[wkey, 'kept']]), ws = new WeakSet([wkey]); wm.set({}, 'lost');
+    \\var sym = Symbol('mine'), reg = Symbol.for('app');
+    \\var so = {[sym]: 'by symbol', [Symbol.iterator]: function* () { yield 'it'; }, plain: 1};
+    \\class Base { constructor(x) { this.x = x; } get twice() { return this.x * 2; } who() { return 'base'; } static make() { return new this(5); } }
+    \\class Derived extends Base { constructor() { super(3); this.arrow = () => this.x + (new.target === Derived ? 1 : 0); } who() { return 'derived>' + super.who(); } }
+    \\class Implicit extends Base {}
+    \\var d = new Derived(), im = new Implicit(7);
+    \\var settle; var p1 = new Promise(function (res) { settle = res; }); p1.then(function (v) { log.push('then ' + v); });
+    \\var allp = Promise.all([p1, 2]).then(function (vs) { log.push('all ' + vs.join('+')); });
+    \\var target = {t: 1}, prox = new Proxy(target, { get: function (t, k) { return k === 'virtual' ? 'v' : t[k]; } });
+    \\var rev = Proxy.revocable({}, {}); rev.revoke(); var revoked = rev.proxy;
+    \\var buf = new ArrayBuffer(8), u8 = new Uint8Array(buf, 2, 4), dv = new DataView(buf); u8[0] = 7; dv.setUint16(6, 0x1234);
+    \\var detachme = new ArrayBuffer(4);
+    \\function* counter() { var i = 0; try { while (true) { var got = yield i++; if (got) log.push('got ' + got); } } finally { log.push('closed'); } }
+    \\var c1 = counter(); c1.next(); c1.next();
+    \\function* deleg() { yield 'x'; yield* [10, 20, 30]; return 'end'; }
+    \\var g2 = deleg(); g2.next(); g2.next();
+    \\function* inArgs() { return Math.max(1, yield 'a', yield 'b'); }
+    \\var g3 = inArgs(); g3.next(); g3.next(5);
+    \\function* lit() { var o = { [yield 'k']: [1, yield 'v', 3] }; return JSON.stringify(o); }
+    \\var g4 = lit(); g4.next(); g4.next('key');
+    \\var si = 'ab'[Symbol.iterator](); si.next();
+    \\var onDetached = new Int16Array(detachme);
+    \\class K extends Base { *items() { var first = yield super.who(); yield first + this.x; } }
+    \\var kg = new K(4).items(); kg.next(); var kg2 = new K(5).items();
+    \\var GF = Object.getPrototypeOf(function* () {}).constructor;
+    \\var fg = new GF('a', 'yield a; yield a * 2;')(21); fg.next();
+    \\var eg = eval('(function* () { yield 1; yield 2; })')(); eg.next();
+    \\function* walk(o) { for (var k in o) yield k; } var wk = walk({p: 1, q: 2, r: 3}); wk.next();
+    \\function* each(s) { for (var v of s) { let w = v * 10; yield w; } } var ev = each(new Set([1, 2, 3])); ev.next();
+    \\function* pat() { var [a, b = yield 'dflt', ...rest] = [1, undefined, 3, 4]; var {x, y = yield 'y'} = {x: 'X'}; return [a, b, rest.join(), x, y].join(); }
+    \\var pg = pat(); pg.next(); pg.next('B');
+    \\function tag(s) { return s; } function tpl() { return tag`a${1}b`; } var kept = tpl();
+    \\var tplEval = eval('(function () { return tag`e`; })'), keptEval = tplEval();
+;
+const es2015_change =
+    \\m.clear(); mi.next(); st.add(9); sti.next(); wm.delete(wkey); ws.delete(wkey); so[sym] = 'changed'; delete so[Symbol.iterator];
+    \\Base.prototype.who = function () { return 'changed'; }; d.x = 100; settle('early');
+    \\target.t = 2; u8[0] = 99; dv.setUint16(6, 1); buf = null;
+    \\c1.return(); g2.next(); g2.next(); g3.next(1); g4.next(0); si.next(); kg.next('z'); kg2.next(); fg.next(); eg.next(); wk.next(); ev.next(); pg.next('Z');
+    \\log.push('changed'); sym = Symbol('other'); reg = null;
+;
+const es2015_check = [_][]const u8{
+    \\[[...m.entries()].join(';'), mi.next().value.join(':'), [...st].join(), sti.next().value, wm.get(wkey), wm.has(wkey), ws.has(wkey),
+    \\ typeof sym, sym.toString(), so[sym], Symbol.for('app') === reg, Symbol.keyFor(reg), [...so].join(), Object.getOwnPropertySymbols(so).length,
+    \\ d.who(), d.twice, d.arrow(), Derived.make().x, im.x, im instanceof Implicit, d instanceof Base, Implicit.make() instanceof Implicit,
+    \\ prox.virtual, prox.t, (function () { try { revoked.x; return 'no'; } catch (e) { return e.name; } })(),
+    \\ u8[0], dv.getUint16(6), u8.length, u8.byteOffset, buf.byteLength, detachme.byteLength,
+    \\ c1.next('hi').value, g2.next().value, g2.next().value, g2.next().value, g3.next(9).value, g4.next(2).value, si.next().value, si.next().done,
+    \\ log.join('|')].join(' / ')
+    ,
+    \\[onDetached.length, kg.next('f').value, kg2.next().value, fg.next().value, eg.next().value, wk.next().value, ev.next().value, pg.next('Y').value,
+    \\ tpl() === kept, Object.isFrozen(kept), kept.raw.join(), tplEval() === keptEval].join(' / ')
+    ,
+    "settle('again'); log.join('|')",
+    // Drained by the run before.
+    "log.join('|')",
+};
+const es2015_want = [_][]const u8{
+    \\a,1;c,3;d,4 / c:3 / 2,3 / 2 / kept / true / true / symbol / Symbol(mine) / by symbol / true / app / it / 2 / derived>base / 6 / 4 / 3 / 7 / true / true / true / v / 1 / TypeError / 7 / 4660 / 4 / 2 / 8 / 0 / 2 / 20 / 30 / end / 9 / {"key":[1,2,3]} / b / true / got hi
+    ,
+    "0 / f4 / base / 42 / 2 / q / 20 / 1,B,3,4,X,Y / true / true / a,b / true",
+    "got hi|job q",
+    "got hi|job q|then again|all again+2",
+};
+
+fn expectES2015(t: *SnapT) !void {
+    for (es2015_check, es2015_want) |src, want| try testing.expectEqualStrings(want, (try t.run(src)).string);
+}
+
+fn globalObject(t: *SnapT, name: []const u8) *interp.Object {
+    return t.ctx.it.global.props.find(name).?.value.object;
+}
+
+test "ES2015 objects saved and put back: in place, and in a context made again" {
+    var t: SnapT = undefined;
+    try t.init();
+    defer t.deinit();
+    var tmp: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer tmp.deinit();
+    _ = try t.run(es2015_setup);
+    _ = try detachArrayBuffer(t.ctx.it, .{ .object = globalObject(&t, "detachme") });
+    // A run that fails leaves the promise jobs it queued, which a save keeps.
+    var pd: Diag = .{};
+    t.budget.begin();
+    try testing.expectError(error.ScriptError, t.ctx.run(try parse(t.arena.allocator(), "Promise.resolve('q').then(function (v) { log.push('job ' + v); }); throw 1;", &pd)));
+    try testing.expectEqual(@as(usize, 1), t.ctx.it.jobs.items.len - t.ctx.it.job_head);
+    var saved_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer saved_arena.deinit();
+    const saved = try t.ctx.save(saved_arena.allocator(), tmp.allocator(), .{}, null);
+    try testing.expect(saved.complete);
+    // A WeakMap keeps the entries whose keys are reached otherwise.
+    for (saved.colls) |c| if (c.kind == .weakmap) try testing.expectEqual(@as(usize, 1), c.entries.len);
+    const copy = try saved.dupe(saved_arena.allocator(), tmp.allocator());
+    try testing.expect(copy.eql(&saved));
+
+    _ = try t.run(es2015_change);
+    var again_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer again_arena.deinit();
+    try testing.expect(!saved.eql(&try t.ctx.save(again_arena.allocator(), tmp.allocator(), .{}, null)));
+    // The strings objects of tagged templates kept, by their sites.
+    try testing.expectEqual(@as(usize, 2), saved.templates.len);
+    // In place: the same objects, and what they hold.
+    const m = globalObject(&t, "m");
+    const coll = m.data.coll;
+    const c1 = globalObject(&t, "c1").data.generator;
+    const p1 = globalObject(&t, "p1").data.promise;
+    _ = try t.ctx.restore(&saved, tmp.allocator(), null);
+    var after_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer after_arena.deinit();
+    try testing.expect(saved.eql(&try t.ctx.save(after_arena.allocator(), tmp.allocator(), .{}, null)));
+    try testing.expectEqual(m, globalObject(&t, "m"));
+    try testing.expectEqual(coll, globalObject(&t, "m").data.coll);
+    try testing.expectEqual(c1, globalObject(&t, "c1").data.generator);
+    try testing.expectEqual(p1, globalObject(&t, "p1").data.promise);
+    try expectES2015(&t);
+
+    // In a context made again (from the copy): a symbol of Symbol.for is
+    // the registry's there, the generators go on from where they were.
+    var t2: SnapT = undefined;
+    try t2.init();
+    defer t2.deinit();
+    _ = try t2.run("var pre = Symbol.for('app'), unrelated = 1; Symbol('one'); Symbol('two');");
+    const got = try t2.ctx.restore(&copy, tmp.allocator(), null);
+    try testing.expectEqual(@as(usize, 0), got.functions_gone);
+    try testing.expectEqual(@as(usize, 0), got.templates_gone);
+    try testing.expectEqual(@as(usize, 1), globalObject(&t2, "wm").data.coll.size);
+    try expectES2015(&t2);
+    try testing.expectEqualStrings("undefined", (try t2.run("typeof unrelated")).string);
+}
+
+test "a script's template strings: the same object when the script runs again, in a context made again too" {
+    var t: SnapT = undefined;
+    try t.init();
+    defer t.deinit();
+    var tmp: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer tmp.deinit();
+    // No function in it: the code is named for its tagged template.
+    const src = "var again = Object`x${1}y`; if (typeof first == 'undefined') first = again; String(first === again)";
+    var pd: Diag = .{};
+    const script = try parse(t.arena.allocator(), src, &pd);
+    t.budget.begin();
+    try testing.expectEqualStrings("true", (try t.ctx.run(script)).string);
+    const saved = try t.ctx.save(t.arena.allocator(), tmp.allocator(), .{}, null);
+    try testing.expectEqual(@as(usize, 1), saved.templates.len);
+    t.budget.begin();
+    try testing.expectEqualStrings("true", (try t.ctx.run(script)).string);
+
+    var t2: SnapT = undefined;
+    try t2.init();
+    defer t2.deinit();
+    const got = try t2.ctx.restore(&saved, tmp.allocator(), null);
+    try testing.expectEqual(@as(usize, 0), got.templates_gone);
+    // The script as the restore parsed it again: its site gives the object kept.
+    const known = (try t2.ctx.known(src)).?;
+    t2.budget.begin();
+    try testing.expectEqualStrings("true", (try t2.ctx.run(known)).string);
+    // Parsed apart, it is another site, with another object.
+    try testing.expectEqualStrings("false", (try t2.run(src)).string);
+}
+
+test "a state a snapshot cannot copy exactly is not kept, and the variables stay" {
+    var t: SnapT = undefined;
+    try t.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    _ = try t.run("function* g() { yield 1; } var gen = g(), x = 1;");
+    // Only a host's function, called from inside a generator, could take
+    // a state then.
+    const g = globalObject(&t, "gen").data.generator;
+    g.state = .running;
+    const s = try t.ctx.save(a, a, .{}, null);
+    try testing.expect(!s.complete);
+    try testing.expectEqual(Saved.Over.unsupported, s.over.?);
+    g.state = .start;
+    _ = try t.run("x = 2;");
+    _ = try t.ctx.restore(&s, a, null);
+    try testing.expectEqual(@as(f64, 2), (try t.run("x")).number);
+    try testing.expectEqual(@as(f64, 1), (try t.run("gen.next().value")).number);
 }

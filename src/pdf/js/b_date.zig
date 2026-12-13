@@ -125,7 +125,9 @@ pub fn construct(it: *Interp, c: *const Call) Err!Value {
             t = if (p == .string) parseDate(p.string) else timeClip(try it.toNumber(p));
         }
     } else t = try fromParts(it, c.args);
-    return .{ .object = try newDate(it, t) };
+    const o = try newDate(it, t);
+    o.proto = try it.protoFromCtor(c.new_target.?, .date_proto);
+    return .{ .object = o };
 }
 
 /// Date.parse: ISO 8601 (as toISOString writes) and the common US forms
@@ -493,6 +495,7 @@ fn toJSON(it: *Interp, c: *const Call) Err!Value {
 }
 
 pub const proto = [_]Native{
+    .{ .name = I.WellKnown.toPrimitive.key(), .fname = I.WellKnown.toPrimitive.fname(), .f = toPrimitive, .len = 1, .attrs = .{ .configurable = true } },
     B.ctorRef(.Date),
     method("toString", formatter(.full), 0),
     method("toDateString", formatter(.date), 0),
@@ -547,3 +550,14 @@ pub const proto = [_]Native{
         }
     }.f },
 };
+
+/// Date.prototype[@@toPrimitive](hint): strings first but for "number".
+fn toPrimitive(it: *Interp, c: *const Call) Err!Value {
+    if (c.this != .object) return it.throwError(.type_error, "Date.prototype[Symbol.toPrimitive] called on a non-object", .{});
+    const h = c.arg(0);
+    if (h == .string) {
+        if (std.mem.eql(u8, h.string, "string") or std.mem.eql(u8, h.string, "default")) return it.ordinaryToPrimitive(c.this.object, .string);
+        if (std.mem.eql(u8, h.string, "number")) return it.ordinaryToPrimitive(c.this.object, .number);
+    }
+    return it.throwError(.type_error, "invalid hint", .{});
+}

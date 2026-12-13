@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Generate src/pdf/js/unicode.zig: the Unicode tables of the JavaScript
 interpreter (identifier characters, case mapping, Cased and
-Case_Ignorable, simple case folding, canonical combining classes and
-decompositions), from the Unicode database of this Python (unicodedata),
+Case_Ignorable, simple case folding, canonical combining classes,
+decompositions and compositions), from the Unicode database of this Python (unicodedata),
 so they follow its Unicode version. Offline: the stable sets the
 database does not expose (Other_ID_Start, Other_ID_Continue,
 Pattern_Syntax, Pattern_White_Space, the word-break classes of
@@ -158,6 +158,47 @@ def normalization():
     return ccc, decomp
 
 
+def compatibility():
+    """The compatibility decompositions (NFKD) that differ from the
+    canonical ones: single characters as runs of one offset, the others
+    in full."""
+    runs, multi = [], []
+    for cp in range(MAX):
+        if 0xD800 <= cp < 0xE000 or is_hangul(cp):
+            continue
+        c = chr(cp)
+        k = unicodedata.normalize("NFKD", c)
+        if k == unicodedata.normalize("NFD", c):
+            continue
+        if len(k) == 1:
+            t = ord(k)
+            if runs and runs[-1][1] == cp - 1 and runs[-1][2] == t - cp:
+                runs[-1][1] = cp
+            else:
+                runs.append([cp, cp, t - cp])
+        else:
+            multi.append((cp, [ord(x) for x in k]))
+    return runs, multi
+
+
+def compositions():
+    """The canonical compositions: a starter and the character after it,
+    and what the two compose to (the composition exclusions, which NFC
+    never makes, left out), sorted by the pair."""
+    pairs = []
+    for cp in range(MAX):
+        if 0xD800 <= cp < 0xE000 or is_hangul(cp):
+            continue
+        raw = unicodedata.decomposition(chr(cp))
+        if not raw or raw.startswith("<"):
+            continue
+        parts = [int(x, 16) for x in raw.split()]
+        if len(parts) == 2 and unicodedata.normalize("NFC", chr(parts[0]) + chr(parts[1])) == chr(cp):
+            pairs.append((parts[0], parts[1], cp))
+    pairs.sort()
+    return pairs
+
+
 def main():
     out = sys.stdout
     start, cont = id_sets()
@@ -264,8 +305,39 @@ def main():
     out.write("pub const decomp_data = [_]u21{\n")
     for i in range(0, len(data), 10):
         out.write("    " + " ".join("0x%X," % x for x in data[i:i + 10]) + "\n")
+    out.write("};\n\n")
+
+    crun, cmulti = compatibility()
+    out.write("/// Compatibility decompositions (NFKD) to one character that differ\n")
+    out.write("/// from the canonical ones: first...last map to cp + delta.\n")
+    out.write("pub const compat_runs = [_]Run{\n")
+    for i in range(0, len(crun), 3):
+        out.write("    " + " ".join(".{ .first = 0x%X, .last = 0x%X, .delta = %d, .stride = 1 }," % tuple(r) for r in crun[i:i + 3]) + "\n")
+    out.write("};\n\n")
+    cdata = []
+    cindex = []
+    for cp, d in cmulti:
+        cindex.append((cp, len(cdata), len(d)))
+        cdata.extend(d)
+    out.write("/// The other compatibility decompositions that differ from the\n")
+    out.write("/// canonical ones, in full: compat_data[off..][0..len].\n")
+    out.write("pub const compat = [_]Decomp{\n")
+    for i in range(0, len(cindex), 4):
+        out.write("    " + " ".join(".{ .cp = 0x%X, .off = %d, .len = %d }," % r for r in cindex[i:i + 4]) + "\n")
+    out.write("};\n\n")
+    out.write("pub const compat_data = [_]u21{\n")
+    for i in range(0, len(cdata), 10):
+        out.write("    " + " ".join("0x%X," % x for x in cdata[i:i + 10]) + "\n")
+    out.write("};\n\n")
+    comp = compositions()
+    out.write("/// Canonical compositions (NFC), Hangul aside: a starter, the\n")
+    out.write("/// character after it, and their composite; sorted by the pair.\n")
+    out.write("pub const compose = [_][3]u21{\n")
+    for i in range(0, len(comp), 6):
+        out.write("    " + " ".join(".{ 0x%X, 0x%X, 0x%X }," % p for p in comp[i:i + 6]) + "\n")
     out.write("};\n")
-    print("fold %d runs %d, ccc ranges %d, decompositions %d (%d code points)" % (len(fold), len(runs), len(ccc), len(decomp), len(data)), file=sys.stderr)
+    print("fold %d runs %d, ccc ranges %d, decompositions %d (%d code points), compatibility %d runs %d more (%d code points), compositions %d" %
+          (len(fold), len(runs), len(ccc), len(decomp), len(data), len(crun), len(cmulti), len(cdata), len(comp)), file=sys.stderr)
 
 
 main()
