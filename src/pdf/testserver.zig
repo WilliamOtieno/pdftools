@@ -525,7 +525,6 @@ test "the TSA's answer is checked" {
     var rig: Rig = .{};
     try rig.start(a);
     defer rig.stop();
-    rig.redirect.http.timeout = .fromMilliseconds(300);
     var client: tsp.Client = .{ .fetcher = rig.fetcher(), .io = t.io, .url = "http://tsa.pdftools.test/" };
     const doc = try Document.open(t.allocator, try fixture(a, "unsigned.pdf"), .{ .borrow = true });
     defer doc.deinit();
@@ -539,6 +538,9 @@ test "the TSA's answer is checked" {
     };
     for (cases) |c| {
         rig.world.tsa = c[0];
+        // A short wait only for the TSA that does not answer: the others
+        // sign their answer, slow in a Debug build on a busy machine.
+        rig.redirect.http.timeout = if (c[0] == .slow) .fromMilliseconds(300) else .fromSeconds(5);
         try t.expectError(error.TimeStampFailed, sign.timestamp(doc, t.allocator, .{ .tsa = &client }));
         try t.expectEqualStrings(c[1], client.problem());
     }
