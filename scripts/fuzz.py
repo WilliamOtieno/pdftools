@@ -382,6 +382,20 @@ ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'th
                  b"new Array(4294967295)", b"var s = \"x\"; while (1) s += s;", b"try {", b"} catch (e) {}",
                  b"throw ", b"\\\\", b"\\)", b"\\(", b"\\n", b"null", b"undefined", b"NaN", b"1e308", b"-0", b";", b"{", b"}"]
 
+# ES2015 objects kept in the scripts' variables, for undo and redo to save
+# and put back (generators stopped inside their bodies, collections,
+# pending promises and their jobs, proxies, binary data, classes).
+ACROJS_TOKENS += [b"var gen = (function* () { var i = 0; for (;;) { try { yield i++; } finally { i += 10; } } })(); gen.next();",
+                  b"gen.next();", b"gen.return(1);", b"var spread = (function* () { yield* [1, 2, 3]; })(); spread.next();",
+                  b"var keep = new Map([[Symbol.for('k'), new Set([1, 2])]]); keep.set({}, new WeakMap([[keep, 1]]));",
+                  b"var walk = keep.entries(); walk.next(); keep.delete(Symbol.for('k'));",
+                  b"var pend; var prom = new Promise(function (r) { pend = r; }); prom.then(function (v) { event.value = v; });",
+                  b"pend(1);", b"Promise.all([prom, 2]).then(function (v) { app.alert(v); });",
+                  b"var prox = Proxy.revocable({}, {}); var held = prox.proxy; prox.revoke();",
+                  b"var bytes = new Uint8Array(new ArrayBuffer(8), 2); bytes[0] = 9; var view = new DataView(bytes.buffer);",
+                  b"class Kept extends Array { *[Symbol.iterator]() { yield super.length; } } var kept = new Kept(3);",
+                  b"var sym = Symbol('s'); this[sym] = sym;"]
+
 # Form data filled into AcroForm JavaScript mutants (the fixtures' fields).
 ACRO_JSON = (b'{"qty1": "3", "price1": "12.5", "qty2": "-2", "price2": "1,000.25", "date": "2/29/2024", '
              b'"longdate": "5 March 2024", "time": "14:30", "zip": "12345", "zip4": "123456789", "phone": "5551234567", '
