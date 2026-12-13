@@ -21,6 +21,7 @@ pub const xfa = @import("xfa.zig");
 pub const xfalayout = @import("xfalayout.zig");
 pub const xfapages = @import("xfapages.zig");
 pub const xfafont = @import("xfafont.zig");
+pub const fontembed = @import("fontembed.zig");
 pub const sandbox = @import("sandbox.zig");
 pub const picture = @import("picture.zig");
 pub const formcalc = @import("formcalc.zig");
