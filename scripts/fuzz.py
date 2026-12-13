@@ -281,7 +281,7 @@ LAYOUT_ATTR_RE = re.compile(rb'\b(w|h|x|y|minW|minH|maxW|maxH|columnWidths|colSp
                             rb'hAlign|vAlign|lineHeight|textIndent|spaceAbove|topInset|leftInset|multiLine|short|long|'
                             rb'orientation|relation|pagePosition|oddOrEven|intact|next|previous|typeface|aspect|'
                             rb'numberOfCells|maxChars|type|moduleWidth|moduleHeight|dataRowCount|dataColumnCount|'
-                            rb'errorCorrectionLevel|textLocation|checksum|wideNarrowRatio|startChar|endChar|rate|href|'
+                            rb'errorCorrectionLevel|textLocation|checksum|wideNarrowRatio|startChar|endChar|upsMode|rate|href|'
                             rb'contentType|letterSpacing|baselineShift|fontHorizontalScale|fontVerticalScale|kerningMode|'
                             rb'underline|lineThrough|overline|radixOffset|tabDefault|tabStops|weight|posture|style)="[^"]*"')
 LAYOUT_VALUES = [b"0", b"-1", b"1", b"2", b"1in", b"-5in", b"1e9in", b"99999in", b"0.0001mm", b"nan", b"inf", b"",
@@ -290,7 +290,8 @@ LAYOUT_VALUES = [b"0", b"-1", b"1", b"2", b"1in", b"-5in", b"1e9in", b"99999in",
                  b"1in 2in -1", b"-1 -1 -1", b"0 0 0 0 0", b"duplexPaginated", b"simplexPaginated", b"rest", b"even",
                  b"landscape", b"Times New Roman Bold", b"ZapfDingbats", b"bottom", b"inline",
                  b"justify", b"justifyAll", b"radix", b"QRCode", b"pdf417", b"dataMatrix", b"code128C", b"ean13",
-                 b"upcE", b"codabar", b"code3Of9extended", b"aztec", b"toEdge", b"toCenter", b"crossHatch",
+                 b"upcE", b"codabar", b"code3Of9extended", b"aztec", b"code49", b"maxicode", b"upsMaxicode",
+                 b"rss14Expanded", b"rss14StackedOmni", b"rfid", b"usCarrier", b"secureSymbol", b"toEdge", b"toCenter", b"crossHatch",
                  b"belowEmbedded", b"aboveEmbedded", b"none", b"1mod10", b"3:1", b"99:0", b"bold", b"italic",
                  b"data:image/png;base64,iVBORw0KGgo=", b"data:,%zz%", b"../x.png", b"/etc/passwd", b"C:x.png",
                  b"http://127.0.0.1/x.png", b"image/gif", b"left 1in center 2in decimal 3in", b"-1in 1e9in",
@@ -316,6 +317,9 @@ LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakA
                  b'<ui><barcode type="QRCode" errorCorrectionLevel="3"/></ui>', b'<ui><barcode type="pdf417" dataRowCount="90"/></ui>',
                  b'<ui><barcode type="dataMatrix" moduleWidth="0.0001mm"/></ui>', b'<ui><barcode type="code128" textLocation="aboveEmbedded"/></ui>',
                  b'<ui><barcode type="ean13" checksum="none" moduleWidth="9in"/></ui>', b'<ui><barcode type="codabar" startChar="Q"/></ui>',
+                 b'<ui><barcode type="code49" moduleHeight="-1in"/></ui>', b'<ui><barcode type="rss14Expanded" moduleHeight="99in"/></ui>',
+                 b'<ui><barcode type="upsMaxicode" upsMode="internationalCarrier"/></ui>', b'<ui><barcode type="maxicode" moduleWidth="9in"/></ui>',
+                 b'<value><text>[)>\x1e01\x1d961Z\x1d999\x1d9\x1dZ</text></value>', b'<value><text>(01)98898765432106(3202)012345</text></value>',
                  b'<value><text>' + b"\xe4\xb8\xad\xe2\x82\xac" * 40 + b'0123456789</text></value>',
                  b'<ui><signature/></ui>', b'<ui><signature><border><edge stroke="lowered"/></border></signature></ui>',
                  b'<fill><radial type="toCenter"/></fill>', b'<fill><pattern type="crossDiagonal"/></fill>', b'<fill><stipple rate="101"/></fill>',

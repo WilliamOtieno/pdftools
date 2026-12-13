@@ -352,8 +352,16 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           program the PDF holds (in the AcroForm's or a page's resources) when there is one, else a bundled
           substitute (Liberation Sans for sans-serif typefaces, serif and monospaced Foxit fonts, Symbol and
           Zapf Dingbats), measured with that font's own widths and line heights. A character the font lacks
-          is taken from another bundled font that has it. Flattened text uses the PDF's font again or embeds
-          a subset of the bundled one, as a Unicode font, so any character can be drawn and copied out again.
+          is taken from another bundled font that has it, else from a font installed on the system: the font
+          folders of macOS, Windows, fontconfig (or <code>/usr/share/fonts</code>, <code>~/.fonts</code> and
+          the like on Linux and the BSDs) and Android (Termux), read only when such a character comes and
+          within bounds on time and memory; only when none has it is the missing-glyph box drawn.
+          <code>--no-system-fonts</code> (<code>render</code>, <code>flatten</code>, <code>fill</code>,
+          <code>xfa</code>, <code>serve</code>) or <code>PDFTOOLS_NO_SYSTEM_FONTS=1</code> leaves the system's
+          fonts out, so the output is the same on every machine. Flattened text uses the PDF's font again or
+          embeds a subset of the bundled or system one, as a Unicode font, so any character can be drawn and
+          copied out again; text in the Symbol and Zapf Dingbats typefaces copies out as what it shows
+          (&alpha; for <code>a</code>, &#x2714; for <code>4</code>).
           Paragraphs are aligned left, centre, right, justified (<code>justify</code>, <code>justifyAll</code>)
           or on the radix point, with margins, indents, line height, tab stops (left, centre, right, decimal,
           with leaders) and vertical alignment; fonts take underline, line-through and overline (single,
@@ -365,17 +373,32 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
         <p id="xfa-barcodes">Barcode fields draw their value as the XFA barcode type says: code 128 (A, B, C,
           GS1-128 and SSCC), code 39 and code 39 extended, LOGMARS, code 93, code 11, Codabar, 2 of 5
           (interleaved, industrial, matrix), MSI, Plessey, Telepen, EAN-8, EAN-13, UPC-A and UPC-E (with
-          2- and 5-digit add-ons and price check digits), GS1 DataBar (omnidirectional, truncated, stacked,
-          limited), PDF417 and Macro PDF417, QR Code, Data Matrix, Aztec, POSTNET, Intelligent Mail, Royal
-          Mail and Australia Post 4-state and FIM; code 49, MaxiCode and DataBar Expanded are not drawn. They
-          take <code>moduleWidth</code>,
+          2- and 5-digit add-ons and price check digits), code 49, GS1 DataBar (omnidirectional, truncated,
+          stacked, stacked omnidirectional, limited and expanded), PDF417 and Macro PDF417, QR Code, Data
+          Matrix, Aztec, MaxiCode (<code>maxicode</code>, and <code>upsMaxicode</code> with its
+          <code>upsMode</code>: the carrier modes read the postcode, country and service class from a
+          structured carrier message), POSTNET, Intelligent Mail, Royal Mail and Australia Post 4-state and
+          FIM; <code>rfid</code> prints nothing. They take <code>moduleWidth</code>,
           <code>moduleHeight</code>, <code>dataRowCount</code>, <code>dataColumnCount</code>,
           <code>errorCorrectionLevel</code>, <code>wideNarrowRatio</code>, <code>checksum</code>,
           <code>startChar</code>, <code>endChar</code> and <code>textLocation</code>; a value the type cannot
-          encode draws nothing. Images come from the element's content, or from its <code>href</code>: an
-          image the PDF holds by that name (<code>/XFAImages</code>), a <code>data:</code> URI, or a file named
-          relative to the PDF's folder (never outside it, and nothing from the network); PNG, JPEG, GIF, BMP
-          and TIFF are read.</p>
+          encode draws nothing. As XFA 3.3 says, the bars of a linear symbol grow to the field's height (less
+          its text) unless <code>moduleHeight</code> is given, and then the symbol and its text take the top
+          of the field (or where <code>vAlign</code> puts them); the rows of a stacked symbol share the
+          height; MaxiCode has its fixed size (about 1 inch), smaller only in a smaller field; postal symbols
+          and FIM, whose module size the spec fixes, ignore <code>moduleHeight</code>. PDF417 uses error correction level 0 unless
+          <code>errorCorrectionLevel</code> says otherwise: the XFA default, where other generators choose a
+          level by the data's length.</p>
+        <p id="xfa-images">Images come from the element's content, or from its <code>href</code>: an image
+          the PDF holds by that name (<code>/XFAImages</code>), a <code>data:</code> URI, or a file named by a
+          relative path from the PDF's folder; only regular files whose real path (links followed) is inside
+          that folder are read, and nothing comes from the network. PNG, JPEG, GIF, BMP and TIFF are read. In
+          the editor, a file <code>pdftools serve</code> opened from the command line reads them from its
+          folder. For an uploaded document, the Form tab lists the images it cannot read
+          (<code>xfa.missing_images</code> in the document info), each with an Upload button
+          (<code>POST /api/docs/:id/images?name=</code>); they are kept for the session and drawn when its
+          pages are printed or rendered. The PDF is not changed, and PDF.js, which draws the form in the
+          editor, shows only images the PDF holds.</p>
         <p id="xfa-limits">Not handled: leaders and trailers, text split across pages (a field or draw taller
           than the space left goes on whole), rotation, and pages added only for <code>occur</code> minimums.
           At most 1,000 pages are laid out; the rest is left out with a warning.</p>
@@ -747,6 +770,7 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>GET /api/docs/:id/render?page=N&amp;dpi=D</code></td><td>page <code>N</code> (zero-based, default 0) rendered as a PNG at <code>D</code> dpi (default 72, or <code>scale=F</code> for 72&times;F); <code>annots=0</code> leaves out annotations, <code>gray=1</code> gives grayscale. Pages over 50 megapixels get 422 <code>PageTooLarge</code>. The pages of an XFA-only form are its laid out pages, as <code>pdftools render</code> draws them</td></tr>
             <tr><td><code>GET /api/docs/:id/signatures</code></td><td>signature fields and their verification, as <code>pdftools signatures --json</code> prints it (<a href="#signatures">Digital signatures</a>); trust is checked against the system's root certificates, and revocation with the data in the document only (at the current time when a signature states none)</td></tr>
             <tr><td><code>GET /api/docs/:id/attachments/:i</code></td><td>the bytes of an embedded file</td></tr>
+            <tr><td><code>POST /api/docs/:id/images?name=</code></td><td>an image the XFA-only form names by a relative path (as <code>xfa.missing_images</code> lists it), sent as the raw request body. It is kept for the session, in place of one of the same name, and drawn when the form's pages are printed or rendered; the PDF bytes do not change. Replies with the document info. 400 <code>BadName</code> for URLs, absolute paths and <code>..</code>, 422 <code>NotAnImage</code> for a file that is not PNG, JPEG, GIF, BMP or TIFF, 413 past 16 MiB an image, 64 MiB or 64 images in all (see <a href="#xfa-images">images</a>)</td></tr>
             <tr><td><code>POST /api/blobs?name=</code></td><td>upload an image or PDF for later ops; replies <code>{id, size, name}</code> (the 32 most recent uploads are kept)</td></tr>
             <tr><td><code>GET /docs</code></td><td>this page</td></tr>
           </tbody>
