@@ -129,13 +129,31 @@ export class XfaView {
         else box.style.display = 'none';
         continue;
       }
+      this.caption(box, f);
       const controls = box.querySelectorAll('input, textarea, select, button');
       for (const c of controls) {
-        if (f.read_only) c.disabled = true;
         this.show(c, f);
-        this.listen(c, f);
+        if (f.read_only) c.disabled = true;
+        else this.listen(c, f);
       }
     }
+  }
+
+  /** A caption the scripts (or the saved form state) changed: PDF.js
+   *  draws the template's. */
+  caption(box, f) {
+    // A group's buttons have captions of their own.
+    if (box.classList.contains('xfaExclgroup')) return;
+    const cap = box.querySelector('.xfaCaption, .xfaCaptionForCheckButton');
+    const norm = (t) => (t || '').replace(/\s+/g, ' ').trim();
+    // (A field without caption text has its tooltip as its label.)
+    if (!cap || !f.label || !norm(cap.textContent) || norm(cap.textContent) === norm(f.label)) return;
+    const walker = document.createTreeWalker(cap, 4 /* NodeFilter.SHOW_TEXT */);
+    const texts = [];
+    while (walker.nextNode()) texts.push(walker.currentNode);
+    if (!texts.length) return;
+    texts[0].nodeValue = f.label;
+    for (const t of texts.slice(1)) t.nodeValue = '';
   }
 
   /** Put the server's value (and list items) in a control. */
