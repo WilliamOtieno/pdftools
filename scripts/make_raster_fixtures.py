@@ -16,12 +16,13 @@ BMP   1, 4 and 8 bits, RLE8, RLE4, 16 bits (5-5-5 and 5-6-5 bit fields),
       24 bits bottom-up and top-down, 32 bits BGRX and with alpha (V5),
       the core header, and a PNG inside (BI_PNG).
 TIFF  RGB uncompressed (two strips), LZW with the predictor (big-endian),
-      old-style LZW, 16-bit gray Deflate, a 4-bit palette in PackBits,
-      tiles with unassociated alpha, planar RGB, CMYK, uncompressed YCbCr
-      2x2, gray with associated alpha, WhiteIsZero, Orientation 6,
-      BigTIFF, CCITT G4 (one strip), G4 turned by Orientation 3, Group 3
-      with fill bits and FillOrder 2, modified Huffman, JPEG (one strip
-      with JPEGTables, YCbCr and RGB) and JPEG in two strips.
+      old-style LZW, 16-bit gray Deflate (also with FillOrder 2), a 4-bit
+      palette in PackBits, tiles with unassociated alpha, planar RGB,
+      CMYK, uncompressed YCbCr 2x2, gray with associated alpha,
+      WhiteIsZero, Orientation 6, BigTIFF, CCITT G4 (one strip), G4
+      turned by Orientation 3, Group 3 with fill bits and FillOrder 2,
+      modified Huffman, JPEG (one strip with JPEGTables, YCbCr and RGB)
+      and JPEG in two strips.
 
 Usage: python3 scripts/make_raster_fixtures.py [out-dir]
 """
@@ -144,6 +145,10 @@ def lzw(data, min_size, lsb, early):
                 width += 1
     bits.put(eoi, width)
     return bits.done()
+
+
+def reverse_bits(data):
+    return bytes(int("{:08b}".format(b)[::-1], 2) for b in data)
 
 
 def packbits(data):
@@ -552,6 +557,10 @@ def tiffs():
     raw = struct.pack("<%dH" % len(g16), *g16)
     t = {258: (SHORT, [16]), 259: (SHORT, [8]), 262: (SHORT, [1]), 277: (SHORT, [1]), 278: (LONG, [h]), 317: (SHORT, [2])}
     write("t_gray16.tif", tiff(w, h, [zlib.compress(predict(raw, w * 2, 1, True))], t), w, h, rgba_of((v >> 8,) * 3 for v in g16))
+    # FillOrder 2 applies to Deflate data too (as libtiff reads it).
+    t = merge(t, {266: (SHORT, [2])})
+    write("t_gray16_fill2.tif", tiff(w, h, [reverse_bits(zlib.compress(predict(raw, w * 2, 1, True)))], t), w, h,
+          rgba_of((v >> 8,) * 3 for v in g16))
     # 4-bit palette, PackBits.
     ix = [[idx_at(x, y, 16) for x in range(w)] for y in range(h)]
     cmap = [c[0] * 257 for c in PAL16] + [c[1] * 257 for c in PAL16] + [c[2] * 257 for c in PAL16]
@@ -661,7 +670,7 @@ def tiffs():
     t = merge(t, {274: (SHORT, [3])})
     write("t_g4_rot180.tif", tiff(cw, ch, [g4], t), cw, ch, bilevel_rgba(cw, ch, bits, orient=3))
     with open(os.path.join(cdir, "text.fill.g3"), "rb") as f:
-        g3 = bytes(int("{:08b}".format(b)[::-1], 2) for b in f.read())
+        g3 = reverse_bits(f.read())
     t = {258: (SHORT, [1]), 259: (SHORT, [3]), 262: (SHORT, [1]), 266: (SHORT, [2]), 277: (SHORT, [1]), 278: (LONG, [ch]), 292: (LONG, [4])}
     write("t_g3_fill2.tif", tiff(cw, ch, [g3], t), cw, ch, bilevel_rgba(cw, ch, bits, black_is_1=False))
     with open(os.path.join(cdir, "text.rle.g3"), "rb") as f:

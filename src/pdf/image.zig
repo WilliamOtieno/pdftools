@@ -1096,7 +1096,13 @@ fn embedRaster(doc: *Document, tmp: Allocator, r: rasterdec.Raster, opts: EmbedO
         requireVersion(doc, 4);
     }
     var res = result;
-    res.ref = try putCompressedStream(doc, tmp, dict, r.data, row_bytes, h, r.channels(), r.bits, w);
+    if (r.space == .indexed) {
+        // Palette indexes: PNG predictors only get in Flate's way.
+        try dict.put(a, "Filter", .{ .name = "FlateDecode" });
+        res.ref = try doc.addStream(dict, try a.dupe(u8, try filters.flateEncode(tmp, r.data, .default)));
+    } else {
+        res.ref = try putCompressedStream(doc, tmp, dict, r.data, row_bytes, h, r.channels(), r.bits, w);
+    }
     return res;
 }
 

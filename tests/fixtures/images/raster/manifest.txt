@@ -21,6 +21,7 @@ t_rgb_lzw_be.tif 13 7 0
 t_rgb_lzw_old.tif 13 7 0
 t_noise_lzw.tif 64 48 0
 t_gray16.tif 13 7 0
+t_gray16_fill2.tif 13 7 0
 t_pal4.tif 13 7 0
 t_tiles_rgba.tif 40 20 0
 t_planar.tif 13 7 0

@@ -382,8 +382,10 @@ fn decodeGif(a: Allocator, b: []const u8) Error!Decoded {
                 }
                 const npix = @as(usize, fw) * fh;
                 if (npix > max_pixels) return error.ImageTooLarge;
+                if (npix > b.len * 11000 + (1 << 20)) return error.InvalidImage;
                 const frame = try a.alloc(u8, npix);
-                @memset(frame, 0);
+                // Pixels the data stops short of are transparent (or entry 0).
+                @memset(frame, transparent orelse 0);
                 _ = lzwDecode(lzw.items, frame, .{ .min_bits = @intCast(min_bits), .lsb_first = true, .early_change = false });
                 return gifRaster(a, frame, .{ .x = fx, .y = fy, .w = fw, .h = fh, .interlaced = fflags & 0x40 != 0 }, sw, sh, table, transparent, bg);
             },
@@ -1093,7 +1095,9 @@ fn decodeTiff(a: Allocator, b: []const u8) Error!Decoded {
         c.* = b[@intCast(off)..][0..@intCast(@min(len, b.len - off))];
         total += c.len;
     }
-    if (l.fill_reversed) for (chunks) |*c| {
+    // FillOrder 2 reverses the bits of each byte, except (as in libtiff)
+    // of JPEG data.
+    if (l.fill_reversed and compression != .jpeg) for (chunks) |*c| {
         c.* = try reverseBits(a, c.*);
     };
 
@@ -1163,7 +1167,9 @@ fn decodeTiff(a: Allocator, b: []const u8) Error!Decoded {
         break :blk (l.cw + sub[0] - 1) / sub[0] * (sub[0] * sub[1] + 2);
     } else l.chunkRow();
     const chunk_rows = if (ycc) (l.ch + sub[1] - 1) / sub[1] else l.ch;
-    const scratch = try a.alloc(u8, chunk_row * chunk_rows);
+    const chunk_size = std.math.mul(usize, chunk_row, chunk_rows) catch return error.ImageTooLarge;
+    if (!jpeg_c and chunk_size > total *| maxRatio(compression) + (1 << 20)) return error.InvalidImage;
+    const scratch = try a.alloc(u8, if (jpeg_c) 0 else chunk_size);
     for (0..l.planes()) |plane| for (0..l.down) |cy| for (0..l.across) |cx| {
         const ci = (plane * l.down + cy) * l.across + cx;
         const data = chunks[ci];
@@ -1270,7 +1276,8 @@ fn adobeRgb(a: Allocator, jpg: []const u8) Error!?[]const u8 {
 
 fn jpegChunk(a: Allocator, data: []const u8, tables: ?[]const u8, photometric: u64, color: usize, l: Layout, dst: []u8, full_row: usize, x0: usize, y0: usize, cw: usize, rows: usize) Error!void {
     const merged = try mergeTables(a, tables, data);
-    var im = jpeg.decode(a, merged, .{ .max_pixels = max_pixels, .color_transform = if (photometric == 2) 0 else if (photometric == 6) 1 else null }) catch |e| switch (e) {
+    // A strip or tile's JPEG is no larger than the strip or tile.
+    var im = jpeg.decode(a, merged, .{ .max_pixels = @max(1, @as(u64, l.cw) * l.ch), .color_transform = if (photometric == 2) 0 else if (photometric == 6) 1 else null }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
@@ -1559,6 +1566,29 @@ test "hostile headers fail cleanly" {
             else => return err,
         }
     }
+}
+
+test "frames and tiles larger than their data are rejected before allocating" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A 1x1 screen with a 16000x16000 frame of four bytes.
+    try testing.expectError(error.InvalidImage, decode(a, "GIF89a\x01\x00\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x80\x3e\x80\x3e\x00\x02\x02\x4c\x01\x00;"));
+    // A 1x1 TIFF with 16384x16384 tiles and ten bytes of data.
+    var tif: [210]u8 = @splat(0);
+    const head = "II*\x00\x08\x00\x00\x00\x0a\x00" ++
+        "\x00\x01\x04\x00\x01\x00\x00\x00\x01\x00\x00\x00" ++
+        "\x01\x01\x04\x00\x01\x00\x00\x00\x01\x00\x00\x00" ++
+        "\x02\x01\x03\x00\x01\x00\x00\x00\x08\x00\x00\x00" ++
+        "\x03\x01\x03\x00\x01\x00\x00\x00\x01\x00\x00\x00" ++
+        "\x06\x01\x03\x00\x01\x00\x00\x00\x01\x00\x00\x00" ++
+        "\x15\x01\x03\x00\x01\x00\x00\x00\x01\x00\x00\x00" ++
+        "\x42\x01\x03\x00\x01\x00\x00\x00\x00\x40\x00\x00" ++
+        "\x43\x01\x03\x00\x01\x00\x00\x00\x00\x40\x00\x00" ++
+        "\x44\x01\x04\x00\x01\x00\x00\x00\xc8\x00\x00\x00" ++
+        "\x45\x01\x04\x00\x01\x00\x00\x00\x0a\x00\x00\x00";
+    @memcpy(tif[0..head.len], head);
+    try testing.expectError(error.InvalidImage, decode(a, &tif));
 }
 
 const fixture_dir = "tests/fixtures/images/raster";
