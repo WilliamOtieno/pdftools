@@ -21,6 +21,7 @@ const b_collection = @import("b_collection.zig");
 const b_promise = @import("b_promise.zig");
 const b_proxy = @import("b_proxy.zig");
 const b_reflect = @import("b_reflect.zig");
+const b_typed = @import("b_typed.zig");
 
 const Interp = I.Interp;
 const Value = I.Value;
@@ -262,6 +263,8 @@ pub fn setup(it: *Interp, which: Intrinsic, o: *Object) Err!void {
             o.proto = try it.intrinsic(.object_proto);
             o.lazy = &b_reflect.natives;
         },
+        // Binary data
+        .ArrayBuffer, .array_buffer_proto, .DataView, .data_view_proto, .TypedArray, .typed_array_proto, .Int8Array, .Uint8Array, .Uint8ClampedArray, .Int16Array, .Uint16Array, .Int32Array, .Uint32Array, .Float32Array, .Float64Array, .int8_array_proto, .uint8_array_proto, .uint8_clamped_array_proto, .int16_array_proto, .uint16_array_proto, .int32_array_proto, .uint32_array_proto, .float32_array_proto, .float64_array_proto => try b_typed.setup(it, which, o),
     }
     if (o.data == .func and o.proto == null) o.proto = try it.intrinsic(.function_proto);
 }
@@ -327,6 +330,18 @@ pub const globals = [_]Native{
     // Proxy and Reflect
     intrinsicValue("Proxy", .Proxy, Attrs.hidden),
     intrinsicValue("Reflect", .Reflect, Attrs.hidden),
+    // Binary data
+    intrinsicValue("ArrayBuffer", .ArrayBuffer, Attrs.hidden),
+    intrinsicValue("DataView", .DataView, Attrs.hidden),
+    intrinsicValue("Int8Array", .Int8Array, Attrs.hidden),
+    intrinsicValue("Uint8Array", .Uint8Array, Attrs.hidden),
+    intrinsicValue("Uint8ClampedArray", .Uint8ClampedArray, Attrs.hidden),
+    intrinsicValue("Int16Array", .Int16Array, Attrs.hidden),
+    intrinsicValue("Uint16Array", .Uint16Array, Attrs.hidden),
+    intrinsicValue("Int32Array", .Int32Array, Attrs.hidden),
+    intrinsicValue("Uint32Array", .Uint32Array, Attrs.hidden),
+    intrinsicValue("Float32Array", .Float32Array, Attrs.hidden),
+    intrinsicValue("Float64Array", .Float64Array, Attrs.hidden),
 };
 
 fn throwTypeError(it: *Interp, _: *const Call) Err!Value {
@@ -749,7 +764,7 @@ fn objIsExtensible(it: *Interp, c: *const Call) Err!Value {
 /// The builtinTag of Object.prototype.toString.
 pub fn className(o: *const Object) []const u8 {
     return switch (o.class) {
-        .object, .host, .list, .symbol, .math, .json => "Object",
+        .object, .host, .list, .symbol, .math, .json, .array_buffer, .typed_array, .data_view => "Object",
         .array => "Array",
         .arguments => "Arguments",
         .function => "Function",

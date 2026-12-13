@@ -1146,7 +1146,7 @@ pub const Iter = struct {
 pub fn iterate(it: *Interp, v: Value) Err!Iter {
     if (v == .undefined or v == .null) return it.throwError(.type_error, "{s} is not iterable", .{I.Interp.typeOf(v)});
     const m = try it.getV(v, Key.sym(.iterator));
-    if (isNative(m, b_array.values)) {
+    if (isNative(m, b_array.values) and !(v == .object and v.object.class == .typed_array)) {
         if (isNative(try it.get(try it.intrinsic(.array_iterator_proto), .{ .str = "next" }), b_array.iteratorNext))
             return .{ .obj = try it.toObject(v) };
     } else if (isNative(m, b_string.iterator) and v == .string) {

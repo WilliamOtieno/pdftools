@@ -17,6 +17,8 @@ const builtins = @import("builtins.zig");
 const b_collection = @import("b_collection.zig");
 const b_promise = @import("b_promise.zig");
 const b_proxy = @import("b_proxy.zig");
+const b_buffer = @import("b_buffer.zig");
+const b_typed = @import("b_typed.zig");
 
 const Host = sandbox.Host;
 const HRef = sandbox.Ref;
@@ -56,7 +58,7 @@ pub const Value = union(enum) {
     }
 };
 
-pub const Class = enum { object, array, arguments, function, error_, boolean, number, string, symbol, date, regexp, math, json, host, list, proxy };
+pub const Class = enum { object, array, arguments, function, error_, boolean, number, string, symbol, date, regexp, math, json, host, list, proxy, array_buffer, typed_array, data_view };
 
 /// A symbol. As a property key it is `key`: 0xFF and its number in the
 /// interpreter's list of symbols, text no string has (CESU-8 has no 0xFF
@@ -338,6 +340,10 @@ pub const Data = union(enum) {
     /// A proxy's target and handler, both null once revoked; whether it
     /// can be called and constructed is fixed by the target it had.
     proxy: struct { target: ?*Object, handler: ?*Object, call: bool, construct: bool },
+    /// Binary data (b_buffer.zig, b_typed.zig).
+    array_buffer: *b_buffer.Buffer,
+    typed_array: b_buffer.TypedArray,
+    data_view: b_buffer.View,
 };
 
 pub const IterKind = enum { keys, values, entries };
@@ -506,6 +512,31 @@ pub const Intrinsic = enum {
     // Proxy and Reflect
     Proxy,
     Reflect,
+    // Binary data
+    ArrayBuffer,
+    array_buffer_proto,
+    DataView,
+    data_view_proto,
+    TypedArray,
+    typed_array_proto,
+    Int8Array,
+    Uint8Array,
+    Uint8ClampedArray,
+    Int16Array,
+    Uint16Array,
+    Int32Array,
+    Uint32Array,
+    Float32Array,
+    Float64Array,
+    int8_array_proto,
+    uint8_array_proto,
+    uint8_clamped_array_proto,
+    int16_array_proto,
+    uint16_array_proto,
+    int32_array_proto,
+    uint32_array_proto,
+    float32_array_proto,
+    float64_array_proto,
 };
 
 pub fn errorProto(k: ErrorKind) Intrinsic {
@@ -837,6 +868,7 @@ pub const Interp = struct {
                     .str => |s| if (std.mem.eql(u8, s, "length")) return .{ .value = Value.num(@floatFromInt(refs.len)), .attrs = .{} },
                 }
             },
+            .typed_array => if (b_typed.numericIndex(key)) |n| return b_typed.ownElem(o, n),
             else => {},
         }
         if (key == .idx and !o.index_props) return null;
@@ -859,6 +891,8 @@ pub const Interp = struct {
         while (o) |x| : (o = x.proto) {
             if (x.class == .proxy) return .{ .proxy = x };
             if (try it.getOwn(x, key)) |p| return .{ .own = p };
+            // A typed array answers for all numeric keys.
+            if (x.class == .typed_array and b_typed.numericIndex(key) != null) return .none;
             n += 1;
             if (n > max_proto_chain) break;
         }
@@ -988,6 +1022,7 @@ pub const Interp = struct {
     pub fn defineOwn(it: *Interp, o: *Object, key: Key, desc: Desc, throw: bool) Err!bool {
         switch (o.class) {
             .proxy => return b_proxy.defineOwn(it, o, key, desc, throw),
+            .typed_array => if (b_typed.numericIndex(key)) |n| return b_typed.defineElem(it, o, key, n, desc, throw),
             .array => {
                 if (key.eqlStr("length")) return it.defineArrayLength(o, desc, throw);
                 if (key == .idx) {
@@ -1196,6 +1231,7 @@ pub const Interp = struct {
             o.elems.items[key.idx] = v;
             return;
         }
+        if (o.class == .typed_array) if (b_typed.numericIndex(key)) |n| return b_typed.setElem(it, o, n, v);
         switch (o.class) {
             .object, .function, .error_, .date, .regexp, .math, .json, .boolean, .number => if (!o.fn_pending and o.lazy.len == 0) {
                 var buf: [10]u8 = undefined;
@@ -1254,7 +1290,7 @@ pub const Interp = struct {
                 _ = try it.reject(throw, key, "assign to read-only");
                 return;
             }
-        };
+        } else if (b_typed.stopsSet(p, key)) return;
         if (!o.extensible) {
             _ = try it.reject(throw, key, "add");
             return;
@@ -1268,6 +1304,15 @@ pub const Interp = struct {
         var n: usize = 0;
         const own: Own = while (true) {
             if (cur.class == .proxy) return b_proxy.set(it, cur, key, v, receiver);
+            // A typed array's elements (ES2022 10.4.5.5): its own when it
+            // is the receiver, nothing when the index is out of range.
+            if (cur.class == .typed_array) if (b_typed.numericIndex(key)) |i| {
+                if (receiver == .object and receiver.object == cur) {
+                    try b_typed.setElem(it, cur, i, v);
+                    return true;
+                }
+                if (!b_typed.validIndex(cur, i)) return true;
+            };
             if (try it.getOwn(cur, key)) |p| break p;
             cur = (try it.getProto(cur)) orelse break .{ .attrs = Attrs.all };
             n += 1;
@@ -1326,6 +1371,10 @@ pub const Interp = struct {
 
     pub fn delete(it: *Interp, o: *Object, key: Key, throw: bool) Err!bool {
         if (o.class == .proxy) return b_proxy.delete(it, o, key, throw);
+        if (o.class == .typed_array) if (b_typed.numericIndex(key)) |n| {
+            if (!b_typed.validIndex(o, n)) return true;
+            return it.reject(throw, key, "delete");
+        };
         const own = (try it.getOwn(o, key)) orelse return true;
         if (!own.attrs.configurable) return it.reject(throw, key, "delete");
         switch (o.class) {
@@ -1377,6 +1426,11 @@ pub const Interp = struct {
             .list => {
                 for (0..o.data.list.len) |i| try idx.append(it.a, @intCast(i));
                 if (!only_enumerable) try strs.append(it.a, .{ .str = "length" });
+            },
+            .typed_array => {
+                const n = b_typed.lengthOf(o);
+                try it.step(n / 16 + 1);
+                for (0..n) |i| try idx.append(it.a, @intCast(i));
             },
             else => {},
         }

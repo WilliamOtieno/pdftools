@@ -217,6 +217,12 @@ pub fn evalScript(it: *Interp, src: []const u8) interp.Err!Value {
     return exec.evalScript(it, src);
 }
 
+/// Detach an ArrayBuffer, for a host function that does (test262's
+/// $262.detachArrayBuffer); a TypeError for anything else.
+pub fn detachArrayBuffer(it: *Interp, v: Value) interp.Err!Value {
+    return @import("js/b_buffer.zig").detach(it, v);
+}
+
 /// Compile and run `src` in one go (tests, and scripts run once).
 pub fn eval(a: Allocator, src: []const u8, host: Host, budget: *sandbox.Budget, d: *Diag) Error!HValue {
     const script = parse(a, src, d) catch |e| return switch (e) {
@@ -1242,6 +1248,28 @@ test "proxy and reflect" {
         "set(t, k, v, r) { log.push('set:' + k); return Reflect.set(t, k, v, r); } })); o.z; o.w = 1; log.push(Object.prototype.hasOwnProperty.call(o, 'w') ? 1 : 0); log.join()");
     // A proxy chain of any length ends within the bounds.
     try t.expectError(error.StepLimit, "", "var p = {}; for (;;) p = new Proxy(p, {});");
+}
+
+test "binary data" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("8,0,0", "var b = new ArrayBuffer(8); [b.byteLength, new Uint8Array(b)[7], b.slice(2, 4).byteLength - 2].join()");
+    try t.expectStr("-1,255,255,0,-128", "var a = new Int8Array([255]), u = new Uint8Array([-1]), c = new Uint8ClampedArray([300, -5]); [a[0], u[0], c[0], c[1], new Int8Array([128])[0]].join()");
+    try t.expectStr("1,2,0.5", "var f = Float64Array.of(1, 2, 0.5); [f[0], f[1], f[2]].join()");
+    // Typed arrays read and write the same bytes, little-endian.
+    try t.expectStr("513,1,2", "var b = new ArrayBuffer(4), u16 = new Uint16Array(b), u8 = new Uint8Array(b); u8[0] = 1; u8[1] = 2; [u16[0], u8[0], u8[1]].join()");
+    try t.expectStr("258,513,-1", "var v = new DataView(new ArrayBuffer(4)); v.setUint16(0, 258); [v.getUint16(0), v.getUint16(0, true), (v.setInt16(2, -1), v.getInt16(2))].join()");
+    try t.expectStr("3,4,0,2,4,6", "var a = new Int32Array([1, 2, 3]); var m = a.map(function (x) { return x * 2; }); [a.length, a.byteOffset + 4, a.indexOf(9) + 1, m].join()");
+    // Integer-indexed: no new elements, numeric keys never reach the prototype.
+    try t.expectStr("undefined,undefined,false,0,1", "var a = new Uint8Array(1); a[5] = 1; a['-0'] = 1; Uint8Array.prototype[3] = 9; [String(a[5]), String(a[3]), 5 in a, Object.keys(a), a.length].join()");
+    try t.expectStr("1,2,3|1,2,3,", "var a = new Float32Array([3, 1, 2]); a.sort(); var s = ''; for (var x of a) s += x + ','; a.join() + '|' + s");
+    try t.expectStr("9,3,3,2", "var a = new Uint8Array([1, 2, 3, 4]); var s = a.subarray(1, 3); a[1] = 9; [s.join(), s.buffer === a.buffer ? s.length + 1 : 0, s.byteOffset + 1].join()");
+    try t.expectStr("[object Uint8Array],undefined,true", "[Object.prototype.toString.call(new Uint8Array(0)), String(new Uint8Array(0).constructor.prototype.__proto__[Symbol.toStringTag]), Uint8Array.prototype[Symbol.iterator] === Uint8Array.prototype.values].join()");
+    try t.expectStr("TypeError,TypeError,RangeError,RangeError", "var r = []; function t(f) { try { f(); r.push('none'); } catch (e) { r.push(e.name); } } " ++
+        "t(function () { Uint8Array(1); }); t(function () { new (Object.getPrototypeOf(Int8Array))(); }); t(function () { new Int16Array(new ArrayBuffer(3), 1); }); t(function () { new DataView(new ArrayBuffer(1)).getInt32(0); }); r.join()");
+    // Buffers are bounded by the run's memory.
+    try t.expectError(error.ScriptError, "too large", "new ArrayBuffer(1e12)");
+    try t.expectError(error.ScriptError, "too large", "new Float64Array(2e9)");
 }
 
 test "eval and Function stay inside the sandbox" {

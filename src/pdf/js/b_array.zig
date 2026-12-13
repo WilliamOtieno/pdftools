@@ -6,6 +6,7 @@ const num = @import("num.zig");
 const ustr = @import("str.zig");
 const I = @import("interp.zig");
 const B = @import("builtins.zig");
+const b_typed = @import("b_typed.zig");
 
 const Interp = I.Interp;
 const Value = I.Value;
@@ -94,7 +95,10 @@ pub fn iteratorNext(it: *Interp, c: *const Call) Err!Value {
     if (c.this != .object or c.this.object.data != .array_iter) return it.throwError(.type_error, "next called on an object that is not an array iterator", .{});
     const st = &c.this.object.data.array_iter;
     const o = st.target orelse return iterResult(it, .undefined, true);
-    const n = try it.lengthOf(o);
+    const n: u32 = if (o.class == .typed_array) blk: {
+        if (b_typed.isDetached(o)) return it.throwError(.type_error, "the typed array's ArrayBuffer is detached", .{});
+        break :blk @intCast(b_typed.lengthOf(o));
+    } else try it.lengthOf(o);
     if (st.i >= n) {
         st.target = null;
         return iterResult(it, .undefined, true);
