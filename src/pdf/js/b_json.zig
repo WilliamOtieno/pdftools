@@ -220,7 +220,7 @@ fn internalize(it: *Interp, holder: *Object, key: Key, reviver: Value) Err!Value
     const val = try it.get(holder, key);
     if (val == .object) {
         const o = val.object;
-        if (o.class == .array) {
+        if (try it.isArray(val)) {
             const len = try it.lengthOf(o);
             var i: u32 = 0;
             while (i < len) : (i += 1) try revive(it, o, .{ .idx = i }, reviver);
@@ -389,12 +389,13 @@ fn stringify(it: *Interp, c: *const Call) Err!Value {
     const replacer = c.arg(1);
     if (replacer.isCallable()) {
         s.replacer = replacer;
-    } else if (replacer == .object and replacer.object.class == .array) {
+    } else if (try it.isArray(replacer)) {
         var keys: std.ArrayList(Key) = .empty;
         const r = replacer.object;
         const len = try it.lengthOf(r);
         var i: u32 = 0;
         while (i < len) : (i += 1) {
+            if (i % 64 == 0) try it.step(1);
             const v = try it.get(r, .{ .idx = i });
             var item: ?[]const u8 = null;
             switch (v) {

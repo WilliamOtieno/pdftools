@@ -12,6 +12,9 @@ pub const Expr = struct {
     data: Data,
     /// Written in parentheses.
     paren: bool = false,
+    /// An array literal with a comma after a spread at its end, `[...a,]`
+    /// (not a destructuring pattern).
+    rest_comma: bool = false,
 
     pub const Data = union(enum) {
         num: f64,

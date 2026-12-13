@@ -1,8 +1,9 @@
-//! The parser of the JavaScript interpreter: ECMAScript 5.1 with the
-//! early errors of the specification, and the ES2015 syntax forms
-//! commonly written in form scripts (arrow functions, template
-//! literals, let and const, for-of, default, rest and spread,
-//! destructuring, shorthand properties and methods, and generators).
+//! The parser of the JavaScript interpreter: the script goal of
+//! ECMAScript 2015 (classes, super and new.target, arrow functions,
+//! template literals, let and const, for-of, default, rest and spread,
+//! destructuring, computed and shorthand properties and methods,
+//! generators) with the early errors of the specification. Modules are
+//! not a goal of form scripts: import and export are syntax errors.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -1237,6 +1238,7 @@ pub const Parser = struct {
             },
             .array => |items| {
                 if (e.paren) return p.failAt(e.line, "syntax error: invalid destructuring target");
+                if (e.rest_comma) return p.failAt(e.line, "syntax error: a rest element must be last");
                 var elems: std.ArrayList(?Pattern.Elem) = .empty;
                 var rest: ?*Pattern = null;
                 for (items, 0..) |item, i| {
@@ -1771,6 +1773,7 @@ pub const Parser = struct {
         const t = p.tok;
         try p.advance();
         var items: std.ArrayList(?*Expr) = .empty;
+        var rest_comma = false;
         while (true) {
             if (try p.eat(.rbracket)) break;
             if (p.tok.tag == .comma) {
@@ -1778,15 +1781,19 @@ pub const Parser = struct {
                 try items.append(p.a, null);
                 continue;
             }
-            if (p.tok.tag == .ellipsis) {
+            const spread = p.tok.tag == .ellipsis;
+            if (spread) {
                 const st = p.tok;
                 try p.advance();
                 try items.append(p.a, try p.newExpr(st.line, .{ .spread = try p.assignment(false) }));
             } else try items.append(p.a, try p.assignment(false));
             if (try p.eat(.rbracket)) break;
             _ = try p.expect(.comma, ", or ]");
+            rest_comma = spread;
         }
-        return p.newExpr(t.line, .{ .array = try items.toOwnedSlice(p.a) });
+        const e = try p.newExpr(t.line, .{ .array = try items.toOwnedSlice(p.a) });
+        e.rest_comma = rest_comma;
+        return e;
     }
 
     fn objectLiteral(p: *Parser) Error!*Expr {

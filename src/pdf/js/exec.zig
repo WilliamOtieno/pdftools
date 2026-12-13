@@ -1506,7 +1506,15 @@ fn getRef(it: *Interp, ref: Ref, name: []const u8) Err!Value {
             if (!x.init) return it.throwError(.reference_error, "cannot access '{s}' before initialization", .{name});
             return x.value;
         },
-        .object => |o| return it.get(o.obj, Key.of(name)),
+        .object => |o| {
+            // A with object is asked again (GetBindingValue): the binding
+            // may have gone meanwhile.
+            if (o.with and !try it.hasProperty(o.obj, Key.of(name))) {
+                if (it.strict) return it.throwError(.reference_error, "{s} is not defined", .{name});
+                return .undefined;
+            }
+            return it.get(o.obj, Key.of(name));
+        },
         .unresolved => {
             if (it.host.lookup(it.a, try ustr.toUtf8(it.a, name), .none) catch |e| return it.hostError(e)) |hv| return it.fromHost(hv);
             return it.throwError(.reference_error, "{s} is not defined", .{name});
@@ -1526,9 +1534,12 @@ fn putRef(it: *Interp, ref: Ref, name: []const u8, v: Value) Err!void {
             x.value = v;
         },
         .object => |o| {
-            // Strict code may not recreate a binding deleted meanwhile.
-            if (it.strict and !try it.hasProperty(o.obj, Key.of(name)))
-                return it.throwError(.reference_error, "{s} is not defined", .{name});
+            // Strict code may not recreate a binding deleted meanwhile
+            // (SetMutableBinding asks a with object again either way).
+            if (it.strict or o.with) {
+                if (!try it.hasProperty(o.obj, Key.of(name)) and it.strict)
+                    return it.throwError(.reference_error, "{s} is not defined", .{name});
+            }
             try it.put(o.obj, Key.of(name), v, it.strict);
         },
         .unresolved => {
@@ -1709,7 +1720,10 @@ fn putLRef(it: *Interp, env: *Env, ref: LRef, v: Value) Err!void {
             try checkCoercible(it, p.base, p.key);
             try it.putV(p.base, try it.toKey(p.key), v, it.strict);
         },
-        .super_ => |r| try putSuper(it, r, v),
+        .super_ => |r| {
+            var x = r;
+            try putSuper(it, &x, v);
+        },
         .other => |e| try assignTo(it, env, e, v),
     }
 }
@@ -1729,7 +1743,10 @@ fn assignTo(it: *Interp, env: *Env, target: *const Expr, v: Value) Err!void {
             try it.putV(base, try it.toKey(kv), v, it.strict);
         },
         .pattern => |p| try bindPattern(it, env, p, v, .assign),
-        .super_member, .super_index => try putSuper(it, try superRef(it, env, target), v),
+        .super_member, .super_index => {
+            var r = try superRef(it, env, target);
+            try putSuper(it, &r, v);
+        },
         else => return it.throwError(.reference_error, "invalid assignment target", .{}),
     }
 }
@@ -1796,7 +1813,10 @@ pub fn evalExpr(it: *Interp, env: *Env, e: *const Expr) Err!Value {
         .this => return thisValue(it),
         .new_target => return if (it.new_target) |nt| .{ .object = nt } else .undefined,
         .class_ => |c| return .{ .object = try evalClass(it, env, c, e, null) },
-        .super_member, .super_index => return getSuper(it, try superRef(it, env, e)),
+        .super_member, .super_index => {
+            var r = try superRef(it, env, e);
+            return getSuper(it, &r);
+        },
         .super_call => |args| return evalSuperCall(it, env, e, args),
         .ident => |name| return getIdent(it, env, name),
         else => {},
@@ -1935,10 +1955,10 @@ pub fn evalExpr(it: *Interp, env: *Env, e: *const Expr) Err!Value {
                     break :blk .{ old, new };
                 },
                 .super_member, .super_index => blk: {
-                    const r = try superRef(it, env, u.target);
-                    const old = try it.toNumber(try getSuper(it, r));
+                    var r = try superRef(it, env, u.target);
+                    const old = try it.toNumber(try getSuper(it, &r));
                     const new = if (u.inc) old + 1 else old - 1;
-                    try putSuper(it, r, Value.num(new));
+                    try putSuper(it, &r, Value.num(new));
                     break :blk .{ old, new };
                 },
                 else => {
@@ -2028,16 +2048,16 @@ fn evalAssign(it: *Interp, env: *Env, e: *const Expr, op: ?ast.BinOp, target: *c
                 var r: SuperRef = undefined;
                 var old: Value = undefined;
                 if (fr) |x| {
-                    r = .{ .base = if (x.a == .object) x.a.object else null, .key = x.key, .this = x.b };
+                    r = .{ .base = if (x.a == .object) x.a.object else null, .kv = .undefined, .key = x.key, .this = x.b };
                     old = x.opt.?;
                 } else {
                     r = try superRef(it, env, target);
-                    old = try getSuper(it, r);
+                    old = try getSuper(it, &r);
                 }
                 const rv = evalExpr(it, env, value) catch |err|
-                    return saveFrame(it, err, e, .assign, .{ .a = if (r.base) |b| .{ .object = b } else .null, .key = r.key, .b = r.this, .opt = old });
+                    return saveFrame(it, err, e, .assign, .{ .a = if (r.base) |b| .{ .object = b } else .null, .key = r.key.?, .b = r.this, .opt = old });
                 const v = try binary(it, op.?, old, rv);
-                try putSuper(it, r, v);
+                try putSuper(it, &r, v);
                 return v;
             }
             if (op) |o| {
@@ -2091,37 +2111,34 @@ fn thisValue(it: *Interp) Err!Value {
 }
 
 /// A super property reference: the prototype of the home object, the
-/// key, and the `this` it is used with.
-const SuperRef = struct { base: ?*Object, key: Key, this: Value };
+/// key (its value until first used), and the `this` it is used with.
+const SuperRef = struct { base: ?*Object, kv: Value, key: ?Key = null, this: Value };
 
-/// The this binding, then the key's value, then the base (GetSuperBase),
-/// then the key made a property key.
+/// The this binding, then the key's value, then the base (GetSuperBase).
+/// The key is made a property key when the reference is first used, so
+/// after the right-hand side of an assignment and not for delete.
 fn superRef(it: *Interp, env: *Env, e: *const Expr) Err!SuperRef {
     const this = try thisValue(it);
-    const kv: Value = switch (e.data) {
-        .super_member => |n| Value.str(n),
-        .super_index => |k| try evalExpr(it, env, k),
+    var r: SuperRef = switch (e.data) {
+        .super_member => |n| .{ .base = null, .kv = .undefined, .key = Key.of(n), .this = this },
+        .super_index => |k| .{ .base = null, .kv = try evalExpr(it, env, k), .this = this },
         else => unreachable,
     };
     const home = it.home orelse return it.throwError(.syntax_error, "'super' outside a method", .{});
-    const base = try it.getProto(home);
-    return .{ .base = base, .key = try it.toKey(kv), .this = this };
+    r.base = try it.getProto(home);
+    return r;
 }
 
-fn getSuper(it: *Interp, r: SuperRef) Err!Value {
-    const b = r.base orelse {
-        var buf: [10]u8 = undefined;
-        return it.throwError(.type_error, "cannot read property '{s}' of null (super)", .{it.keyText(r.key, &buf)});
-    };
-    return it.getWith(b, r.key, r.this);
+fn getSuper(it: *Interp, r: *SuperRef) Err!Value {
+    const b = r.base orelse return it.throwError(.type_error, "cannot read a property of null (super)", .{});
+    if (r.key == null) r.key = try it.toKey(r.kv);
+    return it.getWith(b, r.key.?, r.this);
 }
 
-fn putSuper(it: *Interp, r: SuperRef, v: Value) Err!void {
-    const b = r.base orelse {
-        var buf: [10]u8 = undefined;
-        return it.throwError(.type_error, "cannot set property '{s}' of null (super)", .{it.keyText(r.key, &buf)});
-    };
-    if (!try it.setWith(b, r.key, v, r.this) and it.strict) _ = try it.reject(true, r.key, "assign to");
+fn putSuper(it: *Interp, r: *SuperRef, v: Value) Err!void {
+    const b = r.base orelse return it.throwError(.type_error, "cannot set a property of null (super)", .{});
+    if (r.key == null) r.key = try it.toKey(r.kv);
+    if (!try it.setWith(b, r.key.?, v, r.this) and it.strict) _ = try it.reject(true, r.key.?, "assign to");
 }
 
 /// super(args): the parent class constructs `this`.
@@ -2269,8 +2286,8 @@ fn evalCall(it: *Interp, env: *Env, e: *const Expr) Err!Value {
                 this = base;
             },
             .super_member, .super_index => {
-                const r = try superRef(it, env, c.callee);
-                f = try getSuper(it, r);
+                var r = try superRef(it, env, c.callee);
+                f = try getSuper(it, &r);
                 this = r.this;
             },
             .ident => |name| {

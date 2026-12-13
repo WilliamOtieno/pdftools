@@ -900,6 +900,8 @@ pub const Interp = struct {
     pub fn setProto(it: *Interp, o: *Object, p: ?*Object) Err!bool {
         if (o.class == .proxy) return b_proxy.setProto(it, o, p);
         if (o.proto == p) return true;
+        // Object.prototype's prototype is immutable.
+        if (o == try it.intrinsic(.object_proto)) return false;
         if (!o.extensible) return false;
         var q = p;
         var n: usize = 0;
@@ -1486,6 +1488,12 @@ pub const Interp = struct {
     pub fn protoFromCtor(it: *Interp, new_target: *Object, default: Intrinsic) Err!*Object {
         const p = try it.get(new_target, .{ .str = "prototype" });
         if (p == .object) return p.object;
+        // GetFunctionRealm: through proxies, which must not be revoked.
+        var o = new_target;
+        while (o.class == .proxy) {
+            try it.step(1);
+            o = o.data.proxy.target orelse return it.throwError(.type_error, "the proxy is revoked", .{});
+        }
         return it.intrinsic(default);
     }
 
