@@ -51,6 +51,9 @@ pub const write_timeout: Io.Duration = .fromSeconds(60);
 /// it must have averaged this many bytes a second: a client that trickles
 /// bytes cannot hold a connection for days. A 200 MB body may take an hour.
 pub const min_rate: u64 = 64 * 1024;
+/// Time a page render may take; the page is then sent as drawn so far (the
+/// renderer's work budget usually stops a heavy page well before).
+pub const render_timeout: Io.Duration = .fromSeconds(10);
 /// Request bodies all connections may hold in memory at once. A request
 /// whose body does not fit gets 503 (ServerBusy); a body is always taken
 /// when no other is being received.
@@ -80,6 +83,7 @@ pub const Options = struct {
     write_timeout: Io.Duration = write_timeout,
     /// Bytes a second (0: no minimum).
     min_rate: u64 = min_rate,
+    render_timeout: Io.Duration = render_timeout,
     /// Memory the form scripts of all open documents may take at once.
     scripts_total: usize = session.default_scripts_total,
     /// Request bodies in memory at once.
@@ -952,6 +956,30 @@ pub const Conn = struct {
         };
     }
 
+    /// Whether the peer closed the connection or its sending side, so will
+    /// not read a reply (the socket reads as ended; what it sent and was not
+    /// read yet is left in place). Never waits; always false on Windows.
+    /// Safe from another thread while nothing reads the connection.
+    pub fn peerClosed(c: *Conn) bool {
+        if (builtin.os.tag == .windows) return false;
+        const posix = std.posix;
+        const fd = c.stream.socket.handle;
+        if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            var ts: linux.timespec = .{ .sec = 0, .nsec = 0 };
+            var fds = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+            const rc = linux.ppoll(&fds, fds.len, &ts, null);
+            if (linux.errno(rc) != .SUCCESS or rc == 0) return false;
+        } else {
+            var fds = [1]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
+            const rc = posix.system.poll(&fds, fds.len, 0);
+            if (posix.errno(rc) != .SUCCESS or rc == 0) return false;
+        }
+        var byte: [1]u8 = undefined;
+        const n = posix.system.recvfrom(fd, &byte, 1, posix.MSG.PEEK | posix.MSG.DONTWAIT, null, null);
+        return posix.errno(n) == .SUCCESS and n == 0;
+    }
+
     /// After a reply to a request whose body was not read: stop sending,
     /// and read what the client still sends for a moment (at most 1 MiB in
     /// a second), so that the close does not reset the connection before
@@ -1184,6 +1212,36 @@ test "Conn gives up on a silent client, and on one that does not take its reply"
     c.write_limit = .{ .idle = .fromMilliseconds(200) };
     try std.testing.expectError(error.WriteFailed, c.out.writeAll(big));
     try std.testing.expectEqual(@as(anyerror, error.Timeout), c.write_err.?);
+}
+
+test "Conn sees a client that went away" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    const stream = try listener.accept(io);
+    defer stream.close(io);
+    var buf: [64]u8 = undefined;
+    var wbuf: [64]u8 = undefined;
+    var c: Conn = .init(io, stream, &buf, &wbuf, .fromSeconds(5));
+    try std.testing.expect(!c.peerClosed());
+    // Pipelined bytes are not an end, and stay to be read.
+    var cbuf: [16]u8 = undefined;
+    var w = client.writer(io, &cbuf);
+    try w.interface.writeAll("GET");
+    try w.interface.flush();
+    try Io.sleep(io, .fromMilliseconds(50), .awake);
+    try std.testing.expect(!c.peerClosed());
+    client.close(io);
+    try Io.sleep(io, .fromMilliseconds(50), .awake);
+    // The bytes sent before the close come first.
+    try c.in.fill(3);
+    try std.testing.expectEqualStrings("GET", c.in.buffered());
+    try std.testing.expect(c.peerClosed());
 }
 
 test "a slow body must keep the minimum rate" {

@@ -134,6 +134,10 @@ const Client = struct {
             if (std.ascii.eqlIgnoreCase(name, "connection") and std.ascii.eqlIgnoreCase(value, "close")) r.close = true;
             if (std.ascii.eqlIgnoreCase(name, "retry-after")) r.retry_after = true;
             if (std.ascii.eqlIgnoreCase(name, "cache-control") and std.mem.eql(u8, value, "no-store")) r.no_store = true;
+            if (std.ascii.eqlIgnoreCase(name, "x-pdf-warnings")) {
+                gpa.free(r.warnings);
+                r.warnings = try gpa.dupe(u8, value);
+            }
         }
         if (with_body) r.body = try gpa.dupe(u8, try in.take(len));
         return r;
@@ -152,11 +156,15 @@ const Reply = struct {
     close: bool = false,
     retry_after: bool = false,
     no_store: bool = false,
+    /// The x-pdf-warnings header.
+    warnings: []u8 = "",
     body: []u8 = "",
 
     fn deinit(r: *Reply) void {
         gpa.free(r.body);
+        gpa.free(r.warnings);
         r.body = "";
+        r.warnings = "";
     }
 
     /// A string field of the JSON object the body holds (owned by the reply).
@@ -529,6 +537,57 @@ test "attachments are never cached" {
     try std.testing.expectEqual(@as(u16, 200), r.status);
     try std.testing.expectEqualStrings("hello", r.body);
     try std.testing.expect(r.no_store);
+}
+
+test "a render that runs out of time sends the page drawn so far" {
+    const doc = try pdf.document.buildTestPdf(gpa, 1);
+    defer gpa.free(doc);
+    for ([_]bool{ false, true }) |late| {
+        const h = try Harness.start(.{ .render_timeout = if (late) .zero else server.render_timeout });
+        defer h.stop();
+        const id = try h.open(doc);
+        const get = try std.fmt.allocPrint(gpa, "GET /api/docs/{s}/render?page=0 HTTP/1.1\r\nHost: localhost\r\n\r\n", .{&id});
+        defer gpa.free(get);
+        var r = try h.ask(get);
+        defer r.deinit();
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(std.mem.startsWith(u8, r.body, "\x89PNG"));
+        try std.testing.expectEqual(late, std.mem.indexOf(u8, r.warnings, "cancelled") != null);
+    }
+}
+
+test "a render stops when its client goes away" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    const io = threaded.io();
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var listener = try addr.listen(io, .{});
+    defer listener.deinit(io);
+    const client = try listener.socket.address.connect(io, .{ .mode = .stream });
+    const stream = try listener.accept(io);
+    defer stream.close(io);
+    var buf: [64]u8 = undefined;
+    var wbuf: [64]u8 = undefined;
+    var c: server.Conn = .init(io, stream, &buf, &wbuf, .fromSeconds(5));
+    var flag: std.atomic.Value(bool) = .init(false);
+    // At its deadline.
+    const soon: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromMilliseconds(50), .clock = .awake });
+    var timer = try io.concurrent(api.watchRender, .{ io, &c, &flag, soon });
+    defer timer.cancel(io) catch {};
+    try timer.await(io);
+    try std.testing.expect(flag.load(.monotonic));
+
+    // And when the client closes its connection.
+    flag.store(false, .monotonic);
+    const later: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(60), .clock = .awake });
+    var watch = try io.concurrent(api.watchRender, .{ io, &c, &flag, later });
+    defer watch.cancel(io) catch {};
+    try std.Io.sleep(io, .fromMilliseconds(150), .awake);
+    try std.testing.expect(!flag.load(.monotonic));
+    client.close(io);
+    try watch.await(io);
+    try std.testing.expect(flag.load(.monotonic));
 }
 
 test "TSA credentials go over https only" {

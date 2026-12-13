@@ -23,6 +23,11 @@ pub const max_history_bytes: usize = 768 * 1024 * 1024;
 /// Open documents at once (each may take up to `max_history_bytes` besides
 /// its current bytes).
 pub const max_docs = 256;
+/// Bytes of decoded streams after which a session's parsed document is
+/// parsed again (see Session.doc), well within any document's decode
+/// budget (pdf.Document.decodeBudget).
+pub const max_cached_decoded: u64 = 64 << 20;
+
 /// Memory all open documents may take together (Store.budget): their
 /// bytes, the snapshots undo and redo keep, and the images and fragment
 /// files uploaded for them. Past it, opening a document or uploading a file
@@ -270,8 +275,15 @@ pub const Session = struct {
     }
 
     /// The parsed current document (read-only use; caller holds `mutex`).
+    /// The document is good until the next call or until `mutex` is
+    /// released.
     pub fn doc(s: *Session, gpa: Allocator) !*pdf.Document {
-        if (s.cached) |d| return d;
+        if (s.cached) |d| {
+            if (d.decoded_bytes < max_cached_decoded) return d;
+            // What it decoded stays in its arena and counts against its
+            // decode budget: start again with a fresh one.
+            s.dropCache();
+        }
         const d = try s.openDoc(gpa, s.bytes);
         s.cached = d;
         return d;
@@ -1162,4 +1174,22 @@ test "uploaded fragment files: by path from the document, then by name; bounded"
     try std.testing.expectError(error.TooLarge, f.put(gpa, "big.xdp", try gpa.alloc(u8, max_fragment_bytes + 1)));
     for (2..max_fragment_files) |i| try f.put(gpa, try std.fmt.allocPrint(a, "f{d}.xdp", .{i}), try gpa.dupe(u8, "x"));
     try std.testing.expectError(error.TooMany, f.put(gpa, "one-more.xdp", try gpa.dupe(u8, "x")));
+}
+
+test "the parsed document is parsed again once it has decoded a lot" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var st: Store = .init(gpa, threaded.io());
+    defer st.deinit();
+    const s = try st.open("t.pdf", try pdf.document.buildTestPdf(gpa, 2), "");
+    defer st.release(s);
+
+    const d = try s.doc(gpa);
+    d.decoded_bytes = max_cached_decoded - 1;
+    try std.testing.expectEqual(d, try s.doc(gpa));
+    d.decoded_bytes = max_cached_decoded;
+    const again = try s.doc(gpa);
+    try std.testing.expectEqual(@as(u64, 0), again.decoded_bytes);
+    try std.testing.expectEqual(@as(usize, 2), try again.pageCount());
 }

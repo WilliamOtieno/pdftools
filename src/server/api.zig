@@ -1432,6 +1432,50 @@ fn textError(x: *Exchange, err: anyerror) !void {
 
 const render_fonts = assets.renderFonts();
 
+/// Drawing work a page may take in the editor: about 2 seconds' worth
+/// (large pages get more: see pdf.render.Options.max_work).
+const render_work: u64 = 1 << 30;
+/// Bytes of the renderer's warnings sent in the x-pdf-warnings header.
+const max_warnings_header = 2048;
+
+/// Stop a render (set `flag`) at `deadline`, or once the client has closed
+/// its connection: nobody waits for the page any more.
+pub fn watchRender(io: std.Io, conn: *server.Conn, flag: *std.atomic.Value(bool), deadline: std.Io.Clock.Timestamp) std.Io.Cancelable!void {
+    while (true) {
+        const left = deadline.durationFromNow(io).raw;
+        if (left.nanoseconds <= 0 or conn.peerClosed()) break;
+        try std.Io.sleep(io, .{ .nanoseconds = @min(left.nanoseconds, 100 * std.time.ns_per_ms) }, .awake);
+    }
+    flag.store(true, .monotonic);
+}
+
+/// The renderer's warnings as one header value: printable ASCII, joined by
+/// "; ", at most max_warnings_header bytes.
+fn warningsHeader(a: Allocator, warnings: []const []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (warnings, 0..) |w, i| {
+        if (i > 0) try out.appendSlice(a, "; ");
+        for (w) |c| try out.append(a, if (c >= 0x20 and c < 0x7f) c else '?');
+        if (out.items.len > max_warnings_header) {
+            out.shrinkRetainingCapacity(max_warnings_header - 3);
+            try out.appendSlice(a, "...");
+            break;
+        }
+    }
+    return out.items;
+}
+
+test warningsHeader {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("a??b; c?", try warningsHeader(a, &.{ "a\r\nb", "c\xc3" }));
+    const long: [3000]u8 = @splat('x');
+    const h = try warningsHeader(a, &.{ "first", &long });
+    try std.testing.expectEqual(@as(usize, max_warnings_header), h.len);
+    try std.testing.expect(std.mem.endsWith(u8, h, "..."));
+}
+
 /// GET /api/docs/:id/render?page=N&dpi=D&annots=0&gray=1: one page as PNG.
 fn renderPage(x: *Exchange, sess: *Session) !void {
     const gpa = x.gpa();
@@ -1477,11 +1521,20 @@ fn renderPage(x: *Exchange, sess: *Session) !void {
     }
     const count = doc.pageCount() catch 0;
     if (pi >= count) return x.sendError(.unprocessable_entity, "PageOutOfRange", "page index out of range");
+    // Stopped by a timer, or when the client goes away; the page is then
+    // sent as drawn so far, with the renderer's warning.
+    var cancel: std.atomic.Value(bool) = .init(false);
+    const deadline: std.Io.Clock.Timestamp = .fromNow(x.io(), .{ .raw = x.server.opts.render_timeout, .clock = .awake });
+    var watch = x.io().concurrent(watchRender, .{ x.io(), x.conn, &cancel, deadline }) catch null;
+    defer if (watch) |*w| w.cancel(x.io()) catch {};
+    if (x.server.opts.render_timeout.nanoseconds <= 0) cancel.store(true, .monotonic);
     var r = pdf.render.Renderer.init(gpa, doc, .{
         .scale = dpi / 72,
         .annotations = !annots_off,
         .std_fonts = &render_fonts,
         .max_pixels = 50_000_000,
+        .max_work = render_work,
+        .cancel = &cancel,
     });
     defer r.deinit();
     var bm = r.renderPage(pi) catch |err| switch (err) {
@@ -1492,10 +1545,17 @@ fn renderPage(x: *Exchange, sess: *Session) !void {
     defer bm.deinit(gpa);
     // In the arena: the reply is written after this returns.
     const png = try pdf.render.encodePng(x.arena, &bm, .{ .dpi = dpi, .gray = x.queryFlag("gray") });
-    try x.send(.ok, "image/png", png, &.{
+    var headers: [3]std.http.Header = .{
         .{ .name = "cache-control", .value = "no-store" },
         .{ .name = "x-pdf-version", .value = ver },
-    });
+        undefined,
+    };
+    var n_headers: usize = 2;
+    if (r.warnings.items.len > 0) {
+        headers[2] = .{ .name = "x-pdf-warnings", .value = try warningsHeader(x.arena, r.warnings.items) };
+        n_headers = 3;
+    }
+    try x.send(.ok, "image/png", png, headers[0..n_headers]);
 }
 
 /// Run the docClose scripts of an XFA form being closed; what they
