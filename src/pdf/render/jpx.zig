@@ -4614,6 +4614,15 @@ fn int(v: f64) i64 {
     return std.math.lossyCast(i64, @round(v));
 }
 
+/// @divFloor for the integer component transforms, whose array values a
+/// file can drive to any i64: a zero divisor gives 0 and minInt / -1
+/// wraps, instead of trapping.
+fn divFloorWrap(n: i64, m: i64) i64 {
+    if (m == 0) return 0;
+    if (m == -1) return 0 -% n;
+    return @divFloor(n, m);
+}
+
 /// Part 1's RCT or ICT (G.2, G.3) on f64 samples.
 fn part1Mct(c: []?Samples, reversible: bool) void {
     const y = c[0] orelse return;
@@ -4723,7 +4732,8 @@ fn arrayMct(d: *const Decoder, a: Allocator, h: *const TileHeader, cl: *const Co
                     for (0..n) |i| {
                         if (i != col) sum +%= int(at(t, l * n + i)) *% pv[i];
                     }
-                    const fl = @divFloor(2 *% sum +% td, 2 *% td);
+                    // 2 td wraps to 0 for td = minInt.
+                    const fl = divFloorWrap(2 *% sum +% td, 2 *% td);
                     if (l < n) {
                         pv[col] = pv[col] -% fl;
                     } else {
@@ -4754,7 +4764,7 @@ fn arrayMct(d: *const Decoder, a: Allocator, h: *const TileHeader, cl: *const Co
                 const tjj = int(at(t, row + j));
                 var sum: i64 = @divFloor(tjj, 2);
                 for (0..j) |i| sum +%= int(at(t, row + i)) *% int(wv[i]);
-                const v = (if (tjj != 0) @divFloor(sum, tjj) else 0) +% y;
+                const v = divFloorWrap(sum, tjj) +% y;
                 wv[j] = @floatFromInt(v);
             }
         }
@@ -4825,7 +4835,8 @@ fn nonLinear(n: *const Nlt, v: f64, by: Depth, bz: Depth) f64 {
         },
         2, 4 => {
             // K-6 to K-9.
-            const ynorm = std.math.clamp((if (by.signed) v + ly / 2 else v) / (ly - 1), n.dmin, n.dmax);
+            // parseNlt keeps dmin < dmax; @min and @max cannot trap anyway.
+            const ynorm = @max(n.dmin, @min((if (by.signed) v + ly / 2 else v) / (ly - 1), n.dmax));
             const pts = n.lut.len;
             const delta = (n.dmax - n.dmin) / @as(f64, @floatFromInt(pts - 1));
             const kf = @floor((ynorm - n.dmin) / delta);
@@ -5997,6 +6008,81 @@ test "garbage input never crashes" {
             var i = img;
             i.deinit(gpa);
         } else |_| {}
+    }
+}
+
+/// `src` (a codestream) with the main header's marker segments passed
+/// through `edit`, which returns the segment to keep (marker and length
+/// included).
+fn editMainHeader(gpa: Allocator, src: []const u8, edit: *const fn (Allocator, []const u8) anyerror![]const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    try out.appendSlice(gpa, src[0..2]);
+    var pos: usize = 2;
+    while (src[pos + 1] != 0x90) {
+        const seg = src[pos..][0 .. 2 + be16(src, pos + 2)];
+        try out.appendSlice(gpa, try edit(arena_state.allocator(), seg));
+        pos += seg.len;
+    }
+    try out.appendSlice(gpa, src[pos..]);
+    return out.toOwnedSlice(gpa);
+}
+
+/// An MCT marker segment with an array of f32 or i16 values.
+fn testMct(a: Allocator, imct: u16, comptime T: type, values: []const T) ![]const u8 {
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(a, &.{ 0xFF, 0x74, 0, 0, 0, 0 });
+    std.mem.writeInt(u16, try body.addManyAsArray(a, 2), imct, .big);
+    try body.appendSlice(a, &.{ 0, 0 });
+    const U = if (T == f32) u32 else u16;
+    for (values) |v| std.mem.writeInt(U, try body.addManyAsArray(a, @sizeOf(T)), @bitCast(v), .big);
+    std.mem.writeInt(u16, body.items[2..4], @intCast(body.items.len - 2), .big);
+    return body.items;
+}
+
+test "component transform arrays at the limits of i64" {
+    try testing.expectEqual(0, divFloorWrap(7, 0));
+    try testing.expectEqual(std.math.minInt(i64), divFloorWrap(std.math.minInt(i64), -1));
+    try testing.expectEqual(-4, divFloorWrap(7, -2));
+    try testing.expectEqual(3, divFloorWrap(7, 2));
+
+    const gpa = testing.allocator;
+    var dir = try openFixtureDir();
+    defer dir.close(testing.io);
+    // Decorrelation values that int() makes minInt: 2 td wrapped to 0, a
+    // division by zero.
+    const mct = try readFixture(dir, "p2_mct.j2k");
+    defer gpa.free(mct);
+    const div0 = try editMainHeader(gpa, mct, struct {
+        fn f(a: Allocator, seg: []const u8) anyerror![]const u8 {
+            if (seg[1] != 0x74 or be16(seg, 6) & 0xFF != 1) return seg;
+            return testMct(a, 0x0800 | 0x0100 | 1, f32, &@as([12]f32, @splat(-1e19)));
+        }
+    }.f);
+    defer gpa.free(div0);
+    // A dependency transform with maxInt and -1 in its array, a missing
+    // first input and an offset of -1: minInt / -1.
+    const dep = try readFixture(dir, "p2_dep.j2k");
+    defer gpa.free(dep);
+    const minint = try editMainHeader(gpa, dep, struct {
+        fn f(a: Allocator, seg: []const u8) anyerror![]const u8 {
+            if (seg[1] == 0x74) {
+                if (be16(seg, 6) & 0xFF == 3) return testMct(a, 0x0800 | 3, f32, &.{ 1e19, -1, 1, 1, 1 });
+                return testMct(a, 0x0200 | 4, i16, &.{ -1, 0, 0 });
+            }
+            if (seg[1] != 0x75) return seg;
+            const copy = try a.dupe(u8, seg);
+            const i = std.mem.indexOf(u8, copy, "\x00\x03\x00\x01\x02").?;
+            copy[i + 2] = 99;
+            return copy;
+        }
+    }.f);
+    defer gpa.free(minint);
+    for ([_][]const u8{ div0, minint }) |bytes| {
+        var img = try decode(gpa, bytes, .{});
+        img.deinit(gpa);
     }
 }
 
