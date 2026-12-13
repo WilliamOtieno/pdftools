@@ -22,7 +22,9 @@ pub const usage =
     \\                    localhost and IP addresses are always accepted
     \\  --port N, -p N    port (default 8080; 0 picks a free port)
     \\  --open            open the editor in the default browser
-    \\  --password PW     password for the preloaded encrypted files
+    \\  --password PW     password for the preloaded encrypted files; --password-env NAME
+    \\                    and --password-file FILE take it from an environment variable or
+    \\                    the first line of a file, out of the process list and history
     \\  --fragments DIR   read the template fragments of XFA forms (usehref="lib.xdp#...")
     \\                    under DIR; by default a preloaded file reads them under its own
     \\                    directory, and an uploaded one only from fragment files
@@ -49,10 +51,11 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var opts: server.Options = .{};
     var allow_hosts: std.ArrayList([]const u8) = .empty;
     var open_browser = false;
-    var password: []const u8 = "";
+    var password: common.Secret = .{ .name = "--password" };
     var trust: std.ArrayList([]const u8) = .empty;
     var a = common.Args.init(args);
     while (try a.nextFlag(ctx.arena)) |flag| {
+        if (try password.take(ctx, &a, flag)) continue;
         if (eql(flag, "--host")) {
             opts.host = try a.value(ctx, flag);
         } else if (eql(flag, "--allow-host")) {
@@ -65,8 +68,6 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             opts.port = std.fmt.parseInt(u16, v, 10) catch return ctx.fail("serve: invalid port '{s}'", .{v});
         } else if (eql(flag, "--open")) {
             open_browser = true;
-        } else if (eql(flag, "--password")) {
-            password = try a.value(ctx, flag);
         } else if (eql(flag, "--fragments")) {
             try ctx.setFragments(try a.value(ctx, flag));
         } else if (eql(flag, "--trust")) {
@@ -112,7 +113,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             ctx.warn("cannot read '{s}': {s}", .{ path, @errorName(err) });
             continue;
         };
-        const s = srv.store.open(std.fs.path.basename(path), data, password) catch |err| {
+        const s = srv.store.open(std.fs.path.basename(path), data, password.value orelse "") catch |err| {
             ctx.warn("cannot open '{s}': {s}", .{ path, @errorName(err) });
             continue;
         };

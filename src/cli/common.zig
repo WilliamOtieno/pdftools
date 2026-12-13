@@ -436,6 +436,13 @@ pub const Command = struct {
 
 // Passwords
 
+/// Help for --password's other forms, for the commands' usage.
+pub const password_help =
+    \\  --password-env NAME, --password-file FILE: the password from an environment variable
+    \\  or the first line of a file instead of --password PW, which other users can see in
+    \\  the process list and the shell keeps in its history
+;
+
 /// The longest password read from a file or a terminal.
 pub const max_password_len = 1024;
 
@@ -455,6 +462,48 @@ pub fn passwordFromEnv(ctx: *Ctx, name: []const u8) ![]const u8 {
     if (v.len > max_password_len) return ctx.fail("the password in '{s}' is longer than {d} bytes", .{ name, max_password_len });
     return v;
 }
+
+/// A password option, given as `--NAME PW` (which other users see in the
+/// process list, and the shell keeps in its history), `--NAME-env VAR`
+/// (an environment variable) or `--NAME-file FILE` (the file's first
+/// line), as sign's --key-password-env and --key-password-file.
+pub const Secret = struct {
+    /// The option, such as "--password".
+    name: []const u8,
+    /// Other names for it; those with two dashes have -env and -file
+    /// forms too.
+    aliases: []const []const u8 = &.{},
+    value: ?[]const u8 = null,
+    /// How it was given.
+    form: ?Form = null,
+
+    pub const Form = enum { direct, env, file };
+
+    /// Takes the option `f` and its value when it is this one's.
+    pub fn take(s: *Secret, ctx: *Ctx, a: *Args, f: []const u8) !bool {
+        const form = s.formOf(f) orelse return false;
+        const v = try a.value(ctx, f);
+        if (s.form) |prev| if (prev != form)
+            return ctx.fail("give one of {s}, {s}-env and {s}-file", .{ s.name, s.name, s.name });
+        s.form = form;
+        s.value = switch (form) {
+            .direct => v,
+            .env => try passwordFromEnv(ctx, v),
+            .file => try passwordFromFile(ctx, v),
+        };
+        return true;
+    }
+
+    pub fn formOf(s: *const Secret, f: []const u8) ?Form {
+        for ([_][]const []const u8{ &.{s.name}, s.aliases }) |names| for (names) |n| {
+            if (eql(f, n)) return .direct;
+            if (!std.mem.startsWith(u8, n, "--") or !std.mem.startsWith(u8, f, n)) continue;
+            if (eql(f[n.len..], "-env")) return .env;
+            if (eql(f[n.len..], "-file")) return .file;
+        };
+        return null;
+    }
+};
 
 /// Ask for a password on the terminal (stderr), reading it from stdin
 /// with echo off. Null when stdin is not a terminal.
@@ -551,6 +600,58 @@ pub const TestCtx = struct {
 fn testDirPath(a: Allocator, tmp: *std.testing.TmpDir) ![]const u8 {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     return a.dupe(u8, buf[0..try tmp.dir.realPath(std.testing.io, &buf)]);
+}
+
+test Secret {
+    const t = std.testing;
+    var tc: TestCtx = undefined;
+    tc.init();
+    defer tc.deinit();
+    const ctx = &tc.ctx;
+    const a = ctx.arena;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    // Made at run time: no password-like literal in the source.
+    var raw: [8]u8 = undefined;
+    std.testing.io.random(&raw);
+    const pw = try std.fmt.allocPrint(a, "{x}", .{&raw});
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "pw.txt", .data = try std.fmt.allocPrint(a, "{s}\r\nsecond line\n", .{pw}) });
+    const file = try std.fs.path.join(a, &.{ try testDirPath(a, &tmp), "pw.txt" });
+    try tc.environ.put("PDFTOOLS_TEST_PW", pw);
+
+    const forms = [_]struct { []const []const u8, Secret.Form }{
+        .{ &.{ "--password", pw }, .direct },
+        .{ &.{ "-p", pw }, .direct },
+        .{ &.{ "--password-env", "PDFTOOLS_TEST_PW" }, .env },
+        .{ &.{ "--password-file", file }, .file },
+        .{ &.{try std.fmt.allocPrint(a, "--password-file={s}", .{file})}, .file },
+    };
+    for (forms) |c| {
+        var args: Args = .init(c[0]);
+        var s: Secret = .{ .name = "--password", .aliases = &.{"-p"} };
+        const f = (try args.nextFlag(a)).?;
+        try t.expect(try s.take(ctx, &args, f));
+        try t.expectEqualStrings(pw, s.value.?);
+        try t.expectEqual(c[1], s.form.?);
+    }
+    // Aliases with two dashes have the other forms too; other options are not taken.
+    var user: Secret = .{ .name = "--user", .aliases = &.{"--user-password"} };
+    try t.expectEqual(Secret.Form.env, user.formOf("--user-password-env").?);
+    try t.expectEqual(Secret.Form.file, user.formOf("--user-file").?);
+    try t.expect(user.formOf("--username") == null);
+    try t.expect(user.formOf("--user-envx") == null);
+    var single: Secret = .{ .name = "--password", .aliases = &.{"-p"} };
+    try t.expect(single.formOf("-p-env") == null);
+
+    // Two forms at once are refused; a missing variable or file is an error.
+    var both: Args = .init(&.{ "--password", pw, "--password-env", "PDFTOOLS_TEST_PW" });
+    var s: Secret = .{ .name = "--password" };
+    try t.expect(try s.take(ctx, &both, (try both.nextFlag(a)).?));
+    try t.expectError(error.CommandFailed, s.take(ctx, &both, (try both.nextFlag(a)).?));
+    var unset: Args = .init(&.{ "--password-env", "PDFTOOLS_TEST_UNSET" });
+    var u: Secret = .{ .name = "--password" };
+    try t.expectError(error.CommandFailed, u.take(ctx, &unset, (try unset.nextFlag(a)).?));
+    try t.expect(std.mem.indexOf(u8, tc.errors(), "PDFTOOLS_TEST_UNSET") != null);
 }
 
 test "writeOutput replaces atomically, keeps permissions, does not follow symlinks" {

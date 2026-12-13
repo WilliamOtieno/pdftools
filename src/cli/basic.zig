@@ -6,7 +6,7 @@ const Ctx = common.Ctx;
 const Args = common.Args;
 const pdftk = @import("pdftk.zig");
 
-pub const info_usage = "usage: pdftools info <in.pdf> [--password PW] [--json]";
+pub const info_usage = "usage: pdftools info <in.pdf> [--password PW] [--json]\n" ++ common.password_help;
 pub const merge_usage =
     \\usage: pdftools merge -o out.pdf <in.pdf>[:RANGES] ...
     \\  RANGES: comma list of pdftk-style ranges, e.g. a.pdf:1-3,5east b.pdf c.pdf:r1
@@ -45,24 +45,31 @@ pub const unpack_usage =
     \\  own names, without their folders; --list only lists them. A file that exists
     \\  already is not replaced (nothing is written then) unless --force (-f) is given;
     \\  a symlink in the way is replaced, never written through
-;
+    \\
+++ common.password_help;
 pub const compress_usage = "usage: pdftools compress <in.pdf> -o out.pdf";
 pub const uncompress_usage = "usage: pdftools uncompress <in.pdf> -o out.pdf";
 pub const encrypt_usage =
     \\usage: pdftools encrypt <in.pdf> -o out.pdf [--user PW] [--owner PW]
     \\         [--method aes256|aes128|rc4-128|rc4-40] [--allow print,copy,...] [--keep-metadata-clear]
+    \\  --user PW, --owner PW: the new user password (needed to open the file) and owner
+    \\  password (needed to change its permissions); --user-env NAME, --user-file FILE,
+    \\  --owner-env NAME and --owner-file FILE take them from an environment variable or
+    \\  the first line of a file instead, out of the process list and shell history
+    \\  method (default aes256): AES-256, AES-128, or RC4 with 128 or 40 bits (weak)
     \\  permissions (default all): print, print-low, modify, copy, annotate, fill, accessibility, assemble, all, none
 ;
-pub const decrypt_usage = "usage: pdftools decrypt <in.pdf> --password PW -o out.pdf";
+pub const decrypt_usage = "usage: pdftools decrypt <in.pdf> --password PW -o out.pdf\n" ++ common.password_help;
 
 pub fn runInfo(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
-    var password: ?[]const u8 = null;
+    var password = passwordOption();
     while (try a.nextFlag(ctx.arena)) |f| {
-        if (common.eql(f, "--password") or common.eql(f, "-p")) password = try a.value(ctx, f) else return ctx.fail("info: unknown option {s}", .{f});
+        if (try password.take(ctx, &a, f)) continue;
+        return ctx.fail("info: unknown option {s}", .{f});
     }
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{info_usage});
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     const w = ctx.stdout;
     try w.print("Version: {d}.{d}\n", .{ doc.version.major, doc.version.minor });
@@ -97,12 +104,13 @@ pub fn runInfo(ctx: *Ctx, args: []const []const u8) anyerror!void {
 fn rewrite(ctx: *Ctx, args: []const []const u8, opts: pdf.SaveOptions, usage: []const u8) !void {
     var a = Args.init(args);
     var output: ?[]const u8 = null;
-    var password: ?[]const u8 = null;
+    var password = passwordOption();
     while (try a.nextFlag(ctx.arena)) |f| {
-        if (common.eql(f, "-o") or common.eql(f, "--output")) output = try a.value(ctx, f) else if (common.eql(f, "--password") or common.eql(f, "-p")) password = try a.value(ctx, f) else return ctx.fail("unknown option {s}", .{f});
+        if (try password.take(ctx, &a, f)) continue;
+        if (isOutputFlag(f)) output = try a.value(ctx, f) else return ctx.fail("unknown option {s}", .{f});
     }
     if (a.positional.items.len != 1 or output == null) return ctx.fail("{s}", .{usage});
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     try ctx.savePdf(doc, output.?, opts);
 }
@@ -144,8 +152,10 @@ fn isOutputFlag(f: []const u8) bool {
     return common.eql(f, "-o") or common.eql(f, "--output");
 }
 
-fn isPasswordFlag(f: []const u8) bool {
-    return common.eql(f, "-p") or common.eql(f, "--password");
+/// --password PW (-p PW), --password-env NAME or --password-file FILE:
+/// the password of an encrypted input.
+fn passwordOption() common.Secret {
+    return .{ .name = "--password", .aliases = &.{"-p"} };
 }
 
 /// `file.pdf:1-3,5` -> ("file.pdf", "1-3,5"); a suffix that does not parse
@@ -163,9 +173,10 @@ fn splitFileRanges(ctx: *Ctx, arg: []const u8) struct { []const u8, ?[]const u8 
 pub fn runMerge(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
     var output: ?[]const u8 = null;
-    var password: ?[]const u8 = null;
+    var password = passwordOption();
     while (try a.nextFlag(ctx.arena)) |f| {
-        if (isOutputFlag(f)) output = try a.value(ctx, f) else if (isPasswordFlag(f)) password = try a.value(ctx, f) else return ctx.fail("merge: unknown option {s}", .{f});
+        if (try password.take(ctx, &a, f)) continue;
+        if (isOutputFlag(f)) output = try a.value(ctx, f) else return ctx.fail("merge: unknown option {s}", .{f});
     }
     if (a.positional.items.len == 0 or output == null) return ctx.fail("{s}", .{merge_usage});
     var docs: std.ArrayList(*pdf.Document) = .empty;
@@ -173,7 +184,7 @@ pub fn runMerge(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var sels: std.ArrayList(pdf.ops.PageSel) = .empty;
     for (a.positional.items) |arg| {
         const file, const ranges = splitFileRanges(ctx, arg);
-        const doc = try ctx.openPdf(file, password);
+        const doc = try ctx.openPdf(file, password.value);
         try docs.append(ctx.arena, doc);
         const k = docs.items.len - 1;
         if (ranges) |r| {
@@ -188,14 +199,13 @@ pub fn runMerge(ctx: *Ctx, args: []const []const u8) anyerror!void {
 pub fn runSplit(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
     var pattern: ?[]const u8 = null;
-    var password: ?[]const u8 = null;
+    var password = passwordOption();
     var every: usize = 1;
     var ranges: ?[]const u8 = null;
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (isOutputFlag(f)) {
             pattern = try a.value(ctx, f);
-        } else if (isPasswordFlag(f)) {
-            password = try a.value(ctx, f);
         } else if (common.eql(f, "--every") or common.eql(f, "-n")) {
             const v = try a.number(ctx, f);
             if (!(v >= 1)) return ctx.fail("--every must be at least 1", .{});
@@ -206,7 +216,7 @@ pub fn runSplit(ctx: *Ctx, args: []const []const u8) anyerror!void {
     }
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{split_usage});
     const in_path = a.positional.items[0];
-    const doc = try ctx.openPdf(in_path, password);
+    const doc = try ctx.openPdf(in_path, password.value);
     defer doc.deinit();
     const n = try doc.pageCount();
     const pat = pattern orelse try std.fmt.allocPrint(ctx.arena, "{s}_%03d.pdf", .{std.fs.path.stem(in_path)});
@@ -243,12 +253,13 @@ pub fn runSplit(ctx: *Ctx, args: []const []const u8) anyerror!void {
 pub fn runPages(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
     var output: ?[]const u8 = null;
-    var password: ?[]const u8 = null;
+    var password = passwordOption();
     while (try a.nextFlag(ctx.arena)) |f| {
-        if (isOutputFlag(f)) output = try a.value(ctx, f) else if (isPasswordFlag(f)) password = try a.value(ctx, f) else return ctx.fail("pages: unknown option {s}", .{f});
+        if (try password.take(ctx, &a, f)) continue;
+        if (isOutputFlag(f)) output = try a.value(ctx, f) else return ctx.fail("pages: unknown option {s}", .{f});
     }
     if (a.positional.items.len < 2 or output == null) return ctx.fail("{s}", .{pages_usage});
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     var sels: std.ArrayList(pdf.ops.PageSel) = .empty;
     for (a.positional.items[1..]) |spec| try rangeSelections(ctx, doc, 0, spec, &sels);
@@ -260,14 +271,13 @@ pub fn runPages(ctx: *Ctx, args: []const []const u8) anyerror!void {
 pub fn runRotate(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
     var output: ?[]const u8 = null;
-    var password: ?[]const u8 = null;
+    var password = passwordOption();
     var pages_spec: ?[]const u8 = null;
     var absolute = false;
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (isOutputFlag(f)) {
             output = try a.value(ctx, f);
-        } else if (isPasswordFlag(f)) {
-            password = try a.value(ctx, f);
         } else if (common.eql(f, "--pages")) {
             pages_spec = try a.value(ctx, f);
         } else if (common.eql(f, "--absolute")) {
@@ -290,7 +300,7 @@ pub fn runRotate(ctx: *Ctx, args: []const []const u8) anyerror!void {
         180 => .down,
         else => .left,
     };
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     try pdf.ops.rotatePages(doc, try pageIndices(ctx, doc, pages_spec), rot);
     try ctx.savePdf(doc, output.?, .{});
@@ -301,17 +311,16 @@ pub fn runRotate(ctx: *Ctx, args: []const []const u8) anyerror!void {
 fn overlay(ctx: *Ctx, args: []const []const u8, mode: pdf.ops.OverlayMode, usage: []const u8) !void {
     var a = Args.init(args);
     var output: ?[]const u8 = null;
-    var password: ?[]const u8 = null;
+    var password = passwordOption();
     var pages_spec: ?[]const u8 = null;
     var multi = false;
     var rect: ?[4]f64 = null;
     var alpha_off = false;
     var stretch = false;
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (isOutputFlag(f)) {
             output = try a.value(ctx, f);
-        } else if (isPasswordFlag(f)) {
-            password = try a.value(ctx, f);
         } else if (common.eql(f, "--pages")) {
             pages_spec = try a.value(ctx, f);
         } else if (common.eql(f, "--multi")) {
@@ -330,7 +339,7 @@ fn overlay(ctx: *Ctx, args: []const []const u8, mode: pdf.ops.OverlayMode, usage
         } else return ctx.fail("unknown option {s}", .{f});
     }
     if (a.positional.items.len != 2 or output == null) return ctx.fail("{s}", .{usage});
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     const ov_bytes = try ctx.readInput(a.positional.items[1]);
     const pages = try pageIndices(ctx, doc, pages_spec);
@@ -375,14 +384,13 @@ pub fn runBackground(ctx: *Ctx, args: []const []const u8) anyerror!void {
 pub fn runMeta(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
     var output: ?[]const u8 = null;
-    var password: ?[]const u8 = null;
+    var password = passwordOption();
     var sets: std.ArrayList([]const u8) = .empty;
     var update: ?[]const u8 = null;
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (isOutputFlag(f)) {
             output = try a.value(ctx, f);
-        } else if (isPasswordFlag(f)) {
-            password = try a.value(ctx, f);
         } else if (common.eql(f, "--set")) {
             try sets.append(ctx.arena, try a.value(ctx, f));
         } else if (common.eql(f, "--update")) {
@@ -390,7 +398,7 @@ pub fn runMeta(ctx: *Ctx, args: []const []const u8) anyerror!void {
         } else return ctx.fail("meta: unknown option {s}", .{f});
     }
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{meta_usage});
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     if (sets.items.len == 0 and update == null) {
         // Report in pdftk dump_data_utf8 format.
@@ -414,14 +422,13 @@ pub fn runMeta(ctx: *Ctx, args: []const []const u8) anyerror!void {
 pub fn runAttach(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
     var output: ?[]const u8 = null;
-    var password: ?[]const u8 = null;
+    var password = passwordOption();
     var page: ?u32 = null;
     var description: []const u8 = "";
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (isOutputFlag(f)) {
             output = try a.value(ctx, f);
-        } else if (isPasswordFlag(f)) {
-            password = try a.value(ctx, f);
         } else if (common.eql(f, "--page")) {
             const v = try a.number(ctx, f);
             if (!(v >= 1)) return ctx.fail("--page is 1-based", .{});
@@ -431,7 +438,7 @@ pub fn runAttach(ctx: *Ctx, args: []const []const u8) anyerror!void {
         } else return ctx.fail("attach: unknown option {s}", .{f});
     }
     if (a.positional.items.len < 2 or output == null) return ctx.fail("{s}", .{attach_usage});
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     if (page) |p| if (p >= try doc.pageCount()) return ctx.fail("--page {d} is out of range", .{p + 1});
     for (a.positional.items[1..]) |path| {
@@ -444,14 +451,13 @@ pub fn runAttach(ctx: *Ctx, args: []const []const u8) anyerror!void {
 pub fn runUnpack(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
     var dir: []const u8 = ".";
-    var password: ?[]const u8 = null;
+    var password = passwordOption();
     var list_only = false;
     var force = false;
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (common.eql(f, "-d") or common.eql(f, "--dir")) {
             dir = try a.value(ctx, f);
-        } else if (isPasswordFlag(f)) {
-            password = try a.value(ctx, f);
         } else if (common.eql(f, "--list") or common.eql(f, "-l")) {
             list_only = true;
         } else if (common.eql(f, "--force") or common.eql(f, "-f")) {
@@ -459,7 +465,7 @@ pub fn runUnpack(ctx: *Ctx, args: []const []const u8) anyerror!void {
         } else return ctx.fail("unpack: unknown option {s}", .{f});
     }
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{unpack_usage});
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     const atts = try pdf.attach.list(doc, ctx.arena);
     if (atts.len == 0) ctx.warn("no attachments found", .{});
@@ -516,17 +522,14 @@ fn parsePermissions(ctx: *Ctx, text: []const u8) !pdf.crypt.Permissions {
 pub fn runEncrypt(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
     var output: ?[]const u8 = null;
-    var password: ?[]const u8 = null;
+    var password = passwordOption();
+    var user: common.Secret = .{ .name = "--user", .aliases = &.{"--user-password"} };
+    var owner: common.Secret = .{ .name = "--owner", .aliases = &.{"--owner-password"} };
     var opts: pdf.crypt.EncryptOptions = .{ .io = ctx.io };
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f) or try user.take(ctx, &a, f) or try owner.take(ctx, &a, f)) continue;
         if (isOutputFlag(f)) {
             output = try a.value(ctx, f);
-        } else if (isPasswordFlag(f)) {
-            password = try a.value(ctx, f);
-        } else if (common.eql(f, "--user") or common.eql(f, "--user-password")) {
-            opts.user_password = try a.value(ctx, f);
-        } else if (common.eql(f, "--owner") or common.eql(f, "--owner-password")) {
-            opts.owner_password = try a.value(ctx, f);
         } else if (common.eql(f, "--allow")) {
             opts.permissions = try parsePermissions(ctx, try a.value(ctx, f));
         } else if (common.eql(f, "--keep-metadata-clear")) {
@@ -546,9 +549,11 @@ pub fn runEncrypt(ctx: *Ctx, args: []const []const u8) anyerror!void {
         } else return ctx.fail("encrypt: unknown option {s}", .{f});
     }
     if (a.positional.items.len != 1 or output == null) return ctx.fail("{s}", .{encrypt_usage});
+    opts.user_password = user.value orelse "";
+    opts.owner_password = owner.value orelse "";
     if (opts.user_password.len == 0 and opts.owner_password.len == 0)
         return ctx.fail("encrypt: give --user and/or --owner password", .{});
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     try ctx.savePdf(doc, output.?, .{ .encrypt = opts });
 }
@@ -556,12 +561,13 @@ pub fn runEncrypt(ctx: *Ctx, args: []const []const u8) anyerror!void {
 pub fn runDecrypt(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
     var output: ?[]const u8 = null;
-    var password: ?[]const u8 = null;
+    var password = passwordOption();
     while (try a.nextFlag(ctx.arena)) |f| {
-        if (isOutputFlag(f)) output = try a.value(ctx, f) else if (isPasswordFlag(f)) password = try a.value(ctx, f) else return ctx.fail("decrypt: unknown option {s}", .{f});
+        if (try password.take(ctx, &a, f)) continue;
+        if (isOutputFlag(f)) output = try a.value(ctx, f) else return ctx.fail("decrypt: unknown option {s}", .{f});
     }
     if (a.positional.items.len != 1 or output == null) return ctx.fail("{s}", .{decrypt_usage});
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     if (!doc.isEncrypted()) ctx.warn("input is not encrypted; writing an unchanged copy", .{});
     try ctx.savePdf(doc, output.?, .{});

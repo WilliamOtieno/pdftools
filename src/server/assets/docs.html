@@ -122,6 +122,22 @@ zig-out/bin/pdftools serve --fragments forms/   # XFA template fragments under f
           <span id="cmd-count" class="muted"></span>
         </div>
         <div id="cmd-list" class="cmd-list"><p class="muted">Loading the command table…</p></div>
+        <h3 id="cli-passwords">Passwords and output files</h3>
+        <p>A password given on the command line (<code>--password PW</code>) can be seen by other users in the
+          process list and is kept in the shell's history. Every password option also takes the password from
+          an environment variable or from the first line of a file: <code>--password-env NAME</code>,
+          <code>--password-file FILE</code>; <code>encrypt</code>'s <code>--user-env</code>,
+          <code>--user-file</code>, <code>--owner-env</code> and <code>--owner-file</code>; and
+          <code>--tsa-password-env</code>, <code>--tsa-password-file</code> for a time-stamping authority
+          (at most 1024 bytes; one form per option).</p>
+        <p>Output files are written under a temporary name in their folder and renamed into place, so an
+          error leaves what was there, and <code>-o</code> may name an input. A symlink at the output name is
+          replaced by the file, never written through; devices, pipes and <code>/dev/stdout</code> are written
+          to as they are, and <code>-o -</code> writes to standard output. A new file gets the usual
+          permissions (less the umask) and a file replaced keeps its own, except that what is made from a
+          private input stays private: an output gets no access that an input file denies its group or others,
+          and one made from an encrypted PDF is its owner's only. The files <code>unpack</code> writes never
+          replace existing ones unless <code>--force</code> is given.</p>
       </section>
 
       <section id="compat">
@@ -1071,7 +1087,9 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
               [--field NAME] [--page N] [--rect 'x y w h'] [--image sig.png]
               [--name NAME] [--reason TEXT] [--location TEXT] [--contact TEXT] [--password PW]
               [--tsa URL [--tsa-user USER --tsa-password PW]] [--ltv]</pre>
-        <p><code>pdftools sign</code> adds a PAdES baseline-B signature: a detached CMS signature
+        <p><code>--password</code> and <code>--tsa-password</code> have <code>-env NAME</code> and
+          <code>-file FILE</code> forms (see <a href="#cli-passwords">Passwords</a>).
+          <code>pdftools sign</code> adds a PAdES baseline-B signature: a detached CMS signature
           (<code>ETSI.CAdES.detached</code>) over SHA-256 with the <code>contentType</code>,
           <code>messageDigest</code> and <code>signingCertificateV2</code> signed attributes, RSA PKCS#1 v1.5 or
           ECDSA, and the signing time in <code>/M</code>. It is appended as an incremental update, so the
@@ -1124,7 +1142,9 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           the file, signatures included, existed at that time.</p>
         <p>The request carries a SHA-256 digest, a random nonce and asks for the TSA's certificate; it is
           sent with HTTP POST (<code>http:</code> or <code>https:</code>), with basic authentication when
-          <code>--tsa-user</code> and <code>--tsa-password</code> are given. The TSA sees the digest only,
+          <code>--tsa-user</code> and <code>--tsa-password</code> (or <code>--tsa-password-env NAME</code>,
+          <code>--tsa-password-file FILE</code>) are given; those are refused for an <code>http:</code> URL,
+          which would send them in the clear. The TSA sees the digest only,
           never the document. The answer must be granted, be for that digest and nonce, verify, and be signed
           by a certificate for time stamping. A first request, for a random digest, measures the token so that
           the space reserved in the file fits it. Requests time out after 10 seconds.</p>
