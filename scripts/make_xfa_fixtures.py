@@ -80,6 +80,19 @@ button alters how the form looks:
                     in the form state
   Seen              initialize: what the scripts find when the form opens
 
+prototypes.pdf: an XFA-only form built from prototypes (use, usehref), as
+Designer's fragments and styles are, with data in XML attributes:
+  proto             TextBase (a text field with its font, border and
+                    caption), Address (a subform with Street and City),
+                    Big (a font) and Money (a numeric field using TextBase)
+  Name, Email       usehref="#TextBase" and use="#TextBase"
+  Home, Work        subforms from Address (use="$template.form1.#proto.
+                    Address" and usehref=".#som(...)")
+  Total             usehref="#Money" with its own font use="#Big"
+  Customer.Id       bound to the data attribute id (dataRef $.id)
+  Customer.Level    a global field, bound to the attribute Level
+The datasets packet has <Customer id="C-42" Level="gold">.
+
 Usage: python3 scripts/make_xfa_fixtures.py [out-dir]
 """
 import os
@@ -892,7 +905,7 @@ ACTIONS_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3
 </template>"""
 
 
-def xfa_only_pdf(filename, template, title):
+def xfa_only_pdf(filename, template, title, datasets=""):
     """An XFA-only PDF: the Please wait page and one XDP stream."""
     p = Pdf()
     cat = p.add()
@@ -903,7 +916,7 @@ def xfa_only_pdf(filename, template, title):
     contents = p.add(p.stream(content))
     p.set(page, "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> >> /Contents %d 0 R >>" % (pages, helv, contents))
     p.set(pages, "<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % page)
-    xdp = '<?xml version="1.0" encoding="UTF-8"?>\n' + PREAMBLE + "\n" + CONFIG + "\n" + template + "\n" + POSTAMBLE + "\n"
+    xdp = '<?xml version="1.0" encoding="UTF-8"?>\n' + PREAMBLE + "\n" + CONFIG + "\n" + template + "\n" + (datasets + "\n" if datasets else "") + POSTAMBLE + "\n"
     xfa = p.add(p.stream(xdp))
     af = p.add("<< /Fields [] /XFA %d 0 R >>" % xfa)
     p.set(cat, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R /NeedsRendering true >>" % (pages, af))
@@ -950,6 +963,68 @@ STATE_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3
 
 def state():
     xfa_only_pdf("state.pdf", STATE_TEMPLATE, "XFA form that keeps its state")
+
+
+PROTOTYPES_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" locale="en_US" restoreState="auto">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+<proto>
+   <field id="TextBase" w="120mm" h="8mm">
+      <ui>
+         <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+      </ui>
+      <font typeface="Helvetica" size="10pt"/>
+      <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+      <para vAlign="middle"/>
+      <caption reserve="25mm">
+         <para vAlign="middle"/>
+         <value>
+            <text>Text</text>
+         </value>
+      </caption>
+   </field>
+   <subform name="Address" id="AddressProto" layout="tb" w="8in">
+      <field name="Street" usehref="#TextBase"><caption><value><text>Street</text></value></caption></field>
+      <field name="City" usehref="#TextBase"><caption><value><text>City</text></value></caption></field>
+   </subform>
+   <font id="Big" typeface="Helvetica" size="14pt" weight="bold"/>
+   <field id="Money" use="#TextBase">
+      <ui>
+         <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+      </ui>
+      <value><decimal fracDigits="2"/></value>
+   </field>
+</proto>
+<field name="Name" usehref="#TextBase"><caption><value><text>Name</text></value></caption></field>
+<field name="Email" use="#TextBase"><caption><value><text>Email</text></value></caption></field>
+<subform name="Home" use="$template.form1.#proto.Address"/>
+<subform name="Work" usehref=".#som($template.form1.#proto.Address)"/>
+<field name="Total" usehref="#Money">
+   <font use="#Big"/>
+   <caption><value><text>Total</text></value></caption>
+   <calculate><script contentType="application/x-javascript">12.5 * 2</script></calculate>
+</field>
+<subform name="Customer" layout="tb" w="8in">
+   <field name="Id" usehref="#TextBase"><bind match="dataRef" ref="$.id"/><caption><value><text>Customer</text></value></caption></field>
+   <field name="Level" usehref="#TextBase"><bind match="global"/><caption><value><text>Level</text></value></caption></field>
+</subform>
+</subform>
+</template>"""
+
+PROTOTYPES_DATASETS = """<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+<xfa:data>
+<form1><Name>Ann</Name><Customer id="C-42" Level="gold"/></form1>
+</xfa:data>
+</xfa:datasets>"""
+
+
+def prototypes():
+    xfa_only_pdf("prototypes.pdf", PROTOTYPES_TEMPLATE, "XFA form built from prototypes", PROTOTYPES_DATASETS)
 
 
 def events_hybrid():
@@ -1017,3 +1092,4 @@ events()
 events_hybrid()
 actions()
 state()
+prototypes()
