@@ -1700,8 +1700,11 @@ def make_render_pdf():
       7  what neither reference decodes: Part 2 codestreams (kernels and
          decompositions, single sample overlap, multiple component
          transforms, 38-bit samples, non-linearities) and JPX files
-         (fragment tables, compositing layers, opacity boxes, colour
-         spaces)"""
+         (fragment tables, compositing layers, opacity boxes, a chroma
+         key PDF ignores)
+      8  JPX colour spaces, enumerated and parameterized (H.273): each
+         tile should look like the sRGB source picture (YCCK as CMYK;
+         grey ones in grey)"""
     sys.path.insert(0, RENDER)
     from pdfw import Doc, label
     doc = Doc()
@@ -1713,7 +1716,7 @@ def make_render_pdf():
             p.block(i, text, ref, cols=cols, w=w, h=h, pitch=pitch, top=top, backdrop=len(b) > 2)
         p.finish()
 
-    page("jpx.pdf 1/7: JPEG 2000 codestream features", [
+    page("jpx.pdf 1/8: JPEG 2000 codestream features", [
         ("5/3 wavelet, RGB, lossless", jpx_image(doc, fixture("rev53.j2k"))),
         ("9/7 wavelet, lossy", jpx_image(doc, fixture("irr97.j2k"))),
         ("tiles, image and tile offsets", jpx_image(doc, fixture("tiles.j2k"))),
@@ -1735,7 +1738,7 @@ def make_render_pdf():
     smask = doc.stream(bytes(int(255 * x / 36) for y in range(30) for x in range(37)),
                        {"Type": "/XObject", "Subtype": "/Image", "Width": 37, "Height": 30,
                         "ColorSpace": "/DeviceGray", "BitsPerComponent": 8})
-    page("jpx.pdf 2/7: JP2 colour and PDF overrides", [
+    page("jpx.pdf 2/8: JP2 colour and PDF overrides", [
         ("sRGB", jpx_image(doc, fixture("rgb.jp2"))),
         ("greyscale, 9/7", jpx_image(doc, fixture("grey.jp2"))),
         ("ICC profile (RGB)", jpx_image(doc, fixture("icc.jp2"))),
@@ -1749,20 +1752,20 @@ def make_render_pdf():
         ("/Decode [1 0 1 0 1 0]", jpx_image(doc, fixture("rgb.jp2"), "/DeviceRGB", Decode=[1, 0, 1, 0, 1, 0])),
     ], cols=4, w=125, h=95, pitch=150, top=600)
 
-    page("jpx.pdf 3/7: 4:2:0 components and /SMaskInData (not in poppler)", [
+    page("jpx.pdf 3/8: 4:2:0 components and /SMaskInData (not in poppler)", [
         ("sYCC, 4:2:0", jpx_image(doc, fixture("sycc.jp2"))),
         ("RGB, 4:2:0 components", jpx_image(doc, fixture("sub420.j2k"))),
         ("opacity, /SMaskInData 1", jpx_image(doc, rgba, SMaskInData=1), True),
         ("premultiplied, /SMaskInData 2", jpx_image(doc, fixture("premul.jp2"), SMaskInData=2), True),
     ], cols=2, w=250, h=170, pitch=250, top=500)
 
-    page("jpx.pdf 4/7: 12-bit palette, 5-bit samples, /Indexed (not in Ghostscript)", [
+    page("jpx.pdf 4/8: 12-bit palette, 5-bit samples, /Indexed (not in Ghostscript)", [
         ("palette, 12-bit grey", jpx_image(doc, fixture("palette12.jp2"))),
         ("5-bit RGB", jpx_image(doc, fixture("bits5.j2k"))),
         ("/Indexed over palette indices", jpx_image(doc, pal_cs, ["/Indexed", "/DeviceRGB", 63, lut])),
     ], cols=2, w=250, h=170, pitch=250, top=500)
 
-    p = Page(doc, "jpx.pdf 5/7: a 600x400 image at reduced resolutions")
+    p = Page(doc, "jpx.pdf 5/8: a 600x400 image at reduced resolutions")
     big = encode("big", rgb(600, 400), 8, ["-n", "6", "-I", "-r", "100", "-b", "32,32"])
     ref = jpx_image(doc, jp2(big, [colr(16)]))
     p.content.append(label(36, 735, "540x360pt, 216x144pt, 108x72pt, 54x36pt and 27x18pt", 9))
@@ -1773,7 +1776,7 @@ def make_render_pdf():
         x += w + 20
     p.finish()
 
-    page("jpx.pdf 6/7: HTJ2K", [
+    page("jpx.pdf 6/8: HTJ2K", [
         ("HT, 5/3, RGB (OpenJPH)", jpx_image(doc, fixture("ht_rev.j2k"))),
         ("HT, 9/7 (OpenJPH)", jpx_image(doc, fixture("ht_irr.j2k"))),
         ("HT, 16-bit grey", jpx_image(doc, fixture("ht_grey16.j2k"))),
@@ -1782,32 +1785,57 @@ def make_render_pdf():
         ("HT, vertically causal", jpx_image(doc, fixture("ht_vsc.j2k"))),
     ])
 
-    page("jpx.pdf 7/7: Part 2 and JPX files (no reference decodes them)", [
+    page("jpx.pdf 7/8: Part 2 and JPX files (no reference decodes them)", [
         ("ATK kernel, DFS, anchor points", jpx_image(doc, fixture("p2_atk.j2k"))),
         ("ATK 9/7, DFS", jpx_image(doc, fixture("p2_atk_irr.j2k"))),
         ("SSO and TSSO, 9/7", jpx_image(doc, fixture("p2_sso_irr.j2k"))),
         ("TCQ, HT code-blocks", jpx_image(doc, fixture("p2_tcq_ht.j2k"))),
         ("visual masking", jpx_image(doc, fixture("p2_vms.j2k"))),
         ("elliptic ROI, 9/7", jpx_image(doc, fixture("p2_roi_irr.j2k"))),
+        ("bypass from bit-plane 2", jpx_image(doc, fixture("p2_fast1.j2k"))),
         ("38-bit samples", jpx_image(doc, fixture("p2_deep38.j2k"))),
         ("NLT gamma", jpx_image(doc, fixture("p2_nlt_gamma.j2k"))),
         ("MCT decorrelation, CBD", jpx_image(doc, fixture("p2_mct.j2k"))),
         ("MCT, irreversible", jpx_image(doc, fixture("p2_mct_irr.j2k"))),
         ("MCT dependency", jpx_image(doc, fixture("p2_dep.j2k"))),
-        ("wavelet MCT, 5 components", jpx_image(doc, fixture("p2_wmct.j2k"))),
+        ("wavelet MCT, RGB + 2 more", jpx_image(doc, fixture("p2_wmct.j2k"))),
         ("DCO with RCT", jpx_image(doc, fixture("p2_dco.j2k"))),
         ("JPX fragment table, ICC", jpx_image(doc, fixture("frag.jpx"))),
         ("JPX layer: palette, opacity", jpx_image(doc, fixture("layer.jpx"), SMaskInData=1), True),
-        ("JPX chroma key", jpx_image(doc, fixture("key.jpx"), SMaskInData=1), True),
+        ("chroma key, ignored in PDF", jpx_image(doc, fixture("key.jpx"), SMaskInData=1), True),
         ("cross-references", jpx_image(doc, fixture("cref.jpx"))),
-        ("YCbCr(1), video range", jpx_image(doc, fixture("ycc601v.jpx"))),
-        ("H.273 BT.709 (JPH)", jpx_image(doc, fixture("cicp709.jpx"))),
+    ], cols=4, w=125, h=95, pitch=112, top=640)
+
+    page("jpx.pdf 8/8: JPX colour spaces (each like the sRGB source)", [
+        ("YCbCr(2), full", jpx_image(doc, fixture("ycc601.jpx"))),
+        ("YCbCr(3), video", jpx_image(doc, fixture("ycc601v.jpx"))),
+        ("YCbCr(1), BT.709", jpx_image(doc, fixture("ycc1.jpx"))),
+        ("YPbPr(1125/60)", jpx_image(doc, fixture("ypbpr709.jpx"))),
+        ("YPbPr(1250/50)", jpx_image(doc, fixture("ypbpr50.jpx"))),
+        ("CMY", jpx_image(doc, fixture("cmy.jpx"))),
+        ("YCCK (to CMYK)", jpx_image(doc, fixture("ycck.jpx"))),
         ("PhotoYCC", jpx_image(doc, fixture("photoycc.jpx"))),
+        ("CIELab, D50", jpx_image(doc, fixture("lab.jpx"))),
         ("CIELab, D65", jpx_image(doc, fixture("lab_ep.jpx"))),
+        ("CIELab, 5000 K", jpx_image(doc, fixture("lab_ct.jpx"))),
+        ("CIEJab (CIECAM97s)", jpx_image(doc, fixture("jab.jpx"))),
         ("ROMM-RGB", jpx_image(doc, fixture("romm.jpx"))),
         ("e-sRGB, 10-bit", jpx_image(doc, fixture("esrgb.jpx"))),
-        ("YCCK", jpx_image(doc, fixture("ycck.jpx"))),
-    ], cols=4, w=125, h=95, pitch=112, top=640)
+        ("e-sYCC", jpx_image(doc, fixture("esycc.jpx"))),
+        ("scRGB, linear", jpx_image(doc, fixture("scrgb.jpx"))),
+        ("scRGB grey, 12-bit", jpx_image(doc, fixture("scrgb_grey.jpx"))),
+        ("H.273 BT.709 (JPH)", jpx_image(doc, fixture("cicp709.jpx"))),
+        ("H.273 GBR", jpx_image(doc, fixture("h273_gbr.jpx"))),
+        ("H.273 YCgCo", jpx_image(doc, fixture("h273_ycgco.jpx"))),
+        ("H.273 YCgCo-Re", jpx_image(doc, fixture("h273_ycgco_re.jpx"))),
+        ("H.273 BT.2020 CL", jpx_image(doc, fixture("h273_cl.jpx"))),
+        ("H.273 ICtCp, PQ", jpx_image(doc, fixture("h273_ictcp.jpx"))),
+        ("H.273 BT.2100 HLG", jpx_image(doc, fixture("h273_hlg.jpx"))),
+        ("H.273 IPT-C2, PQ", jpx_image(doc, fixture("h273_ipt.jpx"))),
+        ("H.273 Display P3", jpx_image(doc, fixture("h273_p3.jpx"))),
+        ("H.273 XYZ, PQ", jpx_image(doc, fixture("h273_ydzdx.jpx"))),
+        ("H.273 grey, BT.709", jpx_image(doc, fixture("h273_grey.jpx"))),
+    ], cols=5, w=96, h=72, pitch=96, top=640)
     doc.write(os.path.join(RENDER, "jpx.pdf"))
 
 
