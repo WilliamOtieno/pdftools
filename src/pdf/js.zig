@@ -1138,6 +1138,23 @@ test "generators" {
     try t.expectError(error.StepLimit, "", "function* g() { while (true) yield 1; } for (var x of g());");
 }
 
+test "symbols" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("symbol,Symbol(a),a,true,false", "var s = Symbol('a'); [typeof s, String(s), s.description, s === s, Symbol('a') === s].join()");
+    try t.expectStr("1,x,1", "var s = Symbol(), o = { [s]: 1, x: 2 }; [o[s], Object.keys(o), Object.getOwnPropertySymbols(o).length].join()");
+    try t.expectStr("true,k,", "[Symbol.for('k') === Symbol.for('k'), Symbol.keyFor(Symbol.for('k')), Symbol.keyFor(Symbol())].join()");
+    try t.expectStr("TypeError,TypeError", "var r = []; try { Symbol() + ''; } catch (e) { r.push(e.name); } try { new Symbol(); } catch (e) { r.push(e.name); } r.join()");
+    // Symbol.iterator drives for-of, spread and destructuring.
+    try t.expectStr("1,2,3|3", "var o = { [Symbol.iterator]() { var i = 0; return { next() { i++; return { value: i, done: i > 3 }; } }; } }; " ++
+        "var [a] = o; [...o].join() + '|' + (function () { var s = 0; for (var x of o) s += x; return s - a - 2; })()");
+    try t.expectStr("[object Foo],[object Symbol],[object Math],7", "var o = { [Symbol.toStringTag]: 'Foo' }; " ++
+        "[String(o), Object.prototype.toString.call(Symbol()), String(Math), +{ [Symbol.toPrimitive]: function (h) { return h === 'number' ? 7 : 0; } }].join()");
+    try t.expectStr("true,1,2,b", "var C = { [Symbol.hasInstance](v) { return v === 1; } }; var A = [1]; A[Symbol.isConcatSpreadable] = false; " ++
+        "[1 instanceof C, [].concat(A).length, [].concat([1], [2]).length, 'ab'[Symbol.iterator]().next() && [...'ab'][1]].join()");
+    try t.expectStr("𝟘,2", "var r = []; for (var c of '\\ud835\\udfd8') r.push(c); [r[0], '\\ud835\\udfd8'.length].join()");
+}
+
 test "eval and Function stay inside the sandbox" {
     var t = T.init();
     defer t.deinit();

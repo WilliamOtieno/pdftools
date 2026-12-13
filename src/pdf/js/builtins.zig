@@ -16,6 +16,7 @@ const b_date = @import("b_date.zig");
 const b_json = @import("b_json.zig");
 const b_acrobat = @import("b_acrobat.zig");
 const b_generator = @import("b_generator.zig");
+const b_symbol = @import("b_symbol.zig");
 
 const Interp = I.Interp;
 const Value = I.Value;
@@ -58,6 +59,27 @@ pub fn constant(comptime name: []const u8, comptime x: f64) Native {
 
 pub fn method(comptime name: []const u8, comptime f: I.NativeFn, comptime len: u8) Native {
     return .{ .name = name, .f = f, .len = len };
+}
+
+/// A method at a well-known symbol.
+pub fn symMethod(comptime w: I.WellKnown, comptime f: I.NativeFn, comptime len: u8) Native {
+    return .{ .name = w.key(), .fname = w.fname(), .f = f, .len = len };
+}
+
+/// The @@toStringTag of a prototype.
+pub fn tag(comptime name: []const u8) Native {
+    return .{ .name = I.WellKnown.toStringTag.key(), .attrs = .{ .configurable = true }, .value = struct {
+        fn f(_: *Interp) Err!Value {
+            return Value.str(name);
+        }
+    }.f };
+}
+
+/// A `get [Symbol.species]` that returns this.
+pub const species: Native = .{ .name = I.WellKnown.species.key(), .fname = I.WellKnown.species.fname(), .get = thisValue, .attrs = .{ .configurable = true } };
+
+pub fn thisValue(_: *Interp, c: *const Call) Err!Value {
+    return c.this;
 }
 
 fn nop(_: *Interp, _: *const Call) Err!Value {
@@ -171,9 +193,19 @@ pub fn setup(it: *Interp, which: Intrinsic, o: *Object) Err!void {
             o.proto = try it.intrinsic(.iterator_proto);
             o.lazy = &b_array.iterator_proto;
         },
-        // Its @@iterator (returning this) is what makes iterators of
-        // the objects that inherit from it (see exec.iterate).
-        .iterator_proto => o.proto = try it.intrinsic(.object_proto),
+        .iterator_proto => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &iterator_proto;
+        },
+        .Symbol => ctor(o, b_symbol.construct, 0, "Symbol", &b_symbol.statics),
+        .symbol_proto => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &b_symbol.proto;
+        },
+        .string_iterator_proto => {
+            o.proto = try it.intrinsic(.iterator_proto);
+            o.lazy = &b_string.iterator_proto;
+        },
         .generator_proto => {
             o.proto = try it.intrinsic(.iterator_proto);
             o.lazy = &b_generator.proto;
@@ -226,6 +258,7 @@ pub const globals = [_]Native{
     intrinsicValue("EvalError", .EvalError, Attrs.hidden),
     intrinsicValue("URIError", .URIError, Attrs.hidden),
     intrinsicValue("Math", .Math, Attrs.hidden),
+    intrinsicValue("Symbol", .Symbol, Attrs.hidden),
     intrinsicValue("JSON", .JSON, Attrs.hidden),
     intrinsicValue("eval", .eval, Attrs.hidden),
     intrinsicValue("util", .util, Attrs.hidden),
@@ -453,7 +486,13 @@ const object_statics = [_]Native{
     method("isFrozen", objIsFrozen, 1),
     method("isExtensible", objIsExtensible, 1),
     method("keys", objKeys, 1),
+    method("getOwnPropertySymbols", objGetOwnPropertySymbols, 1),
+    method("assign", objAssign, 2),
+    method("is", objIs, 2),
+    method("setPrototypeOf", objSetPrototypeOf, 2),
 };
+
+const iterator_proto = [_]Native{symMethod(.iterator, thisValue, 0)};
 
 const object_proto = [_]Native{
     ctorRef(.Object),
@@ -463,6 +502,7 @@ const object_proto = [_]Native{
     method("hasOwnProperty", objHasOwnProperty, 1),
     method("isPrototypeOf", objIsPrototypeOf, 1),
     method("propertyIsEnumerable", objPropertyIsEnumerable, 1),
+    .{ .name = "__proto__", .get = objProtoGet, .set = objProtoSet, .attrs = .{ .configurable = true } },
 };
 
 fn ctorObject(it: *Interp, c: *const Call) Err!Value {
@@ -505,6 +545,61 @@ fn objKeys(it: *Interp, c: *const Call) Err!Value {
     return keysArray(it, try it.ownKeys(o, true));
 }
 
+fn objGetOwnPropertySymbols(it: *Interp, c: *const Call) Err!Value {
+    const o = try it.toObject(c.arg(0));
+    const keys = try it.ownPropertyKeys(o);
+    var syms: std.ArrayList(Value) = .empty;
+    for (keys) |k| if (k.isSym()) try syms.append(it.a, try it.keyValue(k));
+    return .{ .object = try it.newArray(syms.items) };
+}
+
+/// Object.assign(target, ...sources): their own enumerable properties,
+/// symbols too, set on the target.
+fn objAssign(it: *Interp, c: *const Call) Err!Value {
+    const to = try it.toObject(c.arg(0));
+    if (c.args.len > 1) for (c.args[1..]) |src| {
+        if (src == .undefined or src == .null) continue;
+        const from = try it.toObject(src);
+        for (try it.ownPropertyKeys(from)) |k| {
+            const p = (try it.getOwn(from, k)) orelse continue;
+            if (!p.attrs.enumerable) continue;
+            try it.put(to, k, try it.get(from, k), true);
+        }
+    };
+    return .{ .object = to };
+}
+
+fn objIs(_: *Interp, c: *const Call) Err!Value {
+    return Value.bool_(I.sameValue(c.arg(0), c.arg(1)));
+}
+
+fn objSetPrototypeOf(it: *Interp, c: *const Call) Err!Value {
+    const v = c.arg(0);
+    if (v == .undefined or v == .null) return it.throwError(.type_error, "Object.setPrototypeOf called on null or undefined", .{});
+    const p = c.arg(1);
+    if (p != .object and p != .null) return it.throwError(.type_error, "Object prototype may only be an Object or null", .{});
+    if (v != .object) return v;
+    if (!try it.setProto(v.object, if (p == .object) p.object else null))
+        return it.throwError(.type_error, "cannot set the prototype of this object", .{});
+    return v;
+}
+
+/// Object.prototype.__proto__ (Annex B).
+fn objProtoGet(it: *Interp, c: *const Call) Err!Value {
+    const o = try it.toObject(c.this);
+    return if (try it.getProto(o)) |p| .{ .object = p } else .null;
+}
+
+fn objProtoSet(it: *Interp, c: *const Call) Err!Value {
+    if (c.this == .undefined or c.this == .null) return it.throwError(.type_error, "Object.prototype.__proto__ called on null or undefined", .{});
+    const p = c.arg(0);
+    if (p != .object and p != .null) return .undefined;
+    if (c.this != .object) return .undefined;
+    if (!try it.setProto(c.this.object, if (p == .object) p.object else null))
+        return it.throwError(.type_error, "cannot set the prototype of this object", .{});
+    return .undefined;
+}
+
 fn objCreate(it: *Interp, c: *const Call) Err!Value {
     const p = c.arg(0);
     if (p != .object and p != .null) return it.throwError(.type_error, "Object prototype may only be an Object or null", .{});
@@ -523,7 +618,7 @@ fn objDefineProperty(it: *Interp, c: *const Call) Err!Value {
 
 fn defineProperties(it: *Interp, o: *Object, props_v: Value) Err!void {
     const props = try it.toObject(props_v);
-    const keys = try it.ownKeys(props, false);
+    const keys = try it.ownPropertyKeys(props);
     var descs: std.ArrayList(struct { Key, Desc }) = .empty;
     for (keys) |k| {
         const p = (try it.getOwn(props, k)) orelse continue;
@@ -540,7 +635,7 @@ fn objDefineProperties(it: *Interp, c: *const Call) Err!Value {
 }
 
 fn setIntegrity(it: *Interp, o: *Object, frozen: bool) Err!void {
-    const keys = try it.ownKeys(o, false);
+    const keys = try it.ownPropertyKeys(o);
     for (keys) |k| {
         const p = (try it.getOwn(o, k)) orelse continue;
         var d: Desc = .{ .configurable = false };
@@ -569,7 +664,7 @@ fn objPreventExtensions(_: *Interp, c: *const Call) Err!Value {
 
 fn testIntegrity(it: *Interp, o: *Object, frozen: bool) Err!bool {
     if (o.extensible) return false;
-    for (try it.ownKeys(o, false)) |k| {
+    for (try it.ownPropertyKeys(o)) |k| {
         const p = (try it.getOwn(o, k)) orelse continue;
         if (p.attrs.configurable) return false;
         if (frozen and !p.attrs.accessor and p.attrs.writable) return false;
@@ -592,9 +687,10 @@ fn objIsExtensible(_: *Interp, c: *const Call) Err!Value {
     return Value.bool_(c.arg(0).object.extensible);
 }
 
+/// The builtinTag of Object.prototype.toString.
 pub fn className(o: *const Object) []const u8 {
     return switch (o.class) {
-        .object, .host, .list => "Object",
+        .object, .host, .list, .symbol, .math, .json => "Object",
         .array => "Array",
         .arguments => "Arguments",
         .function => "Function",
@@ -604,39 +700,27 @@ pub fn className(o: *const Object) []const u8 {
         .string => "String",
         .date => "Date",
         .regexp => "RegExp",
-        .math => "Math",
-        .json => "JSON",
     };
 }
 
 fn objToString(it: *Interp, c: *const Call) Err!Value {
-    return switch (c.this) {
+    return objectToString(it, c.this);
+}
+
+/// Object.prototype.toString (ES2015 19.1.3.6): the builtinTag or the
+/// object's @@toStringTag.
+pub fn objectToString(it: *Interp, v: Value) Err!Value {
+    return switch (v) {
         .undefined => Value.str("[object Undefined]"),
         .null => Value.str("[object Null]"),
         else => blk: {
-            const o = try it.toObject(c.this);
-            const name = (try toStringTag(it, o)) orelse className(o);
-            break :blk Value.str(try std.fmt.allocPrint(it.a, "[object {s}]", .{name}));
+            const o = try it.toObject(v);
+            const builtin = if (try it.isArray(.{ .object = o })) "Array" else className(o);
+            const t = try it.get(o, Key.sym(.toStringTag));
+            const name = if (t == .string) t.string else builtin;
+            break :blk Value.str(try std.mem.concat(it.a, u8, &.{ "[object ", name, "]" }));
         },
     };
-}
-
-/// The @@toStringTag of the built-in prototypes that have one, the
-/// nearest on the chain (there are no symbols to give others one).
-fn toStringTag(it: *Interp, o: *Object) Err!?[]const u8 {
-    const tags = .{
-        .{ Intrinsic.generator_proto, "Generator" },
-        .{ Intrinsic.generator_function_proto, "GeneratorFunction" },
-        .{ Intrinsic.array_iterator_proto, "Array Iterator" },
-    };
-    var p: ?*Object = o;
-    var n: usize = 0;
-    while (p) |x| : (p = x.proto) {
-        inline for (tags) |t| if (it.intrinsics[@backingInt(t[0])] == x) return t[1];
-        n += 1;
-        if (n % 64 == 0) try it.step(1);
-    }
-    return null;
 }
 
 fn objToLocaleString(it: *Interp, c: *const Call) Err!Value {
@@ -682,9 +766,14 @@ const function_proto = [_]Native{
     method("apply", fnApply, 2),
     method("call", fnCall, 1),
     method("bind", fnBind, 1),
+    .{ .name = I.WellKnown.hasInstance.key(), .fname = I.WellKnown.hasInstance.fname(), .f = fnHasInstance, .len = 1, .attrs = Attrs.none },
     .{ .name = "caller", .thrower = true, .attrs = .{ .configurable = true } },
     .{ .name = "arguments", .thrower = true, .attrs = .{ .configurable = true } },
 };
+
+fn fnHasInstance(it: *Interp, c: *const Call) Err!Value {
+    return Value.bool_(try it.ordinaryHasInstance(c.this, c.arg(0)));
+}
 
 fn ctorFunction(it: *Interp, c: *const Call) Err!Value {
     return dynamicFunction(it, c, false);
@@ -965,6 +1054,7 @@ fn numToExponential(it: *Interp, c: *const Call) Err!Value {
 // Math
 
 const math_natives = [_]Native{
+    tag("Math"),
     constant("E", std.math.e),
     constant("LN10", std.math.ln10),
     constant("LN2", std.math.ln2),

@@ -493,6 +493,7 @@ fn toJSON(it: *Interp, c: *const Call) Err!Value {
 }
 
 pub const proto = [_]Native{
+    .{ .name = I.WellKnown.toPrimitive.key(), .fname = I.WellKnown.toPrimitive.fname(), .f = toPrimitive, .len = 1, .attrs = .{ .configurable = true } },
     B.ctorRef(.Date),
     method("toString", formatter(.full), 0),
     method("toDateString", formatter(.date), 0),
@@ -547,3 +548,14 @@ pub const proto = [_]Native{
         }
     }.f },
 };
+
+/// Date.prototype[@@toPrimitive](hint): strings first but for "number".
+fn toPrimitive(it: *Interp, c: *const Call) Err!Value {
+    if (c.this != .object) return it.throwError(.type_error, "Date.prototype[Symbol.toPrimitive] called on a non-object", .{});
+    const h = c.arg(0);
+    if (h == .string) {
+        if (std.mem.eql(u8, h.string, "string") or std.mem.eql(u8, h.string, "default")) return it.ordinaryToPrimitive(c.this.object, .string);
+        if (std.mem.eql(u8, h.string, "number")) return it.ordinaryToPrimitive(c.this.object, .number);
+    }
+    return it.throwError(.type_error, "invalid hint", .{});
+}

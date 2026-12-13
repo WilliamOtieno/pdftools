@@ -21,11 +21,13 @@ pub const proto = [_]Native{
     method("next", next, 1),
     method("return", return_, 1),
     method("throw", throw_, 1),
+    builtins.tag("Generator"),
 };
 
 pub const function_proto = [_]Native{
     builtins.intrinsicValue("constructor", .GeneratorFunction, fixed),
     builtins.intrinsicValue("prototype", .generator_proto, fixed),
+    builtins.tag("GeneratorFunction"),
 };
 
 pub const statics = [_]Native{builtins.protoRef(.generator_function_proto)};

@@ -11,6 +11,7 @@ const parse = @import("parse.zig");
 const ustr = @import("str.zig");
 const I = @import("interp.zig");
 const b_array = @import("b_array.zig");
+const b_string = @import("b_string.zig");
 
 const Interp = I.Interp;
 const Value = I.Value;
@@ -262,6 +263,7 @@ fn makeArguments(it: *Interp, fo: *Object, f: *const ast.Func, env: *Env, args: 
     }
     if (args.len > 0) o.index_props = true;
     _ = try o.props.add(it.a, .{ .key = "length", .value = Value.num(@floatFromInt(args.len)), .attrs = Attrs.hidden });
+    _ = try o.props.add(it.a, .{ .key = I.WellKnown.iterator.key(), .value = try it.get(try it.intrinsic(.array_proto), Key.of("values")), .attrs = Attrs.hidden });
     if (mapped) {
         _ = try o.props.add(it.a, .{ .key = "callee", .value = .{ .object = fo }, .attrs = Attrs.hidden });
     } else {
@@ -1002,7 +1004,7 @@ fn execFor(it: *Interp, env: *Env, f: anytype, s: *const Stmt) Err!?Value {
 /// Iteration over what for-of, spread and array patterns accept:
 /// arrays, strings, arguments, host lists and other array-likes of the
 /// built-in kinds.
-const Iter = struct {
+pub const Iter = struct {
     obj: ?*Object = null,
     str: []const u8 = "",
     /// An iterator object (an array iterator) and its next method.
@@ -1011,7 +1013,7 @@ const Iter = struct {
     i: usize = 0,
     done: bool = false,
 
-    fn next(self: *Iter, it: *Interp) Err!?Value {
+    pub fn next(self: *Iter, it: *Interp) Err!?Value {
         if (self.done) return null;
         try it.step(1);
         if (self.iter) |o| {
@@ -1045,7 +1047,7 @@ const Iter = struct {
     }
 
     /// IteratorClose, for a loop or pattern left before the end.
-    fn close(self: *Iter, it: *Interp) Err!void {
+    pub fn close(self: *Iter, it: *Interp) Err!void {
         const o = self.iter orelse return;
         if (self.done) return;
         self.done = true;
@@ -1057,7 +1059,7 @@ const Iter = struct {
 
     /// IteratorClose on the way out of an exception, which stays the
     /// exception.
-    fn closeQuiet(self: *Iter, it: *Interp, e: Err) void {
+    pub fn closeQuiet(self: *Iter, it: *Interp, e: Err) void {
         if (e != error.Throw or self.iter == null or self.done) return;
         const thrown = it.thrown;
         const line = it.throw_line;
@@ -1069,7 +1071,7 @@ const Iter = struct {
     /// The error a loop or pattern over the iterator ends with: it is
     /// closed first, unless the generator around only stopped at a
     /// yield (it stays open then) or a limit was reached.
-    fn closeOn(self: *Iter, it: *Interp, e: Err) Err {
+    pub fn closeOn(self: *Iter, it: *Interp, e: Err) Err {
         switch (e) {
             error.Throw => self.closeQuiet(it, e),
             error.GenReturn => self.close(it) catch |e2| return e2,
@@ -1079,35 +1081,28 @@ const Iter = struct {
     }
 };
 
+/// GetIterator (ES2015 7.4.1): the iterator @@iterator gives. Arrays and
+/// strings whose @@iterator and iterators' next are the built-in ones
+/// are iterated directly, as those would.
 pub fn iterate(it: *Interp, v: Value) Err!Iter {
-    switch (v) {
-        .string => |s| return .{ .str = s },
-        .object => |o| switch (o.class) {
-            .array, .arguments, .list => return .{ .obj = o },
-            .string => return .{ .str = o.data.prim.string },
-            else => if (try isIterator(it, o)) {
-                const f = try it.get(o, .{ .str = "next" });
-                return .{ .iter = o, .next_fn = f };
-            },
-        },
-        else => {},
+    if (v == .undefined or v == .null) return it.throwError(.type_error, "{s} is not iterable", .{I.Interp.typeOf(v)});
+    const m = try it.getV(v, Key.sym(.iterator));
+    if (isNative(m, b_array.values)) {
+        if (isNative(try it.get(try it.intrinsic(.array_iterator_proto), .{ .str = "next" }), b_array.iteratorNext))
+            return .{ .obj = try it.toObject(v) };
+    } else if (isNative(m, b_string.iterator) and v == .string) {
+        if (isNative(try it.get(try it.intrinsic(.string_iterator_proto), .{ .str = "next" }), b_string.iteratorNext))
+            return .{ .str = v.string };
     }
-    return it.throwError(.type_error, "{s} is not iterable", .{if (v == .object) "object" else I.Interp.typeOf(v)});
+    if (!m.isCallable()) return it.throwError(.type_error, "{s} is not iterable", .{if (v == .object) "object" else I.Interp.typeOf(v)});
+    const r = try it.call(m, v, &.{});
+    if (r != .object) return it.throwError(.type_error, "Symbol.iterator returned a non-object", .{});
+    const f = try it.get(r.object, .{ .str = "next" });
+    return .{ .iter = r.object, .next_fn = f };
 }
 
-/// Objects that inherit from %IteratorPrototype% (generators, array
-/// iterators and objects made from them) are their own iterators, as
-/// its @@iterator has it.
-fn isIterator(it: *Interp, o: *Object) Err!bool {
-    const ip = it.intrinsics[@backingInt(I.Intrinsic.iterator_proto)] orelse return false;
-    var p: ?*Object = o;
-    var n: usize = 0;
-    while (p) |x| : (p = x.proto) {
-        if (x == ip) return true;
-        n += 1;
-        if (n % 64 == 0) try it.step(1);
-    }
-    return false;
+pub fn isNative(v: Value, f: I.NativeFn) bool {
+    return v == .object and v.object.data == .func and v.object.data.func == .native and v.object.data.func.native.f == f;
 }
 
 fn execForIn(it: *Interp, env: *Env, f: anytype, s: *const Stmt) Err!?Value {
@@ -1426,11 +1421,20 @@ pub const Ref = union(enum) {
     unresolved,
 };
 
+/// A name a `with` object's @@unscopables hides.
+fn unscopable(it: *Interp, o: *Object, name: []const u8) Err!bool {
+    const u = try it.get(o, Key.sym(.unscopables));
+    if (u != .object) return false;
+    return Interp.toBoolean(try it.get(u.object, Key.of(name)));
+}
+
 pub fn resolve(it: *Interp, env: *Env, name: []const u8) Err!Ref {
     var e: ?*Env = env;
     while (e) |x| : (e = x.parent) {
         if (x.obj) |o| {
-            if (try it.hasProperty(o, Key.of(name))) return .{ .object = .{ .obj = o, .with = x.with } };
+            if (try it.hasProperty(o, Key.of(name))) {
+                if (!x.with or !try unscopable(it, o, name)) return .{ .object = .{ .obj = o, .with = x.with } };
+            }
         } else if (x.find(name)) |i| return .{ .binding = .{ .env = x, .i = i } };
     }
     return .unresolved;
@@ -2081,10 +2085,7 @@ fn evalObject(it: *Interp, env: *Env, props: []const ast.Prop, e: *const Expr) E
                     if (v == .object) o.proto = v.object else if (v == .null) o.proto = null;
                     continue;
                 }
-                const name: ?[]const u8 = switch (key) {
-                    .str => |s| s,
-                    .idx => null,
-                };
+                const name: ?[]const u8 = try it.keyName(key);
                 const v = if (p.method)
                     Value{ .object = try it.newClosure(p.value.data.func, env, if (p.key == .computed) name else null) }
                 else
@@ -2092,7 +2093,7 @@ fn evalObject(it: *Interp, env: *Env, props: []const ast.Prop, e: *const Expr) E
                 _ = try it.defineOwn(o, key, Desc.data(v, Attrs.all), false);
             },
             .get, .set => {
-                const f = try it.newClosure(p.value.data.func, env, if (p.key == .computed and key == .str) key.str else null);
+                const f = try it.newClosure(p.value.data.func, env, if (p.key == .computed) try it.keyName(key) else null);
                 var d: Desc = .{ .enumerable = true, .configurable = true };
                 if (p.kind == .get) d.get = .{ .object = f } else d.set = .{ .object = f };
                 _ = try it.defineOwn(o, key, d, false);
@@ -2255,7 +2256,7 @@ pub fn looseEquals(it: *Interp, x: Value, y: Value) Err!bool {
     if (x == .string and y == .number) return num.stringToNumber(x.string) == y.number;
     if (x == .boolean) return looseEquals(it, Value.num(if (x.boolean) 1 else 0), y);
     if (y == .boolean) return looseEquals(it, x, Value.num(if (y.boolean) 1 else 0));
-    if ((x == .string or x == .number) and y == .object) return looseEquals(it, x, try it.toPrimitive(y, .default));
-    if (x == .object and (y == .string or y == .number)) return looseEquals(it, try it.toPrimitive(x, .default), y);
+    if ((x == .string or x == .number or x == .symbol) and y == .object) return looseEquals(it, x, try it.toPrimitive(y, .default));
+    if (x == .object and (y == .string or y == .number or y == .symbol)) return looseEquals(it, try it.toPrimitive(x, .default), y);
     return false;
 }

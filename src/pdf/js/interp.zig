@@ -33,6 +33,7 @@ pub const Value = union(enum) {
     number: f64,
     /// CESU-8 text (see str.zig).
     string: []const u8,
+    symbol: *Symbol,
     object: *Object,
 
     pub fn num(x: f64) Value {
@@ -52,7 +53,53 @@ pub const Value = union(enum) {
     }
 };
 
-pub const Class = enum { object, array, arguments, function, error_, boolean, number, string, date, regexp, math, json, host, list };
+pub const Class = enum { object, array, arguments, function, error_, boolean, number, string, symbol, date, regexp, math, json, host, list };
+
+/// A symbol. As a property key it is `key`: 0xFF and its number in the
+/// interpreter's list of symbols, text no string has (CESU-8 has no 0xFF
+/// byte), so symbol keys live with string keys in a PropMap.
+pub const Symbol = struct {
+    description: ?[]const u8,
+    key: []const u8,
+    /// Made by Symbol.for.
+    registered: bool = false,
+};
+
+/// The well-known symbols, the first symbols of every interpreter.
+pub const WellKnown = enum(u8) {
+    hasInstance,
+    isConcatSpreadable,
+    iterator,
+    match,
+    replace,
+    search,
+    species,
+    split,
+    toPrimitive,
+    toStringTag,
+    unscopables,
+
+    /// Its property key (static: a container-level constant).
+    pub fn key(comptime w: WellKnown) []const u8 {
+        return &struct {
+            const k = symKey(@backingInt(w));
+        }.k;
+    }
+
+    /// The name of a function at this key: "[Symbol.iterator]".
+    pub fn fname(comptime w: WellKnown) []const u8 {
+        return "[Symbol." ++ @tagName(w) ++ "]";
+    }
+};
+
+/// The property key of symbol number `i`.
+pub fn symKey(i: u32) [5]u8 {
+    return .{ 0xFF, @truncate(i), @truncate(i >> 8), @truncate(i >> 16), @truncate(i >> 24) };
+}
+
+pub fn isSymKey(k: []const u8) bool {
+    return k.len == 5 and k[0] == 0xFF;
+}
 
 pub const Attrs = packed struct(u8) {
     writable: bool = false,
@@ -124,6 +171,14 @@ pub const Key = union(enum) {
 
     pub fn eqlStr(k: Key, s: []const u8) bool {
         return k == .str and std.mem.eql(u8, k.str, s);
+    }
+
+    pub fn isSym(k: Key) bool {
+        return k == .str and isSymKey(k.str);
+    }
+
+    pub fn sym(comptime w: WellKnown) Key {
+        return .{ .str = w.key() };
     }
 };
 
@@ -211,6 +266,8 @@ pub const Native = struct {
     /// ... or an accessor whose getter and setter are %ThrowTypeError%.
     thrower: bool = false,
     attrs: Attrs = Attrs.hidden,
+    /// The function's name when it is not `name` (a symbol key).
+    fname: ?[]const u8 = null,
 };
 
 pub const Func = union(enum) {
@@ -249,6 +306,9 @@ pub const Data = union(enum) {
     array_iter: struct { target: ?*Object, i: u32 = 0, kind: IterKind },
     /// A generator object.
     generator: *exec.Gen,
+    /// A string iterator: its string, null once done, and the byte
+    /// offset of the next code point.
+    string_iter: struct { s: ?[]const u8, i: usize = 0 },
 };
 
 pub const IterKind = enum { keys, values, entries };
@@ -397,6 +457,9 @@ pub const Intrinsic = enum {
     generator_proto,
     generator_function_proto,
     GeneratorFunction,
+    Symbol,
+    symbol_proto,
+    string_iterator_proto,
 };
 
 pub fn errorProto(k: ErrorKind) Intrinsic {
@@ -452,6 +515,10 @@ pub const Interp = struct {
     /// on the way back to where it stopped (exec.zig).
     gen: ?*exec.Gen = null,
     rewinding: bool = false,
+    /// Every symbol, by number (its key); the well-known ones first.
+    symbols: std.ArrayList(*Symbol) = .empty,
+    /// Symbol.for's.
+    registry: std.StringHashMapUnmanaged(*Symbol) = .empty,
 
     pub fn init(a: Allocator, host: Host, budget: *sandbox.Budget, d: *Diag) Err!*Interp {
         const it = try a.create(Interp);
@@ -462,6 +529,7 @@ pub const Interp = struct {
         const lenv = try a.create(Env);
         lenv.* = .{ .parent = genv };
         it.* = .{ .a = a, .host = host, .budget = budget, .d = d, .global = global, .global_obj_env = genv, .global_env = lenv, .var_env = genv };
+        inline for (comptime std.enums.values(WellKnown)) |w| _ = try it.newSymbol("Symbol." ++ @tagName(w));
         global.proto = try it.intrinsic(.object_proto);
         it.this_val = .{ .object = global };
         return it;
@@ -521,6 +589,50 @@ pub const Interp = struct {
         const o = try it.a.create(Object);
         o.* = .{ .proto = proto };
         return o;
+    }
+
+    pub fn newSymbol(it: *Interp, description: ?[]const u8) Err!*Symbol {
+        const n: u32 = @intCast(it.symbols.items.len);
+        if (n == std.math.maxInt(u32)) return error.OutOfMemory;
+        const k = try it.a.alloc(u8, 5);
+        k[0..5].* = symKey(n);
+        const sy = try it.a.create(Symbol);
+        sy.* = .{ .description = description, .key = k };
+        try it.symbols.append(it.a, sy);
+        return sy;
+    }
+
+    pub fn wellKnown(it: *Interp, w: WellKnown) *Symbol {
+        return it.symbols.items[@backingInt(w)];
+    }
+
+    /// The symbol a key is, if it is one.
+    pub fn symbolOf(it: *Interp, k: []const u8) ?*Symbol {
+        if (!isSymKey(k)) return null;
+        const i = std.mem.readInt(u32, k[1..5], .little);
+        if (i >= it.symbols.items.len) return null;
+        return it.symbols.items[i];
+    }
+
+    /// The name a function defined at `key` takes (SetFunctionName).
+    pub fn keyName(it: *Interp, key: Key) Err![]const u8 {
+        switch (key) {
+            .idx => |i| return std.fmt.allocPrint(it.a, "{d}", .{i}),
+            .str => |s| {
+                const sy = it.symbolOf(s) orelse return s;
+                const d = sy.description orelse return "";
+                return std.mem.concat(it.a, u8, &.{ "[", d, "]" });
+            },
+        }
+    }
+
+    /// A key as text for messages.
+    pub fn keyText(it: *Interp, key: Key, buf: *[10]u8) []const u8 {
+        if (key.isSym()) {
+            const sy = it.symbolOf(key.str) orelse return "Symbol()";
+            return std.fmt.allocPrint(it.a, "Symbol({s})", .{sy.description orelse ""}) catch "Symbol()";
+        }
+        return key.text(buf);
     }
 
     pub fn newPlain(it: *Interp) Err!*Object {
@@ -595,8 +707,9 @@ pub const Interp = struct {
                 // A property the script set first keeps its value.
                 if (o.props.find(n.name) != null) continue;
                 var p: Prop = .{ .key = n.name, .attrs = n.attrs };
+                const fname = n.fname orelse n.name;
                 if (n.f) |f| {
-                    p.value = .{ .object = try it.newNative(f, n.len, n.name) };
+                    p.value = .{ .object = try it.newNative(f, n.len, fname) };
                 } else if (n.thrower) {
                     p.attrs.accessor = true;
                     p.attrs.writable = false;
@@ -606,8 +719,8 @@ pub const Interp = struct {
                 } else if (n.get != null or n.set != null) {
                     p.attrs.accessor = true;
                     p.attrs.writable = false;
-                    if (n.get) |g| p.getter = try it.newNative(g, 0, try std.mem.concat(it.a, u8, &.{ "get ", n.name }));
-                    if (n.set) |s| p.setter = try it.newNative(s, 1, try std.mem.concat(it.a, u8, &.{ "set ", n.name }));
+                    if (n.get) |g| p.getter = try it.newNative(g, 0, try std.mem.concat(it.a, u8, &.{ "get ", fname }));
+                    if (n.set) |s| p.setter = try it.newNative(s, 1, try std.mem.concat(it.a, u8, &.{ "set ", fname }));
                 } else if (n.value) |make| {
                     p.value = try make(it);
                 }
@@ -684,6 +797,32 @@ pub const Interp = struct {
         return null;
     }
 
+    /// IsArray.
+    pub fn isArray(_: *Interp, v: Value) Err!bool {
+        return v == .object and v.object.class == .array;
+    }
+
+    /// [[GetPrototypeOf]].
+    pub fn getProto(_: *Interp, o: *Object) Err!?*Object {
+        return o.proto;
+    }
+
+    /// [[SetPrototypeOf]] (ES2015 9.1.2): false when not extensible or
+    /// it would make a cycle.
+    pub fn setProto(it: *Interp, o: *Object, p: ?*Object) Err!bool {
+        if (o.proto == p) return true;
+        if (!o.extensible) return false;
+        var q = p;
+        var n: usize = 0;
+        while (q) |x| : (q = x.proto) {
+            if (x == o) return false;
+            n += 1;
+            if (n % 64 == 0) try it.step(1);
+        }
+        o.proto = p;
+        return true;
+    }
+
     pub fn hasProperty(it: *Interp, o: *Object, key: Key) Err!bool {
         return (try it.getProperty(o, key)) != null;
     }
@@ -729,19 +868,20 @@ pub const Interp = struct {
             },
             .number => return it.getWith(try it.intrinsic(.number_proto), key, base),
             .boolean => return it.getWith(try it.intrinsic(.boolean_proto), key, base),
+            .symbol => return it.getWith(try it.intrinsic(.symbol_proto), key, base),
             .undefined, .null => {
                 var buf: [10]u8 = undefined;
-                return it.throwError(.type_error, "cannot read property '{s}' of {s}", .{ key.text(&buf), if (base == .null) "null" else "undefined" });
+                return it.throwError(.type_error, "cannot read property '{s}' of {s}", .{ it.keyText(key, &buf), if (base == .null) "null" else "undefined" });
             },
         }
     }
 
     // [[DefineOwnProperty]]
 
-    fn reject(it: *Interp, throw: bool, key: Key, comptime why: []const u8) Err!bool {
+    pub fn reject(it: *Interp, throw: bool, key: Key, comptime why: []const u8) Err!bool {
         if (!throw) return false;
         var buf: [10]u8 = undefined;
-        return it.throwError(.type_error, "cannot " ++ why ++ " property '{s}'", .{key.text(&buf)});
+        return it.throwError(.type_error, "cannot " ++ why ++ " property '{s}'", .{it.keyText(key, &buf)});
     }
 
     pub fn defineOwn(it: *Interp, o: *Object, key: Key, desc: Desc, throw: bool) Err!bool {
@@ -1015,7 +1155,7 @@ pub const Interp = struct {
             .object => |o| return it.put(o, key, v, throw),
             .undefined, .null => {
                 var buf: [10]u8 = undefined;
-                return it.throwError(.type_error, "cannot set property '{s}' of {s}", .{ key.text(&buf), if (base == .null) "null" else "undefined" });
+                return it.throwError(.type_error, "cannot set property '{s}' of {s}", .{ it.keyText(key, &buf), if (base == .null) "null" else "undefined" });
             },
             else => {
                 const o = try it.toObject(base);
@@ -1064,6 +1204,15 @@ pub const Interp = struct {
     // they were added.
 
     pub fn ownKeys(it: *Interp, o: *Object, only_enumerable: bool) Err![]Key {
+        return it.ownKeysOf(o, only_enumerable, false);
+    }
+
+    /// [[OwnPropertyKeys]]: indices, strings, then symbols.
+    pub fn ownPropertyKeys(it: *Interp, o: *Object) Err![]Key {
+        return it.ownKeysOf(o, false, true);
+    }
+
+    fn ownKeysOf(it: *Interp, o: *Object, only_enumerable: bool, symbols: bool) Err![]Key {
         if (o.fn_pending or o.lazy.len > 0) try it.materialize(o);
         var idx: std.ArrayList(u32) = .empty;
         var strs: std.ArrayList(Key) = .empty;
@@ -1086,13 +1235,21 @@ pub const Interp = struct {
             else => {},
         }
         const dense_end = idx.items.len;
+        var syms: usize = 0;
         for (o.props.list.items) |p| {
             if (p.attrs.deleted) continue;
             if (only_enumerable and !p.attrs.enumerable) continue;
+            if (isSymKey(p.key)) {
+                syms += 1;
+                continue;
+            }
             if (num.arrayIndex(p.key)) |i| {
                 try idx.append(it.a, i);
             } else try strs.append(it.a, .{ .str = p.key });
         }
+        if (symbols and syms > 0) for (o.props.list.items) |p| {
+            if (!p.attrs.deleted and isSymKey(p.key)) try strs.append(it.a, .{ .str = p.key });
+        };
         if (idx.items.len > dense_end) std.mem.sort(u32, idx.items, {}, std.sort.asc(u32));
         const out = try it.a.alloc(Key, idx.items.len + strs.items.len);
         for (idx.items, 0..) |i, k| out[k] = .{ .idx = i };
@@ -1108,7 +1265,7 @@ pub const Interp = struct {
             .boolean => |b| b,
             .number => |x| !(x == 0 or std.math.isNan(x)),
             .string => |s| s.len > 0,
-            .object => true,
+            .symbol, .object => true,
         };
     }
 
@@ -1128,7 +1285,24 @@ pub const Interp = struct {
             return .{ .string = try std.fmt.allocPrint(it.a, "[object {s}]", .{try ustr.fromUtf8(it.a, cls)}) };
         }
         if (o.class == .list) return .{ .string = "[object XFAObject]" };
-        const h: Hint = if (hint == .default) (if (o.class == .date) .string else .number) else hint;
+        // ES2015 7.1.1: an @@toPrimitive method first.
+        const exotic = try it.get(o, Key.sym(.toPrimitive));
+        if (exotic != .undefined and exotic != .null) {
+            if (!exotic.isCallable()) return it.throwError(.type_error, "Symbol.toPrimitive is not a function", .{});
+            const hs: []const u8 = switch (hint) {
+                .default => "default",
+                .number => "number",
+                .string => "string",
+            };
+            const r = try it.call(exotic, v, &.{Value.str(hs)});
+            if (r == .object) return it.throwError(.type_error, "cannot convert object to primitive value", .{});
+            return r;
+        }
+        return it.ordinaryToPrimitive(o, if (hint == .string) .string else .number);
+    }
+
+    pub fn ordinaryToPrimitive(it: *Interp, o: *Object, h: Hint) Err!Value {
+        const v: Value = .{ .object = o };
         const order = if (h == .string) [2][]const u8{ "toString", "valueOf" } else [2][]const u8{ "valueOf", "toString" };
         for (order) |name| {
             const f = try it.get(o, .{ .str = name });
@@ -1147,12 +1321,28 @@ pub const Interp = struct {
             .boolean => |b| if (b) 1 else 0,
             .number => |x| x,
             .string => |s| num.stringToNumber(s),
+            .symbol => it.throwError(.type_error, "cannot convert a Symbol value to a number", .{}),
             .object => it.toNumber(try it.toPrimitive(v, .number)),
         };
     }
 
     pub fn toInteger(it: *Interp, v: Value) Err!f64 {
         return num.toInteger(try it.toNumber(v));
+    }
+
+    /// ToLength (ES2015 7.1.15).
+    pub fn toLength(it: *Interp, v: Value) Err!f64 {
+        const n = try it.toInteger(v);
+        if (n <= 0) return 0;
+        return @min(n, 9007199254740991.0);
+    }
+
+    /// GetPrototypeFromConstructor: the "prototype" of the constructor
+    /// `new` was applied to, else the intrinsic one.
+    pub fn protoFromCtor(it: *Interp, new_target: *Object, default: Intrinsic) Err!*Object {
+        const p = try it.get(new_target, .{ .str = "prototype" });
+        if (p == .object) return p.object;
+        return it.intrinsic(default);
     }
 
     pub fn toInt32(it: *Interp, v: Value) Err!i32 {
@@ -1172,6 +1362,7 @@ pub const Interp = struct {
             .boolean => |b| if (b) "true" else "false",
             .number => |x| try num.toString(it.a, x),
             .string => |s| s,
+            .symbol => it.throwError(.type_error, "cannot convert a Symbol value to a string", .{}),
             .object => it.toString(try it.toPrimitive(v, .string)),
         };
     }
@@ -1198,6 +1389,12 @@ pub const Interp = struct {
                 o.data = .{ .prim = v };
                 return o;
             },
+            .symbol => {
+                const o = try it.newObject(try it.intrinsic(.symbol_proto));
+                o.class = .symbol;
+                o.data = .{ .prim = v };
+                return o;
+            },
         }
     }
 
@@ -1208,13 +1405,18 @@ pub const Interp = struct {
                 return Key.of(try num.toString(it.a, x));
             },
             .string => |s| return Key.of(s),
-            else => return Key.of(try it.toString(try it.toPrimitive(v, .string))),
+            .symbol => |sy| return .{ .str = sy.key },
+            else => {
+                const p = try it.toPrimitive(v, .string);
+                if (p == .symbol) return .{ .str = p.symbol.key };
+                return Key.of(try it.toString(p));
+            },
         }
     }
 
     pub fn keyValue(it: *Interp, k: Key) Err!Value {
         return switch (k) {
-            .str => |s| Value.str(s),
+            .str => |s| if (it.symbolOf(s)) |sy| .{ .symbol = sy } else Value.str(s),
             .idx => |i| Value.str(try std.fmt.allocPrint(it.a, "{d}", .{i})),
         };
     }
@@ -1226,6 +1428,7 @@ pub const Interp = struct {
             .boolean => "boolean",
             .number => "number",
             .string => "string",
+            .symbol => "symbol",
             .object => |o| if (o.callable()) "function" else "object",
         };
     }
@@ -1348,10 +1551,22 @@ pub const Interp = struct {
         }
     }
 
+    /// InstanceofOperator (ES2015 12.9.4): @@hasInstance first.
     pub fn instanceOf(it: *Interp, v: Value, f: Value) Err!bool {
-        if (f != .object or !f.object.callable()) return it.throwError(.type_error, "right-hand side of instanceof is not callable", .{});
-        var fo = f.object;
-        while (fo.data.func == .bound) fo = fo.data.func.bound.target;
+        if (f != .object) return it.throwError(.type_error, "right-hand side of instanceof is not an object", .{});
+        const h = try it.get(f.object, Key.sym(.hasInstance));
+        if (h != .undefined and h != .null) {
+            if (!h.isCallable()) return it.throwError(.type_error, "Symbol.hasInstance is not a function", .{});
+            return toBoolean(try it.call(h, f, &.{v}));
+        }
+        if (!f.object.callable()) return it.throwError(.type_error, "right-hand side of instanceof is not callable", .{});
+        return it.ordinaryHasInstance(f, v);
+    }
+
+    pub fn ordinaryHasInstance(it: *Interp, f: Value, v: Value) Err!bool {
+        if (!f.isCallable()) return false;
+        const fo = f.object;
+        if (fo.data.func == .bound) return it.instanceOf(v, .{ .object = fo.data.func.bound.target });
         if (v != .object) return false;
         const pv = try it.get(fo, .{ .str = "prototype" });
         if (pv != .object) return it.throwError(.type_error, "function has non-object prototype in instanceof check", .{});
@@ -1489,6 +1704,7 @@ pub const Interp = struct {
             .boolean => |b| .{ .boolean = b },
             .number => |x| .{ .number = x },
             .string => |s| .{ .string = try ustr.toUtf8(it.a, s) },
+            .symbol => it.throwError(.type_error, "cannot convert a Symbol value to a string", .{}),
             .object => |o| switch (o.data) {
                 .host => |r| .{ .ref = r },
                 .list => |refs| .{ .list = refs },
@@ -1562,6 +1778,7 @@ pub fn strictEquals(x: Value, y: Value) bool {
         .boolean => |b| y == .boolean and y.boolean == b,
         .number => |n| y == .number and y.number == n,
         .string => |s| y == .string and std.mem.eql(u8, s, y.string),
+        .symbol => |sy| y == .symbol and y.symbol == sy,
         .object => |o| y == .object and y.object == o,
     };
 }

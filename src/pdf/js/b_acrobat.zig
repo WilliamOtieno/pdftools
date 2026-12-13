@@ -64,6 +64,12 @@ fn appAlert(it: *Interp, c: *const Call) Err!Value {
 
 pub const list = [_]Native{
     method("item", listItem, 1),
+    // As an array's.
+    .{ .name = I.WellKnown.iterator.key(), .value = struct {
+        fn f(it: *Interp) Err!Value {
+            return it.get(try it.intrinsic(.array_proto), I.Key.of("values"));
+        }
+    }.f },
 };
 
 fn listItem(it: *Interp, c: *const Call) Err!Value {

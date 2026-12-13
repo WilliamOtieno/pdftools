@@ -19,6 +19,7 @@ const Desc = I.Desc;
 pub const natives = [_]Native{
     B.method("parse", parse, 2),
     B.method("stringify", stringify, 3),
+    B.tag("JSON"),
 };
 
 // parse
@@ -282,9 +283,9 @@ const Stringifier = struct {
             .number => |x| try s.append(if (std.math.isFinite(x)) try num.toString(it.a, x) else "null"),
             .object => |o| {
                 if (o.callable()) return false;
-                if (o.class == .array) try s.array(o) else try s.object(o);
+                if (try it.isArray(v)) try s.array(o) else try s.object(o);
             },
-            .undefined => return false,
+            .undefined, .symbol => return false,
         }
         return true;
     }

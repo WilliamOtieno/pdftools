@@ -49,18 +49,33 @@ pub const proto = [_]Native{
     method("keys", keys, 0),
     method("values", values, 0),
     method("entries", entries, 0),
+    // The same function as values.
+    .{ .name = I.WellKnown.iterator.key(), .value = struct {
+        fn f(it: *Interp) Err!Value {
+            return it.get(try it.intrinsic(.array_proto), I.Key.of("values"));
+        }
+    }.f },
+    .{ .name = I.WellKnown.unscopables.key(), .attrs = .{ .configurable = true }, .value = unscopables },
 };
+
+fn unscopables(it: *Interp) Err!Value {
+    const o = try it.newObject(null);
+    for ([_][]const u8{ "copyWithin", "entries", "fill", "find", "findIndex", "keys", "values" }) |n|
+        _ = try o.props.add(it.a, .{ .key = n, .value = Value.bool_(true), .attrs = I.Attrs.all });
+    return .{ .object = o };
+}
 
 /// %ArrayIteratorPrototype% (ES2015 22.1.5.2).
 pub const iterator_proto = [_]Native{
     method("next", iteratorNext, 0),
+    B.tag("Array Iterator"),
 };
 
 fn keys(it: *Interp, c: *const Call) Err!Value {
     return makeIterator(it, c, .keys);
 }
 
-fn values(it: *Interp, c: *const Call) Err!Value {
+pub fn values(it: *Interp, c: *const Call) Err!Value {
     return makeIterator(it, c, .values);
 }
 
@@ -75,7 +90,7 @@ fn makeIterator(it: *Interp, c: *const Call, kind: I.IterKind) Err!Value {
     return .{ .object = o };
 }
 
-fn iteratorNext(it: *Interp, c: *const Call) Err!Value {
+pub fn iteratorNext(it: *Interp, c: *const Call) Err!Value {
     if (c.this != .object or c.this.object.data != .array_iter) return it.throwError(.type_error, "next called on an object that is not an array iterator", .{});
     const st = &c.this.object.data.array_iter;
     const o = st.target orelse return iterResult(it, .undefined, true);
@@ -117,9 +132,8 @@ pub fn construct(it: *Interp, c: *const Call) Err!Value {
     return .{ .object = try it.newArray(c.args) };
 }
 
-fn isArray(_: *Interp, c: *const Call) Err!Value {
-    const v = c.arg(0);
-    return Value.bool_(v == .object and v.object.class == .array);
+fn isArray(it: *Interp, c: *const Call) Err!Value {
+    return Value.bool_(try it.isArray(c.arg(0)));
 }
 
 // Helpers
@@ -182,12 +196,26 @@ fn callbackArg(it: *Interp, c: *const Call) Err!Value {
 
 /// ArraySpeciesCreate without species: the constructor of an array
 /// is still read, and must be an object or undefined.
+/// ArraySpeciesCreate (ES2015 9.4.2.3).
 fn speciesCreate(it: *Interp, o: *Object, n: f64) Err!*Object {
-    if (o.class == .array) {
-        const ctor = try it.get(o, .{ .str = "constructor" });
-        if (ctor != .undefined and ctor != .object) return it.throwError(.type_error, "the constructor of an array is not an object", .{});
+    if (!try it.isArray(.{ .object = o })) return newArrayOfLength(it, n);
+    var ctor = try it.get(o, .{ .str = "constructor" });
+    if (ctor == .object) {
+        ctor = try it.get(ctor.object, I.Key.sym(.species));
+        if (ctor == .null) ctor = .undefined;
     }
-    return newArrayOfLength(it, n);
+    if (ctor == .undefined) return newArrayOfLength(it, n);
+    if (ctor != .object or !ctor.object.isCtor()) return it.throwError(.type_error, "the species of an array is not a constructor", .{});
+    const r = try it.construct(ctor.object, &.{Value.num(n)});
+    if (r != .object) return it.throwError(.type_error, "the species constructor made no object", .{});
+    return r.object;
+}
+
+fn isConcatSpreadable(it: *Interp, v: Value) Err!bool {
+    if (v != .object) return false;
+    const s = try it.get(v.object, I.Key.sym(.isConcatSpreadable));
+    if (s != .undefined) return Interp.toBoolean(s);
+    return it.isArray(v);
 }
 
 fn newArrayOfLength(it: *Interp, n: f64) Err!*Object {
@@ -203,7 +231,7 @@ fn toString(it: *Interp, c: *const Call) Err!Value {
     const o = try it.toObject(c.this);
     const f = try it.get(o, .{ .str = "join" });
     if (f.isCallable()) return it.call(f, .{ .object = o }, &.{});
-    return Value.str(try std.fmt.allocPrint(it.a, "[object {s}]", .{B.className(o)}));
+    return B.objectToString(it, .{ .object = o });
 }
 
 fn toLocaleString(it: *Interp, c: *const Call) Err!Value {
@@ -231,7 +259,7 @@ fn concat(it: *Interp, c: *const Call) Err!Value {
     var i: usize = 0;
     while (i <= c.args.len) : (i += 1) {
         const e: Value = if (i == 0) .{ .object = o } else c.args[i - 1];
-        if (e == .object and e.object.class == .array) {
+        if (try isConcatSpreadable(it, e)) {
             const eo = e.object;
             const len = try lengthOf(it, eo);
             if (n + len > 9007199254740991.0) return it.throwError(.type_error, "array too long", .{});
