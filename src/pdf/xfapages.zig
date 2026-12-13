@@ -1742,12 +1742,10 @@ pub const ImageSource = struct {
                     const p = spec.parms orelse break :blk out;
                     break :blk filters.applyPredictor(s.a, out, p) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
                 },
-                // Only when all they could expand to fits: LZW gives up to
-                // 4,096 bytes a code, run-length 128 a pair of bytes.
+                // Stopped at the limit too.
                 .lzw, .run_length => blk: {
-                    const most = if (spec.filter == .lzw) cur.len *| 4096 else cur.len *| 64;
-                    if (most > max) return null;
-                    break :blk (filters.decodeChain(s.a, cur, &.{spec}) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null).data;
+                    var spent: usize = 0;
+                    break :blk (filters.decodeChainMetered(s.a, cur, &.{spec}, max, &spent) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null).data;
                 },
                 // Hex, ASCII85: shorter than what they decode.
                 else => (filters.decodeChain(s.a, cur, &.{spec}) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null).data,
@@ -2663,6 +2661,76 @@ test "images: read and embedded once however many names lead to them, within the
     // As many images embedded for 30 draws as for one.
     try testing.expect(counts[0] > 0);
     try testing.expectEqual(counts[0], counts[1]);
+}
+
+test "images: LZW and run-length streams are decoded up to the limit, whatever they could expand to" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const doc = try openTemplate(gpa, "<subform name=\"form1\"><pageSet><pageArea name=\"P\"><contentArea w=\"8in\" h=\"10in\"/></pageArea></pageSet></subform>");
+    defer doc.deinit();
+    const da = doc.allocator();
+
+    var prng: std.Random.DefaultPrng = .init(7);
+    const data = try a.alloc(u8, 1 << 20);
+    prng.random().bytes(data);
+
+    // Run-length literals: about as long as the data, though a run-length
+    // stream that long could expand to 64 MiB.
+    var rl: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < data.len) : (i += 128) {
+        try rl.append(a, 127);
+        try rl.appendSlice(a, data[i..][0..128]);
+    }
+    try rl.append(a, 128);
+    // LZW of 64 KiB as 9-bit literal codes, cleared every 250 so that the
+    // code width stays at 9: 72 KiB that could expand to 288 MiB.
+    const lzw_data = data[0 .. 64 << 10];
+    var lzw: std.ArrayList(u8) = .empty;
+    var acc: u32 = 0;
+    var bits: u5 = 0;
+    const put = struct {
+        fn code(l: *std.ArrayList(u8), al: std.mem.Allocator, ac: *u32, nb: *u5, c: u9) !void {
+            ac.* = (ac.* << 9) | c;
+            nb.* += 9;
+            while (nb.* >= 8) {
+                nb.* -= 8;
+                try l.append(al, @truncate(ac.* >> nb.*));
+            }
+        }
+    }.code;
+    for (lzw_data, 0..) |b, k| {
+        if (k % 250 == 0) try put(&lzw, a, &acc, &bits, 256);
+        try put(&lzw, a, &acc, &bits, b);
+    }
+    try put(&lzw, a, &acc, &bits, 257);
+    if (bits > 0) try lzw.append(a, @truncate(acc << (8 - bits)));
+    // A run-length bomb: each pair of bytes makes 128.
+    const bomb = try a.alloc(u8, 40_000);
+    for (0..bomb.len / 2) |k| bomb[2 * k ..][0..2].* = .{ 129, 'x' };
+
+    var names: std.ArrayList(Object) = .empty;
+    for ([_][]const u8{ "rl", "lzw", "bomb" }, [_][]const u8{ "RunLengthDecode", "LZWDecode", "RunLengthDecode" }, [_][]const u8{ rl.items, lzw.items, bomb }) |n, f, bytes| {
+        const sd = try Dict.create(da);
+        try sd.put(da, "Filter", .{ .name = f });
+        try names.append(da, Object.str(n));
+        try names.append(da, .{ .ref = try doc.addStream(sd, try da.dupe(u8, bytes)) });
+    }
+    const tree = try Dict.create(da);
+    try tree.put(da, "Names", try Object.newArray(da, names.items));
+    const nd = try Dict.create(da);
+    try nd.put(da, "XFAImages", .{ .dict = tree });
+    try (try doc.catalog()).put(da, "Names", .{ .dict = nd });
+
+    var src: ImageSource = .{ .doc = doc, .a = a, .opts = .{} };
+    try testing.expectEqualSlices(u8, data, (try src.href("rl", max_image_text)).?);
+    try testing.expectEqualSlices(u8, lzw_data, (try src.href("lzw", max_image_text)).?);
+    // 2.5 MB, past a 1 MiB limit: stopped there, and nothing taken from the budget.
+    const left = src.left;
+    try testing.expect(try src.href("bomb", 1 << 20) == null);
+    try testing.expectEqual(left, src.left);
 }
 
 test "images: files under the directory are read only when they are images" {
