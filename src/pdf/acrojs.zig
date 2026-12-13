@@ -505,9 +505,13 @@ pub const State = struct {
     }
 
     /// Why the context's objects were not kept (null: they were).
-    pub fn tooLarge(st: *const State) ?[]const u8 {
+    pub fn notKept(st: *const State) ?[]const u8 {
         if (st.saved.complete) return null;
-        return if (st.saved.over == .bytes) state_bytes_text else state_values_text;
+        return switch (st.saved.over orelse .values) {
+            .values => state_values_text,
+            .bytes => state_bytes_text,
+            .unsupported => state_unsupported_text,
+        };
     }
 
     fn hasTimer(st: *const State, id: u32) bool {
@@ -523,6 +527,7 @@ var state_clock: std.atomic.Value(u64) = .init(0);
 const state_limits: js.Saved.Limits = .{};
 const state_values_text = std.fmt.comptimePrint("more than {d} values", .{state_limits.values});
 const state_bytes_text = std.fmt.comptimePrint("more than {d} MB of text", .{state_limits.bytes >> 20});
+const state_unsupported_text = "a generator was running, or a built-in function held a state that cannot be copied";
 
 /// What a restore changed of the timers: those to set again (the client
 /// schedules them) and those gone; and what it could not put back.
@@ -651,8 +656,8 @@ pub const Session = struct {
         s.next_timer = @max(s.next_timer, st.next_timer);
         s.calc_enabled = st.calc_enabled;
         var notes: std.ArrayList([]const u8) = .empty;
-        if (st.tooLarge()) |why| {
-            try notes.append(a, try std.fmt.allocPrint(a, "the form scripts' objects at that point were too large to keep ({s}): their variables were left as they are", .{why}));
+        if (st.notKept()) |why| {
+            try notes.append(a, try std.fmt.allocPrint(a, "the form scripts' objects at that point could not be kept ({s}): their variables were left as they are", .{why}));
         } else if (s.ctx) |ctx| {
             // A context that cannot take it back is made again, and gets it then.
             if (ctx.restore(&st.saved, a, s.hostNames())) |got| {
@@ -1156,11 +1161,11 @@ pub const Runner = struct {
     }
 
     /// A context made again gets the state kept: the scripts' objects, or a
-    /// note when they were too large to keep.
+    /// note when they could not be kept.
     fn putBack(r: *Runner, st: *State) !void {
         const s = r.sess;
-        if (st.tooLarge()) |why| {
-            try r.note(.warning, "the form's scripts were loaded again, but their objects were too large to keep ({s}): their variables are as the document's scripts set them", .{why});
+        if (st.notKept()) |why| {
+            try r.note(.warning, "the form's scripts were loaded again, but their objects could not be kept ({s}): their variables are as the document's scripts set them", .{why});
             return;
         }
         const got = try s.ctx.?.restore(&st.saved, r.a, s.hostNames());
@@ -1858,8 +1863,8 @@ pub const Runner = struct {
                 s.started = false;
             } else if (s.ctx) |ctx| if (s.state) |st| {
                 // What the dropped run changed of the scripts' data goes.
-                if (st.tooLarge()) |why| {
-                    try r.note(.warning, "the form scripts' objects were too large to keep ({s}): what the run asked again changed of them stays", .{why});
+                if (st.notKept()) |why| {
+                    try r.note(.warning, "the form scripts' objects could not be kept ({s}): what the run asked again changed of them stays", .{why});
                 } else if (ctx.restore(&st.saved, r.a, s.hostNames())) |got| {
                     if (try lostNote(r.a, got)) |n| try r.note(.warning, "{s}", .{n});
                 } else |_| s.dropContext();
@@ -4672,11 +4677,11 @@ test "undo puts back the whole state: objects made by constructors, functions, f
     const big = ed.sess.current().?;
     defer big.release();
     try testing.expect(!big.saved.complete);
-    try testing.expect(big.tooLarge() != null);
+    try testing.expect(big.notKept() != null);
     _ = try ed.sess.restore(at1, a);
     r = try ed.sess.restore(big, a);
     try testing.expectEqual(@as(usize, 1), r.notes.len);
-    try testing.expect(std.mem.indexOf(u8, r.notes[0], "too large to keep (more than 65536 values)") != null);
+    try testing.expect(std.mem.indexOf(u8, r.notes[0], "could not be kept (more than 65536 values)") != null);
     _ = try ed.event(.{ .kind = .mouse_up, .field = "add" }, &.{});
     try testing.expectEqualStrings("v1 2 true undefined", try ed.value("out"));
     // A context made again when the state was too large to keep: the
@@ -4684,7 +4689,7 @@ test "undo puts back the whole state: objects made by constructors, functions, f
     _ = try ed.event(.{ .kind = .mouse_up, .field = "big" }, &.{});
     ed.sess.evict();
     const again = try ed.event(.{ .kind = .mouse_up, .field = "add" }, &.{});
-    try testing.expect(testHasNote(again.notes, "too large to keep"));
+    try testing.expect(testHasNote(again.notes, "could not be kept"));
     try testing.expect(!testHasNote(again.notes, "variables kept"));
     try testing.expectEqualStrings("v1 1 true undefined", try ed.value("out"));
 }

@@ -451,14 +451,21 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
             constructors with their prototypes, functions with the variables they close over, those
             <code>eval</code> and the <code>Function</code> constructor made, getters and setters, each
             property's attributes, so that frozen and sealed objects stay so, dates, regular expressions,
-            what scripts added to the built-in objects, and where <code>Math.random</code> is) is as it
+            what scripts added to the built-in objects, and where <code>Math.random</code> is; and of
+            ECMAScript 2015: symbols, those of <code>Symbol.for</code> too, classes with their
+            <code>super</code>, <code>Map</code> and <code>Set</code> with their entries in order and
+            their iterators, the entries of <code>WeakMap</code> and <code>WeakSet</code> whose keys are
+            kept, promises (settled or not, with what waits on them and the jobs not run yet), proxies,
+            revoked ones too, <code>ArrayBuffer</code>s with their bytes, typed arrays and
+            <code>DataView</code>s, and generators where they stopped) is as it
             was, with the same objects shared as before; variables and functions defined since are gone,
             and a function defined again is the one of then. Field and document objects are kept as
             references (to the same fields), not copied, with the properties scripts set on them. Timers set since stop, and those stopped since
             run again. A run dropped at a question changes nothing of them.</li>
           <li>A state is kept whole or not at all: up to 65536 values (objects, scopes, properties,
             array elements and variables) and 4 MB of text (strings, names, and the source of the scripts
-            whose functions are kept; the editor's own script library is not copied). Past that, the
+            whose functions are kept, and the bytes of <code>ArrayBuffer</code>s; the editor's own
+            script library is not copied). Past that, or when a generator is running at that point, the
             state of that step is not kept, and undoing or redoing to it leaves the scripts' variables as
             they are, which the status line says. The scripts of all open documents, with the states undo
             keeps for them, take up to 256 MB (<code>serve --script-memory</code>): past it, the oldest
@@ -1048,7 +1055,7 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>POST /api/docs/:id/download</code></td><td>JSON <code>{object_streams, uncompress, name, encrypt: {user_password, owner_password, method (rc4_40, rc4_128, aes_128, aes_256), print, print_high, copy, modify, annotate, fill_forms, assemble, accessibility}}</code></td></tr>
             <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below. Edits of a signed document are appended as an incremental update, so its signatures stay valid; the reply has <code>warnings</code> when the file is damaged and has to be rewritten, when the edit is a change a certification or field lock does not permit (<a href="#modifications">Changes after signing</a>), and when it takes signed fields out of the form</td></tr>
             <tr><td><code>POST /api/docs/:id/events</code></td><td>run the form's scripts for an event (focus, a click, a keystroke, a page, saving); see <a href="#api-events">Form events</a></td></tr>
-            <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code>. The form's scripts go back with the document: the reply's <code>script</code> has the timers to set and those cleared (see <a href="#api-events">Form events</a>), and its <code>notes</code> say when the scripts' state of that step was not kept (too large, or dropped to save memory)</td></tr>
+            <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code>. The form's scripts go back with the document: the reply's <code>script</code> has the timers to set and those cleared (see <a href="#api-events">Form events</a>), and its <code>notes</code> say when the scripts' state of that step was not kept (too large, a state that cannot be copied, or dropped to save memory)</td></tr>
             <tr><td><code>GET /api/docs/:id/text?page=N</code></td><td><code>{page, text}</code>, or <code>{pages: [...]}</code> without <code>page</code></td></tr>
             <tr><td><code>GET /api/docs/:id/content?page=N</code></td><td>what page <code>N</code> (zero-based) draws itself: <code>{page, version, editable, objects: [{id, kind, bbox, lines?}]}</code>. <code>kind</code> is <code>text</code>, <code>path</code>, <code>image</code>, <code>form</code> (a form XObject, edited as a whole), <code>shading</code> or <code>group</code>; <code>lines</code> are <code>{id, text, font, base_font, size, color, origin, dir, bbox, editable, reason?, full_font}</code>. The ids are valid for that <code>version</code> only; see <a href="#editor-content">Editing page content</a></td></tr>
             <tr><td><code>GET /api/docs/:id/render?page=N&amp;dpi=D</code></td><td>page <code>N</code> (zero-based, default 0) rendered as a PNG at <code>D</code> dpi (default 72, or <code>scale=F</code> for 72&times;F); <code>annots=0</code> leaves out annotations, <code>gray=1</code> gives grayscale. Pages over 50 megapixels get 422 <code>PageTooLarge</code>. The pages of an XFA-only form are its laid out pages, as <code>pdftools render</code> draws them</td></tr>
