@@ -439,15 +439,26 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
             is closed.</li>
           <li>The document's scripts and open action run once, when the editor opens the document, and
             their context is kept while it is open (for the variables of the document's scripts, timers and
-            <code>event.source</code>), up to 32 MB, and those of all open documents up to 256 MB
-            (<code>serve --script-memory</code>): past it, the scripts of the documents used least
-            recently are unloaded, and loaded again when you go back to them, which the status line
-            says. When a context is made again, the document's scripts run again quietly, without
-            alerts or changes, and get back the data the scripts' variables held. Changes the scripts make
-            one after the other are one step to undo. Undo and redo take the scripts back with the
-            document: their variables hold what they held then (the data in them: numbers, strings, dates,
-            and arrays and objects of them; functions stay as they are), timers set since stop and those
-            stopped since run again. A run dropped at a question changes no variable.</li>
+            <code>event.source</code>), up to 32 MB. Changes the scripts make one after the other are one
+            step to undo. Undo and redo take the scripts back with the document, to the state they had
+            then: all they reach from the global scope (their variables and functions, objects and arrays,
+            objects made by constructors with their prototypes, functions with the variables they close
+            over, dates, regular expressions, and what scripts added to the built-in prototypes) is as it
+            was, with the same objects shared as before; variables and functions defined since are gone,
+            and a function defined again is the one of then. Field and document objects are kept as
+            references (to the same fields), not copied. Timers set since stop, and those stopped since
+            run again. A run dropped at a question changes nothing of them.</li>
+          <li>A state is kept whole or not at all: up to 65536 values (objects, scopes, properties,
+            array elements and variables) and 4 MB of text (strings, names, and the source of the scripts
+            whose functions are kept; the editor's own script library is not copied). Past that, the
+            state of that step is not kept, and undoing or redoing to it leaves the scripts' variables as
+            they are, which the status line says. The scripts of all open documents, with the states undo
+            keeps for them, take up to 256 MB (<code>serve --script-memory</code>): past it, the oldest
+            states undo keeps are dropped first (undoing to their steps says so, and leaves the
+            variables as they are), then the scripts of the documents used least recently are unloaded,
+            and loaded again when you go back to them, which the status line says. When a context is
+            made again, the document's scripts run again quietly, without alerts or changes, and the
+            state is put back.</li>
           <li>A text field with a format script shows its formatted text (<code>$1,234.50</code>) while
             it does not have the focus, and its value (<code>1234.5</code>) while you edit it; the value is
             what is filled in.</li>
@@ -756,7 +767,7 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>POST /api/docs/:id/download</code></td><td>JSON <code>{object_streams, uncompress, name, encrypt: {user_password, owner_password, method (rc4_40, rc4_128, aes_128, aes_256), print, print_high, copy, modify, annotate, fill_forms, assemble, accessibility}}</code></td></tr>
             <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below</td></tr>
             <tr><td><code>POST /api/docs/:id/events</code></td><td>run the form's scripts for an event (focus, a click, a keystroke, a page, saving); see <a href="#api-events">Form events</a></td></tr>
-            <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code>. The form's scripts go back with the document: the reply's <code>script</code> has the timers to set and those cleared (see <a href="#api-events">Form events</a>)</td></tr>
+            <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code>. The form's scripts go back with the document: the reply's <code>script</code> has the timers to set and those cleared (see <a href="#api-events">Form events</a>), and its <code>notes</code> say when the scripts' state of that step was not kept (too large, or dropped to save memory)</td></tr>
             <tr><td><code>GET /api/docs/:id/text?page=N</code></td><td><code>{page, text}</code>, or <code>{pages: [...]}</code> without <code>page</code></td></tr>
             <tr><td><code>GET /api/docs/:id/content?page=N</code></td><td>what page <code>N</code> (zero-based) draws itself: <code>{page, version, editable, objects: [{id, kind, bbox, lines?}]}</code>. <code>kind</code> is <code>text</code>, <code>path</code>, <code>image</code>, <code>form</code> (a form XObject, edited as a whole), <code>shading</code> or <code>group</code>; <code>lines</code> are <code>{id, text, font, base_font, size, color, origin, dir, bbox, editable, reason?, full_font}</code>. The ids are valid for that <code>version</code> only; see <a href="#editor-content">Editing page content</a></td></tr>
             <tr><td><code>GET /api/docs/:id/render?page=N&amp;dpi=D</code></td><td>page <code>N</code> (zero-based, default 0) rendered as a PNG at <code>D</code> dpi (default 72, or <code>scale=F</code> for 72&times;F); <code>annots=0</code> leaves out annotations, <code>gray=1</code> gives grayscale. Pages over 50 megapixels get 422 <code>PageTooLarge</code></td></tr>
@@ -773,9 +784,10 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           30 seconds, and an idle connection is closed then; a client may not pause for more than 60 seconds
           while it sends a body (these two timeouts do not apply on Windows yet); up to 256 documents can be
           open (more get 503 <code>TooManyDocuments</code>); the form scripts of each take up to 32 MB, and
-          of all up to 256 MB (<code>serve --script-memory</code>), past which those of the documents
-          used least recently are unloaded and loaded again when needed (the reply that loads them has a
-          note).</p>
+          of all up to 256 MB with the states undo keeps for them (<code>serve --script-memory</code>),
+          past which the oldest states undo keeps are dropped first (the undo or redo reply that comes to
+          their step has a note), then the scripts of the documents used least recently are unloaded and
+          loaded again when needed (the reply that loads them has a note).</p>
 
         <h3 id="api-ops">Edit operations</h3>
         <p><code>POST /api/docs/:id/ops</code> takes one op object or a batch:</p>

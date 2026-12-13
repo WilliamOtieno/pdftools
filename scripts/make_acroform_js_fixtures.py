@@ -59,9 +59,12 @@ events.pdf: the events of the editor's Fill form tool, on two pages.
                     the file name (doc.documentFileName)
   printed           set by the document's WillPrint and DidPrint scripts,
                     which count the prints in a variable
-  count, counted    push button: counts its clicks in a variable of the
-                    document's scripts and writes the count into counted
-                    (undo takes the variable back with the field)
+  count, counted    push button: counts its clicks with an object of the
+                    document's scripts made by a constructor (Tally) and
+                    writes the count into counted with the function label
+                    (undo takes the object back with the field)
+  shout             push button: defines label again, to shout the count
+                    (undo puts the first label back)
   The document-level script "init" alerts a welcome (once per editor
   session) and counts its runs into runs.
   Page 2: its open action counts visits and sets a timer (setTimeOut,
@@ -435,8 +438,9 @@ c.textColor = color.red;"""))
     f.text(0, "runs", "Document scripts", extra="/Ff 1")
     f.button(0, "next", "Next page", "<< /S /Named /N /NextPage >>")
     f.text(0, "printed", "Printing", extra="/Ff 1")
-    f.button(0, "count", "Count clicks", js('count++;\nthis.getField("counted").value = "clicked " + count + " time(s)";'))
+    f.button(0, "count", "Count clicks", js('count = tally.up();\nthis.getField("counted").value = label(count);'))
     f.text(0, "counted", "Clicks", extra="/Ff 1")
+    f.button(0, "shout", "Shout the count", js('label = function (n) { return "CLICKED " + n + " TIMES"; };\nthis.getField("counted").value = label(count);'))
     f.text(1, "visits", "Visits to this page", extra="/Ff 1")
     f.text(1, "later", "Two seconds later", extra="/Ff 1")
     f.text(1, "left", "Left at", extra="/Ff 1")
@@ -474,6 +478,10 @@ app.setTimeOut("this.getField('later').value = 'Filled 2 seconds after page 2 op
         "C": 'this.getField("left").value = "Page " + (this.pageNum + 1) + " was left at " + util.printd("HH:MM:ss", new Date());',
     }
     init = """var ticks = 0, clock = null, prints = 0, count = 0;
+function Tally() { this.n = 0; }
+Tally.prototype.up = function () { return ++this.n; };
+var tally = new Tally();
+function label(n) { return "clicked " + n + " time(s)"; }
 var runs = (typeof runs == "number" ? runs : 0) + 1;
 this.getField("runs").value = "ran " + runs + " time(s)";
 app.alert("This form runs its scripts in the editor.", 3, 0, "Welcome");"""

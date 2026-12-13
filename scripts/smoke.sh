@@ -457,6 +457,13 @@ grep -q '^FieldValue: clicked 2 time(s)$' <<< "$(event_fields)" || fail "serve u
 grep -q '"timers":\[{"id":1,"ms":1000,"repeat":true}\]' <<< "$(event '{"event":"MouseUp","field":"clock"}')" || fail "serve events: no timer"
 grep -q '"script":{"dialogs":\[\],"timers":\[\],"cleared":\[1\]}' <<< "$(curl -sf -X POST "$url/api/docs/$id/undo")" || fail "serve undo: the timer set since was not cleared"
 grep -q '"script":{"dialogs":\[\],"timers":\[{"id":1,"ms":1000,"repeat":true}\],"cleared":\[\]}' <<< "$(curl -sf -X POST "$url/api/docs/$id/redo")" || fail "serve redo: the timer was not set again"
+# ... and their functions: one defined again is the first again.
+curl -sf -H "$json" -d '{"op":"fill","values":{"name":"Bob"}}' "$url/api/docs/$id/ops" > /dev/null
+event '{"event":"MouseUp","field":"shout"}' > /dev/null
+grep -q '^FieldValue: CLICKED 2 TIMES$' <<< "$(event_fields)" || fail "serve events: the function was not defined again"
+curl -sf -X POST "$url/api/docs/$id/undo" > /dev/null
+event '{"event":"MouseUp","field":"count"}' > /dev/null
+grep -q '^FieldValue: clicked 3 time(s)$' <<< "$(event_fields)" || fail "serve undo: the function defined again was not put back"
 # A first event that is not Open: the document's scripts run before it, and
 # the answers are the event's.
 id=$(curl -sf --data-binary "@$events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -494,6 +501,10 @@ grep -q "unloaded to save memory" <<< "$resp" || fail "serve --script-memory: no
 curl -sf "$url2/api/docs/$a/pdf" -o "$out/served_a.pdf"
 grep -q '^FieldValue: clicked 2 time(s)$' <<< "$("$bin" fields "$out/served_a.pdf" | tr -d '\r')" || fail "serve --script-memory: the variables were not kept"
 if grep -q "unloaded to save memory" <<< "$(event2 "$a" '{"event":"MouseUp","field":"count"}')"; then fail "serve --script-memory: unloaded while in use"; fi
+# The states undo keeps count too: the oldest are dropped, and undo says so.
+curl -sf -H "$json" -d '{"op":"fill","values":{"name":"Ann"}}' "$url2/api/docs/$a/ops" > /dev/null
+event2 "$a" '{"event":"MouseUp","field":"count"}' > /dev/null
+grep -q "dropped to keep their memory within --script-memory" <<< "$(curl -sf -X POST "$url2/api/docs/$a/undo")" || fail "serve --script-memory: undo did not say the state was dropped"
 kill "$server2" 2>/dev/null || true
 wait "$server2" 2>/dev/null || true
 echo "ok   serve --script-memory"

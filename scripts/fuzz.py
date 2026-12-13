@@ -622,9 +622,11 @@ def load_seeds(kind, binary, dirs, work):
 
 def serve_events(binary, case_path, timeout, max_rss):
     """Start the editor's server, open the case and send it the form events
-    of its fields, pages and document, items picked from lists, undo and
-    redo (the scripts' state goes back), and a second copy that takes the
-    first one's script memory (--script-memory 1: unloaded, loaded again).
+    of its fields, pages and document, items picked from lists (several at
+    once too, as arrays), fills of single values and arrays, undo and redo
+    (the scripts' state goes back, or its step says it was dropped), and a
+    second copy that takes the first one's script memory (--script-memory
+    1: states dropped, scripts unloaded and loaded again).
     A finding when the server dies, does not answer in time, or grows
     above max_rss."""
     errs = tempfile.TemporaryFile()
@@ -688,19 +690,24 @@ def serve_events(binary, case_path, timeout, max_rss):
                     body.update(value=rng.choice(KEYS), change=rng.choice(KEYS), selStart=rng.randrange(3), selEnd=rng.randrange(3))
                     if rng.random() < 0.3:
                         body["changeEx"] = rng.choice(KEYS)
+                    if rng.random() < 0.2:
+                        # A list box's items, several selected.
+                        body.update(value=rng.sample(KEYS, 2), change=rng.sample(KEYS, rng.randrange(4)), changeEx=rng.sample(KEYS, 3))
                 event(body)
         for page in range(min(info.get("pageCount", 0), 3)):
             event({"event": "PageOpen", "page": page})
             event({"event": "PageClose", "page": page})
         call("POST", doc + "/ops", {"ops": [{"op": "fill", "values": {n: rng.choice(KEYS[:6]) for n in names[:4]}}],
                                     "interactive": True, "answers": rng.choice(ANSWERS)})
+        call("POST", doc + "/ops", {"ops": [{"op": "fill", "values": {n: rng.sample(KEYS[:6], rng.randrange(4)) for n in names[:6]}}],
+                                    "interactive": True, "answers": rng.choice(ANSWERS)})
         for ev in DOC_EVENTS:
             event({"event": ev})
         for t in sorted(timers)[:5]:
             for _ in range(3):
                 event({"event": "Timer", "timer": t})
-        for _ in range(3):
-            call("POST", doc + rng.choice(["/undo", "/redo"]))
+        for _ in range(6):
+            call("POST", doc + rng.choice(["/undo", "/undo", "/redo"]))
             if names:
                 event({"event": "MouseUp", "field": rng.choice(names)})
         # A second copy: the first one's scripts are unloaded, then loaded again.

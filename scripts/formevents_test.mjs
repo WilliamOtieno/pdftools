@@ -10,7 +10,7 @@ import { dirname, resolve } from 'node:path';
 
 const dir = resolve(dirname(fileURLToPath(import.meta.url)), '../src/server/assets/js');
 const fe = await import(pathToFileURL(`${dir}/formevents.js`).href);
-const { textChange, rebase, Keystrokes, Selections, selection, select, sameSelection, pickedItem, Timers, answerDialogs, FormEvents, MAX_TIMERS, MIN_INTERVAL } = fe;
+const { textChange, rebase, Keystrokes, Selections, selection, select, sameSelection, pickedItem, Timers, answerDialogs, FormEvents, stepStatus, MAX_TIMERS, MIN_INTERVAL } = fe;
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
@@ -507,6 +507,13 @@ test('print: WillPrint and DidPrint when the document has them; what WillPrint c
   await fe.docEvent('DidPrint');
   await fe.docEvent('WillSave');
   assert.deepEqual(calls.map((c) => c.event), ['WillPrint', 'DidPrint']);
+});
+
+test('undo and redo: the status line says when the scripts\' state of the step was not kept', () => {
+  assert.equal(stepStatus('Undid', 'Fill form', []), 'Undid: Fill form');
+  assert.equal(stepStatus('Redid', null, undefined), 'Redid: edit');
+  const note = "the form scripts' state of this step was dropped to keep their memory within --script-memory: their variables and timers were left as they are";
+  assert.equal(stepStatus('Undid', 'Form scripts', [note]), `Undid: Form scripts (${note})`);
 });
 
 test('undo and redo: the timers follow the revision', () => {
