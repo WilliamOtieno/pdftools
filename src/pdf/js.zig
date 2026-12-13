@@ -1218,6 +1218,32 @@ test "collections and promises" {
     try t.expectError(error.StepLimit, "", "var m = new Map(); for (var i = 0; ; i++) { m.set(i, i); m.delete(i); }");
 }
 
+test "proxy and reflect" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("get:a,1,set:b,2,has:c,true,del:a,true", "var log = []; var p = new Proxy({ a: 1 }, { " ++
+        "get(t, k, r) { log.push('get:' + k); return t[k]; }, set(t, k, v) { log.push('set:' + k); t[k] = v; return true; }, " ++
+        "has(t, k) { log.push('has:' + k); return true; }, deleteProperty(t, k) { log.push('del:' + k); return delete t[k]; } }); " ++
+        "log.push(p.a); p.b = 2; log.push(p.b === undefined ? 'no' : 2); log.pop(); log.pop(); log.push(2); log.push('c' in p); log.push(delete p.a); log.join()");
+    try t.expectStr("x,y", "Object.keys(new Proxy({}, { ownKeys() { return ['x', 'y']; }, getOwnPropertyDescriptor() { return { value: 1, enumerable: true, configurable: true }; } })).join()");
+    try t.expectStr("6,object,function", "var f = new Proxy(function (a, b) { return a + b; }, { apply(t, th, args) { return t(...args) * 2; } }); " ++
+        "[f(1, 2), typeof new Proxy({}, {}), typeof f].join()");
+    try t.expectStr("true,1", "var C = new Proxy(function () {}, { construct(t, args, nt) { return { n: args[0] }; } }); var o = new C(1); [o instanceof Object, o.n].join()");
+    try t.expectStr("true,TypeError", "var r = Proxy.revocable({}, {}); r.revoke(); var e; try { r.proxy.x; } catch (x) { e = x; } [Array.isArray(new Proxy([], {})), e.name].join()");
+    // Invariants: a trap may not report a non-configurable property away.
+    try t.expectError(error.ScriptError, "TypeError", "var o = {}; Object.defineProperty(o, 'k', { value: 1 }); 'k' in new Proxy(o, { has() { return false; } })");
+    try t.expectError(error.ScriptError, "TypeError", "var o = Object.freeze({ k: 1 }); new Proxy(o, { get() { return 2; } }).k");
+    try t.expectError(error.ScriptError, "TypeError", "Proxy({}, {})");
+    try t.expectStr("3,true,a,b,1,false", "var o = { a: 1 }; Reflect.set(o, 'b', 2); " ++
+        "[Reflect.apply(Math.max, null, [1, 3]), Reflect.has(o, 'a'), Reflect.ownKeys(o).join(), Reflect.get(o, 'a'), Reflect.defineProperty(Object.freeze({}), 'x', { value: 1 })].join()");
+    try t.expectStr("true,B", "class A {} class B {} var o = Reflect.construct(A, [], B); [o instanceof B, o.constructor.name].join()");
+    // A proxy on the prototype chain sees gets and sets of what is missing.
+    try t.expectStr("get:z,set:w,1", "var log = []; var o = Object.create(new Proxy({}, { get(t, k, r) { log.push('get:' + k); }, " ++
+        "set(t, k, v, r) { log.push('set:' + k); return Reflect.set(t, k, v, r); } })); o.z; o.w = 1; log.push(Object.prototype.hasOwnProperty.call(o, 'w') ? 1 : 0); log.join()");
+    // A proxy chain of any length ends within the bounds.
+    try t.expectError(error.StepLimit, "", "var p = {}; for (;;) p = new Proxy(p, {});");
+}
+
 test "eval and Function stay inside the sandbox" {
     var t = T.init();
     defer t.deinit();

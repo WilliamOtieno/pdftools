@@ -19,6 +19,8 @@ const b_generator = @import("b_generator.zig");
 const b_symbol = @import("b_symbol.zig");
 const b_collection = @import("b_collection.zig");
 const b_promise = @import("b_promise.zig");
+const b_proxy = @import("b_proxy.zig");
+const b_reflect = @import("b_reflect.zig");
 
 const Interp = I.Interp;
 const Value = I.Value;
@@ -254,6 +256,12 @@ pub fn setup(it: *Interp, which: Intrinsic, o: *Object) Err!void {
             o.proto = try it.intrinsic(.object_proto);
             o.lazy = &b_promise.proto;
         },
+        // Proxy and Reflect
+        .Proxy => ctor(o, b_proxy.ctor, 2, "Proxy", &b_proxy.statics),
+        .Reflect => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &b_reflect.natives;
+        },
     }
     if (o.data == .func and o.proto == null) o.proto = try it.intrinsic(.function_proto);
 }
@@ -316,6 +324,9 @@ pub const globals = [_]Native{
     intrinsicValue("WeakMap", .WeakMap, Attrs.hidden),
     intrinsicValue("WeakSet", .WeakSet, Attrs.hidden),
     intrinsicValue("Promise", .Promise, Attrs.hidden),
+    // Proxy and Reflect
+    intrinsicValue("Proxy", .Proxy, Attrs.hidden),
+    intrinsicValue("Reflect", .Reflect, Attrs.hidden),
 };
 
 fn throwTypeError(it: *Interp, _: *const Call) Err!Value {
@@ -563,7 +574,7 @@ fn argObject(it: *Interp, c: *const Call, comptime what: []const u8) Err!*Object
 
 fn objGetPrototypeOf(it: *Interp, c: *const Call) Err!Value {
     const o = try it.toObject(c.arg(0));
-    return if (o.proto) |p| .{ .object = p } else .null;
+    return if (try it.getProto(o)) |p| .{ .object = p } else .null;
 }
 
 fn objGetOwnPropertyDescriptor(it: *Interp, c: *const Call) Err!Value {
@@ -678,15 +689,18 @@ fn objDefineProperties(it: *Interp, c: *const Call) Err!Value {
     return .{ .object = o };
 }
 
+/// SetIntegrityLevel (ES2015 7.3.14).
 fn setIntegrity(it: *Interp, o: *Object, frozen: bool) Err!void {
+    if (!try it.preventExtensions(o)) return it.throwError(.type_error, "cannot prevent extensions", .{});
     const keys = try it.ownPropertyKeys(o);
     for (keys) |k| {
-        const p = (try it.getOwn(o, k)) orelse continue;
         var d: Desc = .{ .configurable = false };
-        if (frozen and !p.attrs.accessor) d.writable = false;
+        if (frozen) {
+            const p = (try it.getOwn(o, k)) orelse continue;
+            if (!p.attrs.accessor) d.writable = false;
+        }
         _ = try it.defineOwn(o, k, d, true);
     }
-    o.extensible = false;
 }
 
 fn objSeal(it: *Interp, c: *const Call) Err!Value {
@@ -701,13 +715,14 @@ fn objFreeze(it: *Interp, c: *const Call) Err!Value {
     return c.arg(0);
 }
 
-fn objPreventExtensions(_: *Interp, c: *const Call) Err!Value {
-    if (c.arg(0) == .object) c.arg(0).object.extensible = false;
+fn objPreventExtensions(it: *Interp, c: *const Call) Err!Value {
+    if (c.arg(0) == .object and !try it.preventExtensions(c.arg(0).object))
+        return it.throwError(.type_error, "cannot prevent extensions", .{});
     return c.arg(0);
 }
 
 fn testIntegrity(it: *Interp, o: *Object, frozen: bool) Err!bool {
-    if (o.extensible) return false;
+    if (try it.isExtensible(o)) return false;
     for (try it.ownPropertyKeys(o)) |k| {
         const p = (try it.getOwn(o, k)) orelse continue;
         if (p.attrs.configurable) return false;
@@ -726,9 +741,9 @@ fn objIsFrozen(it: *Interp, c: *const Call) Err!Value {
     return Value.bool_(try testIntegrity(it, c.arg(0).object, true));
 }
 
-fn objIsExtensible(_: *Interp, c: *const Call) Err!Value {
+fn objIsExtensible(it: *Interp, c: *const Call) Err!Value {
     if (c.arg(0) != .object) return Value.bool_(false);
-    return Value.bool_(c.arg(0).object.extensible);
+    return Value.bool_(try it.isExtensible(c.arg(0).object));
 }
 
 /// The builtinTag of Object.prototype.toString.
@@ -744,6 +759,7 @@ pub fn className(o: *const Object) []const u8 {
         .string => "String",
         .date => "Date",
         .regexp => "RegExp",
+        .proxy => if (o.callable()) "Function" else "Object",
     };
 }
 
@@ -787,8 +803,8 @@ fn objIsPrototypeOf(it: *Interp, c: *const Call) Err!Value {
     const v = c.arg(0);
     if (v != .object) return Value.bool_(false);
     const o = try it.toObject(c.this);
-    var p = v.object.proto;
-    while (p) |x| : (p = x.proto) {
+    var p = try it.getProto(v.object);
+    while (p) |x| : (p = try it.getProto(x)) {
         if (x == o) return Value.bool_(true);
         try it.step(1);
     }
@@ -870,7 +886,7 @@ fn fnApply(it: *Interp, c: *const Call) Err!Value {
 fn fnBind(it: *Interp, c: *const Call) Err!Value {
     const target = try thisFunction(it, c);
     const rest = if (c.args.len > 1) try it.a.dupe(Value, c.args[1..]) else &.{};
-    const o = try it.newObject(target.proto);
+    const o = try it.newObject(try it.getProto(target));
     o.class = .function;
     o.data = .{ .func = .{ .bound = .{ .target = target, .this = c.arg(0), .args = rest } } };
     // length and name from the target.
@@ -891,6 +907,7 @@ fn fnBind(it: *Interp, c: *const Call) Err!Value {
 
 fn fnToString(it: *Interp, c: *const Call) Err!Value {
     const f = try thisFunction(it, c);
+    if (f.data == .proxy) return Value.str("function () { [native code] }");
     switch (f.data.func) {
         .script => |s| return Value.str(try ustr.fromUtf8(it.a, s.f.src)),
         .native => |n| return Value.str(try std.fmt.allocPrint(it.a, "function {s}() {{ [native code] }}", .{n.name})),

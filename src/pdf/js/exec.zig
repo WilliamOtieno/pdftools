@@ -1287,7 +1287,7 @@ pub fn enumerate(it: *Interp, o0: *Object) Err![]Key {
     var seen: std.StringHashMapUnmanaged(void) = .empty;
     var o: ?*Object = o0;
     var depth: usize = 0;
-    while (o) |x| : (o = x.proto) {
+    while (o) |x| : (o = try it.getProto(x)) {
         depth += 1;
         if (depth > 100_000) break;
         const keys = try it.ownKeys(x, false);

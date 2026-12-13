@@ -16,6 +16,7 @@ const exec = @import("exec.zig");
 const builtins = @import("builtins.zig");
 const b_collection = @import("b_collection.zig");
 const b_promise = @import("b_promise.zig");
+const b_proxy = @import("b_proxy.zig");
 
 const Host = sandbox.Host;
 const HRef = sandbox.Ref;
@@ -55,7 +56,7 @@ pub const Value = union(enum) {
     }
 };
 
-pub const Class = enum { object, array, arguments, function, error_, boolean, number, string, symbol, date, regexp, math, json, host, list };
+pub const Class = enum { object, array, arguments, function, error_, boolean, number, string, symbol, date, regexp, math, json, host, list, proxy };
 
 /// A symbol. As a property key it is `key`: 0xFF and its number in the
 /// interpreter's list of symbols, text no string has (CESU-8 has no 0xFF
@@ -334,6 +335,9 @@ pub const Data = union(enum) {
     coll_iter: b_collection.IterState,
     /// A promise.
     promise: *b_promise.Promise,
+    /// A proxy's target and handler, both null once revoked; whether it
+    /// can be called and constructed is fixed by the target it had.
+    proxy: struct { target: ?*Object, handler: ?*Object, call: bool, construct: bool },
 };
 
 pub const IterKind = enum { keys, values, entries };
@@ -356,7 +360,7 @@ pub const Object = struct {
     data: Data = .none,
 
     pub fn callable(o: *const Object) bool {
-        return o.data == .func;
+        return o.data == .func or (o.data == .proxy and o.data.proxy.call);
     }
 
     pub fn isCtor(o: *const Object) bool {
@@ -367,6 +371,7 @@ pub const Object = struct {
                 .bound => |b| b.target.isCtor(),
                 .host => false,
             },
+            .proxy => |p| p.construct,
             else => false,
         };
     }
@@ -498,6 +503,9 @@ pub const Intrinsic = enum {
     set_iterator_proto,
     Promise,
     promise_proto,
+    // Proxy and Reflect
+    Proxy,
+    Reflect,
 };
 
 pub fn errorProto(k: ErrorKind) Intrinsic {
@@ -787,6 +795,7 @@ pub const Interp = struct {
     // [[GetOwnProperty]]
 
     pub fn getOwn(it: *Interp, o: *Object, key: Key) Err!?Own {
+        if (o.class == .proxy) return b_proxy.getOwn(it, o, key);
         if (o.fn_pending or o.lazy.len > 0) try it.materialize(o);
         switch (o.class) {
             .array => switch (key) {
@@ -840,36 +849,64 @@ pub const Interp = struct {
         return .{ .value = p.value, .getter = p.getter, .setter = p.setter, .attrs = p.attrs };
     }
 
-    pub fn getProperty(it: *Interp, o0: *Object, key: Key) Err!?Own {
+    const Found = union(enum) { none, own: Own, proxy: *Object };
+
+    /// The property along o's prototype chain, or the proxy on it whose
+    /// own [[Get]], [[Set]] or [[HasProperty]] takes over.
+    fn lookup(it: *Interp, o0: *Object, key: Key) Err!Found {
         var o: ?*Object = o0;
         var n: usize = 0;
         while (o) |x| : (o = x.proto) {
-            if (try it.getOwn(x, key)) |p| return p;
+            if (x.class == .proxy) return .{ .proxy = x };
+            if (try it.getOwn(x, key)) |p| return .{ .own = p };
             n += 1;
             if (n > max_proto_chain) break;
         }
-        return null;
+        return .none;
     }
 
-    /// IsArray.
-    pub fn isArray(_: *Interp, v: Value) Err!bool {
-        return v == .object and v.object.class == .array;
+    /// IsArray: an array, or a proxy for one.
+    pub fn isArray(it: *Interp, v: Value) Err!bool {
+        if (v != .object) return false;
+        var o = v.object;
+        while (o.class == .proxy) {
+            try it.step(1);
+            o = o.data.proxy.target orelse return it.throwError(.type_error, "the proxy is revoked", .{});
+        }
+        return o.class == .array;
     }
 
     /// [[GetPrototypeOf]].
-    pub fn getProto(_: *Interp, o: *Object) Err!?*Object {
+    pub fn getProto(it: *Interp, o: *Object) Err!?*Object {
+        if (o.class == .proxy) return b_proxy.getProto(it, o);
         return o.proto;
+    }
+
+    /// [[IsExtensible]].
+    pub fn isExtensible(it: *Interp, o: *Object) Err!bool {
+        if (o.class == .proxy) return b_proxy.isExtensible(it, o);
+        return o.extensible;
+    }
+
+    /// [[PreventExtensions]].
+    pub fn preventExtensions(it: *Interp, o: *Object) Err!bool {
+        if (o.class == .proxy) return b_proxy.preventExtensions(it, o);
+        o.extensible = false;
+        return true;
     }
 
     /// [[SetPrototypeOf]] (ES2015 9.1.2): false when not extensible or
     /// it would make a cycle.
     pub fn setProto(it: *Interp, o: *Object, p: ?*Object) Err!bool {
+        if (o.class == .proxy) return b_proxy.setProto(it, o, p);
         if (o.proto == p) return true;
         if (!o.extensible) return false;
         var q = p;
         var n: usize = 0;
         while (q) |x| : (q = x.proto) {
             if (x == o) return false;
+            // A proxy's prototype is its handler's business.
+            if (x.class == .proxy) break;
             n += 1;
             if (n % 64 == 0) try it.step(1);
         }
@@ -878,7 +915,11 @@ pub const Interp = struct {
     }
 
     pub fn hasProperty(it: *Interp, o: *Object, key: Key) Err!bool {
-        return (try it.getProperty(o, key)) != null;
+        return switch (try it.lookup(o, key)) {
+            .none => false,
+            .own => true,
+            .proxy => |x| b_proxy.has(it, x, key),
+        };
     }
 
     pub fn hasOwn(it: *Interp, o: *Object, key: Key) Err!bool {
@@ -892,7 +933,11 @@ pub const Interp = struct {
         if (o.class == .array and key == .idx and key.idx < o.elems.items.len) {
             if (o.elems.items[key.idx]) |v| return v;
         }
-        const p = (try it.getProperty(o, key)) orelse return .undefined;
+        const p = switch (try it.lookup(o, key)) {
+            .none => return .undefined,
+            .own => |p| p,
+            .proxy => |x| return b_proxy.get(it, x, key, receiver),
+        };
         if (p.attrs.accessor) {
             const g = p.getter orelse return .undefined;
             return it.call(.{ .object = g }, receiver, &.{});
@@ -940,6 +985,7 @@ pub const Interp = struct {
 
     pub fn defineOwn(it: *Interp, o: *Object, key: Key, desc: Desc, throw: bool) Err!bool {
         switch (o.class) {
+            .proxy => return b_proxy.defineOwn(it, o, key, desc, throw),
             .array => {
                 if (key.eqlStr("length")) return it.defineArrayLength(o, desc, throw);
                 if (key == .idx) {
@@ -1158,6 +1204,10 @@ pub const Interp = struct {
             },
             else => {},
         }
+        if (o.class == .proxy) {
+            if (!try b_proxy.set(it, o, key, v, .{ .object = o })) _ = try it.reject(throw, key, "set");
+            return;
+        }
         if (o.class == .host) {
             var buf: [10]u8 = undefined;
             const k = key.text(&buf);
@@ -1182,7 +1232,14 @@ pub const Interp = struct {
             _ = try it.defineOwn(o, key, .{ .value = v }, throw);
             return;
         }
-        if (o.proto) |p| if (try it.getProperty(p, key)) |inh| {
+        if (o.proto) |p| if (switch (try it.lookup(p, key)) {
+            .none => null,
+            .own => |x| x,
+            .proxy => |x| {
+                if (!try b_proxy.set(it, x, key, v, .{ .object = o })) _ = try it.reject(throw, key, "set");
+                return;
+            },
+        }) |inh| {
             if (inh.attrs.accessor) {
                 const s = inh.setter orelse {
                     _ = try it.reject(throw, key, "set getter-only");
@@ -1208,6 +1265,7 @@ pub const Interp = struct {
         var cur = o;
         var n: usize = 0;
         const own: Own = while (true) {
+            if (cur.class == .proxy) return b_proxy.set(it, cur, key, v, receiver);
             if (try it.getOwn(cur, key)) |p| break p;
             cur = (try it.getProto(cur)) orelse break .{ .attrs = Attrs.all };
             n += 1;
@@ -1244,13 +1302,18 @@ pub const Interp = struct {
                         return;
                     }
                 }
-                if (try it.getProperty(o, key)) |p| {
-                    if (p.attrs.accessor) {
+                switch (try it.lookup(o, key)) {
+                    .none => {},
+                    .own => |p| if (p.attrs.accessor) {
                         if (p.setter) |s| {
                             _ = try it.call(.{ .object = s }, base, &.{v});
                             return;
                         }
-                    }
+                    },
+                    .proxy => |x| {
+                        if (!try b_proxy.set(it, x, key, v, base)) _ = try it.reject(throw, key, "set");
+                        return;
+                    },
                 }
                 _ = try it.reject(throw, key, "create");
             },
@@ -1260,6 +1323,7 @@ pub const Interp = struct {
     // [[Delete]]
 
     pub fn delete(it: *Interp, o: *Object, key: Key, throw: bool) Err!bool {
+        if (o.class == .proxy) return b_proxy.delete(it, o, key, throw);
         const own = (try it.getOwn(o, key)) orelse return true;
         if (!own.attrs.configurable) return it.reject(throw, key, "delete");
         switch (o.class) {
@@ -1292,6 +1356,7 @@ pub const Interp = struct {
     }
 
     fn ownKeysOf(it: *Interp, o: *Object, only_enumerable: bool, symbols: bool) Err![]Key {
+        if (o.class == .proxy) return b_proxy.ownKeys(it, o, only_enumerable, symbols);
         if (o.fn_pending or o.lazy.len > 0) try it.materialize(o);
         var idx: std.ArrayList(u32) = .empty;
         var strs: std.ArrayList(Key) = .empty;
@@ -1605,6 +1670,10 @@ pub const Interp = struct {
         defer it.budget.leaveCall();
         const line = it.line;
         defer it.line = line;
+        if (fo.data == .proxy) {
+            if (new_target) |nt| return b_proxy.construct(it, fo, args, nt);
+            return b_proxy.call(it, fo, this, args);
+        }
         switch (fo.data.func) {
             .native => |n| {
                 var c: Call = .{ .this = this, .args = args, .callee = fo, .new_target = new_target };
@@ -1665,16 +1734,17 @@ pub const Interp = struct {
     pub fn ordinaryHasInstance(it: *Interp, f: Value, v: Value) Err!bool {
         if (!f.isCallable()) return false;
         const fo = f.object;
-        if (fo.data.func == .bound) return it.instanceOf(v, .{ .object = fo.data.func.bound.target });
+        if (fo.data == .func and fo.data.func == .bound) return it.instanceOf(v, .{ .object = fo.data.func.bound.target });
         if (v != .object) return false;
         const pv = try it.get(fo, .{ .str = "prototype" });
         if (pv != .object) return it.throwError(.type_error, "function has non-object prototype in instanceof check", .{});
-        var o = v.object.proto;
+        var o = try it.getProto(v.object);
         var n: usize = 0;
-        while (o) |x| : (o = x.proto) {
+        while (o) |x| : (o = try it.getProto(x)) {
             if (x == pv.object) return true;
             n += 1;
             if (n > max_proto_chain) break;
+            if (n % 64 == 0) try it.step(1);
         }
         return false;
     }
