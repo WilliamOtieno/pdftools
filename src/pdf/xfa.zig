@@ -3206,13 +3206,7 @@ pub fn formInfo(doc: *Document, a: Allocator) Error!?FormInfo {
                 fld.options = opts;
             },
             .text => fld.multiline = t.multi_line,
-            .numeric => fld.kind = "numeric",
-            .date => fld.kind = "date",
-            .password => fld.kind = "password",
-            .signature => fld.kind = "signature",
-            .button => fld.kind = "button",
-            .image => fld.kind = "image",
-            .barcode => fld.kind = "barcode",
+            .numeric, .date, .password, .signature, .button, .image, .barcode => fld.kind = @tagName(t.ui),
         }
         fld.max_len = t.max_chars;
         if (t.holdsValue()) {

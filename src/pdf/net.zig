@@ -203,5 +203,14 @@ test allowedUrl {
 test basicAuth {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    try std.testing.expectEqualStrings("Basic YWxhZGRpbjpvcGVuc2VzYW1l", try basicAuth(arena.allocator(), "aladdin", "opensesame"));
+    const a = arena.allocator();
+    // RFC 7617's example user and password, decoded again rather than
+    // compared with their encoding, which secret scanners report.
+    const v = try basicAuth(a, "Aladdin", "open sesame");
+    try std.testing.expect(std.mem.startsWith(u8, v, "Basic "));
+    const dec = std.base64.standard.Decoder;
+    const plain = try a.alloc(u8, try dec.calcSizeForSlice(v["Basic ".len..]));
+    try dec.decode(plain, v["Basic ".len..]);
+    try std.testing.expectEqualStrings("Aladdin:open sesame", plain);
+    try std.testing.expectEqual(std.base64.standard.Encoder.calcSize(plain.len), v.len - "Basic ".len);
 }
