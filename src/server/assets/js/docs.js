@@ -23,8 +23,8 @@ const EDITOR = {
       [
         'Fill form',
         '{F}',
-        'Type into the form fields on the page; each change is saved as you go. In an XFA form, the change and exit scripts of the field run, and buttons with click scripts can be clicked; ' +
-          'the fields of an XFA-only form, and its buttons (such as Add row), are listed in the Form tab instead (see XFA forms).',
+        "Type into the form fields on the page; each change is saved as you go. Push buttons can be clicked, and the form's scripts run as in a viewer (see Form scripts). " +
+          'In an XFA form, the change and exit scripts of the field run, and buttons with click scripts can be clicked; an XFA-only form is drawn from its template, and you fill it in on the page (see XFA forms).',
       ],
       [
         'Prepare form',
@@ -78,10 +78,12 @@ const EDITOR = {
     rows: [
       ['Place an image', 'Image tool or More ▸ Insert image…; or paste one with {Ctrl+V} (on the page under the pointer, or in the middle of the current page); or drop an image file onto a page. PNG and JPEG files are embedded as they are; GIF, WebP, SVG and other formats the browser reads are converted to PNG. It stays a movable stamp annotation until flattened.'],
       ['Place a signature', 'Sign tool, or click a signature field with the Fill form tool. Signatures are image stamps as well.'],
+      ['Sign digitally', 'More ▸ Sign digitally…, or Sign… in the Signatures tab: signs an unsigned signature field, a new invisible signature or a new visible one whose box you draw on a page, with a private key (PEM, encrypted PEM or PKCS#12, and its password) and certificate, in a new revision. See Signing and checking signatures below.'],
+      ['Check signatures', 'The Signatures tab, shown when the document has signature fields: a verdict and its reasons for each signature, what it covers and what changed after it, a certification\'s permissions and field locks, revocation, LTV data and the certificate chain. Check online also asks the CAs about revocation.'],
       ['Flatten annotations', 'More menu: draws all annotations, images and signatures into the page content.'],
       ['Flatten form fields', 'More menu, or the Form tab: draws the fields into the page content and removes the form.'],
       ['Highlight fields', 'More menu, on until turned off: tints every form field outside the form tools, with a red edge on required ones. The choice is remembered.'],
-      ['More menu', 'Also: insert pages from a file, append a PDF, insert a blank page, stamp or background PDF, insert an image, attach a file, prepare form, highlight fields, extract the text of the current page, new signature, set the author name used for new comments, documentation, close the document.'],
+      ['More menu', 'Also: insert pages from a file, append a PDF, insert a blank page, stamp or background PDF, insert an image, attach a file, prepare form, highlight fields, extract the text of the current page, new signature, sign digitally, set the author name used for new comments, documentation, close the document.'],
       ['Light and dark theme', 'The sun and moon button in the tool bar. The choice applies to the editor and this page; until one is made, both follow the system setting.'],
       ['Open files', 'Drop PDF files anywhere on the window; drop them on the page thumbnails to insert their pages instead.'],
     ],

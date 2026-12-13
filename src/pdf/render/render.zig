@@ -7,11 +7,13 @@
 //!   const png_bytes = try render.encodePng(gpa, &page, .{ .dpi = 150 });
 //!
 //! The renderer is pure Zig: an exact-area anti-aliasing rasterizer
-//! (raster.zig), a stroker (stroke.zig), premultiplied RGBA compositing
-//! with the PDF blend modes (canvas.zig), and decoders for fonts (Type 1,
-//! CFF, TrueType/OpenType, Type 3), images (all PDF filters, JPEG, CCITT,
-//! JBIG2) and shadings, and ICC colour management (icc.zig): ICCBased
-//! spaces, Default* spaces, output intents and rendering intents, to sRGB.
+//! (raster.zig), a stroker (stroke.zig), premultiplied compositing with the
+//! PDF blend modes and the transparency group model (canvas.zig), in the
+//! groups' blending colour spaces (blendspace.zig), and decoders for fonts
+//! (Type 1, CFF, TrueType/OpenType, Type 3), images (all PDF filters, JPEG,
+//! CCITT, JBIG2) and shadings, and ICC colour management (icc.zig):
+//! ICCBased spaces, Default* spaces, output intents and rendering intents,
+//! to sRGB.
 //! Fonts that are not embedded are substituted by the PDF.js standard
 //! fonts the caller passes in `Options.std_fonts`.
 const std = @import("std");
@@ -21,6 +23,7 @@ pub const geom = @import("geom.zig");
 pub const raster = @import("raster.zig");
 pub const stroke = @import("stroke.zig");
 pub const canvas = @import("canvas.zig");
+pub const blendspace = @import("blendspace.zig");
 pub const png = @import("png.zig");
 pub const function = @import("function.zig");
 pub const color = @import("color.zig");
@@ -106,6 +109,7 @@ test {
     _ = raster;
     _ = stroke;
     _ = canvas;
+    _ = blendspace;
     _ = png;
     _ = function;
     _ = color;

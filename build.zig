@@ -82,6 +82,17 @@ pub fn build(b: *std.Build) void {
                 },
             }),
         });
+        // Termux on recent Android starts programs through
+        // /system/bin/linker64, which loads only position-independent
+        // executables ("has unexpected e_type: 2" otherwise) and makes the
+        // RELRO segment read-only before Zig's start code relocates it
+        // again. src/linker_exec.zig is the entry point that prepares the
+        // process for Zig's start code in that case.
+        if (rel_target.result.os.tag == .linux) {
+            rel_exe.pie = true;
+            rel_exe.link_z_relro = false;
+            rel_exe.entry = .{ .symbol_name = "pdftools_start" };
+        }
         const install = b.addInstallArtifact(rel_exe, .{
             .dest_dir = .{ .override = .{ .custom = b.fmt("release/{s}", .{rt.name}) } },
         });
