@@ -12,6 +12,10 @@
 # The FreeBSD repositories hold the newest version only.
 # SIGNING_KEY is the id or fingerprint of the gpg signing key. Its RSA key
 # also signs the FreeBSD repositories.
+#
+# The apt Release files are valid for 30 days (Valid-Until), so a mirror or
+# attacker can't keep serving old ones for longer. The release workflow signs
+# them again every week.
 set -euo pipefail
 
 site=$1
@@ -21,6 +25,9 @@ shift 2
 key=${SIGNING_KEY:?set SIGNING_KEY to the signing key id}
 gpg_sign() { gpg --batch --yes --digest-algo SHA512 --local-user "$key" "$@"; }
 freebsd_majors=(14 15)
+apt_valid_days=30
+now=$(date -u +%s)
+rfc_date() { LC_ALL=C date -u -d "@$1" '+%a, %d %b %Y %H:%M:%S +0000'; } # epoch
 
 rm -rf "$site"
 mkdir -p "$site/deb/pool/main" "$site/termux/pool/main" "$site/rpm" "$site/freebsd"
@@ -68,7 +75,8 @@ apt_repo() { # dir description arch...
 		echo "Label: pdftools"
 		echo "Suite: stable"
 		echo "Codename: stable"
-		echo "Date: $(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')"
+		echo "Date: $(rfc_date "$now")"
+		echo "Valid-Until: $(rfc_date $((now + apt_valid_days * 86400)))"
 		echo "Architectures: $*"
 		echo "Components: main"
 		echo "Description: $description"

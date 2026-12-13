@@ -4,7 +4,12 @@
 //! `load` builds a function from a dictionary or stream; arrays of
 //! single-output functions (as allowed for shadings and tint transforms)
 //! are combined into one function with several outputs. Everything is
-//! allocated from the arena passed in.
+//! allocated from the arena passed in. A function object used several
+//! times in one function (stitching functions listing the same function)
+//! is loaded once, and with a `Cache` once for all the loads sharing it.
+//! Sampled functions hold at most max_samples values, and no more than
+//! their data holds; `Function.cost` estimates the work of one evaluation,
+//! for callers that budget it.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const document = @import("../document.zig");
@@ -15,7 +20,21 @@ const Dict = object.Dict;
 
 pub const max_io = 32;
 
+/// Most sample values (samples times outputs) of a sampled function: 32
+/// MiB of them. Tables of real files are far smaller (a 33x33x33 grid of 4
+/// outputs is 144k).
+pub const max_samples = 1 << 22;
+
 pub const Error = error{InvalidFunction} || document.Error;
+
+/// Functions already loaded, by object number, kept in `arena` (which
+/// outlives everything that uses the cache). Failures are remembered too.
+/// Only indirect objects are cached: direct ones may be parsed from a
+/// content stream, in memory freed with its page.
+pub const Cache = struct {
+    arena: Allocator,
+    map: std.AutoHashMapUnmanaged(usize, Error!*const Function) = .empty,
+};
 
 pub const Function = struct {
     n_in: usize,
@@ -23,6 +42,9 @@ pub const Function = struct {
     domain: [][2]f64,
     range: ?[][2]f64 = null,
     kind: Kind,
+    /// Work of one evaluation, in units of about one pixel painted
+    /// (PostScript instructions, sample corners, sub-functions).
+    cost: u64 = 1,
 
     const Kind = union(enum) {
         sampled: Sampled,
@@ -226,6 +248,10 @@ const PsVal = union(enum) {
     }
 };
 
+/// Instructions one evaluation of a PostScript calculator function runs
+/// at most.
+const max_ps_steps = 100_000;
+
 const PostScript = struct {
     code: []const PsInstr,
 
@@ -240,7 +266,7 @@ const PostScript = struct {
         var pc: usize = 0;
         var steps: usize = 0;
         while (pc < p.code.len) : (steps += 1) {
-            if (steps > 100_000) break;
+            if (steps > max_ps_steps) break;
             const ins = p.code[pc];
             pc += 1;
             switch (ins) {
@@ -505,18 +531,68 @@ fn pairs(arena: Allocator, v: []const f64) Error![][2]f64 {
 
 /// Load a function, or an array of single-output functions.
 pub fn load(doc: *Document, arena: Allocator, o: Object) Error!*const Function {
-    return loadDepth(doc, arena, o, 0);
+    return loadCached(doc, arena, o, null);
 }
 
-fn loadDepth(doc: *Document, arena: Allocator, o: Object, depth: usize) Error!*const Function {
+/// `load` through `cache` when there is one: an indirect function object
+/// is loaded once (into the cache's arena) however often it is asked for.
+pub fn loadCached(doc: *Document, arena: Allocator, o: Object, cache: ?*Cache) Error!*const Function {
+    if (cache) |c| if (o == .ref) {
+        if (c.map.get(o.ref.num)) |res| return res;
+        var memo: Memo = .{ .arena = c.arena };
+        const res = loadDepth(doc, &memo, o, 0);
+        if (res) |_| {} else |err| if (err == error.OutOfMemory) return err;
+        try c.map.put(c.arena, o.ref.num, res);
+        return res;
+    };
+    var memo: Memo = .{ .arena = arena };
+    return loadDepth(doc, &memo, o, 0);
+}
+
+/// The functions of one load, by object: a stitching function listing the
+/// same function many times (at each of several levels) loads it once.
+const Memo = struct {
+    arena: Allocator,
+    map: std.AutoHashMapUnmanaged(usize, *const Function) = .empty,
+};
+
+/// What identifies a function object: the address of its dictionary,
+/// stream or array.
+fn objectKey(v: Object) ?usize {
+    return switch (v) {
+        .dict => |d| @intFromPtr(d),
+        .stream => |st| @intFromPtr(st),
+        .array => |a| @intFromPtr(a),
+        else => null,
+    };
+}
+
+fn loadDepth(doc: *Document, memo: *Memo, o: Object, depth: usize) Error!*const Function {
     if (depth > 8) return error.InvalidFunction;
     const v = try doc.resolve(o);
+    const key = objectKey(v) orelse return error.InvalidFunction;
+    if (memo.map.get(key)) |f| return f;
+    const f = try loadNew(doc, memo, v, depth);
+    try memo.map.put(memo.arena, key, f);
+    return f;
+}
+
+fn loadNew(doc: *Document, memo: *Memo, v: Object, depth: usize) Error!*const Function {
+    const arena = memo.arena;
     if (v.asArray()) |arr| {
+        // Arrays of functions are for the outermost function only: nested,
+        // each evaluation would evaluate all of their members, level after
+        // level.
+        if (depth > 0) return error.InvalidFunction;
         if (arr.items.len == 0 or arr.items.len > max_io) return error.InvalidFunction;
         const fs = try arena.alloc(*const Function, arr.items.len);
-        for (arr.items, 0..) |it, i| fs[i] = try loadDepth(doc, arena, it, depth + 1);
+        var cost: u64 = 0;
+        for (arr.items, 0..) |it, i| {
+            fs[i] = try loadDepth(doc, memo, it, depth + 1);
+            cost +|= fs[i].cost;
+        }
         const f = try arena.create(Function);
-        f.* = .{ .n_in = fs[0].n_in, .n_out = fs.len, .domain = @constCast(fs[0].domain), .kind = .{ .array = fs } };
+        f.* = .{ .n_in = fs[0].n_in, .n_out = fs.len, .domain = @constCast(fs[0].domain), .kind = .{ .array = fs }, .cost = cost };
         return f;
     }
     const d = v.asDict() orelse return error.InvalidFunction;
@@ -535,13 +611,13 @@ fn loadDepth(doc: *Document, arena: Allocator, o: Object, depth: usize) Error!*c
             const size_raw = (try numArray(doc, arena, d.get("Size"))) orelse return error.InvalidFunction;
             if (size_raw.len < f.n_in) return error.InvalidFunction;
             const size = try arena.alloc(u32, f.n_in);
-            var total: u64 = 1;
+            var total: u64 = r.len;
             for (size, 0..) |*sz, i| {
                 const n = size_raw[i];
                 if (!(n >= 1 and n <= 1 << 16)) return error.InvalidFunction;
                 sz.* = @intFromFloat(n);
                 total *= sz.*;
-                if (total > 1 << 24) return error.InvalidFunction;
+                if (total > max_samples) return error.InvalidFunction;
             }
             const bps_i = (try doc.getInt(d, "BitsPerSample")) orelse return error.InvalidFunction;
             const bps: u32 = switch (bps_i) {
@@ -559,7 +635,9 @@ fn loadDepth(doc: *Document, arena: Allocator, o: Object, depth: usize) Error!*c
                 e.* = if (dec_raw) |dr| (if (dr.len >= 2 * i + 2) .{ dr[2 * i], dr[2 * i + 1] } else r[i]) else r[i];
             }
             const data = doc.decodeStream(s) catch return error.InvalidFunction;
-            const count = total * r.len;
+            // Samples past the end of the data are 0 (see Sampled.eval):
+            // only those the data holds are stored.
+            const count = @min(total, @as(u64, data.len) * 8 / bps);
             const samples = try arena.alloc(f64, @intCast(count));
             var bit: u64 = 0;
             for (samples) |*smp| {
@@ -567,6 +645,8 @@ fn loadDepth(doc: *Document, arena: Allocator, o: Object, depth: usize) Error!*c
                 bit += bps;
             }
             f.kind = .{ .sampled = .{ .size = size, .bps = bps, .encode = encode, .decode = decode, .samples = samples } };
+            const corners: u64 = if (f.n_in <= 8) @as(u64, 1) << @intCast(f.n_in) else 1;
+            f.cost = 1 + corners * r.len;
             _ = &encode;
             _ = &decode;
         },
@@ -577,13 +657,20 @@ fn loadDepth(doc: *Document, arena: Allocator, o: Object, depth: usize) Error!*c
             const n = (try doc.getNumber(d, "N")) orelse 1;
             f.n_out = c0.len;
             f.kind = .{ .exponential = .{ .c0 = c0, .c1 = c1, .n = n } };
+            f.cost = 1 + c0.len;
         },
         3 => {
             const farr = (try doc.getArray(d, "Functions")) orelse return error.InvalidFunction;
             const k = farr.items.len;
             if (k == 0 or k > 1024) return error.InvalidFunction;
             const funcs = try arena.alloc(*const Function, k);
-            for (farr.items, 0..) |it, i| funcs[i] = try loadDepth(doc, arena, it, depth + 1);
+            var sub_cost: u64 = 0;
+            for (farr.items, 0..) |it, i| {
+                funcs[i] = try loadDepth(doc, memo, it, depth + 1);
+                sub_cost = @max(sub_cost, funcs[i].cost);
+            }
+            // One sub-function is evaluated, after a search of the bounds.
+            f.cost = 1 + k / 8 + sub_cost;
             const bounds = (try numArray(doc, arena, d.get("Bounds"))) orelse try arena.alloc(f64, 0);
             if (bounds.len + 1 != k) return error.InvalidFunction;
             const enc_raw = (try numArray(doc, arena, d.get("Encode"))) orelse return error.InvalidFunction;
@@ -595,7 +682,10 @@ fn loadDepth(doc: *Document, arena: Allocator, o: Object, depth: usize) Error!*c
             const s = v.asStream() orelse return error.InvalidFunction;
             if (range == null) return error.InvalidFunction;
             const data = doc.decodeStream(s) catch return error.InvalidFunction;
-            f.kind = .{ .postscript = .{ .code = try compilePs(arena, data) } };
+            const code = try compilePs(arena, data);
+            f.kind = .{ .postscript = .{ .code = code } };
+            // Jumps only go forward: each instruction runs once at most.
+            f.cost = 1 + 2 * @as(u64, @min(code.len, max_ps_steps));
         },
         else => return error.InvalidFunction,
     }
@@ -714,4 +804,59 @@ test "postscript calculator" {
     const c3 = try compilePs(a, "{ pop pop pop roll roll index copy");
     const p3: PostScript = .{ .code = c3 };
     p3.eval(&.{}, &o2);
+}
+
+test "functions shared at many levels load once, and sampled functions are bounded" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Stitching functions 3..10, each listing the next 64 times: 64^7
+    // loads without remembering them.
+    var objs: std.ArrayList([]const u8) = .empty;
+    const levels = 8;
+    for (0..levels) |lvl| {
+        if (lvl == levels - 1) {
+            try objs.append(a, "<</FunctionType 2/Domain[0 1]/C0[0]/C1[1]/N 1>>");
+            continue;
+        }
+        var o: std.ArrayList(u8) = .empty;
+        try o.appendSlice(a, "<</FunctionType 3/Domain[0 1]/Functions[");
+        for (0..64) |_| try o.print(a, "{d} 0 R ", .{4 + lvl});
+        try o.appendSlice(a, "]/Bounds[");
+        for (1..64) |i| try o.print(a, "{d}.{d:0>4} ", .{ i / 64, (i % 64) * 10000 / 64 });
+        try o.appendSlice(a, "]/Encode[");
+        for (0..64) |_| try o.appendSlice(a, "0 1 ");
+        try o.appendSlice(a, "]>>");
+        try objs.append(a, o.items);
+    }
+    // 4096x4096 samples of 32 outputs (4 GiB of them) from no data.
+    try objs.append(a, "<</FunctionType 0/Domain[0 1 0 1]/Range[0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1]/Size[4096 4096]/BitsPerSample 8/Length 0>>\nstream\n\nendstream");
+    // 1024x1024 samples of one output, from two bytes of data.
+    try objs.append(a, "<</FunctionType 0/Domain[0 1 0 1]/Range[0 1]/Size[1024 1024]/BitsPerSample 8/Length 2>>\nstream\n\xff\xff\nendstream");
+    // Arrays of arrays of functions.
+    try objs.append(a, "[[3 0 R 3 0 R] [3 0 R 3 0 R]]");
+    const doc = try testDoc(gpa, objs.items);
+    defer doc.deinit();
+    const f = try load(doc, a, .{ .ref = .{ .num = 3 } });
+    var out: [1]f64 = undefined;
+    f.eval(&.{0.5}, &out);
+    try testing.expect(out[0] >= 0 and out[0] <= 1);
+    // One sub-function per level is evaluated.
+    try testing.expect(f.cost < 100);
+    try testing.expectError(error.InvalidFunction, load(doc, a, .{ .ref = .{ .num = 3 + levels } }));
+    const small = try load(doc, a, .{ .ref = .{ .num = 4 + levels } });
+    try testing.expectEqual(@as(usize, 2), small.kind.sampled.samples.len);
+    small.eval(&.{ 0, 0 }, &out);
+    try testing.expectEqual(@as(f64, 1), out[0]);
+    small.eval(&.{ 1, 1 }, &out);
+    try testing.expectEqual(@as(f64, 0), out[0]);
+    try testing.expectError(error.InvalidFunction, load(doc, a, .{ .ref = .{ .num = 5 + levels } }));
+
+    // A cache loads an indirect function once, failures too.
+    var cache: Cache = .{ .arena = a };
+    const c1 = try loadCached(doc, a, .{ .ref = .{ .num = 3 } }, &cache);
+    try testing.expectEqual(c1, try loadCached(doc, a, .{ .ref = .{ .num = 3 } }, &cache));
+    try testing.expectError(error.InvalidFunction, loadCached(doc, a, .{ .ref = .{ .num = 3 + levels } }, &cache));
+    try testing.expectEqual(@as(usize, 2), cache.map.count());
 }

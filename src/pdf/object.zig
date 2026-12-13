@@ -45,10 +45,23 @@ pub const Stream = struct {
 
 pub const Dict = struct {
     entries: std.ArrayList(Entry) = .empty,
+    /// Where each key is, once the dictionary has index_from entries
+    /// (`put` keeps it up to date): lookups in large dictionaries need not
+    /// compare every key. Not used once it no longer covers every entry
+    /// (entries appended directly).
+    index: ?*Index = null,
 
     pub const Entry = struct {
         key: []const u8,
         value: Object,
+    };
+
+    const index_from = 32;
+
+    const Index = struct {
+        map: std.StringHashMapUnmanaged(u32) = .empty,
+        /// The entries it covers, from the first.
+        len: usize = 0,
     };
 
     pub fn create(alloc: Allocator) !*Dict {
@@ -61,41 +74,84 @@ pub const Dict = struct {
         return d.entries.items.len;
     }
 
-    pub fn get(d: *const Dict, key: []const u8) ?Object {
-        for (d.entries.items) |e| {
-            if (std.mem.eql(u8, e.key, key)) return e.value;
+    /// Position of the (first) entry `key`.
+    fn find(d: *const Dict, key: []const u8) ?usize {
+        if (d.index) |ix| if (ix.len == d.entries.items.len) {
+            const i = ix.map.get(key) orelse return null;
+            if (i < d.entries.items.len and std.mem.eql(u8, d.entries.items[i].key, key)) return i;
+        };
+        for (d.entries.items, 0..) |e, i| {
+            if (std.mem.eql(u8, e.key, key)) return i;
         }
         return null;
+    }
+
+    pub fn get(d: *const Dict, key: []const u8) ?Object {
+        const i = d.find(key) orelse return null;
+        return d.entries.items[i].value;
     }
 
     pub fn getPtr(d: *Dict, key: []const u8) ?*Object {
-        for (d.entries.items) |*e| {
-            if (std.mem.eql(u8, e.key, key)) return &e.value;
-        }
-        return null;
+        const i = d.find(key) orelse return null;
+        return &d.entries.items[i].value;
     }
 
     pub fn contains(d: *const Dict, key: []const u8) bool {
-        return d.get(key) != null;
+        return d.find(key) != null;
     }
 
     /// Insert or replace. `key` must outlive the dict (use arena memory or literals).
     pub fn put(d: *Dict, alloc: Allocator, key: []const u8, value: Object) !void {
-        if (d.getPtr(key)) |p| {
-            p.* = value;
+        if (d.find(key)) |i| {
+            d.entries.items[i].value = value;
             return;
         }
+        const indexed = if (d.index) |ix| ix.len == d.entries.items.len else false;
         try d.entries.append(alloc, .{ .key = key, .value = value });
+        const n = d.entries.items.len;
+        if (indexed) {
+            const ix = d.index.?;
+            try ix.map.put(alloc, key, @intCast(n - 1));
+            ix.len = n;
+        } else if (n >= index_from) {
+            const ix = try alloc.create(Index);
+            ix.* = .{};
+            try ix.map.ensureTotalCapacity(alloc, @intCast(n));
+            for (d.entries.items, 0..) |e, i| {
+                const gop = ix.map.getOrPutAssumeCapacity(e.key);
+                if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
+            }
+            ix.len = n;
+            d.index = ix;
+        }
     }
 
     pub fn remove(d: *Dict, key: []const u8) bool {
-        for (d.entries.items, 0..) |e, i| {
-            if (std.mem.eql(u8, e.key, key)) {
-                _ = d.entries.orderedRemove(i);
-                return true;
-            }
-        }
-        return false;
+        const i = d.find(key) orelse return false;
+        const indexed = if (d.index) |ix| ix.len == d.entries.items.len else false;
+        _ = d.entries.orderedRemove(i);
+        // The entries after it moved down one (as costly as the move).
+        d.index = if (indexed) blk: {
+            const ix = d.index.?;
+            _ = ix.map.remove(key);
+            var it = ix.map.valueIterator();
+            while (it.next()) |v| if (v.* > i) {
+                v.* -= 1;
+            };
+            ix.len = d.entries.items.len;
+            // Another entry with the key (added directly): look again.
+            for (d.entries.items[i..]) |e| if (std.mem.eql(u8, e.key, key)) break :blk null;
+            break :blk ix;
+        } else null;
+        return true;
+    }
+
+    /// Rename the entries `old` to `new` (which must outlive the dict).
+    pub fn renameKey(d: *Dict, old: []const u8, new: []const u8) void {
+        for (d.entries.items) |*e| if (std.mem.eql(u8, e.key, old)) {
+            e.key = new;
+        };
+        d.index = null;
     }
 
     /// Name value for `key`, without resolving references.
@@ -456,6 +512,37 @@ pub fn toOwnedString(alloc: Allocator, o: Object) ![]u8 {
     errdefer aw.deinit();
     try serialize(&aw.writer, o, .{});
     return aw.toOwnedSlice();
+}
+
+test "large dictionaries find keys through an index" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const d = try Dict.create(a);
+    const n = 1000;
+    for (0..n) |i| try d.put(a, try std.fmt.allocPrint(a, "k{d}", .{i}), .{ .integer = @intCast(i) });
+    try std.testing.expect(d.index != null);
+    try d.put(a, "k7", .{ .integer = -7 });
+    try std.testing.expectEqual(@as(usize, n), d.count());
+    try std.testing.expectEqual(@as(?i64, -7), d.getInt("k7"));
+    try std.testing.expectEqual(@as(?i64, 999), d.getInt("k999"));
+    try std.testing.expect(!d.contains("k1000"));
+    // Removing moves the entries after it; the index follows.
+    try std.testing.expect(d.remove("k10"));
+    try std.testing.expect(!d.contains("k10"));
+    try std.testing.expectEqual(@as(?i64, 11), d.getInt("k11"));
+    try std.testing.expectEqual(@as(?i64, 999), d.getInt("k999"));
+    try std.testing.expect(d.index != null);
+    // Entries appended directly: found by reading them all.
+    try d.entries.append(a, .{ .key = "direct", .value = .{ .integer = 1 } });
+    try std.testing.expectEqual(@as(?i64, 1), d.getInt("direct"));
+    try d.put(a, "after", .{ .integer = 2 });
+    try std.testing.expectEqual(@as(?i64, 1), d.getInt("direct"));
+    try std.testing.expectEqual(@as(?i64, 2), d.getInt("after"));
+    d.renameKey("k5", "five");
+    try std.testing.expectEqual(@as(?i64, 5), d.getInt("five"));
+    try std.testing.expect(!d.contains("k5"));
+    try std.testing.expectEqual(@as(?i64, 6), d.getInt("k6"));
 }
 
 test "serialize basic objects" {

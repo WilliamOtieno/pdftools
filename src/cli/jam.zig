@@ -19,7 +19,7 @@ pub const usage =
     \\  --landscape         landscape sheets
     \\  --scale S           extra scale after fitting (e.g. 0.2)
     \\  --offset 'X Y'      shift from centered position, e.g. '1cm -0.5in'
-    \\  --nup CxR           pages per sheet, e.g. 2x1
+    \\  --nup CxR           pages per sheet, e.g. 2x1 (at most 10000)
     \\  --delta 'X Y'       gap between n-up cells
     \\  --fitpaper true     sheet size = page size
     \\  --noautoscale true  do not scale pages to fit
@@ -84,6 +84,33 @@ fn parsePair(text: []const u8) ?[2]f64 {
     const x = texLength(it.next() orelse return null) orelse return null;
     const y = texLength(it.next() orelse return null) orelse return null;
     return .{ x, y };
+}
+
+/// The most pages --nup may put on one sheet.
+const max_nup = 10000;
+
+/// --nup CxR: columns and rows.
+fn parseNup(val: []const u8) error{ Invalid, TooMany }![2]u32 {
+    const x = std.mem.indexOfAny(u8, val, "xX") orelse return error.Invalid;
+    const c = std.fmt.parseInt(u32, val[0..x], 10) catch return error.Invalid;
+    const r = std.fmt.parseInt(u32, val[x + 1 ..], 10) catch return error.Invalid;
+    if (c == 0 or r == 0) return error.Invalid;
+    if (@as(u64, c) * r > max_nup) return error.TooMany;
+    return .{ c, r };
+}
+
+test parseNup {
+    const t = std.testing;
+    try t.expectEqual([2]u32{ 2, 1 }, try parseNup("2x1"));
+    try t.expectEqual([2]u32{ 4, 3 }, try parseNup("4X3"));
+    try t.expectEqual([2]u32{ 1, 10000 }, try parseNup("1x10000"));
+    try t.expectError(error.TooMany, parseNup("100000x100000"));
+    try t.expectError(error.TooMany, parseNup("101x100"));
+    try t.expectError(error.Invalid, parseNup("4294967296x1"));
+    try t.expectError(error.Invalid, parseNup("0x2"));
+    try t.expectError(error.Invalid, parseNup("2x"));
+    try t.expectError(error.Invalid, parseNup("2"));
+    try t.expectError(error.Invalid, parseNup("-1x2"));
 }
 
 fn parseBool(s: []const u8) ?bool {
@@ -171,11 +198,10 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             } else if (std.mem.eql(u8, name, "delta")) {
                 opts.delta = parsePair(val) orelse return ctx.fail("invalid --delta '{s}'", .{val});
             } else if (std.mem.eql(u8, name, "nup")) {
-                const x = std.mem.indexOfAny(u8, val, "xX") orelse return ctx.fail("invalid --nup '{s}' (expected CxR)", .{val});
-                const c = std.fmt.parseInt(u32, val[0..x], 10) catch 0;
-                const r = std.fmt.parseInt(u32, val[x + 1 ..], 10) catch 0;
-                if (c == 0 or r == 0) return ctx.fail("invalid --nup '{s}'", .{val});
-                opts.nup = .{ c, r };
+                opts.nup = parseNup(val) catch |err| return switch (err) {
+                    error.Invalid => ctx.fail("invalid --nup '{s}' (expected CxR, such as 2x1)", .{val}),
+                    error.TooMany => ctx.fail("--nup '{s}' puts too many pages on a sheet (at most {d})", .{ val, max_nup }),
+                };
             } else if (std.mem.eql(u8, name, "angle")) {
                 const ang = std.fmt.parseInt(i64, val, 10) catch return ctx.fail("invalid --angle '{s}'", .{val});
                 if (@mod(ang, 90) != 0) return ctx.fail("--angle must be a multiple of 90", .{});

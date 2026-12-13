@@ -866,6 +866,12 @@ fn rgba8(p: PngInfo, row: []const u8, x: usize) [4]u8 {
     }
 }
 
+/// Adam7 passes: x0, y0, dx, dy.
+const adam7 = [7][4]usize{
+    .{ 0, 0, 8, 8 }, .{ 4, 0, 8, 8 }, .{ 0, 4, 4, 8 }, .{ 2, 0, 4, 4 },
+    .{ 0, 2, 2, 4 }, .{ 1, 0, 2, 2 }, .{ 0, 1, 1, 2 },
+};
+
 /// Inflate, unfilter and de-interlace. Returns packed rows of
 /// `rowBytes(width)` bytes each, without filter bytes. Truncated or
 /// corrupt data yields zero-filled pixels rather than an error.
@@ -875,10 +881,9 @@ pub fn decodePngPixels(alloc: Allocator, p: PngInfo) Error![]u8 {
     const row_bytes = p.rowBytes(w);
     const out = try alloc.alloc(u8, row_bytes * h);
     @memset(out, 0);
-    const inflated = filters.flateDecode(alloc, p.idat) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidImage,
-    };
+    // Only the filtered rows the image needs (parsePng checked that the
+    // data can fill them): what inflates past them is never read.
+    const inflated = try inflateUpTo(alloc, p.idat, pngDataSize(p));
     defer alloc.free(inflated);
     const bpp = @max(1, p.bitsPerPixel() / 8);
 
@@ -899,18 +904,13 @@ pub fn decodePngPixels(alloc: Allocator, p: PngInfo) Error![]u8 {
         return out;
     }
 
-    // Adam7 passes: x0, y0, dx, dy.
-    const passes = [7][4]usize{
-        .{ 0, 0, 8, 8 }, .{ 4, 0, 8, 8 }, .{ 0, 4, 4, 8 }, .{ 2, 0, 4, 4 },
-        .{ 0, 2, 2, 4 }, .{ 1, 0, 2, 2 }, .{ 0, 1, 1, 2 },
-    };
     const bits = p.bitsPerPixel();
     const prev = try alloc.alloc(u8, row_bytes);
     defer alloc.free(prev);
     const cur = try alloc.alloc(u8, row_bytes);
     defer alloc.free(cur);
     var pos: usize = 0;
-    for (passes) |ps| {
+    for (adam7) |ps| {
         if (w <= ps[0] or h <= ps[1]) continue;
         const pw = (w - ps[0] + ps[2] - 1) / ps[2];
         const ph = (h - ps[1] + ps[3] - 1) / ps[3];
@@ -944,6 +944,50 @@ pub fn decodePngPixels(alloc: Allocator, p: PngInfo) Error![]u8 {
         }
     }
     return out;
+}
+
+/// Bytes of filtered (and, interlaced, Adam7-ordered) rows a PNG's
+/// image data inflates to.
+fn pngDataSize(p: PngInfo) usize {
+    const w: usize = p.width;
+    const h: usize = p.height;
+    if (!p.interlaced) return (p.rowBytes(w) + 1) * h;
+    var n: usize = 0;
+    for (adam7) |ps| {
+        if (w <= ps[0] or h <= ps[1]) continue;
+        const pw = (w - ps[0] + ps[2] - 1) / ps[2];
+        const ph = (h - ps[1] + ps[3] - 1) / ps[3];
+        n += (p.rowBytes(pw) + 1) * ph;
+    }
+    return n;
+}
+
+/// zlib data (or raw Deflate data, as flateDecode accepts) inflated to at
+/// most `limit` bytes; whatever follows is ignored, so a few hundred
+/// kilobytes of IDAT cannot inflate to gigabytes. Corrupt data keeps
+/// what inflated before it; data that inflates to nothing is invalid.
+fn inflateUpTo(alloc: Allocator, data: []const u8, limit: usize) Error![]u8 {
+    for ([_]std.compress.flate.Container{ .zlib, .raw }) |container| {
+        var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, @min(limit, @max(64, data.len *| 3)));
+        errdefer aw.deinit();
+        var in: std.Io.Reader = .fixed(data);
+        var dec: std.compress.flate.Decompress = .init(&in, container, &.{});
+        var ok = true;
+        var left = limit;
+        while (left > 0) {
+            left -= dec.reader.stream(&aw.writer, .limited(left)) catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.WriteFailed => return error.OutOfMemory,
+                error.ReadFailed => {
+                    ok = false;
+                    break;
+                },
+            };
+        }
+        if (ok or aw.written().len > 0) return aw.toOwnedSlice();
+        aw.deinit();
+    }
+    return error.InvalidImage;
 }
 
 // GIF, BMP, TIFF
@@ -1145,6 +1189,11 @@ fn testPng(alloc: Allocator, w: u32, h: u32, depth: u8, ct: u8, rows: []const u8
     return out.toOwnedSlice(alloc);
 }
 
+test {
+    // The GIF, BMP and TIFF decoder's own tests.
+    _ = rasterdec;
+}
+
 test "png rgba -> smask, alpha_off drops it, background composites" {
     const gpa = testing.allocator;
     // 2x1 RGBA: opaque red, transparent green.
@@ -1226,6 +1275,28 @@ test "png with dimensions the data cannot fill is rejected" {
     const flat = try testPng(gpa, 1024, 1024, 8, 0, zeros, &.{});
     defer gpa.free(flat);
     _ = try embedImage(doc, flat, .{});
+}
+
+test "png image data inflates only as far as the image needs" {
+    const gpa = testing.allocator;
+    // A 1x1 RGBA image whose IDAT inflates to 4 MiB: its row, then zeros.
+    // Inflating all of it (as a 600 KB file could, to 900 MB) fails with
+    // allocations over 1 MiB refused.
+    const rows = try gpa.alloc(u8, 4 << 20);
+    defer gpa.free(rows);
+    @memset(rows, 0);
+    @memcpy(rows[0..5], &[_]u8{ 0, 10, 20, 30, 128 });
+    const png = try testPng(gpa, 1, 1, 8, 6, rows, &.{});
+    defer gpa.free(png);
+    var refuse: rasterdec.TestRefuseBig = .{ .child = gpa, .max = 1 << 20 };
+    const a = refuse.allocator();
+    const p = try parsePng(a, png);
+    const px = try decodePngPixels(a, p);
+    defer a.free(px);
+    try testing.expectEqualSlices(u8, &.{ 10, 20, 30, 128 }, px);
+    // Interlaced: the passes of a 3x2 RGBA image (one-pixel rows in
+    // passes 1, 4 and 6, a 3-pixel row in pass 7) and nothing more.
+    try testing.expectEqual(@as(usize, 5 + 5 + 5 + 13), pngDataSize(.{ .width = 3, .height = 2, .depth = 8, .color_type = 6, .interlaced = true }));
 }
 
 test "png adam7 1-bit gray" {

@@ -441,6 +441,48 @@ grep -q '<Name>Ada Lovelace</Name>' <<< "$("$bin" xfa export "$out/hybrid_pdftk.
 if "$bin" xfa export "$out/hybrid_pdftk_drop.pdf" > /dev/null 2>&1; then fail "pdftk drop_xfa: XFA kept"; fi
 echo "ok   pdftk fill_form (XFA)"
 
+# Passwords from the environment or a file instead of the command line
+# (made up on each run). A decrypted file is its owner's only.
+doc_pw=$(made_up doc)
+printf '%s\n' "$doc_pw" > "$out/doc-pw.txt"
+PDFTOOLS_SMOKE_DOC_PW=$doc_pw "$bin" encrypt "$book" -o "$out/enc-env.pdf" --user-env PDFTOOLS_SMOKE_DOC_PW
+expect "encrypt --user-env, info --password-file" 10 "$("$bin" info "$out/enc-env.pdf" --password-file "$out/doc-pw.txt" | tr -d '\r' | sed -n 's/^Pages: //p')"
+"$bin" encrypt "$book" -o "$out/enc-file.pdf" --user-file "$out/doc-pw.txt" --owner-file "$out/doc-pw.txt"
+PDFTOOLS_SMOKE_DOC_PW=$doc_pw "$bin" decrypt "$out/enc-file.pdf" --password-env PDFTOOLS_SMOKE_DOC_PW -o "$out/dec-env.pdf"
+expect "encrypt --user-file, decrypt --password-env" 10 "$(pages "$out/dec-env.pdf")"
+if "$bin" info "$out/enc-env.pdf" --password-env PDFTOOLS_SMOKE_UNSET > /dev/null 2>&1; then fail "--password-env: an unset variable passed"; fi
+case "$(uname -s)" in
+MINGW* | MSYS* | CYGWIN*) ;;
+*) [ -n "$(find "$out/dec-env.pdf" -perm 0600)" ] || fail "decrypt: the output is not its owner's only" ;;
+esac
+
+# pdftk's PROMPT asks on the terminal: without one it fails, and does not
+# encrypt with the password "PROMPT". A password without encrypt_* is AES-256.
+if "$bin" "$letter" output "$out/prompt.pdf" user_pw PROMPT < /dev/null 2> "$out/prompt.log"; then fail "pdftk user_pw PROMPT: passed without a terminal"; fi
+grep -q 'user_pw PROMPT asks for the password on the terminal' "$out/prompt.log" || fail "pdftk user_pw PROMPT: no error"
+[ ! -e "$out/prompt.pdf" ] || fail "pdftk user_pw PROMPT: output written"
+if "$bin" "$letter" input_pw PROMPT cat output "$out/prompt.pdf" < /dev/null 2> /dev/null; then fail "pdftk input_pw PROMPT: passed without a terminal"; fi
+"$bin" "$letter" output "$out/pdftk-enc.pdf" owner_pw "$doc_pw"
+grep -aq '/AESV3' "$out/pdftk-enc.pdf" || fail "pdftk owner_pw: not AES-256"
+echo "ok   pdftk PROMPT and encryption"
+
+# Unpacking never replaces a file unless asked to (--force, pdftk's
+# dont_ask); a refused unpack writes nothing.
+mkdir -p "$out/att" "$out/unpacked"
+printf 'attached\n' > "$out/att/.bashrc"
+printf 'notes\n' > "$out/att/notes.txt"
+"$bin" attach "$letter" "$out/att/.bashrc" "$out/att/notes.txt" -o "$out/dotfile.pdf"
+printf '# mine\n' > "$out/unpacked/.bashrc"
+if "$bin" unpack "$out/dotfile.pdf" -d "$out/unpacked" 2> "$out/unpack.log"; then fail "unpack: replaced an existing file"; fi
+grep -q 'exists already' "$out/unpack.log" || fail "unpack: no error for an existing file"
+expect "unpack keeps existing files" "# mine|no" "$(tr -d '\r' < "$out/unpacked/.bashrc")|$([ -e "$out/unpacked/notes.txt" ] && echo yes || echo no)"
+if "$bin" "$out/dotfile.pdf" unpack_files output "$out/unpacked" 2> /dev/null; then fail "pdftk unpack_files: replaced an existing file"; fi
+"$bin" "$out/dotfile.pdf" unpack_files output "$out/unpacked" dont_ask
+expect "pdftk unpack_files dont_ask" "attached" "$(tr -d '\r' < "$out/unpacked/.bashrc")"
+printf '# mine\n' > "$out/unpacked/.bashrc"
+"$bin" unpack "$out/dotfile.pdf" -d "$out/unpacked" --force > /dev/null
+expect "unpack --force" "attached|notes" "$(tr -d '\r' < "$out/unpacked/.bashrc")|$(tr -d '\r' < "$out/unpacked/notes.txt")"
+
 # convert command lines
 "$bin" - -alpha off pdf:- < "$fx/images/go/go_rgba.png" > "$out/sig.pdf"
 expect "convert stdin" 1 "$(pages "$out/sig.pdf")"
@@ -469,6 +511,21 @@ expect "pdfjam nup" 5 "$(pages "$out/nup.pdf")"
 
 "$bin" "$letter" background "$out/scaled.pdf" output "$out/signed.pdf"
 expect "pdftk background" 1 "$(pages "$out/signed.pdf")"
+
+# serve --password-file opens a preloaded encrypted file. Its log exists
+# before the server starts, as below.
+: > "$out/serve-pw.log"
+"$bin" serve --host 127.0.0.1 --port 0 --quiet --password-file "$out/doc-pw.txt" "$out/enc-env.pdf" > "$out/serve-pw.log" 2>&1 &
+pw_server=$!
+trap 'kill $pw_server 2>/dev/null || true' EXIT
+for _ in $(seq 1 100); do
+	grep -q 'running at' "$out/serve-pw.log" && break
+	sleep 0.1
+done
+kill $pw_server 2>/dev/null || true
+wait $pw_server 2>/dev/null || true
+grep -q 'loaded .*enc-env.pdf (id ' "$out/serve-pw.log" || fail "serve --password-file: '$(cat "$out/serve-pw.log")'"
+echo "ok   serve --password-file"
 
 # Web server, on a free port that it picks and prints. The log exists
 # before the loop reads it: the server's shell creates it only once it runs.

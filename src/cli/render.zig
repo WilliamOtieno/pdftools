@@ -37,6 +37,10 @@ pub const usage =
     \\                  PDFTOOLS_NO_SYSTEM_FONTS=1)
     \\  --fragments DIR an XFA-only form: read its template's fragments in other files
     \\                  (usehref="lib.xdp#...") under DIR, by default the PDF's directory
+    \\  --password-env NAME, --password-file FILE
+    \\                  the password from an environment variable or the first line of
+    \\                  a file instead of --password PW, which other users can see in
+    \\                  the process list and the shell keeps in its history
     \\
     \\Output is sRGB. Colours the PDF gives ICC profiles for are colour managed:
     \\ICCBased spaces, DefaultGray/RGB/CMYK resources, and device colours of
@@ -83,10 +87,11 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
     var output: ?[]const u8 = null;
     var pages_spec: ?[]const u8 = null;
-    var password: ?[]const u8 = null;
+    var password: common.Secret = .{ .name = "--password", .aliases = &.{"--pw"} };
     var job: Job = .{};
     var scripts = true;
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--pages") or common.eql(f, "-p") or common.eql(f, "--page")) {
@@ -107,15 +112,13 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             ctx.no_system_fonts = true;
         } else if (common.eql(f, "--fragments")) {
             try ctx.setFragments(try a.value(ctx, f));
-        } else if (common.eql(f, "--password") or common.eql(f, "--pw")) {
-            password = try a.value(ctx, f);
         } else return ctx.fail("render: unknown option {s}\n{s}", .{ f, usage });
     }
     if (a.positional.items.len == 2 and output == null) output = a.positional.items[1];
     if (a.positional.items.len < 1 or a.positional.items.len > 2 or output == null) return ctx.fail("{s}", .{usage});
     if (!(job.dpi > 0) or job.dpi > max_dpi) return ctx.fail("render: resolution must be between 0 and {d} dpi", .{max_dpi});
 
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     drawXfa(ctx, doc, scripts, a.positional.items[0]);
     const count = doc.pageCount() catch |err| return ctx.fail("render: cannot read the page tree: {s}", .{@errorName(err)});

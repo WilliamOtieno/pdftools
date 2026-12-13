@@ -9,6 +9,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const lexer = @import("../lexer.zig");
+const rangemap = @import("../rangemap.zig");
 
 pub const Range = struct { lo: u32, hi: u32, len: u8 };
 const CidRange = struct { lo: u32, hi: u32, len: u8, cid: u32 };
@@ -18,6 +19,8 @@ pub const Code = struct { code: u32, len: u8 };
 pub const CMap = struct {
     codespace: []const Range = &.{},
     ranges: []const CidRange = &.{},
+    /// `ranges` resolved for lookups by `rangeKey` (later definitions win).
+    segs: []const rangemap.Seg = &.{},
     /// Identity mapping (code == CID).
     identity: bool = false,
     /// A predefined CMap we do not have the data for.
@@ -55,14 +58,18 @@ pub const CMap = struct {
 
     pub fn cid(m: *const CMap, c: Code) u32 {
         if (m.identity or m.unknown or m.unicode) return c.code;
-        // Ranges are sorted by lo; later definitions win, so search all.
-        var result: ?u32 = null;
-        for (m.ranges) |r| {
-            if (r.len == c.len and c.code >= r.lo and c.code <= r.hi) result = r.cid + (c.code - r.lo);
-        }
-        return result orelse 0;
+        // Later definitions win.
+        const i = rangemap.find(m.segs, rangeKey(c.len, c.code)) orelse return 0;
+        const r = m.ranges[i];
+        // A CID past the 32-bit range maps to nothing (CID 0).
+        return std.math.add(u32, r.cid, c.code - r.lo) catch 0;
     }
 };
+
+/// Ranges of codes of different lengths are distinct: <00> is not <0000>.
+fn rangeKey(len: u8, code: u32) u64 {
+    return (@as(u64, len) << 32) | code;
+}
 
 fn beCode(b: []const u8) u32 {
     var v: u32 = 0;
@@ -160,6 +167,11 @@ pub fn parse(arena: Allocator, data: []const u8, used: ?*const CMap) Allocator.E
     }
     m.codespace = codespace.items;
     m.ranges = ranges.items;
+    m.segs = try rangemap.build(arena, ranges.items.len, ranges.items, struct {
+        fn f(rs: []const CidRange, i: usize) [2]u64 {
+            return .{ rangeKey(rs[i].len, rs[i].lo), rangeKey(rs[i].len, rs[i].hi) };
+        }
+    }.f, .last);
     return m;
 }
 
@@ -201,4 +213,39 @@ test "parse an embedded cmap" {
     try std.testing.expect(m.next(bytes, &pos) == null);
     var p2: usize = 0;
     try std.testing.expectEqual(@as(u32, 0x4142), CMap.identity_h.cid(CMap.identity_h.next("AB", &p2).?));
+}
+
+test "cidrange: later definitions win, no overflow past the 32-bit CIDs" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const src =
+        \\1 begincodespacerange <00> <FF> endcodespacerange
+        \\3 begincidrange <00> <FF> 4294967295 <10> <1F> 100 <0010> <0020> 7 endcidrange
+        \\1 begincidchar <12> 5 endcidchar
+        \\
+    ;
+    const m = try parse(arena.allocator(), src, null);
+    try std.testing.expectEqual(@as(u32, 4294967295), m.cid(.{ .code = 0, .len = 1 }));
+    try std.testing.expectEqual(@as(u32, 0), m.cid(.{ .code = 1, .len = 1 })); // past maxInt(u32)
+    try std.testing.expectEqual(@as(u32, 0), m.cid(.{ .code = 0xFF, .len = 1 }));
+    try std.testing.expectEqual(@as(u32, 101), m.cid(.{ .code = 0x11, .len = 1 }));
+    try std.testing.expectEqual(@as(u32, 5), m.cid(.{ .code = 0x12, .len = 1 }));
+    try std.testing.expectEqual(@as(u32, 8), m.cid(.{ .code = 0x11, .len = 2 }));
+}
+
+test "many cidranges are looked up quickly" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "1 begincodespacerange <0000> <FFFF> endcodespacerange\n100000 begincidrange\n");
+    for (0..100_000) |i| try src.print(a, "<{X:0>8}> <{X:0>8}> {d}\n", .{ 4 * i, 4 * i + 1, i });
+    try src.appendSlice(a, "endcidrange\n");
+    const m = try parse(a, src.items, null);
+    // A scan of every range per code took seconds for a page of text.
+    var sum: u64 = 0;
+    for (0..1_000_000) |i| sum += m.cid(.{ .code = @intCast(i % 400_000), .len = 4 });
+    try std.testing.expect(sum > 0);
+    try std.testing.expectEqual(@as(u32, 12346), m.cid(.{ .code = 4 * 12345 + 1, .len = 4 }));
+    try std.testing.expectEqual(@as(u32, 0), m.cid(.{ .code = 4 * 12345 + 2, .len = 4 }));
 }

@@ -851,3 +851,94 @@ test "luminosity of a DeviceCMYK mask group with ink" {
     defer r.deinit();
     try expectColor(.{ 127, 127, 127 }, r.px(50, 50), 1);
 }
+
+test "a page stops drawing once its drawing work is spent" {
+    // Full-page fills, each a page of pixels: the budget (at least 64
+    // units per page pixel) runs out after some 64 of them.
+    var content: std.ArrayList(u8) = .empty;
+    defer content.deinit(testing.allocator);
+    for (0..100) |_| try content.appendSlice(testing.allocator, "0 0 100 100 re f\n");
+    try content.appendSlice(testing.allocator, "1 0 0 rg 0 0 100 100 re f\n");
+    var r = try renderPdf(.{ .content = content.items }, &.{}, .{ .max_work = 1 });
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 1), r.warnings);
+    try expectColor(black, r.px(50, 50), 0);
+    // The default budget draws it all.
+    var full = try renderPdf(.{ .content = content.items }, &.{}, .{});
+    defer full.deinit();
+    try testing.expectEqual(@as(usize, 0), full.warnings);
+    try expectColor(red, full.px(50, 50), 0);
+    // A render cancelled (here before it starts) draws nothing more.
+    var cancel: std.atomic.Value(bool) = .init(true);
+    var none = try renderPdf(.{ .content = content.items }, &.{}, .{ .cancel = &cancel });
+    defer none.deinit();
+    try testing.expectEqual(@as(usize, 1), none.warnings);
+    try expectColor(white, none.px(50, 50), 0);
+}
+
+test "a function-based shading pays for its function at every pixel" {
+    // A PostScript function of some 20000 instructions, over 10000 pixels.
+    var prog: std.ArrayList(u8) = .empty;
+    defer prog.deinit(testing.allocator);
+    try prog.appendSlice(testing.allocator, "{ pop ");
+    for (0..10_000) |_| try prog.appendSlice(testing.allocator, "0 add ");
+    try prog.appendSlice(testing.allocator, "}");
+    const func = try std.fmt.allocPrint(testing.allocator, "<</FunctionType 4/Domain[0 100 0 100]/Range[0 1]/Length L>>\nstream\n{s}\nendstream", .{prog.items});
+    defer testing.allocator.free(func);
+    var r = try renderPdf(.{
+        .content = "/Sh sh",
+        .resources = "<</Shading<</Sh 5 0 R>>>>",
+    }, &.{ "<</ShadingType 1/ColorSpace/DeviceGray/Domain[0 100 0 100]/Function 6 0 R>>", func }, .{ .max_work = 1 });
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 1), r.warnings);
+    // Rows are painted from the top: the bottom of the page is not.
+    try expectColor(white, r.px(50, 99), 0);
+}
+
+test "optional content expressions shared at many levels are evaluated once" {
+    // Fifteen levels of [/And next next next next next next]: 6^15
+    // evaluations without remembering shared arrays.
+    const gpa = testing.allocator;
+    var objs: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (objs.items[1..]) |o| gpa.free(o);
+        objs.deinit(gpa);
+    }
+    try objs.append(gpa, "<</Type/OCMD/VE 6 0 R>>");
+    for (0..15) |lvl| {
+        var o: std.ArrayList(u8) = .empty;
+        try o.appendSlice(gpa, "[/And");
+        for (0..6) |_| {
+            if (lvl == 14) try o.appendSlice(gpa, " [/And]") else try o.print(gpa, " {d} 0 R", .{7 + lvl});
+        }
+        try o.appendSlice(gpa, "]");
+        try objs.append(gpa, try o.toOwnedSlice(gpa));
+    }
+    var r = try renderPdf(.{
+        .content = "/OC /P1 BDC 0 0 100 100 re f EMC",
+        .resources = "<</Properties<</P1 5 0 R>>>>",
+    }, objs.items, .{});
+    defer r.deinit();
+    try expectColor(black, r.px(50, 50), 0);
+}
+
+test "shadings, sampled functions and images used again are loaded once" {
+    const gpa = testing.allocator;
+    const doc = try makePdf(gpa, .{
+        .content = "/Sh sh /Sh sh /Sh sh q 50 0 0 50 0 0 cm /Im Do /Im Do /Im Do /Im Do Q",
+        .resources = "<</Shading<</Sh 5 0 R>>/XObject<</Im 7 0 R>>>>",
+    }, &.{
+        "<</ShadingType 2/ColorSpace/DeviceGray/Coords[0 0 100 0]/Function 6 0 R>>",
+        "<</FunctionType 0/Domain[0 1]/Range[0 1]/Size[2]/BitsPerSample 8/Length L>>\nstream\n\x00\xff\nendstream",
+        "<</Type/XObject/Subtype/Image/Width 2/Height 2/ColorSpace/DeviceGray/BitsPerComponent 8/Length L>>\nstream\n\x00\x40\x80\xc0\nendstream",
+    });
+    defer doc.deinit();
+    var r = interp.Renderer.init(gpa, doc, .{});
+    defer r.deinit();
+    var bm = try r.renderPage(0);
+    defer bm.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), r.stats.shadings_loaded);
+    // Decoded a second time before it is kept.
+    try testing.expectEqual(@as(usize, 2), r.stats.images_decoded);
+    try testing.expectEqual(@as(usize, 1), r.funcs.map.count());
+}
