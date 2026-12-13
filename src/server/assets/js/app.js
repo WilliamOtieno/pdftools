@@ -10,7 +10,7 @@ import { ContentEditor } from './content.js';
 import { FormEvents, stepStatus } from './formevents.js';
 import { Panels } from './panels.js';
 import * as dialogs from './dialogs.js';
-import { $, $$, el, formatBytes, hydrateIcons, icon, isTyping, loadImage, pickFile, readFile, saveBlob, toast } from './util.js';
+import { $, $$, dataUrlBlob, el, formatBytes, hydrateIcons, icon, isTyping, loadImage, pickFile, readFile, saveBlob, toast } from './util.js';
 import { themeButton } from './theme.js';
 import { printWithEvents, viewerEvent } from './viewerevents.js';
 import { installXfaEvents, xfaRequests } from './xfaevents.js';
@@ -525,9 +525,14 @@ class App {
     });
   }
 
-  /** Place an image as a movable stamp annotation. */
-  placeImage(page, rect, dataUrl, description = 'Image') {
-    return this.runOps([{ op: 'image', page, rect, data: dataUrl, keep_aspect: true, description }], `${description} placed`);
+  /**
+   * Place an image as a movable stamp annotation. The image is uploaded
+   * first: an edit request has a size limit, which a large image would pass.
+   */
+  async placeImage(page, rect, dataUrl, description = 'Image') {
+    const blob = await api.blob(dataUrlBlob(dataUrl), description.toLowerCase()).catch((e) => this.error(e));
+    if (!blob) return false;
+    return this.runOps([{ op: 'image', page, rect, blob: blob.id, keep_aspect: true, description }], `${description} placed`);
   }
 
   async download() {

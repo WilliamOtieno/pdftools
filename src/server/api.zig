@@ -4,7 +4,9 @@
 //!   GET    /api/commands                      the CLI command table
 //!   GET    /api/ops                           the op reference (`op_docs`)
 //!   GET    /api/docs                          list open documents
-//!   POST   /api/docs?name=&password=          open a PDF (raw request body)
+//!   POST   /api/docs?name=                    open a PDF (raw request body); the password of
+//!                                             an encrypted one in the X-PDF-Password header
+//!                                             (percent-encoded), never in the URL
 //!   GET    /api/docs/:id                      document info (pages, metadata, outline,
 //!                                             attachments, form fields, annotations,
 //!                                             signature field counts)
@@ -51,6 +53,11 @@
 //!   POST   /api/blobs?name=                   upload a resource (image/PDF) for later ops
 //!
 //! Errors are `{"error": message, "code": ErrorName, "status": N}`.
+//!
+//! Request bodies are limited per endpoint (`max_*_body`): JSON requests
+//! are small, files go through /api/blobs, /images and /fragments, and
+//! PDFs through POST /api/docs. JSON edits and events are parsed only when
+//! they have at most `max_json_values` values, and at most `max_ops` ops.
 
 const std = @import("std");
 const pdf = @import("pdf");
@@ -204,19 +211,24 @@ fn listDocs(x: *Exchange) !void {
     try jw.objectField("docs");
     try jw.beginArray();
     for (list) |s| {
-        s.mutex.lockUncancelable(x.io());
-        defer s.mutex.unlock(x.io());
+        // A document another request holds is listed as it was last seen:
+        // the list never waits for one.
+        if (s.mutex.tryLock()) {
+            defer s.mutex.unlock(x.io());
+            const pages = if (s.doc(x.gpa())) |d| d.pageCount() catch 0 else |_| 0;
+            s.listed_pages.store(pages, .monotonic);
+        }
         try jw.beginObject();
         try jw.objectField("id");
         try jw.write(s.idSlice());
         try jw.objectField("name");
         try jw.write(s.name);
         try jw.objectField("version");
-        try jw.write(s.version);
+        try jw.write(s.listed_version.load(.monotonic));
         try jw.objectField("size");
-        try jw.write(s.bytes.len);
+        try jw.write(s.listed_size.load(.monotonic));
         try jw.objectField("pageCount");
-        if (s.doc(x.gpa())) |d| try jw.write(d.pageCount() catch 0) else |_| try jw.write(0);
+        try jw.write(s.listed_pages.load(.monotonic));
         try jw.endObject();
     }
     try jw.endArray();
@@ -224,10 +236,25 @@ fn listDocs(x: *Exchange) !void {
     try x.sendJson(.ok, o.bytes());
 }
 
+/// Header of the password of an encrypted PDF that POST /api/docs opens,
+/// percent-encoded (header values are Latin-1 in browsers).
+pub const password_header = "x-pdf-password";
+
 fn openDoc(x: *Exchange) !void {
     const gpa = x.gpa();
+    // A URL ends up in logs and histories; it did carry the password once.
+    if (x.queryParam("password") != null) return x.sendError(.bad_request, "PasswordInUrl", "send the password in the X-PDF-Password header (percent-encoded), not in the URL");
     const name = x.queryParam("name") orelse "document.pdf";
-    const password = x.queryParam("password") orelse "";
+    // The password lives in memory cleared when the request ends, and is
+    // cleared from the connection's receive buffer at once.
+    var zeroing: secret.ZeroingAllocator = .{ .parent = gpa };
+    var secret_arena: std.heap.ArenaAllocator = .init(zeroing.allocator());
+    defer secret_arena.deinit();
+    const password: []const u8 = if (x.header(password_header)) |v| pw: {
+        const decoded = try server.percentDecode(secret_arena.allocator(), v, false);
+        std.crypto.secureZero(u8, @constCast(v));
+        break :pw decoded;
+    } else "";
     const body = try x.readBody(gpa);
     if (body.len == 0) {
         gpa.free(body);
@@ -235,17 +262,21 @@ fn openDoc(x: *Exchange) !void {
     }
     const store = &x.server.store;
     const sess = store.open(baseName(name), body, password) catch |err| {
+        if (err == error.IncorrectPassword and password.len == 0)
+            return x.sendError(.unauthorized, "DocumentPasswordRequired", "the PDF is encrypted: send its password in the X-PDF-Password header");
         const msg = switch (err) {
-            error.IncorrectPassword => "the PDF is encrypted: wrong or missing password",
+            error.IncorrectPassword => "wrong password for the PDF",
             error.UnsupportedEncryption => "the PDF uses an unsupported encryption method",
             error.NotAPdf => "not a PDF file",
             error.InvalidPdf => "the PDF is damaged beyond repair",
             error.OutOfMemory => "out of memory",
             error.TooManyDocuments => "too many open documents: close some first",
+            error.DocumentMemoryFull => server.document_memory_full,
         };
         const status: Status = switch (err) {
             error.IncorrectPassword => .unauthorized,
             error.OutOfMemory, error.TooManyDocuments => .service_unavailable,
+            error.DocumentMemoryFull => .insufficient_storage,
             else => .unprocessable_entity,
         };
         return x.sendError(status, @errorName(err), msg);
@@ -793,9 +824,19 @@ const DownloadReq = struct {
     encrypt: ?EncryptReq = null,
 };
 
+/// Largest POST download request: options and passwords.
+const max_download_body = 64 * 1024;
+
 fn downloadPost(x: *Exchange, sess: *Session) !void {
-    const body = try x.readBody(x.arena);
-    const req = std.json.parseFromSliceLeaky(DownloadReq, x.arena, if (body.len == 0) "{}" else body, .{ .ignore_unknown_fields = true }) catch
+    // The passwords to encrypt with live in memory cleared when the request
+    // ends, and are cleared from the connection's receive buffer.
+    var zeroing: secret.ZeroingAllocator = .{ .parent = x.gpa() };
+    var secret_arena: std.heap.ArenaAllocator = .init(zeroing.allocator());
+    defer secret_arena.deinit();
+    const sa = secret_arena.allocator();
+    const body = try x.readBodyMax(sa, max_download_body);
+    x.wipeReceived();
+    const req = std.json.parseFromSliceLeaky(DownloadReq, sa, if (body.len == 0) "{}" else body, .{ .ignore_unknown_fields = true }) catch
         return x.sendError(.bad_request, "InvalidJson", "expected {object_streams, name, encrypt:{user_password, owner_password, method, print, copy, ...}}");
     return download(x, sess, req);
 }
@@ -843,7 +884,7 @@ fn download(x: *Exchange, sess: *Session, req_in: ?DownloadReq) !void {
                 return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
             defer doc.deinit();
             const out = pdf.writer.saveToBytes(doc, x.gpa(), opts) catch |err| {
-                const status: Status = if (err == error.UnsupportedEncryption) .not_implemented else .internal_server_error;
+                const status: Status = if (err == error.UnsupportedEncryption) .unprocessable_entity else .internal_server_error;
                 const msg = if (err == error.UnsupportedEncryption) "unsupported encryption method" else "cannot serialize the document";
                 return x.sendError(status, @errorName(err), msg);
             };
@@ -960,6 +1001,7 @@ fn signatures(x: *Exchange, sess: *Session) !void {
         const sa = secret_arena.allocator();
         x.keep_alive = false;
         const body = try x.readBodyMax(sa, 16 * 1024);
+        x.wipeReceived();
         const req = std.json.parseFromSliceLeaky(struct { password: ?[]const u8 = null }, sa, body, .{ .ignore_unknown_fields = true }) catch
             return x.sendError(.bad_request, "InvalidJson", "expected {password}");
         password = req.password;
@@ -981,7 +1023,7 @@ fn signatures(x: *Exchange, sess: *Session) !void {
             if (!online) return x.sendJson(.ok, try withState(x.arena, j, state));
             const original = sess.opened_original orelse return x.sendError(.conflict, "OnlineCheckUnavailable", "the signatures were checked on the encrypted file as opened, which is not kept; " ++
                 "check that file with pdftools signatures --online");
-            if (sess.opened_needs_password and password == null) return x.sendError(.unprocessable_entity, "DocumentPasswordRequired", "the file as opened is encrypted: send its password to check it online");
+            if (sess.opened_needs_password and password == null) return x.sendError(.unauthorized, "DocumentPasswordRequired", "the file as opened is encrypted: send its password to check it online");
             bytes = try x.arena.dupe(u8, original);
             as_opened = true;
         };
@@ -997,7 +1039,7 @@ fn signatures(x: *Exchange, sess: *Session) !void {
         }
     }
     const doc = pdf.Document.open(zeroing.allocator(), bytes, .{ .borrow = true, .password = if (as_opened) password orelse "" else "" }) catch |err| switch (err) {
-        error.IncorrectPassword => return x.sendError(.unprocessable_entity, "IncorrectPassword", "wrong password for the file as opened"),
+        error.IncorrectPassword => return x.sendError(.unauthorized, "IncorrectPassword", "wrong password for the file as opened"),
         else => return x.sendError(.internal_server_error, @errorName(err), "cannot parse document"),
     };
     defer doc.deinit();
@@ -1150,8 +1192,13 @@ fn signDoc(x: *Exchange, sess: *Session) !void {
     // receive buffer then.
     x.keep_alive = false;
     const body = try x.readBodyMax(sa, max_sign_body);
+    x.wipeReceived();
     const req = std.json.parseFromSliceLeaky(SignReq, sa, body, .{ .ignore_unknown_fields = true }) catch
         return x.sendError(.bad_request, "InvalidJson", "expected {key, key_password?, cert?, chain?, field?, page?, rect?, image?, name?, reason?, location?, contact?, tsa?, tsa_user?, tsa_password?, ltv?, version?}");
+    // HTTP Basic authentication sends the TSA's user name and password as
+    // they are: over https only, as the CLI does.
+    if (optText(req.tsa)) |url| if ((optText(req.tsa_user) != null or optText(req.tsa_password) != null) and !isHttps(url))
+        return x.sendError(.bad_request, "TsaNeedsHttps", "a TSA user name and password are sent over https only, and the time-stamping authority's URL is not an https: URL");
 
     var opts: pdf.sign.Options = .{ .cert = "", .key = undefined, .time = 0 };
     opts.field = optText(req.field);
@@ -1180,15 +1227,15 @@ fn signDoc(x: *Exchange, sess: *Session) !void {
     var http: pdf.net.Http = .{ .gpa = z, .io = io };
     var tsa: pdf.tsp.Client = undefined;
     if (optText(req.tsa)) |url| {
-        if (!pdf.net.allowedUrl(url, true)) return x.sendError(.unprocessable_entity, "BadTsaUrl", "the time-stamping authority needs an http: or https: URL");
+        if (!pdf.net.allowedUrl(url, true)) return x.sendError(.bad_request, "BadTsaUrl", "the time-stamping authority needs an http: or https: URL");
         const user = optText(req.tsa_user);
         const password = optText(req.tsa_password);
-        if (password != null and user == null) return x.sendError(.unprocessable_entity, "BadTsaUser", "a TSA password needs a TSA user name");
-        if (user) |u| if (std.mem.indexOfScalar(u8, u, ':') != null) return x.sendError(.unprocessable_entity, "BadTsaUser", "the TSA user name may not contain ':'");
+        if (password != null and user == null) return x.sendError(.bad_request, "BadTsaUser", "a TSA password needs a TSA user name");
+        if (user) |u| if (std.mem.indexOfScalar(u8, u, ':') != null) return x.sendError(.bad_request, "BadTsaUser", "the TSA user name may not contain ':'");
         tsa = .{ .fetcher = http.fetcher(), .io = io, .url = url, .user = user, .password = password };
         opts.tsa = &tsa;
     } else if (optText(req.tsa_user) != null or optText(req.tsa_password) != null) {
-        return x.sendError(.unprocessable_entity, "BadTsaUser", "a TSA user name and password go with a TSA URL");
+        return x.sendError(.bad_request, "BadTsaUser", "a TSA user name and password go with a TSA URL");
     }
 
     // A copy of the document, to sign without holding it.
@@ -1281,6 +1328,11 @@ fn signDoc(x: *Exchange, sess: *Session) !void {
     return sendInfo(x, sess, .ok, .{ .notes = notes.items, .warnings = warnings.items, .signed_field = field });
 }
 
+fn isHttps(url: []const u8) bool {
+    const uri = std.Uri.parse(url) catch return false;
+    return std.ascii.eqlIgnoreCase(uri.scheme, "https");
+}
+
 fn signError(x: *Exchange, doc: *pdf.Document, err: anyerror, tsa_problem: []const u8) !void {
     const status: Status, const msg: []const u8 = switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1318,7 +1370,7 @@ fn extractText(x: *Exchange, sess: *Session) !void {
     const jw = &o.jw;
     if (x.queryParam("page")) |ps| {
         const pi = std.fmt.parseInt(usize, ps, 10) catch return x.sendError(.bad_request, "BadPage", "page must be a zero-based page index");
-        if (pi >= count) return x.sendError(.bad_request, "PageOutOfRange", "page index out of range");
+        if (pi >= count) return x.sendError(.unprocessable_entity, "PageOutOfRange", "page index out of range");
         const text = pdf.text.extractPage(doc, gpa, pi) catch |err| return textError(x, err);
         defer gpa.free(text);
         try jw.beginObject();
@@ -1352,7 +1404,7 @@ fn listContent(x: *Exchange, sess: *Session) !void {
     defer sess.mutex.unlock(x.io());
     const doc = sess.doc(gpa) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
     const count = doc.pageCount() catch 0;
-    if (pi >= count) return x.sendError(.bad_request, "PageOutOfRange", "page index out of range");
+    if (pi >= count) return x.sendError(.unprocessable_entity, "PageOutOfRange", "page index out of range");
     const p = pdf.pagecontent.analyze(gpa, doc, pi) catch |err| return switch (err) {
         error.TooComplex => x.sendError(.unprocessable_entity, "TooComplex", "the page is too complex to edit"),
         error.OutOfMemory => x.sendError(.service_unavailable, "OutOfMemory", "out of memory"),
@@ -1430,7 +1482,7 @@ fn renderPage(x: *Exchange, sess: *Session) !void {
         }) catch null;
     }
     const count = doc.pageCount() catch 0;
-    if (pi >= count) return x.sendError(.bad_request, "PageOutOfRange", "page index out of range");
+    if (pi >= count) return x.sendError(.unprocessable_entity, "PageOutOfRange", "page index out of range");
     var r = pdf.render.Renderer.init(gpa, doc, .{
         .scale = dpi / 72,
         .annotations = !annots_off,
@@ -1444,8 +1496,8 @@ fn renderPage(x: *Exchange, sess: *Session) !void {
         else => return x.sendError(.unprocessable_entity, @errorName(err), "the page could not be rendered"),
     };
     defer bm.deinit(gpa);
-    const png = try pdf.render.encodePng(gpa, &bm, .{ .dpi = dpi, .gray = flag(x.queryParam("gray")) });
-    defer gpa.free(png);
+    // In the arena: the reply is written after this returns.
+    const png = try pdf.render.encodePng(x.arena, &bm, .{ .dpi = dpi, .gray = flag(x.queryParam("gray")) });
     try x.send(.ok, "image/png", png, &.{
         .{ .name = "cache-control", .value = "no-store" },
         .{ .name = "x-pdf-version", .value = ver },
@@ -1487,6 +1539,7 @@ fn exportXfa(x: *Exchange, sess: *Session) !void {
         name = try std.mem.concat(x.arena, u8, &.{ stem, if (xdp) ".xdp" else ".xml" });
     }
     try x.send(.ok, "application/xml", bytes, &.{
+        .{ .name = "cache-control", .value = "no-store" },
         .{ .name = "content-disposition", .value = try contentDisposition(x.arena, "attachment", name) },
     });
 }
@@ -1501,28 +1554,34 @@ fn putImage(x: *Exchange, sess: *Session) !void {
     if (std.mem.trim(u8, name, " \t\r\n").len == 0) return x.sendError(.bad_request, "NoName", "give the image's path as the form's href writes it: ?name=");
     const path = (try pdf.xfapages.localImagePath(x.arena, name)) orelse
         return x.sendError(.bad_request, "BadName", "the name is not a relative path to a file: URLs and absolute paths are never read");
-    if (x.req.head.content_length) |len| if (len > images.max_file_bytes) {
-        x.keep_alive = false;
-        return x.sendError(.payload_too_large, "TooLarge", "an image may have at most 16 MiB");
+    // Refused while it is read when larger (a chunked body has no length).
+    const body = x.readBodyMax(gpa, images.max_file_bytes) catch |err| return switch (err) {
+        error.BodyTooLarge => x.sendError(.payload_too_large, "BodyTooLarge", "an image may have at most 16 MiB"),
+        else => |e| e,
     };
-    const body = try x.readBody(gpa);
-    if (body.len == 0 or body.len > images.max_file_bytes) {
+    if (body.len == 0) {
         gpa.free(body);
-        return if (body.len == 0)
-            x.sendError(.bad_request, "EmptyBody", "send the image file as the request body")
-        else
-            x.sendError(.payload_too_large, "TooLarge", "an image may have at most 16 MiB");
+        return x.sendError(.bad_request, "EmptyBody", "send the image file as the request body");
     }
     if (!images.isImage(body)) {
         gpa.free(body);
         return x.sendError(.unprocessable_entity, "NotAnImage", "not a PNG, JPEG, GIF, BMP or TIFF image");
     }
     const size = body.len;
-    sess.images.put(gpa, x.io(), path, body) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.TooMany => x.sendError(.payload_too_large, "TooManyImages", "a document keeps at most 64 images"),
-        error.TooLarge => x.sendError(.payload_too_large, "TooLarge", "images may have 16 MiB each and 64 MiB in all"),
-    };
+    {
+        sess.mutex.lockUncancelable(x.io());
+        defer sess.mutex.unlock(x.io());
+        if (!x.server.store.budget.fits(size)) {
+            gpa.free(body);
+            return x.sendError(.insufficient_storage, "DocumentMemoryFull", server.document_memory_full);
+        }
+        sess.images.put(gpa, x.io(), path, body) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooMany => x.sendError(.payload_too_large, "TooManyImages", "a document keeps at most 64 images"),
+            error.TooLarge => x.sendError(.payload_too_large, "TooManyImages", "a document keeps at most 64 MiB of images"),
+        };
+        sess.countUploads(x.io());
+    }
     server.logLine("image '{s}' for {s} ({d} bytes)", .{ server.logSafe(x.arena, path), sess.idSlice(), size });
     return sendInfo(x, sess, .ok, .{});
 }
@@ -1539,28 +1598,34 @@ fn putFragment(x: *Exchange, sess: *Session) !void {
         error.OutOfMemory => error.OutOfMemory,
         error.Refused => x.sendError(.bad_request, "BadName", "the name is not a relative path to a file: URLs and absolute paths are never read"),
     };
-    if (x.req.head.content_length) |len| if (len > session.max_fragment_bytes) {
-        x.keep_alive = false;
-        return x.sendError(.payload_too_large, "TooLarge", "a fragment file may have at most 8 MiB");
+    // Refused while it is read when larger (a chunked body has no length).
+    const body = x.readBodyMax(gpa, session.max_fragment_bytes) catch |err| return switch (err) {
+        error.BodyTooLarge => x.sendError(.payload_too_large, "BodyTooLarge", "a fragment file may have at most 8 MiB"),
+        else => |e| e,
     };
-    const body = try x.readBody(gpa);
-    if (body.len == 0 or body.len > session.max_fragment_bytes) {
+    if (body.len == 0) {
         gpa.free(body);
-        return if (body.len == 0)
-            x.sendError(.bad_request, "EmptyBody", "send the fragment file as the request body")
-        else
-            x.sendError(.payload_too_large, "TooLarge", "a fragment file may have at most 8 MiB");
+        return x.sendError(.bad_request, "EmptyBody", "send the fragment file as the request body");
     }
     if (!try pdf.xfaproto.isFragment(x.arena, body)) {
         gpa.free(body);
         return x.sendError(.unprocessable_entity, "NotAFragment", "not an XFA template fragment: an XDP with a template, or a template (without entity declarations)");
     }
     const size = body.len;
-    sess.fragments.put(gpa, name, body) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.TooMany => x.sendError(.payload_too_large, "TooManyFragments", "a document keeps at most 64 fragment files"),
-        error.TooLarge => x.sendError(.payload_too_large, "TooLarge", "fragment files may have 8 MiB each and 32 MiB in all"),
-    };
+    {
+        sess.mutex.lockUncancelable(x.io());
+        defer sess.mutex.unlock(x.io());
+        if (!x.server.store.budget.fits(size)) {
+            gpa.free(body);
+            return x.sendError(.insufficient_storage, "DocumentMemoryFull", server.document_memory_full);
+        }
+        sess.fragments.put(gpa, name, body) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooMany => x.sendError(.payload_too_large, "TooManyFragments", "a document keeps at most 64 fragment files"),
+            error.TooLarge => x.sendError(.payload_too_large, "TooManyFragments", "a document keeps at most 32 MiB of fragment files"),
+        };
+        sess.countUploads(x.io());
+    }
     server.logLine("fragment '{s}' for {s} ({d} bytes)", .{ server.logSafe(x.arena, name), sess.idSlice(), size });
     return sendInfo(x, sess, .ok, .{});
 }
@@ -1580,6 +1645,7 @@ fn getAttachment(x: *Exchange, sess: *Session, index: usize) !void {
         name = try x.arena.dupe(u8, atts[index].name);
     }
     try x.send(.ok, "application/octet-stream", data, &.{
+        .{ .name = "cache-control", .value = "no-store" },
         .{ .name = "content-disposition", .value = try contentDisposition(x.arena, "attachment", baseName(name)) },
     });
 }
@@ -1672,7 +1738,7 @@ const FieldReq = struct {
     border_width: ?f64 = null,
 };
 
-const OpError = error{ BadRequest, NotImplemented };
+const OpError = error{BadRequest};
 
 /// State shared by the ops of one request. Everything that edited documents
 /// may still reference (input bytes, source documents) lives until after the
@@ -1803,29 +1869,83 @@ fn opLabel(op: []const u8) []const u8 {
     return op;
 }
 
+/// Largest POST ops request. Files (images, PDFs, form data) to use in
+/// ops go through /api/blobs.
+pub const max_ops_body = 16 * 1024 * 1024;
+/// Largest POST events request (its texts have at most max_event_text).
+pub const max_event_body = 8 * 1024 * 1024;
+/// Most ops one request may carry (the editor sends one or two).
+pub const max_ops = 1000;
+/// Most values (objects, arrays, strings, numbers...) a JSON edit or event
+/// may have: the tree it is parsed into takes up to `json_value_bytes` a
+/// value (measured: 85 for numbers in an array, 140 for small objects),
+/// which is counted with the request bodies in memory (server.body_budget).
+pub const max_json_values = 500_000;
+const json_value_bytes = 160;
+
+/// The JSON object of a POST ops or events request (at most `max` bytes),
+/// or null when it was refused. The values are counted before they are
+/// parsed into a tree.
+fn readJson(x: *Exchange, max: usize) !?std.json.Value {
+    const arena = x.arena;
+    const body = try x.readBodyMax(arena, max);
+    const not_json = "request body must be a JSON object";
+    const n = countJsonValues(arena, body, max_json_values) catch {
+        try x.sendError(.bad_request, "InvalidJson", not_json);
+        return null;
+    };
+    if (n > max_json_values) {
+        try x.sendError(.payload_too_large, "TooManyValues", try std.fmt.allocPrint(arena, "the request has more than {d} JSON values", .{max_json_values}));
+        return null;
+    }
+    try x.reserve(n * json_value_bytes);
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch null;
+    if (root == null or root.? != .object) {
+        try x.sendError(.bad_request, "InvalidJson", not_json);
+        return null;
+    }
+    return root.?;
+}
+
+/// The values of the JSON text `body` (the keys of objects included), up
+/// to just past `limit`; an error when it is not JSON.
+fn countJsonValues(a: Allocator, body: []const u8, limit: usize) !usize {
+    var scanner = std.json.Scanner.initCompleteInput(a, body);
+    defer scanner.deinit();
+    var n: usize = 0;
+    while (n <= limit) switch (try scanner.next()) {
+        .object_begin, .array_begin, .number, .string, .true, .false, .null => n += 1,
+        .end_of_document => break,
+        else => {},
+    };
+    return n;
+}
+
 fn applyOps(x: *Exchange, sess: *Session) !void {
     const arena = x.arena;
     const gpa = x.gpa();
-    const body = try x.readBody(arena);
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch
-        return x.sendError(.bad_request, "InvalidJson", "request body must be a JSON object");
-    if (root != .object) return x.sendError(.bad_request, "InvalidJson", "request body must be a JSON object");
+    const root = (try readJson(x, max_ops_body)) orelse return;
 
     var ops: std.ArrayList(OpReq) = .empty;
     const popts: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
     if (root.object.get("ops")) |list| {
         if (list != .array) return x.sendError(.bad_request, "InvalidJson", "'ops' must be an array");
+        if (list.array.items.len > max_ops) {
+            const msg = try std.fmt.allocPrint(arena, "at most {d} operations a request", .{max_ops});
+            return x.sendError(.payload_too_large, "TooManyOps", msg);
+        }
+        try ops.ensureTotalCapacityPrecise(arena, list.array.items.len);
         for (list.array.items, 0..) |item, i| {
             const op = std.json.parseFromValueLeaky(OpReq, arena, item, popts) catch |err| {
                 const msg = try std.fmt.allocPrint(arena, "ops[{d}]: invalid operation ({s})", .{ i, @errorName(err) });
-                return x.sendError(.bad_request, "InvalidOp", msg);
+                return x.sendError(.unprocessable_entity, "InvalidOp", msg);
             };
             try ops.append(arena, op);
         }
     } else {
         const op = std.json.parseFromValueLeaky(OpReq, arena, root, popts) catch |err| {
             const msg = try std.fmt.allocPrint(arena, "invalid operation ({s})", .{@errorName(err)});
-            return x.sendError(.bad_request, "InvalidOp", msg);
+            return x.sendError(.unprocessable_entity, "InvalidOp", msg);
         };
         try ops.append(arena, op);
     }
@@ -1883,8 +2003,7 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
                 const where = if (ops.items.len > 1) try std.fmt.allocPrint(arena, "ops[{d}] ({s}): ", .{ i, op.op }) else try std.fmt.allocPrint(arena, "{s}: ", .{op.op});
                 const status: Status, const msg: []const u8 = switch (err) {
                     error.BadRequest => .{ .unprocessable_entity, c.message },
-                    error.NotImplemented => .{ .not_implemented, "operation not supported" },
-                    error.UnsupportedEncryption => .{ .not_implemented, "unsupported encryption method" },
+                    error.UnsupportedEncryption => .{ .unprocessable_entity, "unsupported encryption method" },
                     error.OutOfMemory => .{ .service_unavailable, "out of memory" },
                     error.PageOutOfRange => .{ .unprocessable_entity, "page index out of range" },
                     error.AnnotationNotFound => .{ .not_found, "annotation not found (the document may have changed)" },
@@ -1902,7 +2021,7 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
                     else => .{ .unprocessable_entity, @errorName(err) },
                 };
                 const full = try std.mem.concat(arena, u8, &.{ where, try withNotes(arena, msg, lost) });
-                return x.sendError(status, @errorName(err), full);
+                return x.sendError(status, if (err == error.BadRequest) "InvalidOp" else @errorName(err), full);
             };
         }
 
@@ -1934,7 +2053,8 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
         };
         sess.commitEdit(gpa, out, label, rewrote) catch |err| {
             gpa.free(out);
-            // Out of memory: the reply is an error either way.
+            // Out of memory, or past the documents' budget: the reply is an
+            // error either way.
             _ = rollbackScripts(sess, arena);
             return err;
         };
@@ -2027,10 +2147,7 @@ fn saveEdited(doc: *pdf.Document, gpa: Allocator, signed: bool, notes: *std.Arra
 fn formEvent(x: *Exchange, sess: *Session) !void {
     const arena = x.arena;
     const gpa = x.gpa();
-    const body = try x.readBody(arena);
-    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch
-        return x.sendError(.bad_request, "InvalidJson", "request body must be a JSON object");
-    if (root != .object) return x.sendError(.bad_request, "InvalidJson", "request body must be a JSON object");
+    const root = (try readJson(x, max_event_body)) orelse return;
     const req = std.json.parseFromValueLeaky(EventReq, arena, root, .{ .ignore_unknown_fields = true }) catch |err| {
         const msg = try std.fmt.allocPrint(arena, "invalid event ({s})", .{@errorName(err)});
         return x.sendError(.bad_request, "InvalidEvent", msg);
@@ -2120,7 +2237,8 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
         };
         replaced = sess.commitScripted(gpa, bytes, "Form scripts") catch |err| {
             gpa.free(bytes);
-            // Out of memory: the reply is an error either way.
+            // Out of memory, or past the documents' budget: the reply is an
+            // error either way.
             _ = rollbackScripts(sess, arena);
             return err;
         };
@@ -2667,6 +2785,14 @@ test "writePlain skips document internals" {
     const items = [_]T{.{ .name = "f", .rect = .{ 1, 2, 3, 4 }, .kids = &.{"k"} }};
     try writePlain(&jw, @as([]const T, &items), 0);
     try std.testing.expectEqualStrings("[{\"name\":\"f\",\"rect\":[1,2,3,4],\"kids\":[\"k\"],\"kind\":\"b\"}]", aw.written());
+}
+
+test isHttps {
+    try std.testing.expect(isHttps("https://tsa.example/"));
+    try std.testing.expect(isHttps("HTTPS://tsa.example/x"));
+    try std.testing.expect(!isHttps("http://tsa.example/"));
+    try std.testing.expect(!isHttps("tsa.example"));
+    try std.testing.expect(!isHttps("ftp://tsa.example/"));
 }
 
 test contentDisposition {

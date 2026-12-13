@@ -12,6 +12,7 @@
 const std = @import("std");
 const pdf = @import("pdf");
 const images = @import("images.zig");
+const secret = @import("secret.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -22,6 +23,27 @@ pub const max_history_bytes: usize = 768 * 1024 * 1024;
 /// Open documents at once (each may take up to `max_history_bytes` besides
 /// its current bytes).
 pub const max_docs = 256;
+/// Memory all open documents may take together (Store.budget): their
+/// bytes, the snapshots undo and redo keep, and the images and fragment
+/// files uploaded for them. Past it, opening a document or uploading a file
+/// for one is refused (DocumentMemoryFull), and an edit first drops the
+/// oldest undo steps of its own document, and is refused when that is not
+/// enough. Blobs (max_blob_bytes) and form scripts (scripts_total) have
+/// totals of their own.
+pub const default_docs_budget: usize = 2 * 1024 * 1024 * 1024;
+
+/// A total of memory that several sessions draw from (Store.budget). It
+/// is a soft limit: requests that run at the same time may each find room
+/// for themselves and together go past it a little.
+pub const Budget = struct {
+    limit: usize = default_docs_budget,
+    used: std.atomic.Value(usize) = .init(0),
+
+    /// Whether `extra` more bytes fit.
+    pub fn fits(b: *const Budget, extra: usize) bool {
+        return b.used.load(.monotonic) +| extra <= b.limit;
+    }
+};
 /// Uploaded resources (images, PDFs to insert/stamp) kept for later ops.
 pub const max_blobs = 32;
 pub const max_blob_bytes: usize = 512 * 1024 * 1024;
@@ -213,6 +235,17 @@ pub const Session = struct {
     xfa_opened: bool = false,
     /// Where the XFA form's template fragments come from.
     fragments: Fragments = .{},
+    /// What the session counts against the store's budget (`settle`),
+    /// and its uploaded images and fragment files (`countUploads`); guarded
+    /// by `mutex`.
+    budget: ?*Budget = null,
+    held: usize = 0,
+    uploaded: usize = 0,
+    /// What the list of documents shows of it (GET /api/docs), for when
+    /// another request holds `mutex`: read without it.
+    listed_version: std.atomic.Value(u32) = .init(1),
+    listed_size: std.atomic.Value(usize) = .init(0),
+    listed_pages: std.atomic.Value(usize) = .init(0),
     /// The form scripts' state before a request ran them (beginScripts):
     /// the undo step a commit makes keeps it.
     before: ?*pdf.acrojs.State = null,
@@ -375,6 +408,11 @@ pub const Session = struct {
     /// `commit`, where `rewrote_signed` tells that `new_bytes` is a full
     /// rewrite of a signed document (see `rewritten`).
     pub fn commitEdit(s: *Session, gpa: Allocator, new_bytes: []u8, label: []const u8, rewrote_signed: bool) !void {
+        // Even without any undo step the new bytes would not fit.
+        if (s.budget) |b| {
+            const least = b.used.load(.monotonic) -| (s.bytes.len + s.historyBytes()) +| new_bytes.len;
+            if (least > b.limit) return error.DocumentMemoryFull;
+        }
         try s.undo.ensureUnusedCapacity(gpa, 1);
         s.dropCache();
         s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = label, .pristine = s.pristine, .scripts = s.takeScripts(), .rewritten = s.rewritten });
@@ -386,6 +424,7 @@ pub const Session = struct {
         s.redo.clearRetainingCapacity();
         s.trimHistory(gpa);
         s.scripted = false;
+        s.settle();
     }
 
     /// Install `new_bytes` made by the form's scripts in an event: one
@@ -399,12 +438,18 @@ pub const Session = struct {
             s.scripted = true;
             return null;
         }
+        if (s.budget) |b| {
+            const least = b.used.load(.monotonic) -| (s.bytes.len + s.historyBytes()) +| new_bytes.len;
+            if (least > b.limit) return error.DocumentMemoryFull;
+        }
         s.dropCache();
         const old = s.bytes;
         s.bytes = new_bytes;
         s.version += 1;
         for (s.redo.items) |snap| snap.free(gpa);
         s.redo.clearRetainingCapacity();
+        s.trimHistory(gpa);
+        s.settle();
         return old;
     }
 
@@ -421,6 +466,7 @@ pub const Session = struct {
         s.version += 1;
         s.setMoved(snap.scripts);
         s.moved_dropped = snap.scripts_dropped;
+        s.publish();
         return true;
     }
 
@@ -437,6 +483,7 @@ pub const Session = struct {
         s.version += 1;
         s.setMoved(snap.scripts);
         s.moved_dropped = snap.scripts_dropped;
+        s.publish();
         return true;
     }
 
@@ -462,14 +509,64 @@ pub const Session = struct {
         return n;
     }
 
+    /// Drop the oldest undo steps past max_undo and max_history_bytes, and
+    /// while the store's budget is exceeded.
     fn trimHistory(s: *Session, gpa: Allocator) void {
-        while (s.undo.items.len > 0 and (s.undo.items.len > max_undo or s.historyBytes() > max_history_bytes)) {
+        while (s.undo.items.len > 0 and (s.undo.items.len > max_undo or s.historyBytes() > max_history_bytes or s.overBudget())) {
             const old = s.undo.orderedRemove(0);
             old.free(gpa);
         }
     }
 
+    /// What the session holds: its bytes, the snapshots undo and redo
+    /// keep, the encrypted file as opened, and the uploads (as last
+    /// counted).
+    fn memory(s: *const Session) usize {
+        return s.bytes.len + s.historyBytes() + (if (s.opened_original) |o| o.len else 0) + s.uploaded;
+    }
+
+    fn overBudget(s: *const Session) bool {
+        const b = s.budget orelse return false;
+        return b.used.load(.monotonic) -| s.held +| s.memory() > b.limit;
+    }
+
+    /// Count what the session holds against the store's budget again
+    /// (caller holds `mutex`, or the session is not shared yet).
+    pub fn settle(s: *Session) void {
+        s.publish();
+        const b = s.budget orelse return;
+        const now = s.memory();
+        if (now > s.held) _ = b.used.fetchAdd(now - s.held, .monotonic) else _ = b.used.fetchSub(s.held - now, .monotonic);
+        s.held = now;
+    }
+
+    /// Count the images and fragment files uploaded for the session again,
+    /// and settle (caller holds `mutex`).
+    pub fn countUploads(s: *Session, io: Io) void {
+        var n: usize = 0;
+        {
+            s.images.mutex.lockUncancelable(io);
+            defer s.images.mutex.unlock(io);
+            for (s.images.uploads.items) |u| n += u.bytes.len;
+        }
+        {
+            s.fragments.mutex.lockUncancelable(io);
+            defer s.fragments.mutex.unlock(io);
+            for (s.fragments.uploads.items) |u| n += u.bytes.len;
+        }
+        s.uploaded = n;
+        s.settle();
+    }
+
+    /// What the list of documents shows, for when `mutex` is held by
+    /// another request (caller holds `mutex`).
+    fn publish(s: *Session) void {
+        s.listed_version.store(s.version, .monotonic);
+        s.listed_size.store(s.bytes.len, .monotonic);
+    }
+
     fn destroy(s: *Session, gpa: Allocator) void {
+        if (s.budget) |b| _ = b.used.fetchSub(s.held, .monotonic);
         s.dropCache();
         s.images.deinit(gpa);
         for (s.undo.items) |snap| snap.free(gpa);
@@ -506,6 +603,8 @@ pub const Store = struct {
     blobs: std.ArrayList(*Blob) = .empty,
     /// Memory the form scripts of all documents may take at once.
     scripts_total: usize = default_scripts_total,
+    /// Memory all documents may take together.
+    budget: Budget = .{},
     /// Trusted roots for signature reports, loaded on first use.
     roots: ?pdf.signature.Roots = null,
     /// serve --fragments DIR: where the XFA forms of uploaded documents
@@ -561,15 +660,24 @@ pub const Store = struct {
         return std.fmt.bytesToHex(raw, .lower);
     }
 
-    pub const OpenError = error{ IncorrectPassword, UnsupportedEncryption, NotAPdf, InvalidPdf, OutOfMemory, TooManyDocuments };
+    pub const OpenError = error{ IncorrectPassword, UnsupportedEncryption, NotAPdf, InvalidPdf, OutOfMemory, TooManyDocuments, DocumentMemoryFull };
 
     /// Validate `bytes` as a PDF and register a new session. Always takes
     /// ownership of `bytes` (gpa), also on error. Encrypted input is decrypted
     /// with `password` and stored unencrypted (the browser never needs it).
     /// The caller holds a reference to the new session: `release` it (another
-    /// request may close the document as soon as it is listed).
+    /// request may close the document as soon as it is listed). A document
+    /// opened with a password is decrypted in memory that is cleared when
+    /// it is freed (its keys are derived from the password). `name` is
+    /// made valid UTF-8.
     pub fn open(st: *Store, name: []const u8, bytes: []u8, password: []const u8) OpenError!*Session {
         const gpa = st.gpa;
+        if (!st.budget.fits(bytes.len)) {
+            gpa.free(bytes);
+            return error.DocumentMemoryFull;
+        }
+        var zeroing: secret.ZeroingAllocator = .{ .parent = gpa };
+        const doc_alloc = if (password.len > 0) zeroing.allocator() else gpa;
         var owned = bytes;
         errdefer gpa.free(owned);
         var opened_signatures: ?[]u8 = null;
@@ -577,8 +685,9 @@ pub const Store = struct {
         var original: ?[]u8 = null;
         errdefer if (original) |o| gpa.free(o);
         var needs_password = false;
+        var pages: usize = 0;
         {
-            const d = pdf.Document.open(gpa, owned, .{ .borrow = true, .password = password }) catch |err| return switch (err) {
+            const d = pdf.Document.open(doc_alloc, owned, .{ .borrow = true, .password = password }) catch |err| return switch (err) {
                 error.IncorrectPassword => error.IncorrectPassword,
                 error.UnsupportedEncryption => error.UnsupportedEncryption,
                 error.NotAPdf => error.NotAPdf,
@@ -586,7 +695,7 @@ pub const Store = struct {
                 else => error.InvalidPdf,
             };
             defer d.deinit();
-            _ = d.pageCount() catch return error.InvalidPdf;
+            pages = d.pageCount() catch return error.InvalidPdf;
             if (d.isEncrypted()) {
                 if (pdf.signature.anySigned(d) catch false) {
                     opened_signatures = st.signatureReport(gpa, d, owned, "checked on the encrypted file as opened; " ++
@@ -610,7 +719,7 @@ pub const Store = struct {
 
         const s = try gpa.create(Session);
         errdefer gpa.destroy(s);
-        const name_copy = try gpa.dupe(u8, if (name.len == 0) "document.pdf" else name);
+        const name_copy = try validUtf8(gpa, if (name.len == 0) "document.pdf" else name);
         errdefer gpa.free(name_copy);
         // The store's reference and the caller's.
         s.* = .{
@@ -624,11 +733,15 @@ pub const Store = struct {
         };
         errdefer s.fragments.deinit(gpa);
         try s.fragments.setPlace(gpa, st.io, st.fragments_root, "");
+        s.listed_pages.store(pages, .monotonic);
 
         st.mutex.lockUncancelable(st.io);
         defer st.mutex.unlock(st.io);
         if (st.sessions.items.len >= max_docs) return error.TooManyDocuments;
+        if (!st.budget.fits(s.memory())) return error.DocumentMemoryFull;
         try st.sessions.append(gpa, s);
+        s.budget = &st.budget;
+        s.settle();
         return s;
     }
 
@@ -789,6 +902,44 @@ pub const Store = struct {
     }
 };
 
+/// `s` as valid UTF-8 (owned by `a`): each byte that does not start a
+/// valid sequence becomes U+FFFD. Names from requests and file names are
+/// written into JSON replies, where std.json writes invalid UTF-8 as an
+/// array of numbers.
+pub fn validUtf8(a: Allocator, s: []const u8) Allocator.Error![]u8 {
+    if (std.unicode.utf8ValidateSlice(s)) return a.dupe(u8, s);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var i: usize = 0;
+    while (i < s.len) {
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
+        if (n > 0 and i + n <= s.len and std.unicode.utf8ValidateSlice(s[i .. i + n])) {
+            try out.appendSlice(a, s[i .. i + n]);
+            i += n;
+        } else {
+            try out.appendSlice(a, "\u{FFFD}");
+            i += 1;
+        }
+    }
+    return out.toOwnedSlice(a);
+}
+
+test validUtf8 {
+    const a = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "plain é.pdf", "plain é.pdf" },
+        .{ "a\xffb.pdf", "a\u{FFFD}b.pdf" },
+        .{ "\xc3", "\u{FFFD}" },
+        .{ "\xed\xa0\x80x", "\u{FFFD}\u{FFFD}\u{FFFD}x" },
+        .{ "\xe2\x82\xac\xe2\x82", "€\u{FFFD}\u{FFFD}" },
+    }) |c| {
+        const v = try validUtf8(a, c[0]);
+        defer a.free(v);
+        try std.testing.expectEqualStrings(c[1], v);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(v));
+    }
+}
+
 test "session undo/redo bookkeeping" {
     const gpa = std.testing.allocator;
     var threaded: std.Io.Threaded = .init(gpa, .{});
@@ -810,6 +961,42 @@ test "session undo/redo bookkeeping" {
     try std.testing.expectEqual(@as(u32, 4), s.version);
     for (0..max_undo + 5) |_| try s.commit(gpa, try gpa.dupe(u8, "x"), "e");
     try std.testing.expectEqual(@as(usize, max_undo), s.undo.items.len);
+}
+
+test "the documents' budget drops undo steps, then refuses" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var st: Store = .init(gpa, threaded.io());
+    defer st.deinit();
+
+    const bytes = try pdf.document.buildTestPdf(gpa, 1);
+    const size = bytes.len;
+    st.budget.limit = 4 * size;
+    const s = try st.open("t.pdf", bytes, "");
+    try std.testing.expectEqual(size, st.budget.used.load(.monotonic));
+    // Each edit keeps the previous state for undo, until the budget is
+    // reached: then the oldest steps go.
+    for (0..6) |_| {
+        const next = try gpa.alloc(u8, size);
+        @memset(next, 'x');
+        try s.commit(gpa, next, "e");
+        try std.testing.expect(st.budget.used.load(.monotonic) <= st.budget.limit);
+    }
+    try std.testing.expectEqual(@as(usize, 3), s.undo.items.len);
+    // A state larger than the budget is refused, and the document is left
+    // as it was.
+    const huge = try gpa.alloc(u8, 5 * size);
+    defer gpa.free(huge);
+    try std.testing.expectError(error.DocumentMemoryFull, s.commit(gpa, huge, "big"));
+    try std.testing.expectEqual(size, s.bytes.len);
+    try std.testing.expectEqual(4 * size, st.budget.used.load(.monotonic));
+    // Opening another document that does not fit is refused.
+    try std.testing.expectError(error.DocumentMemoryFull, st.open("u.pdf", try pdf.document.buildTestPdf(gpa, 1), ""));
+    // Closing gives the memory back.
+    try std.testing.expect(st.remove(s.idSlice()));
+    st.release(s);
+    try std.testing.expectEqual(@as(usize, 0), st.budget.used.load(.monotonic));
 }
 
 test "the rewritten flag follows undo and redo" {
