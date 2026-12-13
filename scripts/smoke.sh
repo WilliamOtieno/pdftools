@@ -428,10 +428,16 @@ if ! curl -s -o /dev/null "http://127.0.0.1:18081/" 2> /dev/null; then
 		sleep 0.1
 	done
 	"$bin" signatures "$sign/attack/attack-ssrf.pdf" --trust "$sign/ca.pem" --no-system-trust --online > "$out/ssrf.txt" 2>&1 || true
+	# The server logs a request after answering it: give a slow one time.
+	sleep 1
 	if grep -q 'probe' "$out/probe.log"; then kill $probe; fail "signatures --online: a local address was contacted: $(cat "$out/probe.log")"; fi
 	grep -q 'the online check failed for 127.0.0.1' "$out/ssrf.txt" || { kill $probe; fail "signatures --online: no refusal in $(cat "$out/ssrf.txt")"; }
-	"$bin" signatures "$sign/attack/attack-ssrf.pdf" --trust "$sign/ca.pem" --no-system-trust --online --online-private > /dev/null 2>&1 || true
-	grep -q 'ocsp-probe' "$out/probe.log" || { kill $probe; fail "signatures --online-private: the local CA was not asked"; }
+	"$bin" signatures "$sign/attack/attack-ssrf.pdf" --trust "$sign/ca.pem" --no-system-trust --online --online-private > "$out/ssrf-private.txt" 2>&1 || true
+	for _ in $(seq 1 100); do
+		grep -q 'ocsp-probe' "$out/probe.log" && break
+		sleep 0.1
+	done
+	grep -q 'ocsp-probe' "$out/probe.log" || { kill $probe; fail "signatures --online-private: the local CA was not asked: $(cat "$out/ssrf-private.txt") (server: $(cat "$out/probe.log"))"; }
 	kill $probe
 	wait $probe 2> /dev/null || true
 	echo "ok   signatures online addresses"
