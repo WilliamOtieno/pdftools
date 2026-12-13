@@ -13,10 +13,18 @@ name: Release
 # the .rpm packages and SHA256SUMS and attests the release files, and the
 # repo job signs the package repositories with a pkg built by the
 # freebsd-pkg job. The pages job publishes them with no secrets.
+#
+# apt refuses the repositories' Release files 30 days after they were signed
+# (Valid-Until), so they are signed again every week: the scheduled run
+# starts a run on the latest release's tag, which only runs the freebsd-pkg,
+# repo and pages jobs. A manual run on a release tag does the same.
 
 on:
   push:
     tags: ['v*']
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
 
 # Jobs that publish ask for more.
 permissions:
@@ -37,6 +45,7 @@ env:
 
 jobs:
   build:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -165,6 +174,7 @@ jobs:
   # FreeBSD's pkg, for the repo job, built here: no job with the signing
   # key compiles anything.
   freebsd-pkg:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -181,9 +191,12 @@ jobs:
           if-no-files-found: error
 
   # The signed apt, dnf, FreeBSD pkg and Termux repositories, with the
-  # packages of every release.
+  # packages of every release: after a release, or on its own.
   repo:
     needs: [github, freebsd-pkg]
+    if: >-
+      !cancelled() && needs.freebsd-pkg.result == 'success' &&
+      (needs.github.result == 'success' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     environment: release
     steps:
@@ -234,6 +247,7 @@ jobs:
 
   pages:
     needs: repo
+    if: ${{ !cancelled() && needs.repo.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       pages: write
@@ -342,3 +356,26 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - if: env.HAS_WINGET_TOKEN != 'true'
         run: echo "::warning::WINGET_TOKEN is not set; no winget-pkgs pull request was opened"
+
+  # The release environment's secrets are for tags, so the weekly run signs
+  # nothing itself: it starts a run on the latest release's tag, once the
+  # published Release files have a Valid-Until.
+  refresh:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Sign the package repositories again
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(curl -fsS "$SITE_URL/deb/dists/stable/Release")
+          if ! grep -q '^Valid-Until:' <<< "$release"; then
+            echo "::notice::the apt Release files have no Valid-Until: nothing to sign again"
+            exit 0
+          fi
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+          echo "::notice::started a run on $tag to sign the package repositories again"
