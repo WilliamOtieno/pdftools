@@ -63,6 +63,11 @@ export const api = {
     );
     return res.blob();
   },
+  signatures: (id, { online = false, password = null } = {}) =>
+    password != null
+      ? json('POST', `/api/docs/${id}/signatures?online=1`, { password })
+      : json('GET', `/api/docs/${id}/signatures${online ? '?online=1' : ''}`),
+  sign: (id, body) => json('POST', `/api/docs/${id}/sign`, body),
   attachmentUrl: (id, index) => `/api/docs/${id}/attachments/${index}`,
   async blob(file, name) {
     const res = await check(

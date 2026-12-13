@@ -24,7 +24,7 @@ help:
 	@echo "make compat     compare with pdftk, Ghostscript and pdftoppm (needs them)"
 	@echo "make release    binaries for every platform in zig-out/release/"
 	@echo "make package    release archives and packages in dist/ (needs nfpm, zip)"
-	@echo "make fuzz       mutation fuzzing: KIND=pdf|content|image|data|script|acrojs|pem|jpx|jbig2|revocation CASES=N"
+	@echo "make fuzz       mutation fuzzing: KIND=pdf|content|image|data|script|acrojs|pem|keyfile|jpx|jbig2|revocation CASES=N"
 	@echo "make serve      start the editor: ARGS='file.pdf ...'"
 	@echo "make install    install the optimized build in PREFIX/bin ($(PREFIX))"
 	@echo "make uninstall  remove it again"

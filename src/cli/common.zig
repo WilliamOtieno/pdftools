@@ -1,6 +1,7 @@
 //! Shared plumbing for CLI commands: I/O helpers, argument helpers, errors.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const pdf = @import("pdf");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -192,3 +193,79 @@ pub const Command = struct {
     usage: []const u8,
     run: RunFn,
 };
+
+// Passwords
+
+/// The longest password read from a file or a terminal.
+pub const max_password_len = 1024;
+
+/// The first line of `path` (without its line ending) as a password.
+pub fn passwordFromFile(ctx: *Ctx, path: []const u8) ![]const u8 {
+    const text = Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.arena, .limited(64 * 1024)) catch |err| {
+        return ctx.fail("cannot read the password file '{s}': {s}", .{ path, @errorName(err) });
+    };
+    const line = text[0 .. std.mem.indexOfAny(u8, text, "\r\n") orelse text.len];
+    if (line.len > max_password_len) return ctx.fail("the password in '{s}' is longer than {d} bytes", .{ path, max_password_len });
+    return line;
+}
+
+/// The value of environment variable `name` as a password.
+pub fn passwordFromEnv(ctx: *Ctx, name: []const u8) ![]const u8 {
+    const v = ctx.getenv(name) orelse return ctx.fail("environment variable '{s}' is not set", .{name});
+    if (v.len > max_password_len) return ctx.fail("the password in '{s}' is longer than {d} bytes", .{ name, max_password_len });
+    return v;
+}
+
+/// Ask for a password on the terminal (stderr), reading it from stdin
+/// with echo off. Null when stdin is not a terminal.
+pub fn promptPassword(ctx: *Ctx, prompt: []const u8) !?[]const u8 {
+    const stdin = Io.File.stdin();
+    if (!(stdin.isTty(ctx.io) catch false)) return null;
+    try ctx.stderr.writeAll(prompt);
+    try ctx.stderr.flush();
+    const saved = echoOff(stdin.handle);
+    defer if (saved) |s| echoRestore(stdin.handle, s);
+    var buf: [max_password_len + 2]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buf);
+    var r = stdin.readerStreaming(ctx.io, &buf);
+    const line = r.interface.takeDelimiter('\n') catch |err| {
+        ctx.stderr.writeAll("\n") catch {};
+        return switch (err) {
+            error.StreamTooLong => ctx.fail("the password is longer than {d} bytes", .{max_password_len}),
+            else => ctx.fail("cannot read the password", .{}),
+        };
+    };
+    ctx.stderr.writeAll("\n") catch {};
+    ctx.stderr.flush() catch {};
+    const text = line orelse return ctx.fail("no password given", .{});
+    return try ctx.arena.dupe(u8, std.mem.trimEnd(u8, text, "\r"));
+}
+
+const EchoState = if (builtin.os.tag == .windows) u32 else std.posix.termios;
+
+extern "kernel32" fn GetConsoleMode(console: std.os.windows.HANDLE, mode: *u32) callconv(.winapi) c_int;
+extern "kernel32" fn SetConsoleMode(console: std.os.windows.HANDLE, mode: u32) callconv(.winapi) c_int;
+
+fn echoOff(h: Io.File.Handle) ?EchoState {
+    if (builtin.os.tag == .windows) {
+        var mode: u32 = 0;
+        if (GetConsoleMode(h, &mode) == 0) return null;
+        const enable_echo_input: u32 = 0x0004;
+        if (SetConsoleMode(h, mode & ~enable_echo_input) == 0) return null;
+        return mode;
+    } else {
+        const saved = std.posix.tcgetattr(h) catch return null;
+        var quiet = saved;
+        quiet.lflag.ECHO = false;
+        std.posix.tcsetattr(h, .NOW, quiet) catch return null;
+        return saved;
+    }
+}
+
+fn echoRestore(h: Io.File.Handle, saved: EchoState) void {
+    if (builtin.os.tag == .windows) {
+        _ = SetConsoleMode(h, saved);
+    } else {
+        std.posix.tcsetattr(h, .NOW, saved) catch {};
+    }
+}

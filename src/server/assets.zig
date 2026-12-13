@@ -26,6 +26,8 @@ const ui_files = [_]struct { []const u8, []const u8 }{
     .{ "js/tools.js", js },
     .{ "js/content.js", js },
     .{ "js/panels.js", js },
+    .{ "js/signatures.js", js },
+    .{ "js/sigreport.js", js },
     .{ "js/dialogs.js", js },
     .{ "js/formevents.js", js },
     .{ "js/docs.js", js },
@@ -98,6 +100,8 @@ test find {
 /// The PDF.js standard fonts, used by the renderer in place of fonts a PDF
 /// does not embed.
 pub fn renderFonts() @import("pdf").render.StdFonts {
+    // Called at comptime: each lookup compares every asset path.
+    @setEvalBranchQuota(100_000);
     const f = struct {
         fn get(comptime name: []const u8) []const u8 {
             return (find("/pdfjs/standard_fonts/" ++ name) orelse return "").data;

@@ -581,6 +581,7 @@ export class Tools {
 
   onPointerDown(v, ev) {
     if (ev.button !== 0) return;
+    if (this.picking) return this.dragBox(v, ev);
     const t = this.tool;
     if (t === 'note') return this.placeNote(v, ev);
     if (t === 'ink') return this.drawInk(v, ev);
@@ -594,7 +595,7 @@ export class Tools {
       this.editor.commit();
       return;
     }
-    const t = this.tool;
+    const t = this.picking ? 'pick' : this.tool;
     const [sx, sy] = this.local(v, ev);
     const preview = el('div', { class: `drag-preview ${t}` });
     if (t === 'ellipse') preview.style.borderRadius = '50%';
@@ -622,7 +623,8 @@ export class Tools {
       const w = Math.abs(ex - sx);
       const h = Math.abs(ey - sy);
       const box = [Math.min(sx, ex), Math.min(sy, ey), w, h];
-      if (t === 'text') this.startTextEditor(v, box, w < 8 && h < 8);
+      if (t === 'pick') this.finishPick(v, box, w < 8 && h < 8);
+      else if (t === 'text') this.startTextEditor(v, box, w < 8 && h < 8);
       else if (t === 'signature') this.placeSignature(v, box, w < 8 && h < 8);
       else if (t === 'image') this.placeImage(v, box, w < 8 && h < 8);
       else if (t === 'prepare') this.createField(v, box, w < 8 && h < 8);
@@ -753,6 +755,41 @@ export class Tools {
       rect = this.pdfRect(v, box[0], box[1], box[0] + box[2], box[1] + box[3]);
     }
     if (await this.app.placeImage(v.index, rect, img.dataUrl, 'Image')) await this.setTool('select');
+  }
+
+  /**
+   * Let the user drag a box on a page, the way Prepare form draws a field (a
+   * click places one of `size` points), whatever tool is selected; Escape
+   * cancels. Resolves with {page, rect} (PDF points) or null.
+   */
+  pickBox(size = FIELD_TYPES.signature.size) {
+    this.picking?.finish(null);
+    return new Promise((resolve) => {
+      const onKey = (ev) => {
+        if (ev.key !== 'Escape') return;
+        ev.preventDefault();
+        ev.stopImmediatePropagation();
+        finish(null);
+      };
+      const finish = (r) => {
+        if (this.picking?.finish !== finish) return;
+        this.picking = null;
+        document.body.classList.remove('picking-box');
+        document.removeEventListener('keydown', onKey, true);
+        resolve(r);
+      };
+      this.picking = { size, finish };
+      document.body.classList.add('picking-box');
+      document.addEventListener('keydown', onKey, true);
+    });
+  }
+
+  finishPick(v, box, clicked) {
+    const s = this.app.viewer.scale;
+    let [x, y, w, h] = box;
+    if (clicked) [w, h] = this.picking.size.map((n) => n * s);
+    else if (w < 4 || h < 4) return;
+    this.picking.finish({ page: v.index, rect: this.pdfRect(v, x, y, x + w, y + h) });
   }
 
   async createField(v, box, clicked) {
