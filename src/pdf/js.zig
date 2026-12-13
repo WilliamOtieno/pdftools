@@ -1468,3 +1468,156 @@ test "a context's state is saved within limits, whole or not at all" {
     const copy = try whole.dupe(copy_arena.allocator(), a);
     try testing.expect(copy.eql(&whole));
 }
+
+/// The ES2015 objects a snapshot keeps (`es2015_setup`), what changes them
+/// (`es2015_change`), and what they give then (`es2015_check`, with
+/// Node's answers in `es2015_want`).
+const es2015_setup =
+    \\var log = [];
+    \\var m = new Map([['a', 1], ['b', 2], ['c', 3]]); m.delete('b'); m.set('d', 4);
+    \\var mi = m.entries(); mi.next();
+    \\var st = new Set([1, 2, 3]); st.delete(1); var sti = st.values();
+    \\var wkey = {k: 1}, wm = new WeakMap([[wkey, 'kept']]), ws = new WeakSet([wkey]); wm.set({}, 'lost');
+    \\var sym = Symbol('mine'), reg = Symbol.for('app');
+    \\var so = {[sym]: 'by symbol', [Symbol.iterator]: function* () { yield 'it'; }, plain: 1};
+    \\class Base { constructor(x) { this.x = x; } get twice() { return this.x * 2; } who() { return 'base'; } static make() { return new this(5); } }
+    \\class Derived extends Base { constructor() { super(3); this.arrow = () => this.x + (new.target === Derived ? 1 : 0); } who() { return 'derived>' + super.who(); } }
+    \\class Implicit extends Base {}
+    \\var d = new Derived(), im = new Implicit(7);
+    \\var settle; var p1 = new Promise(function (res) { settle = res; }); p1.then(function (v) { log.push('then ' + v); });
+    \\var allp = Promise.all([p1, 2]).then(function (vs) { log.push('all ' + vs.join('+')); });
+    \\var target = {t: 1}, prox = new Proxy(target, { get: function (t, k) { return k === 'virtual' ? 'v' : t[k]; } });
+    \\var rev = Proxy.revocable({}, {}); rev.revoke(); var revoked = rev.proxy;
+    \\var buf = new ArrayBuffer(8), u8 = new Uint8Array(buf, 2, 4), dv = new DataView(buf); u8[0] = 7; dv.setUint16(6, 0x1234);
+    \\var detachme = new ArrayBuffer(4);
+    \\function* counter() { var i = 0; try { while (true) { var got = yield i++; if (got) log.push('got ' + got); } } finally { log.push('closed'); } }
+    \\var c1 = counter(); c1.next(); c1.next();
+    \\function* deleg() { yield 'x'; yield* [10, 20, 30]; return 'end'; }
+    \\var g2 = deleg(); g2.next(); g2.next();
+    \\function* inArgs() { return Math.max(1, yield 'a', yield 'b'); }
+    \\var g3 = inArgs(); g3.next(); g3.next(5);
+    \\function* lit() { var o = { [yield 'k']: [1, yield 'v', 3] }; return JSON.stringify(o); }
+    \\var g4 = lit(); g4.next(); g4.next('key');
+    \\var si = 'ab'[Symbol.iterator](); si.next();
+    \\var onDetached = new Int16Array(detachme);
+    \\class K extends Base { *items() { var first = yield super.who(); yield first + this.x; } }
+    \\var kg = new K(4).items(); kg.next(); var kg2 = new K(5).items();
+    \\var GF = Object.getPrototypeOf(function* () {}).constructor;
+    \\var fg = new GF('a', 'yield a; yield a * 2;')(21); fg.next();
+    \\var eg = eval('(function* () { yield 1; yield 2; })')(); eg.next();
+    \\function* walk(o) { for (var k in o) yield k; } var wk = walk({p: 1, q: 2, r: 3}); wk.next();
+    \\function* each(s) { for (var v of s) { let w = v * 10; yield w; } } var ev = each(new Set([1, 2, 3])); ev.next();
+    \\function* pat() { var [a, b = yield 'dflt', ...rest] = [1, undefined, 3, 4]; var {x, y = yield 'y'} = {x: 'X'}; return [a, b, rest.join(), x, y].join(); }
+    \\var pg = pat(); pg.next(); pg.next('B');
+;
+const es2015_change =
+    \\m.clear(); mi.next(); st.add(9); sti.next(); wm.delete(wkey); ws.delete(wkey); so[sym] = 'changed'; delete so[Symbol.iterator];
+    \\Base.prototype.who = function () { return 'changed'; }; d.x = 100; settle('early');
+    \\target.t = 2; u8[0] = 99; dv.setUint16(6, 1); buf = null;
+    \\c1.return(); g2.next(); g2.next(); g3.next(1); g4.next(0); si.next(); kg.next('z'); kg2.next(); fg.next(); eg.next(); wk.next(); ev.next(); pg.next('Z');
+    \\log.push('changed'); sym = Symbol('other'); reg = null;
+;
+const es2015_check = [_][]const u8{
+    \\[[...m.entries()].join(';'), mi.next().value.join(':'), [...st].join(), sti.next().value, wm.get(wkey), wm.has(wkey), ws.has(wkey),
+    \\ typeof sym, sym.toString(), so[sym], Symbol.for('app') === reg, Symbol.keyFor(reg), [...so].join(), Object.getOwnPropertySymbols(so).length,
+    \\ d.who(), d.twice, d.arrow(), Derived.make().x, im.x, im instanceof Implicit, d instanceof Base, Implicit.make() instanceof Implicit,
+    \\ prox.virtual, prox.t, (function () { try { revoked.x; return 'no'; } catch (e) { return e.name; } })(),
+    \\ u8[0], dv.getUint16(6), u8.length, u8.byteOffset, buf.byteLength, detachme.byteLength,
+    \\ c1.next('hi').value, g2.next().value, g2.next().value, g2.next().value, g3.next(9).value, g4.next(2).value, si.next().value, si.next().done,
+    \\ log.join('|')].join(' / ')
+    ,
+    \\[onDetached.length, kg.next('f').value, kg2.next().value, fg.next().value, eg.next().value, wk.next().value, ev.next().value, pg.next('Y').value].join(' / ')
+    ,
+    "settle('again'); log.join('|')",
+    // Drained by the run before.
+    "log.join('|')",
+};
+const es2015_want = [_][]const u8{
+    \\a,1;c,3;d,4 / c:3 / 2,3 / 2 / kept / true / true / symbol / Symbol(mine) / by symbol / true / app / it / 2 / derived>base / 6 / 4 / 3 / 7 / true / true / true / v / 1 / TypeError / 7 / 4660 / 4 / 2 / 8 / 0 / 2 / 20 / 30 / end / 9 / {"key":[1,2,3]} / b / true / got hi
+    ,
+    "0 / f4 / base / 42 / 2 / q / 20 / 1,B,3,4,X,Y",
+    "got hi|job q",
+    "got hi|job q|then again|all again+2",
+};
+
+fn expectES2015(t: *SnapT) !void {
+    for (es2015_check, es2015_want) |src, want| try testing.expectEqualStrings(want, (try t.run(src)).string);
+}
+
+fn globalObject(t: *SnapT, name: []const u8) *interp.Object {
+    return t.ctx.it.global.props.find(name).?.value.object;
+}
+
+test "ES2015 objects saved and put back: in place, and in a context made again" {
+    var t: SnapT = undefined;
+    try t.init();
+    defer t.deinit();
+    var tmp: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer tmp.deinit();
+    _ = try t.run(es2015_setup);
+    _ = try detachArrayBuffer(t.ctx.it, .{ .object = globalObject(&t, "detachme") });
+    // A run that fails leaves the promise jobs it queued, which a save keeps.
+    var pd: Diag = .{};
+    t.budget.begin();
+    try testing.expectError(error.ScriptError, t.ctx.run(try parse(t.arena.allocator(), "Promise.resolve('q').then(function (v) { log.push('job ' + v); }); throw 1;", &pd)));
+    try testing.expectEqual(@as(usize, 1), t.ctx.it.jobs.items.len - t.ctx.it.job_head);
+    var saved_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer saved_arena.deinit();
+    const saved = try t.ctx.save(saved_arena.allocator(), tmp.allocator(), .{}, null);
+    try testing.expect(saved.complete);
+    // A WeakMap keeps the entries whose keys are reached otherwise.
+    for (saved.colls) |c| if (c.kind == .weakmap) try testing.expectEqual(@as(usize, 1), c.entries.len);
+    const copy = try saved.dupe(saved_arena.allocator(), tmp.allocator());
+    try testing.expect(copy.eql(&saved));
+
+    _ = try t.run(es2015_change);
+    var again_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer again_arena.deinit();
+    try testing.expect(!saved.eql(&try t.ctx.save(again_arena.allocator(), tmp.allocator(), .{}, null)));
+    // In place: the same objects, and what they hold.
+    const m = globalObject(&t, "m");
+    const coll = m.data.coll;
+    const c1 = globalObject(&t, "c1").data.generator;
+    const p1 = globalObject(&t, "p1").data.promise;
+    _ = try t.ctx.restore(&saved, tmp.allocator(), null);
+    var after_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer after_arena.deinit();
+    try testing.expect(saved.eql(&try t.ctx.save(after_arena.allocator(), tmp.allocator(), .{}, null)));
+    try testing.expectEqual(m, globalObject(&t, "m"));
+    try testing.expectEqual(coll, globalObject(&t, "m").data.coll);
+    try testing.expectEqual(c1, globalObject(&t, "c1").data.generator);
+    try testing.expectEqual(p1, globalObject(&t, "p1").data.promise);
+    try expectES2015(&t);
+
+    // In a context made again (from the copy): a symbol of Symbol.for is
+    // the registry's there, the generators go on from where they were.
+    var t2: SnapT = undefined;
+    try t2.init();
+    defer t2.deinit();
+    _ = try t2.run("var pre = Symbol.for('app'), unrelated = 1; Symbol('one'); Symbol('two');");
+    const got = try t2.ctx.restore(&copy, tmp.allocator(), null);
+    try testing.expectEqual(@as(usize, 0), got.functions_gone);
+    try testing.expectEqual(@as(usize, 1), globalObject(&t2, "wm").data.coll.size);
+    try expectES2015(&t2);
+    try testing.expectEqualStrings("undefined", (try t2.run("typeof unrelated")).string);
+}
+
+test "a state a snapshot cannot copy exactly is not kept, and the variables stay" {
+    var t: SnapT = undefined;
+    try t.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    _ = try t.run("function* g() { yield 1; } var gen = g(), x = 1;");
+    // Only a host's function, called from inside a generator, could take
+    // a state then.
+    const g = globalObject(&t, "gen").data.generator;
+    g.state = .running;
+    const s = try t.ctx.save(a, a, .{}, null);
+    try testing.expect(!s.complete);
+    try testing.expectEqual(Saved.Over.unsupported, s.over.?);
+    g.state = .start;
+    _ = try t.run("x = 2;");
+    _ = try t.ctx.restore(&s, a, null);
+    try testing.expectEqual(@as(f64, 2), (try t.run("x")).number);
+    try testing.expectEqual(@as(f64, 1), (try t.run("gen.next().value")).number);
+}
