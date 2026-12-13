@@ -181,8 +181,24 @@ JPX_TOKENS = [b"\xff\x4f", b"\xff\x51", b"\xff\x52\x00\x0c", b"\xff\x53\x00\x09"
               b"\xff\x79\x00\x0b\x00\x02\x02", b"\xff\x5a\x00\x05", b"\xff\x5b\x00\x06", b"\x83\xff", b"\x81", b"\x82",
               b"\x02\x00\x00\x00\x02",
               # JPX boxes.
-              b"ftbl", b"flst", b"cref", b"jpch", b"jplh", b"cgrp", b"opct\x02\x03", b"creg", b"rreq",
-              b"colr\x05\x00\x00\x00\x01\x00\x0d\x00\x01\x80", b"colr\x01\x05\x00\x00\x00\x00\x0e"]
+              b"ftbl", b"flst", b"cref", b"jpch", b"jplh", b"cgrp", b"opct\x02\x03", b"creg", b"rreq", b"comp", b"inst",
+              b"colr\x05\x00\x00\x00\x01\x00\x0d\x00\x01\x80", b"colr\x01\x05\x00\x00\x00\x00\x0e",
+              # Colour specifications: precedence and approximation, vendor
+              # colour, the enumerated spaces jpxcolour.zig converts (CIEJab,
+              # e-sYCC, scRGB, CIELab with an EP field and a colour
+              # temperature), and H.273 primaries, transfers and matrices
+              # (ICtCp with PQ and HLG, constant luminance, Y'D'zD'x, IPT,
+              # YCgCo-R, reserved values).
+              b"colr\x01\x7f\x04", b"colr\x04\x00\x01", b"colr\x01\x00\x00\x00\x00\x00\x13",
+              b"colr\x01\x00\x00\x00\x00\x00\x18", b"colr\x01\x00\x00\x00\x00\x00\x19",
+              b"colr\x01\x00\x00\x00\x00\x00\x1a", b"colr\x01\x00\x00\x00\x00\x00\x09",
+              b"\x00\x00\x00\x0e\x00\x00\x00\x64\x00\x00\x00\x00\x00\x00\x00\xc8\x00\x00\x08\x00CT\x13\x88",
+              b"colr\x05\x00\x00\x00\x09\x00\x10\x00\x0e\x80", b"colr\x05\x00\x00\x00\x09\x00\x12\x00\x0e\x00",
+              b"colr\x05\x00\x00\x00\x09\x00\x0e\x00\x0a\x00", b"colr\x05\x00\x00\x00\x0a\x00\x10\x00\x0b\x80",
+              b"colr\x05\x00\x00\x00\x09\x00\x10\x00\x0f\x80", b"colr\x05\x00\x00\x00\x01\x00\x0d\x00\x10\x80",
+              b"colr\x05\x00\x00\x00\x03\x00\x03\x00\x03\x80", b"\x00\x16", b"\x00\x11",
+              # Block coder extensions: Scod with SXcod, CAP with Ccap2.
+              b"\x20", b"\x21", b"\x00\x03", b"\xff\x50\x00\x08\x40\x00\x00\x00\x80\x00"]
 
 # Image dictionary entries for --kind jpx.
 JPX_DICTS = [b"", b"/SMaskInData 1", b"/SMaskInData 2", b"/ColorSpace /DeviceRGB", b"/ColorSpace /DeviceCMYK",

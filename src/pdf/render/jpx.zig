@@ -2,32 +2,38 @@
 //! the Part 2 extensions (15444-2, JPX) and HTJ2K (Part 15).
 //!
 //! Input is a raw codestream, or a JP2, JPX or JPH file. Of a file the
-//! first compositing layer is decoded (one image; other layers and
-//! codestreams are not composited):
-//!   - its codestream: the first one its Codestream Registration box names
-//!     (the first codestream without one), from a Contiguous Codestream box
-//!     or put together from a Fragment Table box whose fragments are in the
-//!     file itself (data reference 0);
-//!   - palette and component mapping from that codestream's Codestream
-//!     Header box, else the JP2 Header box's; channel definitions from the
+//! first compositing layer is decoded with the first codestream in the
+//! file, as a JPX baseline reader does (T.801 M.9.2.2; ISO 32000-2 7.4.9
+//! limits PDF to the baseline and does not support layering, composition
+//! or animation): other layers, codestreams, Composition boxes and
+//! Codestream Registration boxes are not rendered or followed.
+//!   - the codestream comes from a Contiguous Codestream box or is put
+//!     together from a Fragment Table box whose fragments are in the file
+//!     itself (data reference 0);
+//!   - palette and component mapping from the first Codestream Header box,
+//!     else the JP2 Header box's; channel definitions from the first
 //!     Compositing Layer Header box, else the JP2 Header box's;
 //!   - opacity from the layer's Opacity box (the last channel, straight or
-//!     premultiplied, or a chroma key that becomes an opacity channel), else
-//!     from the channel definitions;
-//!   - colour: of the colour specifications in the layer's Colour Group box
-//!     (else the JP2 Header box), the supported one of highest precedence,
-//!     the first on a tie. Supported are ICC profiles (restricted and any,
-//!     handed to the caller); enumerated sRGB, greyscale, both bi-levels,
-//!     CMYK, sYCC, YCbCr(1), (2) and (3), YPbPr(1125/60) and (1250/50),
-//!     PhotoYCC, CMY, YCCK, CIELab (with its ranges, offsets and illuminant),
-//!     ROMM-RGB and e-sRGB, converted to sRGB, CMYK or grey; and the
-//!     parameterized (H.273) colourspaces with the identity, BT.709, FCC,
-//!     BT.601, SMPTE 240M or BT.2020 matrix at full or video range, their
-//!     primaries and transfer characteristics taken as sRGB's. Not
-//!     supported (the components come as they are, Space.unknown): CIEJab,
-//!     e-sYCC, vendor colour (method 4) and the other H.273 matrices.
-//! Cross-Reference boxes stand for the box their fragments put together;
-//! reader requirements and all other boxes are ignored.
+//!     premultiplied, or a chroma key that becomes an opacity channel
+//!     unless Options.chroma_key is off, as PDF wants), else from the
+//!     channel definitions;
+//!   - colour: the colour specifications of the layer's Colour Group box
+//!     (else of the JP2 Header box), tried by precedence, then by
+//!     approximation (1 best, unknown values last), then in file order; the
+//!     first usable one applies (ISO 32000-2 7.4.9). ICC profiles (methods
+//!     2 and 3) are handed to the caller, which may decline them
+//!     (Options.icc_usable); enumerated (method 1) and parameterized
+//!     (method 5, H.273) colour spaces are converted to sRGB, CMYK or grey
+//!     by jpxcolour.zig, whose header lists them. Vendor colour (method 4)
+//!     and unknown methods, reserved code points and specifications that do
+//!     not fit the colour channels are skipped. With none usable the
+//!     channels come as they are (Space.unknown).
+//! Cross-Reference boxes stand for the box their fragments put together.
+//! The Reader Requirements box is not read: of its standard features none
+//! changes how the first layer of a baseline file decodes (opacity, colour
+//! and fragments are read from their own boxes; layers, composition,
+//! animation and metadata are not rendered), and all other boxes are
+//! ignored.
 //!
 //! The codestream decoder implements Part 1: any image, tile and component
 //! geometry (offsets, sub-sampled components), signed and unsigned
@@ -85,6 +91,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const htj2k = @import("htj2k.zig");
+const jpxcolour = @import("jpxcolour.zig");
 
 pub const Error = error{ InvalidJpx, ImageTooLarge } || Allocator.Error;
 
@@ -107,6 +114,18 @@ pub const Options = struct {
     /// Expand palette indices through the pclr and cmap boxes. When false
     /// the channels are the components themselves.
     palette: bool = true,
+    /// Make an Opacity box's chroma key an opacity channel. PDF ignores
+    /// chroma keys (ISO 32000-2 7.4.9).
+    chroma_key: bool = true,
+    /// Whether the caller can use an ICC profile for so many colour
+    /// channels; when it cannot, the next colour specification applies.
+    /// Null accepts every profile.
+    icc_usable: ?IccCheck = null,
+};
+
+pub const IccCheck = struct {
+    ctx: *const anyopaque,
+    func: *const fn (ctx: *const anyopaque, profile: []const u8, channels: usize) bool,
 };
 
 pub const Space = enum {
@@ -114,7 +133,7 @@ pub const Space = enum {
     /// enumerated space): the channel count decides.
     unknown,
     gray,
-    /// sRGB, and sYCC, which is converted to RGB.
+    /// sRGB, and the colour spaces converted to it.
     srgb,
     cmyk,
     /// Image.icc holds the ICC profile of the colour channels.
@@ -132,8 +151,9 @@ pub const Image = struct {
     width: u32,
     height: u32,
     /// Colour channels at the start of every pixel, in colour space order:
-    /// palettes are expanded, channel definitions applied and sYCC is
-    /// converted to RGB. Without channel definitions every channel counts.
+    /// palettes are expanded, channel definitions applied and colour spaces
+    /// converted (jpxcolour.zig). Without channel definitions every channel
+    /// counts.
     color_channels: u16,
     /// An opacity channel follows the colour channels.
     alpha: Alpha = .none,
@@ -287,7 +307,6 @@ const box_jpch = 0x6A706368;
 const box_jplh = 0x6A706C68;
 const box_cgrp = 0x63677270;
 const box_opct = 0x6F706374;
-const box_creg = 0x63726567;
 const box_ftbl = 0x6674626C;
 const box_flst = 0x666C7374;
 const box_cref = 0x63726566;
@@ -334,22 +353,41 @@ const Cdef = struct { channel: u16, typ: u16, assoc: u16 };
 const Colour = struct {
     /// 1 enumerated, 2 restricted ICC, 3 any ICC, 5 parameterized.
     method: u8,
-    /// Precedence: the supported specification with the highest wins.
+    /// Precedence, and how well the specification approximates the colour
+    /// space (1 accurately to 4 poorly; 0 in JP2 files).
     prec: i8 = 0,
+    approx: u8 = 0,
     enumcs: u32 = 0,
-    /// Enumerated parameters (CIELab ranges, offsets and illuminant).
+    /// Enumerated parameters (CIELab and CIEJab ranges, offsets and
+    /// illuminant).
     ep: []const u8 = &.{},
     icc: []const u8 = &.{},
-    /// Parameterized colourspace (ITU-T H.273 code points): colour
-    /// primaries and transfer characteristics (taken as sRGB's), matrix
-    /// coefficients and the full range flag.
-    matrix: u16 = 0,
+    /// Parameterized colourspace: ITU-T H.273 colour primaries, transfer
+    /// characteristics, matrix coefficients and the full range flag.
+    primaries: u16 = 2,
+    transfer: u16 = 2,
+    matrix: u16 = 2,
     full_range: bool = false,
+
+    /// The order in which assemble tries specifications (ISO 32000-2
+    /// 7.4.9): highest precedence first, then the best approximation (1 to
+    /// 4, then other values), then file order.
+    fn before(_: void, a: Colour, b: Colour) bool {
+        if (a.prec != b.prec) return a.prec > b.prec;
+        return approxRank(a.approx) < approxRank(b.approx);
+    }
+
+    fn approxRank(v: u8) u8 {
+        return if (v >= 1 and v <= 4) v else 5;
+    }
 };
 
+/// A colour specification box of a method assemble can use: enumerated,
+/// ICC (restricted or any) and parameterized. Vendor colour (method 4) and
+/// unknown methods are skipped, so the next specification applies.
 fn parseColour(b: []const u8) ?Colour {
     if (b.len < 4) return null;
-    var c: Colour = .{ .method = b[0], .prec = @bitCast(b[1]) };
+    var c: Colour = .{ .method = b[0], .prec = @bitCast(b[1]), .approx = b[2] };
     switch (b[0]) {
         1 => {
             if (b.len < 7) return null;
@@ -359,30 +397,14 @@ fn parseColour(b: []const u8) ?Colour {
         2, 3 => c.icc = b[3..],
         5 => {
             if (b.len < 10) return null;
+            c.primaries = be16(b, 3);
+            c.transfer = be16(b, 5);
             c.matrix = be16(b, 7);
             c.full_range = b[9] & 0x80 != 0;
         },
         else => return null,
     }
-    return if (colourSupported(c)) c else null;
-}
-
-/// Colour specifications assemble can map to a Space: the JPX baseline
-/// ones but CIEJab and e-sYCC, and the other enumerated spaces with a
-/// fixed definition.
-fn colourSupported(c: Colour) bool {
-    return switch (c.method) {
-        1 => switch (c.enumcs) {
-            0, 1, 3, 4, 9, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23 => true,
-            else => false,
-        },
-        2, 3 => true,
-        5 => switch (c.matrix) {
-            0, 1, 2, 4, 5, 6, 7, 9, 10 => true,
-            else => false,
-        },
-        else => false,
-    };
+    return c;
 }
 
 /// Opacity box (M.11.7.6).
@@ -397,7 +419,8 @@ const Opacity = struct {
 
 /// What the file says about the codestream's components.
 const Jp2 = struct {
-    colour: ?Colour = null,
+    /// Colour specifications in the order assemble tries them.
+    colours: []const Colour = &.{},
     palette: ?Palette = null,
     cmap: ?[]const Cmap = null,
     cdef: ?[]const Cdef = null,
@@ -417,7 +440,6 @@ const Header = struct {
     cmap: ?[]const u8 = null,
     cdef: ?[]const u8 = null,
     opct: ?[]const u8 = null,
-    creg: ?[]const u8 = null,
 };
 
 /// Reads a header superbox; Cross-Reference boxes (M.11.4) stand for the
@@ -440,7 +462,6 @@ fn readHeader(arena: Allocator, file: []const u8, body: []const u8, h: *Header, 
                 box_cmap => h.cmap == null,
                 box_cdef => h.cdef == null,
                 box_opct => h.opct == null,
-                box_creg => h.creg == null,
                 else => false,
             };
             if (!wanted) continue;
@@ -469,9 +490,6 @@ fn readHeader(arena: Allocator, file: []const u8, body: []const u8, h: *Header, 
             },
             box_opct => if (h.opct == null) {
                 h.opct = b;
-            },
-            box_creg => if (h.creg == null) {
-                h.creg = b;
             },
             else => {},
         }
@@ -545,15 +563,14 @@ fn parseFile(arena: Allocator, bytes: []const u8) Error!File {
         }
     }
 
-    // The layer's codestream: the first one its registration box names.
+    // The layer has one codestream, and it is the first one in the file
+    // (T.801 M.9.2.2; PDF limits JPX to the baseline, ISO 32000-2 7.4.9):
+    // a Codestream Registration box naming another is not followed, and
+    // other layers, compositing and animation are not rendered.
     var lh: Header = .{};
     if (layer) |l| try readHeader(arena, bytes, l, &lh, &budget);
-    var index: usize = 0;
-    if (lh.creg) |c| if (c.len >= 6) {
-        index = be16(c, 4);
-    };
-    if (index < streams.items.len) {
-        const s = streams.items[index];
+    if (streams.items.len > 0) {
+        const s = streams.items[0];
         if (s.typ == box_jp2c) {
             file.codestream = s.body;
         } else {
@@ -564,14 +581,13 @@ fn parseFile(arena: Allocator, bytes: []const u8) Error!File {
         }
     }
     var ch: Header = .{};
-    if (index < cs_headers.items.len) try readHeader(arena, bytes, cs_headers.items[index], &ch, &budget);
+    if (cs_headers.items.len > 0) try readHeader(arena, bytes, cs_headers.items[0], &ch, &budget);
 
-    // The supported colour specification of highest precedence, the first
-    // of them on a tie (JP2 files leave the precedence at 0).
+    // Colour specifications by precedence and approximation (JP2 files
+    // leave both at 0: file order).
     const colours = if (lh.colours.items.len > 0) lh.colours.items else global.colours.items;
-    for (colours) |c| {
-        if (file.jp2.colour == null or c.prec > file.jp2.colour.?.prec) file.jp2.colour = c;
-    }
+    std.sort.insertion(Colour, colours, {}, Colour.before);
+    file.jp2.colours = colours;
     if (ch.pclr orelse global.pclr) |b| file.jp2.palette = try parsePalette(arena, b);
     if (ch.cmap orelse global.cmap) |b| if (b.len >= 4) {
         const m = try arena.alloc(Cmap, b.len / 4);
@@ -4846,12 +4862,6 @@ const Source = struct {
     signed: bool,
 };
 
-/// How assemble turns the colour channels into those of its Space.
-const Conv = enum { none, sycc, invert, cmy, ycc, ycck, photo, lab, romm, esrgb };
-
-/// YCbCr to RGB: the luma weights of red and blue and the range.
-const YccParams = struct { kr: f64 = 0.299, kb: f64 = 0.114, full: bool = true };
-
 fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
     const size = d.reducedSize(d.reduce);
     const width: u32 = @intCast(size[0]);
@@ -4898,7 +4908,7 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
         if (o.typ < 2 and nsrc >= 2) {
             alpha = if (o.typ == 1) .premultiplied else .straight;
             alpha_src = nsrc - 1;
-        } else if (o.typ == 2 and o.nch == nsrc) {
+        } else if (o.typ == 2 and o.nch == nsrc and d.opts.chroma_key) {
             key = try chromaKey(a, o.key, src);
         }
     } else if (jp2.cdef) |cdef| {
@@ -4932,97 +4942,42 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
     const nsel = ch.len;
     const nout = nsel + @intFromBool(key != null);
 
-    // The colour space, and the conversion that gets there.
+    // The colour space: of the colour specifications in order, the first
+    // that fits the colour channels, an ICC profile the caller can use or a
+    // colour space jpxcolour converts. With none the channel count decides
+    // (Space.unknown).
     var space: Space = .unknown;
-    var conv: Conv = .none;
-    var ycc: YccParams = .{};
-    var lab: Lab = .{};
-    if (jp2.colour) |c| switch (c.method) {
-        1 => switch (c.enumcs) {
-            16 => space = .srgb,
-            15, 17 => space = .gray,
-            0 => {
-                space = .gray;
-                conv = .invert;
-            },
-            12 => space = .cmyk,
-            13 => if (ncolor >= 4) {
-                space = .cmyk;
-                conv = .ycck;
-            },
-            else => if (ncolor >= 3) {
-                space = .srgb;
-                switch (c.enumcs) {
-                    18 => conv = .sycc,
-                    11 => conv = .cmy,
-                    // YCbCr(2): BT.601 at full range; YCbCr(1) and (3) and
-                    // YPbPr(1250/50) its video range; YPbPr(1125/60) BT.709.
-                    3 => conv = .ycc,
-                    1, 4, 23 => {
-                        conv = .ycc;
-                        ycc.full = false;
-                    },
-                    22 => {
-                        conv = .ycc;
-                        ycc = .{ .kr = 0.2126, .kb = 0.0722, .full = false };
-                    },
-                    9 => conv = .photo,
-                    14 => {
-                        conv = .lab;
-                        lab = Lab.init(c.ep, .{ src[ch[0]].full, src[ch[1]].full, src[ch[2]].full }, .{ src[ch[0]].prec, src[ch[1]].prec, src[ch[2]].prec });
-                    },
-                    20 => conv = .esrgb,
-                    21 => {
-                        conv = .romm;
-                        lab = Lab.init(&.{}, .{ 8, 8, 8 }, .{ 8, 8, 8 });
-                    },
-                    else => space = .unknown,
-                }
-            },
-        },
-        2, 3 => space = .icc,
-        5 => if (ncolor >= 3) {
-            space = .srgb;
-            ycc.full = c.full_range;
-            switch (c.matrix) {
-                0, 2 => if (!c.full_range) {
-                    conv = .ycc;
-                    ycc = .{ .kr = 0, .kb = 0, .full = false };
-                },
-                1 => {
-                    conv = .ycc;
-                    ycc.kr = 0.2126;
-                    ycc.kb = 0.0722;
-                },
-                4 => {
-                    conv = .ycc;
-                    ycc.kr = 0.30;
-                    ycc.kb = 0.11;
-                },
-                7 => {
-                    conv = .ycc;
-                    ycc.kr = 0.212;
-                    ycc.kb = 0.087;
-                },
-                9, 10 => {
-                    conv = .ycc;
-                    ycc.kr = 0.2627;
-                    ycc.kb = 0.0593;
-                },
-                else => conv = .ycc,
-            }
-        } else if (ncolor == 1) {
-            space = .gray;
-        },
-        else => {},
-    };
+    var icc: ?[]const u8 = null;
+    var conv: jpxcolour.Converter = .{};
+    var chans: [4]jpxcolour.Channel = undefined;
+    const nch = @min(ncolor, 4);
+    for (0..nch) |i| chans[i] = .{ .prec = src[ch[i]].prec, .full = src[ch[i]].full, .signed = src[ch[i]].signed };
+    for (jp2.colours) |c| {
+        if (c.method == 2 or c.method == 3) {
+            if (d.opts.icc_usable) |chk| if (!chk.func(chk.ctx, c.icc, ncolor)) continue;
+            space = .icc;
+            icc = c.icc;
+            break;
+        }
+        const spec: jpxcolour.Spec = .{
+            .method = c.method,
+            .enumcs = c.enumcs,
+            .ep = c.ep,
+            .primaries = c.primaries,
+            .transfer = c.transfer,
+            .matrix = c.matrix,
+            .full_range = c.full_range,
+        };
+        conv = jpxcolour.Converter.init(spec, chans[0..nch]) orelse continue;
+        space = switch (conv.target) {
+            .gray => .gray,
+            .rgb => .srgb,
+            .cmyk => .cmyk,
+        };
+        break;
+    }
     // Channels the conversion writes, at the precision of the first.
-    const nconv: usize = switch (conv) {
-        .none => 0,
-        .invert => 1,
-        .ycck => 4,
-        else => 3,
-    };
+    const nconv: usize = conv.converts();
 
     var bits: u8 = 1;
     for (ch) |si| bits = @max(bits, src[si].prec);
@@ -5071,10 +5026,10 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
                 row[i + nsel] = if (std.mem.eql(u32, px, k)) 0 else out_max;
             }
         }
-        switch (conv) {
-            .none => {},
-            .sycc => yccToRgb(row, nout, precs[0], precs[1], precs[2]),
-            else => convertRow(conv, ycc, &lab, row, nout, precs),
+        if (nconv > 0) {
+            const conv_max = std.math.ldexp(@as(f64, 1), precs[0]) - 1;
+            var i: usize = 0;
+            while (i < row.len) : (i += nout) conv.apply(row[i..][0..nconv], conv_max);
         }
         const out = data[y * width * nout * @as(usize, if (wide) 2 else 1) ..];
         for (0..nout) |o| {
@@ -5099,7 +5054,7 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
         .bits = @intCast(bits),
         .data = data,
         .space = space,
-        .icc = if (space == .icc) jp2.colour.?.icc else null,
+        .icc = icc,
         .reduced = d.reduce,
     };
 }
@@ -5123,216 +5078,6 @@ fn chromaKey(a: Allocator, b: []const u8, src: []const Source) Allocator.Error!?
         o.* = @intCast(raw);
     }
     return out;
-}
-
-/// CIELab (M.11.7.4.1) and ROMM-RGB to sRGB: the ranges and offsets of
-/// the code values, and the matrix from XYZ under the illuminant to linear
-/// sRGB (Bradford adaptation to D65).
-const Lab = struct {
-    range: [3]f64 = .{ 100, 170, 200 },
-    offset: [3]f64 = .{ 0, 0, 0 },
-    white: [3]f64 = d50,
-    /// From the stored values (at most 16 bits) to code values, and the
-    /// largest code value, per channel.
-    scale: [3]f64 = .{ 1, 1, 1 },
-    code_max: [3]f64 = .{ 255, 255, 255 },
-    to_srgb: [3][3]f64 = undefined,
-
-    const d50: [3]f64 = .{ 0.9642, 1.0, 0.8249 };
-    const d65: [3]f64 = .{ 0.95047, 1.0, 1.08883 };
-
-    /// `full`: the depths of the L, a and b channels; `stored`: those of
-    /// their values in the planes.
-    fn init(ep: []const u8, full: [3]u8, stored: [3]u8) Lab {
-        var l: Lab = .{};
-        for (0..3) |i| {
-            l.scale[i] = std.math.ldexp(@as(f64, 1), @as(i32, full[i]) - stored[i]);
-            l.code_max[i] = std.math.ldexp(@as(f64, 1), full[i]) - 1;
-        }
-        const fa: f64 = std.math.ldexp(@as(f64, 1), @as(i32, full[1]) - 1);
-        const fb: f64 = std.math.ldexp(@as(f64, 1), @as(i32, full[2]) - 2) + std.math.ldexp(@as(f64, 1), @as(i32, full[2]) - 3);
-        l.offset = .{ 0, fa, fb };
-        if (ep.len >= 24) {
-            for (0..3) |i| {
-                const r: f64 = @floatFromInt(be32(ep, 8 * i));
-                if (r > 0) l.range[i] = r;
-                l.offset[i] = @floatFromInt(be32(ep, 8 * i + 4));
-            }
-        }
-        if (ep.len >= 28) l.white = switch (be32(ep, 24)) {
-            0x00443635 => d65,
-            0x00443735 => .{ 0.94972, 1.0, 1.22638 },
-            0x00005341 => .{ 1.09850, 1.0, 0.35585 },
-            0x00005343 => .{ 0.98074, 1.0, 1.18232 },
-            0x00004632 => .{ 0.99186, 1.0, 0.67393 },
-            0x00004637 => .{ 0.95041, 1.0, 1.08747 },
-            0x00463131 => .{ 1.00962, 1.0, 0.64350 },
-            else => d50,
-        };
-        // Bradford cone responses of the source and D65 whites.
-        const m: [3][3]f64 = .{ .{ 0.8951, 0.2664, -0.1614 }, .{ -0.7502, 1.7135, 0.0367 }, .{ 0.0389, -0.0685, 1.0296 } };
-        const mi: [3][3]f64 = .{ .{ 0.9869929, -0.1470543, 0.1599627 }, .{ 0.4323053, 0.5183603, 0.0492912 }, .{ -0.0085287, 0.0400428, 0.9684867 } };
-        const srgb: [3][3]f64 = .{ .{ 3.2404542, -1.5371385, -0.4985314 }, .{ -0.9692660, 1.8760108, 0.0415560 }, .{ 0.0556434, -0.2040259, 1.0572252 } };
-        const cs = mul(m, l.white);
-        const cd = mul(m, d65);
-        var adapt: [3][3]f64 = undefined;
-        for (0..3) |i| for (0..3) |j| {
-            var sum: f64 = 0;
-            for (0..3) |k| sum += mi[i][k] * (cd[k] / cs[k]) * m[k][j];
-            adapt[i][j] = sum;
-        };
-        for (0..3) |i| for (0..3) |j| {
-            var sum: f64 = 0;
-            for (0..3) |k| sum += srgb[i][k] * adapt[k][j];
-            l.to_srgb[i][j] = sum;
-        };
-        return l;
-    }
-
-    fn mul(m: [3][3]f64, v: [3]f64) [3]f64 {
-        var out: [3]f64 = undefined;
-        for (0..3) |i| out[i] = m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2];
-        return out;
-    }
-
-    /// Linear XYZ under the illuminant to gamma-encoded sRGB.
-    fn rgb(l: *const Lab, xyz: [3]f64) [3]f64 {
-        var out = mul(l.to_srgb, xyz);
-        for (&out) |*c| {
-            const v = std.math.clamp(c.*, 0, 1);
-            c.* = if (v <= 0.0031308) 12.92 * v else 1.055 * std.math.pow(f64, v, 1.0 / 2.4) - 0.055;
-        }
-        return out;
-    }
-};
-
-/// The conversions of Conv but sYCC, for the first channels of a row
-/// whose precisions are `precs`; results at the first one's precision.
-fn convertRow(conv: Conv, ycc: YccParams, lab: *const Lab, row: []u32, n: usize, precs: [4]u8) void {
-    var max: [4]f64 = undefined;
-    for (&max, precs) |*m, p| m.* = std.math.ldexp(@as(f64, 1), p) - 1;
-    const out_max = max[0];
-    var i: usize = 0;
-    while (i + n <= row.len) : (i += n) {
-        var v: [4]f64 = undefined;
-        const k = switch (conv) {
-            .invert => @as(usize, 1),
-            .ycck => 4,
-            else => 3,
-        };
-        for (0..k) |c| v[c] = @floatFromInt(row[i + c]);
-        var o: [4]f64 = .{ 0, 0, 0, 0 };
-        switch (conv) {
-            .invert => o[0] = 1 - v[0] / max[0],
-            .cmy => for (0..3) |c| {
-                o[c] = 1 - v[c] / max[c];
-            },
-            .ycc, .ycck => {
-                var y: f64 = undefined;
-                var cb: f64 = undefined;
-                var cr: f64 = undefined;
-                if (ycc.full) {
-                    y = v[0] / max[0];
-                    cb = (v[1] - (max[1] + 1) / 2) / max[1];
-                    cr = (v[2] - (max[2] + 1) / 2) / max[2];
-                } else {
-                    // Video range: black at 16, white at 235, chroma 16-240
-                    // (scaled to the depth).
-                    const s0 = (max[0] + 1) / 256;
-                    y = (v[0] - 16 * s0) / (219 * s0);
-                    if (ycc.kr == 0 and ycc.kb == 0) {
-                        // RGB at video range.
-                        for (0..3) |c| o[c] = (v[c] - 16 * (max[c] + 1) / 256) / (219 * (max[c] + 1) / 256);
-                        writeConv(row[i..], o, 3, out_max);
-                        continue;
-                    }
-                    cb = (v[1] - (max[1] + 1) / 2) / (224 * (max[1] + 1) / 256);
-                    cr = (v[2] - (max[2] + 1) / 2) / (224 * (max[2] + 1) / 256);
-                }
-                const r = y + 2 * (1 - ycc.kr) * cr;
-                const b = y + 2 * (1 - ycc.kb) * cb;
-                const g = (y - ycc.kr * r - ycc.kb * b) / (1 - ycc.kr - ycc.kb);
-                o = .{ r, g, b, 0 };
-                if (conv == .ycck) {
-                    o = .{ 1 - r, 1 - g, 1 - b, v[3] / max[3] };
-                }
-            },
-            .photo => {
-                // Kodak PhotoYCC, in 8-bit code values.
-                const y8 = v[0] * 255 / max[0];
-                const c1 = v[1] * 255 / max[1] - 156;
-                const c2 = v[2] * 255 / max[2] - 137;
-                const l = 1.3584 * y8;
-                const c1s = 2.2179 * c1;
-                const c2s = 1.8215 * c2;
-                o = .{ (l + c2s) / 255, (l - 0.194 * c1s - 0.509 * c2s) / 255, (l + c1s) / 255, 0 };
-            },
-            .lab => {
-                var e: [3]f64 = undefined;
-                for (0..3) |c| {
-                    // Code values in the channel's own depth.
-                    e[c] = (v[c] * lab.scale[c] - lab.offset[c]) * lab.range[c] / lab.code_max[c];
-                }
-                const fy = (e[0] + 16) / 116;
-                const f: [3]f64 = .{ fy + e[1] / 500, fy, fy - e[2] / 200 };
-                var xyz: [3]f64 = undefined;
-                for (0..3) |c| {
-                    const t = f[c];
-                    xyz[c] = lab.white[c] * (if (t > 6.0 / 29.0) t * t * t else 3 * (6.0 / 29.0) * (6.0 / 29.0) * (t - 4.0 / 29.0));
-                }
-                const rgb = lab.rgb(xyz);
-                o = .{ rgb[0], rgb[1], rgb[2], 0 };
-            },
-            .romm => {
-                // ROMM-RGB (ISO 22028-2): gamma 1.8 with a linear toe.
-                var lin: [3]f64 = undefined;
-                for (0..3) |c| {
-                    const e = v[c] / max[c];
-                    lin[c] = if (e < 16.0 / 512.0) e / 16 else std.math.pow(f64, e, 1.8);
-                }
-                const romm: [3][3]f64 = .{ .{ 0.7976749, 0.1351917, 0.0313534 }, .{ 0.2880402, 0.7118741, 0.0000857 }, .{ 0, 0, 0.8252100 } };
-                const rgb = lab.rgb(Lab.mul(romm, lin));
-                o = .{ rgb[0], rgb[1], rgb[2], 0 };
-            },
-            .esrgb => for (0..3) |c| {
-                // e-sRGB (PIMA 7667): 255·2^(n-9)·R' + 3·2^(n-3) at n ≥ 10 bits.
-                const nb: i32 = precs[c];
-                o[c] = if (nb >= 10)
-                    (v[c] - 3 * std.math.ldexp(@as(f64, 1), nb - 3)) / (255 * std.math.ldexp(@as(f64, 1), nb - 9))
-                else
-                    v[c] / max[c];
-            },
-            .none, .sycc => {},
-        }
-        writeConv(row[i..], o, k, out_max);
-    }
-}
-
-fn writeConv(px: []u32, o: [4]f64, k: usize, max: f64) void {
-    for (0..k) |c| {
-        const v = std.math.clamp(if (std.math.isNan(o[c])) 0 else o[c], 0, 1);
-        px[c] = @intFromFloat(@round(v * max));
-    }
-}
-
-/// sYCC to sRGB in place for the first three channels of a row, the way
-/// OpenJPEG's tools convert it.
-fn yccToRgb(row: []u32, n: usize, py: u8, pb: u8, pr: u8) void {
-    const max: i32 = (@as(i32, 1) << @intCast(py)) - 1;
-    const ob: i32 = @as(i32, 1) << @intCast(pb - 1);
-    const or_: i32 = @as(i32, 1) << @intCast(pr - 1);
-    var i: usize = 0;
-    while (i + 2 < row.len) : (i += n) {
-        const y: i32 = @intCast(row[i]);
-        const cb: f32 = @floatFromInt(@as(i32, @intCast(row[i + 1])) - ob);
-        const cr: f32 = @floatFromInt(@as(i32, @intCast(row[i + 2])) - or_);
-        const r = y + @as(i32, @intFromFloat(1.402 * cr));
-        const g = y - @as(i32, @intFromFloat(0.344 * cb + 0.714 * cr));
-        const b = y + @as(i32, @intFromFloat(1.772 * cb));
-        row[i] = @intCast(std.math.clamp(r, 0, max));
-        row[i + 1] = @intCast(std.math.clamp(g, 0, max));
-        row[i + 2] = @intCast(std.math.clamp(b, 0, max));
-    }
 }
 
 // Tests
@@ -5359,6 +5104,12 @@ const Reference = struct {
     bits: u5,
     /// SHA-256 of the samples, or null when FILE[.rN].pam has them.
     sha256: ?[32]u8,
+    /// Largest and mean difference allowed from the PAM samples; `inner`
+    /// compares only pixels whose reference samples are not 0 or the
+    /// maximum (the reference clipped them).
+    max: u32 = 2,
+    mean: f64 = 0.1,
+    inner: bool = false,
 
     fn parse(line: []const u8) !Reference {
         var it = std.mem.tokenizeScalar(u8, line, ' ');
@@ -5376,6 +5127,18 @@ const Reference = struct {
             _ = try std.fmt.hexToBytes(&digest, sum);
             r.sha256 = digest;
         }
+        r.max = 2;
+        r.mean = 0.1;
+        r.inner = false;
+        while (it.next()) |opt| {
+            if (std.mem.startsWith(u8, opt, "max=")) {
+                r.max = try std.fmt.parseInt(u32, opt[4..], 10);
+            } else if (std.mem.startsWith(u8, opt, "mean=")) {
+                r.mean = try std.fmt.parseFloat(f64, opt[5..]);
+            } else if (std.mem.eql(u8, opt, "inner")) {
+                r.inner = true;
+            } else return error.BadReference;
+        }
         return r;
     }
 
@@ -5390,25 +5153,41 @@ fn pamSamples(bytes: []const u8) ![]const u8 {
     return bytes[end + 7 ..];
 }
 
-/// Fails unless `got` is within `tol` of `want` everywhere (samples of 1 or
-/// 2 bytes) and within 0.1 on average.
-fn expectNear(name: []const u8, got: []const u8, want: []const u8, wide: bool, tol: u32) !void {
+/// Fails unless `got` is within `ref.max` of `want` everywhere (samples of
+/// 1 or 2 bytes) and within `ref.mean` on average; with `ref.inner` only
+/// pixels (of `channels` samples) whose reference samples are all inside
+/// 0..top count.
+fn expectNear(ref: Reference, got: []const u8, want: []const u8, wide: bool, channels: usize, top: u32) !void {
     if (got.len != want.len) {
-        std.debug.print("{s}: {d} bytes, reference has {d}\n", .{ name, got.len, want.len });
+        std.debug.print("{s}: {d} bytes, reference has {d}\n", .{ ref.file, got.len, want.len });
         return error.TestUnexpectedResult;
     }
     const n = if (wide) got.len / 2 else got.len;
     var max: u32 = 0;
     var sum: u64 = 0;
-    for (0..n) |i| {
-        const g = sampleAt(got, wide, i);
-        const w = sampleAt(want, wide, i);
-        const diff = if (g > w) g - w else w - g;
-        max = @max(max, diff);
-        sum += diff;
+    var count: usize = 0;
+    var px: usize = 0;
+    while (px + channels <= n) : (px += channels) {
+        if (ref.inner) {
+            var clipped = false;
+            for (px..px + channels) |i| {
+                const w = sampleAt(want, wide, i);
+                clipped = clipped or w == 0 or w == top;
+            }
+            if (clipped) continue;
+        }
+        for (px..px + channels) |i| {
+            const g = sampleAt(got, wide, i);
+            const w = sampleAt(want, wide, i);
+            const diff = if (g > w) g - w else w - g;
+            max = @max(max, diff);
+            sum += diff;
+            count += 1;
+        }
     }
-    if (max > tol or sum * 10 > n) {
-        std.debug.print("{s}: max difference {d}, total {d} over {d} samples\n", .{ name, max, sum, n });
+    const mean = @as(f64, @floatFromInt(sum)) / @as(f64, @floatFromInt(@max(count, 1)));
+    if (max > ref.max or mean > ref.mean or (ref.inner and count * 2 < n)) {
+        std.debug.print("{s}: max difference {d}, mean {d:.3} over {d} of {d} samples\n", .{ ref.file, max, mean, count, n });
         return error.TestUnexpectedResult;
     }
 }
@@ -5449,20 +5228,30 @@ test "fixtures match OpenJPEG (tests/fixtures/images/jpx)" {
                 try std.fmt.bufPrint(&buf, "{s}.pam", .{ref.file});
             const pam = try readFixture(dir, name);
             defer gpa.free(pam);
-            // OpenJPEG computes the 9/7 wavelet in a different order.
-            try expectNear(ref.file, img.data, try pamSamples(pam), img.bits > 8, 2);
+            // OpenJPEG computes the 9/7 wavelet in a different order; colour
+            // conversions round differently.
+            const top = (@as(u32, 1) << img.bits) - 1;
+            try expectNear(ref, img.data, try pamSamples(pam), img.bits > 8, img.channels(), top);
         }
         count += 1;
     }
     try testing.expect(count >= 40);
 }
 
+/// Cases of srgb colour spaces with three colour channels.
+fn srgbCases(comptime files: anytype) [files.len]ColourCase {
+    var out: [files.len]ColourCase = undefined;
+    inline for (files, 0..) |f, i| out[i] = .{ .file = f, .space = .srgb, .color = 3 };
+    return out;
+}
+
+const ColourCase = struct { file: []const u8, space: Space, color: u8, alpha: Alpha = .none };
+
 test "JP2 colour specifications, palettes and channel definitions" {
     const gpa = testing.allocator;
     var dir = try openFixtureDir();
     defer dir.close(testing.io);
-    const Want = struct { file: []const u8, space: Space, color: u8, alpha: Alpha = .none };
-    const cases = [_]Want{
+    const cases = [_]ColourCase{
         .{ .file = "rev53.j2k", .space = .unknown, .color = 3 },
         .{ .file = "cmyk.j2k", .space = .unknown, .color = 4 },
         .{ .file = "rgb.jp2", .space = .srgb, .color = 3 },
@@ -5475,7 +5264,7 @@ test "JP2 colour specifications, palettes and channel definitions" {
         .{ .file = "abgr.jp2", .space = .srgb, .color = 3, .alpha = .straight },
         .{ .file = "palette.jp2", .space = .srgb, .color = 3 },
         .{ .file = "palette12.jp2", .space = .gray, .color = 1 },
-        // JPX: an ICC profile outranking sRGB (and two unsupported
+        // JPX: an ICC profile outranking sRGB (and three unusable
         // specifications) by precedence; the first compositing layer's
         // colour group, palette and opacity; a chroma key; an ICC profile
         // and a palette put together from cross-referenced fragments.
@@ -5483,19 +5272,18 @@ test "JP2 colour specifications, palettes and channel definitions" {
         .{ .file = "layer.jpx", .space = .srgb, .color = 3, .alpha = .straight },
         .{ .file = "key.jpx", .space = .srgb, .color = 3, .alpha = .straight },
         .{ .file = "cref.jpx", .space = .icc, .color = 3 },
+        // Colour spaces converted (jpxcolour.zig).
         .{ .file = "bilevel.jpx", .space = .gray, .color = 1 },
         .{ .file = "ycck.jpx", .space = .cmyk, .color = 4 },
-        .{ .file = "cmy.jpx", .space = .srgb, .color = 3 },
-        .{ .file = "ycc601.jpx", .space = .srgb, .color = 3 },
-        .{ .file = "ycc601v.jpx", .space = .srgb, .color = 3 },
-        .{ .file = "ypbpr709.jpx", .space = .srgb, .color = 3 },
-        .{ .file = "cicp709.jpx", .space = .srgb, .color = 3 },
-        .{ .file = "photoycc.jpx", .space = .srgb, .color = 3 },
-        .{ .file = "lab.jpx", .space = .srgb, .color = 3 },
-        .{ .file = "lab_ep.jpx", .space = .srgb, .color = 3 },
-        .{ .file = "romm.jpx", .space = .srgb, .color = 3 },
-        .{ .file = "esrgb.jpx", .space = .srgb, .color = 3 },
-    };
+        .{ .file = "scrgb_grey.jpx", .space = .gray, .color = 1 },
+        .{ .file = "h273_grey.jpx", .space = .gray, .color = 1 },
+    } ++ srgbCases(.{
+        "cmy.jpx",           "ycc601.jpx",   "ycc601v.jpx",    "ycc1.jpx",     "ypbpr709.jpx", "ypbpr50.jpx",
+        "cicp709.jpx",       "photoycc.jpx", "lab.jpx",        "lab_ep.jpx",   "lab_ct.jpx",   "jab.jpx",
+        "romm.jpx",          "esrgb.jpx",    "esycc.jpx",      "scrgb.jpx",    "h273_gbr.jpx", "h273_ycgco.jpx",
+        "h273_ycgco_re.jpx", "h273_cl.jpx",  "h273_ictcp.jpx", "h273_hlg.jpx", "h273_ipt.jpx", "h273_p3.jpx",
+        "h273_ydzdx.jpx",
+    });
     for (cases) |c| {
         const bytes = try readFixture(dir, c.file);
         defer gpa.free(bytes);
@@ -5558,31 +5346,36 @@ test "JPX fragment lists: assembly, other files and the copy budget" {
     try testing.expectEqual(@intFromPtr(file.ptr) + 10, @intFromPtr(one.ptr));
 }
 
-test "JPX colour specifications: precedence and what is supported" {
+test "JPX colour specifications: methods, precedence and approximation" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     // Method, precedence, approximation, then the method's data.
     const enum_srgb = "\x01\x00\x01\x00\x00\x00\x10";
     try testing.expectEqual(16, parseColour(enum_srgb).?.enumcs);
-    try testing.expectEqual(null, parseColour("\x01\x00\x01\x00\x00\x00\x13")); // CIEJab
-    try testing.expectEqual(null, parseColour("\x01\x00\x01\x00\x00\x00\x18")); // e-sYCC
+    try testing.expectEqual(19, parseColour("\x01\x00\x01\x00\x00\x00\x13").?.enumcs); // CIEJab
     try testing.expectEqual(null, parseColour("\x04\x00\x01" ++ &@as([16]u8, @splat(0)))); // vendor
-    try testing.expectEqual(null, parseColour("\x05\x00\x01\x00\x01\x00\x0D\x00\x03\x80")); // YCgCo
-    const cicp = parseColour("\x05\x00\x01\x00\x01\x00\x0D\x00\x01\x80").?;
-    try testing.expectEqual(1, cicp.matrix);
+    try testing.expectEqual(null, parseColour("\x07\x00\x01\x00\x00\x00\x10")); // unknown method
+    const cicp = parseColour("\x05\x00\x02\x00\x09\x00\x10\x00\x0E\x80").?;
+    try testing.expectEqual(9, cicp.primaries);
+    try testing.expectEqual(16, cicp.transfer);
+    try testing.expectEqual(14, cicp.matrix);
+    try testing.expectEqual(2, cicp.approx);
     try testing.expect(cicp.full_range);
     try testing.expectEqual(-2, parseColour("\x02\xFE\x01profile").?.prec);
 
-    // The highest precedence wins, the first on a tie (grey at 1, CIEJab
-    // at 5, sRGB at 3, CMYK at 3).
+    // Highest precedence first, then the best approximation, then file
+    // order: CIEJab (5), sRGB (3, approximation 1), CMYK (3, 1), YCC (3,
+    // 3), grey (1).
     const colr = "\x00\x00\x00\x0Fcolr";
-    const hdr = colr ++ "\x01\x01\x01\x00\x00\x00\x11" ++ colr ++ "\x01\x05\x01\x00\x00\x00\x13" ++
-        colr ++ "\x01\x03\x01\x00\x00\x00\x10" ++ colr ++ "\x01\x03\x01\x00\x00\x00\x0C";
-    const file = "\x00\x00\x00\x44jp2h" ++ hdr ++ "\x00\x00\x00\x10jp2c\xFF\x4F\xFF\x51\x00\x00\x00\x00";
+    const hdr = colr ++ "\x01\x01\x01\x00\x00\x00\x11" ++ colr ++ "\x01\x05\x02\x00\x00\x00\x13" ++
+        colr ++ "\x01\x03\x03\x00\x00\x00\x03" ++ colr ++ "\x01\x03\x01\x00\x00\x00\x10" ++
+        colr ++ "\x01\x03\x01\x00\x00\x00\x0C";
+    const file = "\x00\x00\x00\x53jp2h" ++ hdr ++ "\x00\x00\x00\x10jp2c\xFF\x4F\xFF\x51\x00\x00\x00\x00";
     const f = try parseFile(arena, file);
-    try testing.expectEqual(16, f.jp2.colour.?.enumcs);
-    try testing.expectEqual(3, f.jp2.colour.?.prec);
+    var order: [5]u32 = undefined;
+    for (f.jp2.colours, &order) |c, *o| o.* = c.enumcs;
+    try testing.expectEqualSlices(u32, &.{ 19, 16, 12, 3, 17 }, &order);
 }
 
 test "unpremultiply" {
@@ -6209,4 +6002,5 @@ test "garbage input never crashes" {
 
 test {
     _ = htj2k;
+    _ = jpxcolour;
 }

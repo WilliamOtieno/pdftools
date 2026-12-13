@@ -880,7 +880,8 @@ def make_part2():
              E.mco([2]), E.cbd([(8, False)] * 3)]
     res = E.encode_p2(C, [9] * 3, 2, kernel=E.K97, mct=2, main_extra=extra, rsiz_bits=0x100, cblk=0)
     lossy("p2_dep_irr", res, shifted(per_pixel(res[1], lambda c: E.irr_dependency_inv(c, Tdi, [0, 0, 0])), 8))
-    five = [[[(v * (i + 1) // 3 + 20 * i) % 256 for v in row] for row in grey(W, H, 8, k=i % 3)[0]] for i in range(5)]
+    # Five components: the RGB picture and two more planes.
+    five = p + [grey(W, H, 8, k=0)[0], [[(x * 11 + y * 7) % 256 for x in range(W)] for y in range(H)]]
     C = per_pixel(centred(five, 8), lambda w: E.wavelet_mct_fwd(w, E.K53, 2, 1))
     extra = [E.mcc(3, [{"kind": 3, "inputs": list(range(5)), "outputs": list(range(5)), "matrix": 1, "levels": 2, "origin": 1}]),
              E.mco([3]), E.cbd([(8, False)] * 5)]
@@ -998,58 +999,192 @@ def scattered(prefix, data, pieces, then=b""):
     return bytes(out) + then, [(where[i], len(chunks[i])) for i in range(len(chunks))]
 
 
-def ycc_planes(p, kr, kb, full):
-    """8-bit RGB planes to YCbCr."""
-    def f(rgb_):
-        r, g_, b = [v / 255.0 for v in rgb_]
-        y = kr * r + (1 - kr - kb) * g_ + kb * b
-        cb = (b - y) / (2 * (1 - kb))
-        cr = (r - y) / (2 * (1 - kr))
-        if full:
-            return [min(255, max(0, rnd(y * 255))), min(255, max(0, rnd(cb * 255 + 128))), min(255, max(0, rnd(cr * 255 + 128)))]
-        return [min(255, max(0, rnd(16 + 219 * y))), min(255, max(0, rnd(128 + 224 * cb))), min(255, max(0, rnd(128 + 224 * cr)))]
-    return per_pixel(p, f)
-
-
-def ycc_to_rgb(c, kr, kb, full):
-    """jpx.zig's YCbCr to RGB of 8-bit samples (convertRow)."""
-    y, cb, cr = c
-    if full:
-        y, cb, cr = y / 255.0, (cb - 128) / 255.0, (cr - 128) / 255.0
-    else:
-        y, cb, cr = (y - 16) / 219.0, (cb - 128) / 224.0, (cr - 128) / 224.0
-    r = y + 2 * (1 - kr) * cr
-    b = y + 2 * (1 - kb) * cb
-    g_ = (y - kr * r - kb * b) / (1 - kr - kb)
-    return [rnd(min(1.0, max(0.0, v)) * 255) for v in (r, g_, b)]
-
-
-BRADFORD = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]]
-BRADFORD_INV = [[0.9869929, -0.1470543, 0.1599627], [0.4323053, 0.5183603, 0.0492912], [-0.0085287, 0.0400428, 0.9684867]]
-SRGB = [[3.2404542, -1.5371385, -0.4985314], [-0.9692660, 1.8760108, 0.0415560], [0.0556434, -0.2040259, 1.0572252]]
-
+# Forward colour encodings for the colour space fixtures, written from the
+# published definitions (cited at each). jpxcolour.zig inverts them; the
+# references are the source pictures.
 
 def mat(m, v):
     return [sum(m[i][k] * v[k] for k in range(3)) for i in range(3)]
 
 
-def xyz_to_srgb(xyz, white):
-    cs_, cd = mat(BRADFORD, white), mat(BRADFORD, [0.95047, 1.0, 1.08883])
-    lms = mat(BRADFORD, xyz)
-    lin = mat(SRGB, mat(BRADFORD_INV, [lms[i] * cd[i] / cs_[i] for i in range(3)]))
-    out = []
-    for c in lin:
-        v = min(1.0, max(0.0, c))
-        out.append(rnd((12.92 * v if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055) * 255))
-    return out
+def matmul(a, b):
+    return [[sum(a[i][k] * b[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
 
 
-def lab_to_rgb(c, rng, off, white):
-    e = [(c[i] - off[i]) * rng[i] / 255.0 for i in range(3)]
-    fy = (e[0] + 16) / 116
-    f = [fy + e[1] / 500, fy, fy - e[2] / 200]
-    xyz = [white[i] * (f[i] ** 3 if f[i] > 6 / 29 else 3 * (6 / 29) ** 2 * (f[i] - 4 / 29)) for i in range(3)]
-    return xyz_to_srgb(xyz, white)
+def inv3(m):
+    (a, b, c), (d, e, f), (g, h, i) = m
+    det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    return [[(e * i - f * h) / det, -(b * i - c * h) / det, (b * f - c * e) / det],
+            [-(d * i - f * g) / det, (a * i - c * g) / det, -(a * f - c * d) / det],
+            [(d * h - e * g) / det, -(a * h - b * g) / det, (a * e - b * d) / det]]
+
+
+def odd(f, v):
+    """f extended to negative values, odd symmetric."""
+    return -f(-v) if v < 0 else f(v)
+
+
+def srgb_eotf(v):
+    """IEC 61966-2-1: encoded to linear."""
+    return odd(lambda a: a / 12.92 if a <= 0.04045 else ((a + 0.055) / 1.055) ** 2.4, v)
+
+
+def srgb_oetf(v):
+    return odd(lambda a: 12.92 * a if a <= 0.0031308 else 1.055 * a ** (1 / 2.4) - 0.055, v)
+
+
+A709, B709 = 1.099296826809442, 0.018053968510807
+
+
+def bt709_oetf(v):
+    """Rec. ITU-R BT.709 (BT.2020 at 12 bits), odd symmetric as xvYCC."""
+    return odd(lambda a: 4.5 * a if a < B709 else A709 * a ** 0.45 - (A709 - 1), v)
+
+
+def pq_oetf(v):
+    """SMPTE ST 2084 inverse EOTF of linear light in units of 10000 cd/m²."""
+    m1, m2, c1, c2, c3 = 2610 / 16384, 2523 / 4096 * 128, 3424 / 4096, 2413 / 4096 * 32, 2392 / 4096 * 32
+    p = max(v, 0) ** m1
+    return ((c1 + c2 * p) / (1 + c3 * p)) ** m2
+
+
+def hlg_oetf(v):
+    """ARIB STD-B67 (BT.2100 HLG) OETF of scene light 0-1."""
+    a = 0.17883277
+    b, c = 1 - 4 * a, 0.5 - a * math.log(4 * a)
+    v = max(v, 0)
+    return math.sqrt(3 * v) if v <= 1 / 12 else a * math.log(12 * v - b) + c
+
+
+def xy_xyz(xy):
+    x, y = xy
+    return [x / y, 1.0, (1 - x - y) / y]
+
+
+# H.273 Table 2 colour primaries (x, y of R, G, B, white).
+D65_XY = (0.3127, 0.3290)
+PRIMARIES = {
+    1: ((0.64, 0.33), (0.30, 0.60), (0.15, 0.06), D65_XY),
+    5: ((0.64, 0.33), (0.29, 0.60), (0.15, 0.06), D65_XY),
+    9: ((0.708, 0.292), (0.170, 0.797), (0.131, 0.046), D65_XY),
+    10: ((1, 0), (0, 1), (0, 0), (1 / 3, 1 / 3)),
+    12: ((0.680, 0.320), (0.265, 0.690), (0.150, 0.060), D65_XY),
+}
+
+
+def rgb_to_xyz(code):
+    p = PRIMARIES[code]
+    cols = [xy_xyz(p[j]) for j in range(3)]
+    m = [[cols[j][i] for j in range(3)] for i in range(3)]
+    s = mat(inv3(m), xy_xyz(p[3]))
+    return [[m[i][j] * s[j] for j in range(3)] for i in range(3)]
+
+
+BRADFORD = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]]
+D65 = [0.95047, 1.0, 1.08883]
+D50 = [0.9642, 1.0, 0.8249]
+SRGB_XYZ = [[0.4124564, 0.3575761, 0.1804375], [0.2126729, 0.7151522, 0.0721750], [0.0193339, 0.1191920, 0.9503041]]
+
+
+def bradford(src, dst):
+    """Bradford chromatic adaptation from white `src` to `dst`."""
+    cs_, cd = mat(BRADFORD, src), mat(BRADFORD, dst)
+    return matmul(inv3(BRADFORD), matmul([[cd[i] / cs_[i] if i == j else 0 for j in range(3)] for i in range(3)], BRADFORD))
+
+
+def linear(c):
+    """Linear sRGB of 8-bit sRGB samples."""
+    return [srgb_eotf(v / 255.0) for v in c]
+
+
+def xyz65(c):
+    """CIE XYZ (D65, white Y = 1) of 8-bit sRGB samples."""
+    return mat(SRGB_XYZ, linear(c))
+
+
+def in_primaries(c, code):
+    """Linear RGB in H.273 colour primaries `code` of 8-bit sRGB samples
+    (all D65 but 10, CIE XYZ itself)."""
+    return mat(inv3(rgb_to_xyz(code)), xyz65(c))
+
+
+def clip(v, bits):
+    return min((1 << bits) - 1, max(0, rnd(v)))
+
+
+def ycc_of(e, kr, kb):
+    """Y′, Cb, Cr of R′G′B′ (H.273 equations 45 to 47)."""
+    r, g_, b = e
+    y = kr * r + (1 - kr - kb) * g_ + kb * b
+    return y, (b - y) / (2 * (1 - kb)), (r - y) / (2 * (1 - kr))
+
+
+def ycc_codes(e, kr, kb, bits, full):
+    """Y′CbCr samples of R′G′B′ at full or video range (H.273 30 to 38)."""
+    return range_codes(ycc_of(e, kr, kb), bits, full)
+
+
+def range_codes(yc, bits, full):
+    y, cb, cr = yc
+    if full:
+        top, half = (1 << bits) - 1, 1 << (bits - 1)
+        return [clip(top * y, bits), clip(top * cb + half, bits), clip(top * cr + half, bits)]
+    s = 1 << (bits - 8) if bits >= 8 else 1 / (1 << (8 - bits))
+    return [clip(s * (219 * y + 16), bits), clip(s * (224 * cb + 128), bits), clip(s * (224 * cr + 128), bits)]
+
+
+def lab_of(xyz, white):
+    """CIE 1976 L*a*b*."""
+    f = [t ** (1 / 3) if t > 216 / 24389 else (24389 / 27 * t + 16) / 116 for t in (xyz[i] / white[i] for i in range(3))]
+    return 116 * f[1] - 16, 500 * (f[0] - f[1]), 200 * (f[1] - f[2])
+
+
+CAM_MB = BRADFORD
+CAM_MB_INV = [[0.98699, -0.14705, 0.15996], [0.43231, 0.51836, 0.04929], [-0.00853, 0.04004, 0.96849]]
+CAM_MH = [[0.38971, 0.68898, -0.07868], [-0.22981, 1.18340, 0.04641], [0, 0, 1]]
+
+
+def cam97s(xyz):
+    """CIECAM97s (CIE 131-1998) J, C and h of XYZ (white Y = 100) under
+    the viewing conditions jpxcolour.zig assumes: D65 white, LA = 16
+    cd/m², Yb = 20, average surround."""
+    la, yb, f_, c_, fll, nc = 16.0, 20.0, 1.0, 0.69, 1.0, 1.0
+    w = [95.047, 100.0, 108.883]
+    k = 1 / (5 * la + 1)
+    fl = 0.2 * k ** 4 * (5 * la) + 0.1 * (1 - k ** 4) ** 2 * (5 * la) ** (1 / 3)
+    d = f_ - f_ / (1 + 2 * la ** 0.25 + la ** 2 / 300)
+    rgbw = mat(CAM_MB, [v / w[1] for v in w])
+    p = rgbw[2] ** 0.0834
+    n = yb / w[1]
+    z = 1 + fll * n ** 0.5
+    nbb = 0.725 * (1 / n) ** 0.2
+
+    def adapt(rgb, y):
+        out = [(d / rgbw[0] + 1 - d) * rgb[0], (d / rgbw[1] + 1 - d) * rgb[1],
+               math.copysign((d / rgbw[2] ** p + 1 - d) * abs(rgb[2]) ** p, rgb[2])]
+        return mat(matmul(CAM_MH, CAM_MB_INV), [v * y for v in out])
+
+    def post(x):
+        t = (fl * abs(x) / 100) ** 0.73
+        return math.copysign(40 * t / (t + 2), x) + 1
+
+    aw_ = [post(v) for v in adapt(rgbw, w[1])]
+    aw = nbb * (2 * aw_[0] + aw_[1] + aw_[2] / 20 - 2.05)
+    if xyz[1] <= 0:
+        return 0.0, 0.0, 0.0
+    ra = [post(v) for v in adapt(mat(CAM_MB, [v / xyz[1] for v in xyz]), xyz[1])]
+    a = ra[0] - 12 * ra[1] / 11 + ra[2] / 11
+    b = (ra[0] + ra[1] - 2 * ra[2]) / 9
+    h = math.degrees(math.atan2(b, a)) % 360
+    hs, es = [20.14, 90.0, 164.25, 237.53, 380.14], [0.8, 0.7, 1.0, 1.2, 0.8]
+    hh = h + 360 if h < 20.14 else h
+    i = max(j for j in range(4) if hs[j] <= hh)
+    e = es[i] + (es[i + 1] - es[i]) * (hh - hs[i]) / (hs[i + 1] - hs[i])
+    a_ = nbb * (2 * ra[0] + ra[1] + ra[2] / 20 - 2.05)
+    j_ = 100 * (a_ / aw) ** (c_ * z)
+    s = 50 * math.hypot(a, b) * 100 * e * (10 / 13) * nc * nbb / (ra[0] + ra[1] + 1.05 * ra[2])
+    c = 2.44 * s ** 0.69 * (j_ / 100) ** (0.67 * n) * (1.64 - 0.29 ** n)
+    return j_, c, h
 
 
 def make_jpx_files():
@@ -1065,27 +1200,39 @@ def make_jpx_files():
     out = {}
     rev = lambda planes, bits=8, **kw: E.encode_p2(centred(planes, bits), [bits] * len(planes), 2, rsiz_bits=0, **kw)[0]
     # A fragmented codestream with a precedence choice: the ICC profile
-    # outranks sRGB, and a vendor colour and CIEJab are skipped.
+    # outranks sRGB, and a vendor colour, a reserved enumerated space and
+    # a reserved H.273 matrix are skipped.
     cs = rev(p, cblk=0)
     hdr = box(b"jp2h", ihdr_of(cs) + colr_x(1, 0, 1, enum(16)) + colr_x(4, 9, 1, b"\0" * 16) +
-              colr_x(1, 5, 1, enum(19)) + colr_x(2, 3, 2, icc_profile()))
+              colr_x(1, 5, 1, enum(10)) + colr_x(5, 4, 1, struct.pack(">HHHB", 1, 13, 3, 0x80)) +
+              colr_x(2, 3, 2, icc_profile()))
     head = jpx_file([hdr])
     # The fragment table goes before the data: its size is known.
     table_len = 8 + 8 + 2 + 3 * 14
     body, frags = scattered(head + b"\0" * table_len, cs, 3)
     data = head + box(b"ftbl", flst(frags)) + body[len(head) + table_len:]
     out["frag"] = (data, [(0, p, 8, True)], ("icc", "none"))
-    # Two codestreams; the first compositing layer takes the second with
-    # its own header (a palette), a colour group and an opacity box.
+    # Two codestreams and two compositing layers with a composition box:
+    # PDF renders the first layer only (ISO 32000-2 7.4.9, JPX baseline),
+    # which has the first codestream (T.801 M.9.2.2) with its own header (a
+    # palette), a colour group and an opacity box. The second layer, with
+    # the second codestream, is not composited over it.
     idx = [[(x * 3 // 4 + y // 2) % 20 for x in range(W)] for y in range(H)]
     a = [[255 if (x + y) % 5 else 0 for x in range(W)] for y in range(H)]
     cs1 = rev([idx, a], cblk=0x40)
     pal = [((i * 37) % 256, (i * 91) % 256, 255 - i * 9) for i in range(20)]
-    jpch0 = box(b"jpch", ihdr_of(cs))
-    jpch1 = box(b"jpch", ihdr_of(cs1) + pclr(pal, [8, 8, 8]) + cmap([(0, 1, 0), (0, 1, 1), (0, 1, 2), (1, 0, 0)]))
-    layer = box(b"jplh", box(b"cgrp", colr_x(1, 0, 1, enum(17)) + colr_x(1, 1, 1, enum(16))) + box(b"opct", b"\0") +
-                box(b"creg", struct.pack(">HHHBBBB", 1, 1, 1, 1, 1, 0, 0)))
-    data = jpx_file([box(b"jp2h", ihdr_of(cs) + colr_x(1, 0, 1, enum(17))), jpch0, jpch1, layer, box(b"jp2c", cs), box(b"jp2c", cs1)])
+    jpch0 = box(b"jpch", ihdr_of(cs1) + pclr(pal, [8, 8, 8]) + cmap([(0, 1, 0), (0, 1, 1), (0, 1, 2), (1, 0, 0)]))
+    jpch1 = box(b"jpch", ihdr_of(cs))
+    layer0 = box(b"jplh", box(b"cgrp", colr_x(1, 0, 1, enum(17)) + colr_x(1, 1, 1, enum(16))) + box(b"opct", b"\0") +
+                 box(b"creg", struct.pack(">HHHBBBB", 1, 1, 0, 1, 1, 0, 0)))
+    layer1 = box(b"jplh", box(b"cgrp", colr_x(1, 0, 1, enum(16))) + box(b"creg", struct.pack(">HHHBBBB", 1, 1, 1, 1, 1, 0, 0)))
+    # Composition: both layers, the second over the first, then an
+    # animation frame; options header (height, width, no loop) and one
+    # instruction set (Ityp 1: offsets; Rept 0, Tick 0; XO, YO).
+    comp = box(b"comp", box(b"copt", struct.pack(">IIB", H, W, 0)) +
+               box(b"inst", struct.pack(">HHI", 1, 0, 0) + struct.pack(">II", 3, 2)))
+    data = jpx_file([box(b"jp2h", ihdr_of(cs1) + colr_x(1, 0, 1, enum(17))), jpch0, jpch1, layer0, layer1, comp,
+                     box(b"jp2c", cs1), box(b"jp2c", cs)])
     planes = [[[pal[v][c] for v in row] for row in idx] for c in range(3)] + [a]
     out["layer"] = (data, [(0, planes, 8, True)], ("srgb", "straight"))
     # A chroma key, and a premultiplied opacity channel through an Opacity
@@ -1118,51 +1265,187 @@ def make_jpx_files():
         box(b"jplh", cref(b"cgrp", cg_frags)) + box(b"jp2c", cs)
     out["cref"] = (data, [(0, [[[pal[v][c] for v in row] for row in idx] for c in range(3)], 8, True)], ("icc", "none"))
 
-    # Colour spaces converted to RGB (or CMYK, or inverted grey).
-    def space_file(name, planes, enumcs, ref, space, ep=b"", bits=8, meth=1, methdat=None, brand=b"jpx "):
+    # Colour spaces: each picture is the sRGB source `p` (or grey `g`)
+    # encoded by the colour space's definition, and the reference is the
+    # source itself, at the precision of the decoded image. The tolerance
+    # (largest and mean difference) allows for the quantisation of the
+    # encoding, which the sRGB transfer magnifies where a channel is near
+    # 0 and the others bright (cyan at the left), and for colours that
+    # quantise just outside sRGB, which jpx.zig maps to the nearest sRGB
+    # colour (CIELAB) rather than clipping.
+    def scaled(planes, bits):
+        top = (1 << bits) - 1
+        return [[[rnd(v * top / 255) for v in row] for row in q] for q in planes]
+
+    def space_file(name, planes, ref, space, tol, methdat, bits=8, meth=1, brand=b"jpx "):
         cs_ = E.encode_p2(centred(planes, bits), [bits] * len(planes), 1, rsiz_bits=0, cblk=0x40 if brand == b"jph " else 0)[0]
-        md = methdat if methdat is not None else enum(enumcs, ep)
-        f = jpx_file([box(b"jp2h", ihdr_of(cs_) + colr_x(meth, 0, 1, md)), box(b"jp2c", cs_)], brand)
-        out[name] = (f, [(0, ref, bits, False)], (space, "none"))
-    for name, enumcs, kr, kb, full in (("ycc601", 3, 0.299, 0.114, True), ("ycc601v", 4, 0.299, 0.114, False),
-                                       ("ypbpr709", 22, 0.2126, 0.0722, False)):
-        ycc_ = ycc_planes(p, kr, kb, full)
-        space_file(name, ycc_, enumcs, per_pixel(ycc_, lambda c: ycc_to_rgb(c, kr, kb, full)), "srgb")
-    ycc_ = ycc_planes(p, 0.2126, 0.0722, False)
-    space_file("cicp709", ycc_, 0, per_pixel(ycc_, lambda c: ycc_to_rgb(c, 0.2126, 0.0722, False)), "srgb", meth=5,
-               methdat=struct.pack(">HHHB", 1, 13, 1, 0), brand=b"jph ")
-    cmy = [[[255 - v for v in row] for row in q] for q in p]
-    space_file("cmy", cmy, 11, p, "srgb")
-    space_file("bilevel", [[[1 if v > 127 else 0 for v in row] for row in g[0]]], 0,
-               [[[0 if v > 127 else 1 for v in row] for row in g[0]]], "gray", bits=1)
-    kk = [[(x * 11 + y * 7) % 256 for x in range(W)] for y in range(H)]
-    ycc_ = ycc_planes(p, 0.299, 0.114, True)
+        f = jpx_file([box(b"jp2h", ihdr_of(cs_) + colr_x(meth, 0, 1, methdat)), box(b"jp2c", cs_)], brand)
+        out[name] = (f, [(0, ref, bits, tol is None, tol)], (space, "none"))
 
-    def ycck(c):
-        r, g_, b = ycc_to_rgb(c[:3], 0.299, 0.114, True)
-        return [255 - r, 255 - g_, 255 - b, c[3]]
-    space_file("ycck", ycc_ + [kk], 13, per_pixel(ycc_ + [kk], ycck), "cmyk")
-    photo = per_pixel(p, lambda c: [min(255, rnd(0.6 * c[1] + 40)), 156 + (c[2] - 128) // 3, 137 + (c[0] - 128) // 3])
+    def h273(prim, tc, mc, full):
+        return struct.pack(">HHHB", prim, tc, mc, 0x80 if full else 0)
 
-    def photo_rgb(c):
-        l_, c1, c2 = 1.3584 * c[0], 2.2179 * (c[1] - 156), 1.8215 * (c[2] - 137)
-        return [rnd(min(1.0, max(0.0, v / 255)) * 255) for v in (l_ + c2, l_ - 0.194 * c1 - 0.509 * c2, l_ + c1)]
-    space_file("photoycc", photo, 9, per_pixel(photo, photo_rgb), "srgb")
-    lab = per_pixel(p, lambda c: [rnd(c[1] * 0.9 + 10), 128 + (c[0] - c[1]) // 3, 96 + (c[1] - c[2]) // 4])
-    d50 = [0.9642, 1.0, 0.8249]
-    space_file("lab", lab, 14, per_pixel(lab, lambda c: lab_to_rgb(c, [100, 170, 200], [0, 128, 96], d50)), "srgb")
+    srgb_e = lambda c: [v / 255.0 for v in c]
+    # YCbCr: of sRGB's R′G′B′ (YCbCr(2) and (3)), or of BT.709's transfer in
+    # BT.709 or EBU primaries (YCbCr(1), YPbPr).
+    for name, enumcs, kr, kb, full, prims, tol in (("ycc601", 3, 0.299, 0.114, True, None, (2, 0.5)),
+                                                   ("ycc601v", 4, 0.299, 0.114, False, None, (2, 0.6)),
+                                                   ("ycc1", 1, 0.299, 0.114, False, 1, (3, 0.6)),
+                                                   ("ypbpr709", 22, 0.2126, 0.0722, False, 1, (3, 0.6)),
+                                                   ("ypbpr50", 23, 0.299, 0.114, False, 5, (4, 0.6))):
+        def codes(c, kr=kr, kb=kb, full=full, prims=prims):
+            e = srgb_e(c) if prims is None else [bt709_oetf(v) for v in in_primaries(c, prims)]
+            return ycc_codes(e, kr, kb, 8, full)
+        space_file(name, per_pixel(p, codes), p, "srgb", tol, enum(enumcs))
+    space_file("cicp709", per_pixel(p, lambda c: ycc_codes(srgb_e(c), 0.2126, 0.0722, 8, False)), p, "srgb", (2, 0.6),
+               h273(1, 13, 1, False), meth=5, brand=b"jph ")
+    space_file("cmy", [[[255 - v for v in row] for row in q] for q in p], p, "srgb", None, enum(11))
+    space_file("bilevel", [[[1 if v > 127 else 0 for v in row] for row in g[0]]], [[[0 if v > 127 else 1 for v in row] for row in g[0]]],
+               "gray", None, enum(0), bits=1)
+
+    # YCCK (T.801 Table M.25): CMYK with all the grey in K (C = 1 - R - K,
+    # which PDF's DeviceCMYK to DeviceRGB rule, R = 1 - min(1, C + K),
+    # inverts), its inverted CMY through YCbCr(2), K unchanged; the
+    # reference is the CMYK.
+    def to_cmyk(c):
+        cmy = [1 - v / 255.0 for v in c]
+        k = min(cmy)
+        return [clip(255 * (v - k), 8) for v in cmy] + [clip(255 * k, 8)]
+    cmyk = per_pixel(p, to_cmyk)
+    space_file("ycck", per_pixel(cmyk, lambda q: ycc_codes([1 - v / 255.0 for v in q[:3]], 0.299, 0.114, 8, True) + [q[3]]),
+               cmyk, "cmyk", (2, 0.5), enum(13))
+
+    # PhotoYCC (Kodak Photo CD): BT.709 R′G′B′, Y = 255/1.402·Y′,
+    # C1 = 111.40·(B′ − Y′) + 156, C2 = 135.64·(R′ − Y′) + 137.
+    def photo(c):
+        r, g_, b = [bt709_oetf(v) for v in linear(c)]
+        y = 0.299 * r + 0.587 * g_ + 0.114 * b
+        return [clip(255 / 1.402 * y, 8), clip(111.40 * (b - y) + 156, 8), clip(135.64 * (r - y) + 137, 8)]
+    space_file("photoycc", per_pixel(p, photo), p, "srgb", (3, 0.8), enum(9))
+
+    # CIELab (M.11.7.4.1): the defaults (D50, ranges 100, 170, 200, offsets
+    # 0, 128, 96); EP ranges 100, 255, 255 under D65; 12 bits under a
+    # colour temperature of 5000 K (CIE daylight).
+    def lab_codes(c, white, rng, off, bits):
+        lab = lab_of(mat(bradford(D65, white), xyz65(c)), white)
+        top = (1 << bits) - 1
+        return [clip(top * lab[i] / rng[i] + off[i], bits) for i in range(3)]
+
+    def lab_ref(c, white, rng, off, bits):
+        """The source colour, or where the ranges cannot hold it (the
+        defaults stop at b* = −75, short of sRGB blue), the colour of the
+        clipped samples (in sRGB: CIE 1976 inverse, Bradford to D65)."""
+        top = (1 << bits) - 1
+        lab = lab_of(mat(bradford(D65, white), xyz65(c)), white)
+        if all(0 <= top * lab[i] / rng[i] + off[i] <= top for i in range(3)):
+            return c
+        lab = [(v - off[i]) * rng[i] / top for i, v in enumerate(lab_codes(c, white, rng, off, bits))]
+        fy = (lab[0] + 16) / 116
+        f = [fy + lab[1] / 500, fy, fy - lab[2] / 200]
+        xyz = [white[i] * (t ** 3 if t > 6 / 29 else 3 * (6 / 29) ** 2 * (t - 4 / 29)) for i, t in enumerate(f)]
+        lin = mat(inv3(SRGB_XYZ), mat(bradford(white, D65), xyz))
+        return [clip(255 * srgb_oetf(min(1.0, max(0.0, v))), 8) for v in lin]
+    space_file("lab", per_pixel(p, lambda c: lab_codes(c, D50, (100, 170, 200), (0, 128, 96), 8)),
+               per_pixel(p, lambda c: lab_ref(c, D50, (100, 170, 200), (0, 128, 96), 8)), "srgb", (20, 1), enum(14))
     ep = struct.pack(">7I", 100, 0, 255, 128, 255, 128, 0x00443635)
-    space_file("lab_ep", lab, 14, per_pixel(lab, lambda c: lab_to_rgb(c, [100, 255, 255], [0, 128, 128], [0.95047, 1.0, 1.08883])),
-               "srgb", ep=ep)
+    space_file("lab_ep", per_pixel(p, lambda c: lab_codes(c, D65, (100, 255, 255), (0, 128, 128), 8)), p, "srgb", (20, 1), enum(14, ep))
+    t = 5000.0
+    xd = -4.6070e9 / t ** 3 + 2.9678e6 / t ** 2 + 0.09911e3 / t + 0.244063
+    ct = xy_xyz((xd, -3 * xd * xd + 2.870 * xd - 0.275))
+    ep = struct.pack(">6I", 100, 0, 200, 2048, 200, 2048) + b"CT" + struct.pack(">H", 5000)
+    space_file("lab_ct", per_pixel(p, lambda c: lab_codes(c, ct, (100, 200, 200), (0, 2048, 2048), 12)), scaled(p, 12), "srgb",
+               (20, 1.5), enum(14, ep), bits=12)
+
+    # CIEJab (M.11.7.4.2), the defaults (ranges 100, 255, 255; offsets 0,
+    # 128, 128): J, a = C·cos h and b = C·sin h of CIECAM97s.
+    def jab_codes(c):
+        j_, ch, h = cam97s([100 * v for v in xyz65(c)])
+        hr = math.radians(h)
+        return [clip(255 * j_ / 100, 8), clip(ch * math.cos(hr) + 128, 8), clip(ch * math.sin(hr) + 128, 8)]
+    space_file("jab", per_pixel(p, jab_codes), p, "srgb", (20, 1), enum(19))
+
+    # ROMM-RGB (ISO 22028-2): XYZ under D50 through the standard's matrix,
+    # gamma 1.8 with a linear segment below 1/512.
+    romm_xyz = [[0.7977, 0.1352, 0.0313], [0.2880, 0.7119, 0.0001], [0.0, 0.0, 0.8249]]
 
     def romm(c):
-        lin = [(v / 255.0) / 16 if v / 255.0 < 16 / 512 else (v / 255.0) ** 1.8 for v in c]
-        m = [[0.7976749, 0.1351917, 0.0313534], [0.2880402, 0.7118741, 0.0000857], [0, 0, 0.8252100]]
-        return xyz_to_srgb(mat(m, lin), d50)
-    space_file("romm", p, 21, per_pixel(p, romm), "srgb")
-    e10 = per_pixel(p, lambda c: [min(1023, 510 * v // 255 + 384) for v in c])
-    space_file("esrgb", e10, 20, per_pixel(e10, lambda c: [rnd(min(1.0, max(0.0, (v - 384) / 510.0)) * 1023) for v in c]),
-               "srgb", bits=10)
+        lin = mat(inv3(romm_xyz), mat(bradford(D65, D50), xyz65(c)))
+        return [clip(255 * (16 * v if v < 1 / 512 else max(v, 0) ** (1 / 1.8)), 8) for v in lin]
+    space_file("romm", per_pixel(p, romm), p, "srgb", (20, 1), enum(21))
+
+    # e-sRGB (PIMA 7667): 255·2^(n−9)·R′ + 2^(n−2) + 2^(n−3) at 10 bits;
+    # e-sYCC (Annex B): Y′ = 0.299R′ + 0.587G′ + 0.114B′,
+    # Cb′ = (B′ − Y′)/3.544, Cr′ = (R′ − Y′)/2.804, (2^m − 1)·x + 2^(m−1).
+    space_file("esrgb", per_pixel(p, lambda c: [2 * v + 384 for v in c]), scaled(p, 10), "srgb", None, enum(20), bits=10)
+
+    def esycc(c):
+        r, g_, b = srgb_e(c)
+        y = 0.299 * r + 0.587 * g_ + 0.114 * b
+        return [clip(255 * y, 8), clip(255 * (b - y) / 3.544 + 128, 8), clip(255 * (r - y) / 2.804 + 128, 8)]
+    space_file("esycc", per_pixel(p, esycc), p, "srgb", (3, 0.8), enum(24))
+    # scRGB (IEC 61966-2-2): 8192·x + 4096 at 16 bits, linear; scRGB grey,
+    # the non-linear 1280·x′ + 1024 at 12 bits.
+    space_file("scrgb", per_pixel(p, lambda c: [clip(8192 * v + 4096, 16) for v in linear(c)]), scaled(p, 16), "srgb", (300, 60),
+               enum(25), bits=16)
+    space_file("scrgb_grey", [[[rnd(1280 * v / 255 + 1024) for v in row] for row in g[0]]], scaled(g, 12), "gray", (2, 0.6),
+               enum(26), bits=12)
+
+    # Parameterized colour spaces (H.273).
+    space_file("h273_gbr", [p[1], p[2], p[0]], p, "srgb", None, h273(1, 13, 0, True), meth=5)
+
+    def ycgco(c):
+        r, g_, b = c
+        return [clip(0.5 * g_ + 0.25 * (r + b), 8), clip(0.5 * g_ - 0.25 * (r + b) + 128, 8), clip(0.5 * (r - b) + 128, 8)]
+    space_file("h273_ycgco", per_pixel(p, ycgco), p, "srgb", (2, 0.6), h273(1, 13, 8, True), meth=5)
+
+    def ycgco_re(c):
+        r, g_, b = c
+        co = r - b + 512
+        t_ = b + ((co - 512) >> 1)
+        cg = g_ - t_ + 512
+        return [t_ + ((cg - 512) >> 1), cg, co]
+    space_file("h273_ycgco_re", per_pixel(p, ycgco_re), scaled(p, 10), "srgb", None, h273(1, 13, 16, True), meth=5, bits=10)
+    kr20, kb20 = 0.2627, 0.0593
+
+    def cl2020(c):
+        r, g_, b = in_primaries(c, 9)
+        y = bt709_oetf(kr20 * r + (1 - kr20 - kb20) * g_ + kb20 * b)
+        nb, pb, nr, pr = bt709_oetf(1 - kb20), 1 - bt709_oetf(kb20), bt709_oetf(1 - kr20), 1 - bt709_oetf(kr20)
+        db, dr = bt709_oetf(b) - y, bt709_oetf(r) - y
+        return range_codes((y, db / (2 * (nb if db <= 0 else pb)), dr / (2 * (nr if dr <= 0 else pr))), 10, False)
+    space_file("h273_cl", per_pixel(p, cl2020), scaled(p, 10), "srgb", (24, 1.5), h273(9, 14, 10, False), meth=5, bits=10)
+    nits = 203.0 / 10000
+
+    def lms_codes(c, to_lms, from_lms):
+        lms = mat(to_lms, [v * nits for v in in_primaries(c, 9)])
+        e = mat(from_lms, [pq_oetf(v) for v in lms])
+        return range_codes(e, 12, True)
+    ictcp_lms = [[1688 / 4096, 2146 / 4096, 262 / 4096], [683 / 4096, 2951 / 4096, 462 / 4096], [99 / 4096, 309 / 4096, 3688 / 4096]]
+    ictcp = [[0.5, 0.5, 0], [6610 / 4096, -13613 / 4096, 7003 / 4096], [17933 / 4096, -17390 / 4096, -543 / 4096]]
+    space_file("h273_ictcp", per_pixel(p, lambda c: lms_codes(c, ictcp_lms, ictcp)), scaled(p, 12), "srgb", (48, 2),
+               h273(9, 16, 14, True), meth=5, bits=12)
+    ipt_lms = [[1747 / 4096, 2169 / 4096, 180 / 4096], [673 / 4096, 3029 / 4096, 394 / 4096], [50 / 4096, 207 / 4096, 3839 / 4096]]
+    ipt = [[1638 / 4096, 1638 / 4096, 820 / 4096], [18248 / 4096, -19870 / 4096, 1622 / 4096], [3300 / 4096, 1463 / 4096, -4763 / 4096]]
+    space_file("h273_ipt", per_pixel(p, lambda c: lms_codes(c, ipt_lms, ipt)), scaled(p, 12), "srgb", (40, 2),
+               h273(9, 16, 15, True), meth=5, bits=12)
+
+    def hlg(c):
+        # BT.2100: display light (203 cd/m² white) through the inverse OOTF
+        # of a 1000 cd/m² display (gamma 1.2) to scene light, then the OETF.
+        fd = [203 * v for v in in_primaries(c, 9)]
+        yd = kr20 * fd[0] + (1 - kr20 - kb20) * fd[1] + kb20 * fd[2]
+        k = 0 if yd <= 0 else 1 / (1000 * (yd / 1000) ** (0.2 / 1.2))
+        return ycc_codes([hlg_oetf(v * k) for v in fd], kr20, kb20, 10, False)
+    space_file("h273_hlg", per_pixel(p, hlg), scaled(p, 10), "srgb", (28, 1.5), h273(9, 18, 9, False), meth=5, bits=10)
+    space_file("h273_p3", per_pixel(p, lambda c: ycc_codes([srgb_oetf(v) for v in in_primaries(c, 12)], 0.2126, 0.0722, 8, True)),
+               p, "srgb", (12, 0.8), h273(12, 13, 1, True), meth=5)
+
+    def ydzdx(c):
+        x, y, z = [pq_oetf(v * nits) for v in xyz65(c)]
+        return range_codes((y, (0.986566 * z - y) / 2, (x - 0.991902 * y) / 2), 12, True)
+    space_file("h273_ydzdx", per_pixel(p, ydzdx), scaled(p, 12), "srgb", (200, 6), h273(10, 16, 11, True), meth=5, bits=12)
+    space_file("h273_grey", [[[clip(255 * bt709_oetf(srgb_eotf(v / 255)), 8) for v in row] for row in g[0]]], g, "gray", (2, 0.6),
+               h273(1, 1, 2, True), meth=5)
     return out
 
 
@@ -1260,15 +1543,22 @@ def main():
         cs = make_codestreams()
         refs = []
 
-        def save(file, reduce, ref, exact):
+        def save(file, reduce, ref, exact, tol=None):
             """Exact references go in references.txt as SHA-256 sums of the
             decoded samples; irreversible ones need a tolerance, so the
-            samples are stored (file.pam, or file.rN.pam when reduced)."""
+            samples are stored (file.pam, or file.rN.pam when reduced).
+            `tol`: the largest and mean difference allowed, when not the
+            default."""
             digest = hashlib.sha256(ref_bytes(ref)).hexdigest()
             if not exact:
                 write_pam(os.path.join(OUT, file + (".r%d" % reduce if reduce else "") + ".pam"), ref)
                 digest = "-"
-            refs.append("%-14s %d %3d %3d %d %2d %s" % (file, reduce, ref[0], ref[1], ref[2], ref[3], digest))
+            line = "%-14s %d %3d %3d %d %2d %s" % (file, reduce, ref[0], ref[1], ref[2], ref[3], digest)
+            if tol == "inner":
+                line += " inner"
+            elif tol is not None:
+                line += " max=%d mean=%g" % tol
+            refs.append(line)
 
         for name, data in sorted(cs.items()):
             path = os.path.join(OUT, name + ".j2k")
@@ -1304,7 +1594,10 @@ def main():
             inner = data[data.index(b"\xff\x4f\xff\x51"):]
             with open(os.path.join(OUT, name + ".jp2"), "wb") as fh:
                 fh.write(data)
-            save(name + ".jp2", 0, jp2_reference(name, data, kind, inner), kind != "opj" and not irreversible(inner))
+            # opj_decompress clips sYCC colours outside sRGB, which jpx.zig
+            # maps to the nearest sRGB colour.
+            save(name + ".jp2", 0, jp2_reference(name, data, kind, inner), kind != "opj" and not irreversible(inner),
+                 "inner" if name == "sycc" else None)
         for name, (data, checks) in sorted(make_part2().items()):
             with open(os.path.join(OUT, name + ".j2k"), "wb") as fh:
                 fh.write(data)
@@ -1313,13 +1606,16 @@ def main():
         for name, (data, checks, _) in sorted(make_jpx_files().items()):
             with open(os.path.join(OUT, name + ".jpx"), "wb") as fh:
                 fh.write(data)
-            for reduce, planes, bits, exact in checks:
-                save(name + ".jpx", reduce, planes_ref(planes, bits), exact)
+            for check in checks:
+                reduce, planes, bits, exact = check[:4]
+                save(name + ".jpx", reduce, planes_ref(planes, bits), exact, check[4] if len(check) > 4 else None)
         with open(os.path.join(OUT, "references.txt"), "w") as fh:
             fh.write("# Written by scripts/make_jpx_fixtures.py. The decoding of each file,\n"
                      "# reduced by some resolution levels: width, height, channels, bits per\n"
                      "# sample and the SHA-256 of the samples (16-bit big-endian above 8 bits),\n"
-                     "# or '-' for the irreversible ones, stored in FILE.pam or FILE.rN.pam.\n")
+                     "# or '-' for the irreversible ones, stored in FILE.pam or FILE.rN.pam,\n"
+                     "# then the largest and mean difference allowed when not 2 and 0.1, or\n"
+                     "# 'inner' to compare only pixels the reference does not clip.\n")
             fh.write("\n".join(refs) + "\n")
         if make_pdf:
             make_render_pdf()

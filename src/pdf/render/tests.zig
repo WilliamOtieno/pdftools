@@ -364,12 +364,13 @@ test "JPXDecode: JPX opacity boxes, compositing layers and cross-references" {
     }, &.{ im1, im2, im3 }, .{});
     defer r.deinit();
     try testing.expectEqual(0, r.warnings);
-    // Four pixels a sample. The chroma key makes sample (0, 0) clear and
-    // leaves (3, 0), which is dark.
-    try expectColor(.{ 0, 255, 0 }, r.px(1, 1), 8);
+    // Four pixels a sample. PDF ignores chroma keys (ISO 32000-2 7.4.9):
+    // sample (0, 0) keeps the key colour, and (3, 0) is dark.
+    try expectColor(.{ 10, 200, 30 }, r.px(1, 1), 8);
     try testing.expect(r.px(14, 2)[1] < 100);
-    // The layer's opacity channel clears (0, 0); its palette (from the
-    // second codestream's header) makes index 0 blue.
+    // Only the first compositing layer is drawn, with the first codestream:
+    // its opacity channel clears (0, 0) and its palette (from that
+    // codestream's header) makes index 0 blue.
     try expectColor(.{ 0, 255, 0 }, r.px(69, 1), 8);
     try expectColor(blue, r.px(74, 2), 40);
     // The palette and the ICC profile come from fragments elsewhere in the
@@ -399,6 +400,61 @@ test "JPXDecode: Part 2 codestreams and JPX colour spaces" {
     try testing.expectEqual(0, r.warnings);
     // Every image is drawn over the red background.
     for (0..6) |i| try testing.expect(!std.mem.eql(u8, &r.px(20 * i + 10, 10), &red));
+}
+
+test "JPXDecode: JPX colour spaces render like their source picture" {
+    const gpa = testing.allocator;
+    // Each file is the source picture encoded in a colour space; drawn at
+    // one pixel a sample beside one that decodes to the source exactly
+    // (h273_gbr.jpx; for the 5-component wavelet transform, p2_mct.j2k).
+    const Pair = struct { file: []const u8, ref: []const u8 = "h273_gbr.jpx", w: u32 = 17, h: u32 = 13 };
+    const pairs = [_]Pair{
+        .{ .file = "ycc601.jpx" },        .{ .file = "ycc601v.jpx" },  .{ .file = "ycc1.jpx" },
+        .{ .file = "ypbpr709.jpx" },      .{ .file = "ypbpr50.jpx" },  .{ .file = "cicp709.jpx" },
+        .{ .file = "photoycc.jpx" },      .{ .file = "lab_ep.jpx" },   .{ .file = "lab_ct.jpx" },
+        .{ .file = "jab.jpx" },           .{ .file = "romm.jpx" },     .{ .file = "esrgb.jpx" },
+        .{ .file = "esycc.jpx" },         .{ .file = "scrgb.jpx" },    .{ .file = "h273_ycgco.jpx" },
+        .{ .file = "h273_ycgco_re.jpx" }, .{ .file = "h273_cl.jpx" },  .{ .file = "h273_ictcp.jpx" },
+        .{ .file = "h273_hlg.jpx" },      .{ .file = "h273_ipt.jpx" }, .{ .file = "h273_p3.jpx" },
+        .{ .file = "h273_ydzdx.jpx" },    .{ .file = "cmy.jpx" },      .{ .file = "p2_wmct.j2k", .ref = "p2_mct.j2k", .w = 23, .h = 19 },
+    };
+    for (pairs) |pr| {
+        errdefer std.debug.print("{s}\n", .{pr.file});
+        const a = try readJpxFixture(pr.file);
+        defer gpa.free(a);
+        const b = try readJpxFixture(pr.ref);
+        defer gpa.free(b);
+        const dict = try std.fmt.allocPrint(gpa, "/Width {d}/Height {d}", .{ pr.w, pr.h });
+        defer gpa.free(dict);
+        const im1 = try jpxObject(dict, a);
+        defer gpa.free(im1);
+        const im2 = try jpxObject(dict, b);
+        defer gpa.free(im2);
+        const media = try std.fmt.allocPrint(gpa, "[0 0 {d} {d}]", .{ 2 * pr.w, pr.h });
+        defer gpa.free(media);
+        const content = try std.fmt.allocPrint(gpa, "q {d} 0 0 {d} 0 0 cm /Im1 Do Q q {d} 0 0 {d} {d} 0 cm /Im2 Do Q", .{ pr.w, pr.h, pr.w, pr.h, pr.w });
+        defer gpa.free(content);
+        var r = try renderPdf(.{ .media = media, .content = content, .resources = "<</XObject<</Im1 5 0 R/Im2 6 0 R>>>>" }, &.{ im1, im2 }, .{});
+        defer r.deinit();
+        try testing.expectEqual(0, r.warnings);
+        var max: u32 = 0;
+        var sum: u64 = 0;
+        for (0..pr.h) |y| for (0..pr.w) |x| {
+            const got = r.px(x, y);
+            const want = r.px(x + pr.w, y);
+            for (0..3) |k| {
+                const diff = @abs(@as(i32, got[k]) - want[k]);
+                max = @max(max, diff);
+                sum += diff;
+            }
+        };
+        // Quantisation in the colour space, magnified where a channel is
+        // near 0 and the others bright (see make_jpx_fixtures.py).
+        if (max > 24 or sum * 2 > 3 * pr.w * pr.h * 3) {
+            std.debug.print("max {d}, total {d}\n", .{ max, sum });
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "axial shading" {
