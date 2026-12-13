@@ -23,10 +23,18 @@ env:
   BASE_URL: http://127.0.0.1:8000
 
 jobs:
-  build:
+  # zig build release in two jobs. Each compiles its four platforms at
+  # once, as fast as one: a compile uses about one core.
+  binaries:
+    name: binaries (${{ matrix.group }})
+    strategy:
+      matrix:
+        include:
+          - group: linux-macos
+            targets: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
+          - group: windows-freebsd
+            targets: windows-x86_64 windows-aarch64 freebsd-x86_64 freebsd-aarch64
     runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.package.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,6 +42,35 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
+          cache-key: ${{ matrix.group }}
+      - name: zig build release
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          args=()
+          for t in $TARGETS; do args+=("-Drelease-target=$t"); done
+          zig build release "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.group }}
+          path: zig-out/release/
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    needs: binaries
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: zig-out/release
       - id: testkey
         name: Make a throwaway signing key
         run: |
@@ -45,6 +82,7 @@ jobs:
         uses: ./.github/actions/package
         with:
           signing-key: ${{ steps.testkey.outputs.key }}
+          build: 'false'
       - name: Manifests
         run: |
           bash scripts/manifests.sh
