@@ -1471,6 +1471,45 @@ def layout_barcodes_datasets():
             + '</form1></xfa:data></xfa:datasets>')
 
 
+# layout-barcodes2.pdf: stacked symbols, DataBar Expanded, MaxiCode (one
+# UPS carrier message made by a script, as its control characters cannot
+# be in XML) and a linear symbol with a moduleHeight.
+UPS_SCRIPT = ('<calculate><script contentType="application/x-javascript">'
+              '"[)&gt;\\u001e01\\u001d96152382802\\u001d840\\u001d001\\u001d1Z12345678\\u001dUPSN\\u001e\\u0004"'
+              '</script></calculate>')
+BARCODES2 = [
+    # caption, kind, value, x, y, w, h, barcode attributes, field children
+    ("code49", "code49", "CODE 49 pdftools", 0, 0.4, 2.3, 1.1, "", ""),
+    ("rss14Stacked", "rss14Stacked", "0950110153000", 2.5, 0.4, 2.3, 1.1, "", ""),
+    ("rss14StackedOmni", "rss14StackedOmni", "0950110153000", 5.0, 0.4, 2.3, 1.1, "", ""),
+    ("rss14Expanded", "rss14Expanded", "(01)98898765432106(3202)012345(15)991231", 0, 2.0, 4.8, 0.9, "", ""),
+    ("codabar, moduleHeight 0.4in", "codabar", "40156", 5.0, 2.0, 2.3, 1.1, ' startChar="A" endChar="B" moduleHeight="0.4in"', ""),
+    ("maxicode", "maxicode", "MaxiCode pdftools 0123456789", 0, 3.6, 1.4, 1.4, "", ""),
+    ("upsMaxicode standard", "upsMaxicode", "UPS standard symbol", 2.5, 3.6, 1.4, 1.4, ' upsMode="standardSymbol"', ""),
+    ("upsMaxicode usCarrier", "upsMaxicode", "", 5.0, 3.6, 1.4, 1.4, "", UPS_SCRIPT),
+]
+
+
+def layout_barcodes2_template():
+    t = []
+    for i, (label, kind, _, x, y, w, h, attrs, children) in enumerate(BARCODES2):
+        t.append('<field name="B%d" x="%.2fin" y="%.2fin" w="%.2fin" h="%.2fin"><ui><barcode type="%s"%s/></ui>'
+                 '<font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/>'
+                 '<value><text>%s</text></value></caption>%s</field>' % (i, x, y, w, h, kind, attrs, label, children))
+    return ('<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>\n'
+            '<subform name="form1" locale="en_US">\n'
+            '<pageSet><pageArea name="Page1" id="Page1"><medium stock="letter" short="8.5in" long="11in"/>'
+            '<contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>\n'
+            + tdraw("Title", "7.5in", "0.3in", "Barcodes 2", "0in", "0in", font='<font typeface="Helvetica" size="14pt" weight="bold"/>')
+            + "\n" + "\n".join(t) + '\n</subform>\n</template>')
+
+
+def layout_barcodes2_datasets():
+    return ('<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>'
+            + "".join("<B%d>%s</B%d>" % (i, b[2], i) for i, b in enumerate(BARCODES2) if b[2])
+            + '</form1></xfa:data></xfa:datasets>')
+
+
 def tiny_bmp():
     """A 2 x 2 24-bit BMP: green, white / white, green (bottom-up rows)."""
     import struct
@@ -1679,6 +1718,7 @@ def layout_text():
 
 def layout_barcodes():
     xfa_only_extra("layout-barcodes.pdf", "XFA layout: barcodes", [layout_barcodes_template(), layout_barcodes_datasets()])
+    xfa_only_extra("layout-barcodes2.pdf", "XFA layout: barcodes 2", [layout_barcodes2_template(), layout_barcodes2_datasets()])
 
 
 def layout_fills():
