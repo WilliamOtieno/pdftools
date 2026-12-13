@@ -53,6 +53,7 @@ pub const proto = [_]Native{
     method("startsWith", startsWith, 1),
     method("endsWith", endsWith, 1),
     method("includes", includes, 1),
+    method("normalize", normalize, 0),
     B.symMethod(.iterator, iterator, 0),
 };
 
@@ -167,6 +168,23 @@ fn includes(it: *Interp, c: *const Call) Err!Value {
     const off = try offsetOf(it, s, try it.toInteger(c.arg(1)));
     try it.step(s.len / 64 + 1);
     return Value.bool_(std.mem.indexOf(u8, s[off..], needle) != null);
+}
+
+/// String.prototype.normalize(form).
+fn normalize(it: *Interp, c: *const Call) Err!Value {
+    const s = try thisStr(it, c);
+    const f = if (c.arg(0) == .undefined) "NFC" else try it.toString(c.arg(0));
+    const forms = [_]struct { []const u8, ustr.Form }{ .{ "NFC", .nfc }, .{ "NFD", .nfd }, .{ "NFKC", .nfkc }, .{ "NFKD", .nfkd } };
+    const form = for (forms) |x| {
+        if (std.mem.eql(u8, f, x[0])) break x[1];
+    } else return it.throwError(.range_error, "the normalization form must be NFC, NFD, NFKC or NFKD", .{});
+    try it.step(s.len / 16 + 1);
+    const r = ustr.normalize(it.a, s, form, it.budget.limits.max_string) catch |e| switch (e) {
+        error.TooLong => return it.throwError(.range_error, "string too long", .{}),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    try it.checkString(r.len);
+    return Value.str(r);
 }
 
 pub fn iterator(it: *Interp, c: *const Call) Err!Value {
