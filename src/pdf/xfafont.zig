@@ -6,9 +6,10 @@
 //! typefaces, the Foxit serif and fixed-pitch fonts, Symbol and Dingbats.
 //!
 //! A face draws each character with the first font that has a glyph for
-//! it: its own, its substitute, the other bundled fonts, then the other
-//! fonts of the PDF. Only a character no font has is drawn as the face's
-//! missing-glyph box. Metrics come from the font programs (advance widths,
+//! it: its own, its substitute, the other bundled fonts, the other fonts
+//! of the PDF, then the fonts installed on the system (sysfonts.zig, when
+//! Book.useSystemFonts was given their folders). Only a character no font
+//! has is drawn as the face's missing-glyph box. Metrics come from the font programs (advance widths,
 //! ascent, descent, line gap, pair kerning from TrueType 'kern' tables), in
 //! em units (1 = the font size). fontembed.zig turns the glyphs drawn into
 //! PDF fonts.
