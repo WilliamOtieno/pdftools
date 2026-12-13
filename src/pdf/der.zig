@@ -395,6 +395,9 @@ pub const PemBlock = struct {
     /// The word(s) after "BEGIN", e.g. "CERTIFICATE" or "PRIVATE KEY".
     label: []const u8,
     der: []const u8,
+    /// RFC 1421 headers before the base64 ("Proc-Type: 4,ENCRYPTED" and
+    /// "DEK-Info: ..." of a traditional encrypted key), or empty.
+    headers: []const u8 = "",
 };
 
 /// The PEM blocks of `text`. Input that is not PEM but starts like a DER
@@ -413,13 +416,17 @@ pub fn pemBlocks(a: Allocator, text: []const u8) (Error || Allocator.Error)![]Pe
         pos = body_end + end_marker.len;
         // Skip RFC 1421 headers ("Proc-Type: ...") of legacy encrypted keys.
         var body = text[body_start..body_end];
+        var headers: []const u8 = "";
         if (std.mem.indexOf(u8, body, ":") != null) {
-            if (std.mem.indexOf(u8, body, "\n\n") orelse std.mem.indexOf(u8, body, "\r\n\r\n")) |blank| body = body[blank..];
+            if (std.mem.indexOf(u8, body, "\n\n") orelse std.mem.indexOf(u8, body, "\r\n\r\n")) |blank| {
+                headers = body[0..blank];
+                body = body[blank..];
+            }
         }
         const dec = std.base64.standard.decoderWithIgnore(" \t\r\n");
         const buf = try a.alloc(u8, body.len);
         const n = dec.decode(buf, body) catch return error.InvalidDer;
-        try out.append(a, .{ .label = label, .der = buf[0..n] });
+        try out.append(a, .{ .label = label, .der = buf[0..n], .headers = headers });
     }
     if (out.items.len == 0 and text.len > 2 and text[0] == tag.sequence) {
         try out.append(a, .{ .label = "", .der = text });

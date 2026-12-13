@@ -22,6 +22,7 @@ const der = @import("der.zig");
 const x509 = @import("x509.zig");
 const cms = @import("cms.zig");
 const revocation = @import("revocation.zig");
+const mdp = @import("mdp.zig");
 const Document = document.Document;
 const Object = obj.Object;
 const Dict = obj.Dict;
@@ -75,6 +76,28 @@ pub const Coverage = struct {
     later_changes: []const []const u8 = &.{},
 };
 
+/// What changed after signing, judged against what the signature permits
+/// (see mdp.zig).
+pub const Modifications = struct {
+    /// ok, warning (an approval signature, after which the document
+    /// changed beyond form filling and comments) or failed (a change the
+    /// certification or a field lock does not permit). The message is
+    /// empty when there is nothing to say: no later updates, and no
+    /// certification or lock.
+    check: Check = .{},
+    /// The strongest kind of change.
+    level: mdp.Level = .none,
+    /// The most the signature permits: null when nothing limits changes.
+    permitted: ?mdp.Level = null,
+    /// Every change, grouped.
+    changes: []const mdp.Change = &.{},
+    /// The changes that are not permitted, and the locked fields changed.
+    not_permitted: []const []const u8 = &.{},
+    locked_fields: []const []const u8 = &.{},
+    /// The field lock (FieldMDP) of this signature.
+    lock: ?mdp.Lock = null,
+};
+
 pub const Signature = struct {
     /// Full field name.
     field: []const u8,
@@ -102,11 +125,16 @@ pub const Signature = struct {
     certification: ?i64 = null,
     integrity: Check = .{},
     coverage: Coverage = .{},
+    modifications: Modifications = .{},
     certificate: Check = .{},
     trust: Check = .{},
     chain: []const []const u8 = &.{},
     timestamp: ?TimeStampInfo = null,
     revocation: Revocation = .{},
+    /// Long-term validation data: the document has a DSS dictionary, and
+    /// that has a VRI entry for this signature (keyed by the SHA-1 of its
+    /// /Contents).
+    ltv: Ltv = .{},
 
     /// The signature does not match the document: integrity or the byte
     /// range failed.
@@ -114,11 +142,22 @@ pub const Signature = struct {
         return s.signed and (s.integrity.status == .failed or s.coverage.check.status == .failed);
     }
 
-    /// Broken, or a certificate of the signer's chain was revoked before
-    /// the signing time.
-    pub fn invalid(s: *const Signature) bool {
-        return s.broken() or (s.signed and s.revocation.revoked);
+    /// The document was changed after signing in a way the signature
+    /// does not permit (its certification, or its field lock).
+    pub fn notPermitted(s: *const Signature) bool {
+        return s.signed and s.modifications.check.status == .failed;
     }
+
+    /// Broken, changed in a way not permitted, or a certificate of the
+    /// signer's chain was revoked before the signing time.
+    pub fn invalid(s: *const Signature) bool {
+        return s.broken() or s.notPermitted() or (s.signed and s.revocation.revoked);
+    }
+};
+
+pub const Ltv = struct {
+    dss: bool = false,
+    vri: bool = false,
 };
 
 pub const Revocation = struct {
@@ -221,6 +260,10 @@ pub fn verify(doc: *Document, a: Allocator, file: []const u8, opts: Options) ![]
         error.OutOfMemory => return error.OutOfMemory,
         else => .{},
     };
+    ctx.dss_dict = dssDict(doc) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => null,
+    };
     // Fields sharing a signature dictionary share its verdict.
     var checked: std.AutoHashMapUnmanaged(*const Dict, usize) = .empty;
     // (copy, original) indices of such fields.
@@ -254,6 +297,7 @@ pub fn verify(doc: *Document, a: Allocator, file: []const u8, opts: Options) ![]
                 continue;
             }
             ctx.index = out.items.len;
+            ctx.field = f.dict;
             ctx.check(&s, v) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => {
@@ -267,6 +311,49 @@ pub fn verify(doc: *Document, a: Allocator, file: []const u8, opts: Options) ![]
     // time stamp can vouch for an earlier signature's time.
     for (ctx.pending.items) |*p| try ctx.checkRevocation(&out.items[p.index], p, out.items);
     for (copies.items) |cp| out.items[cp[0]].revocation = out.items[cp[1]].revocation;
+    return out.items;
+}
+
+/// A signature whose certification or field lock does not permit some of
+/// the changes made after it.
+pub const Violation = struct {
+    field: []const u8,
+    certification: ?i64,
+    /// The changes not permitted, then the locked fields changed.
+    not_permitted: []const []const u8,
+    locked_fields: []const []const u8,
+};
+
+/// The signatures of `file` (opened as `doc`) that changes after them
+/// invalidate, without checking the signatures themselves: to warn about
+/// an edit.
+pub fn violations(doc: *Document, a: Allocator, file: []const u8) ![]Violation {
+    var out: std.ArrayList(Violation) = .empty;
+    const fields = try collectFields(doc, a);
+    var ctx: Ctx = .{ .doc = doc, .a = a, .file = file, .opts = .{}, .contents_left = 0 };
+    for (fields) |f| {
+        const v = (try doc.getDict(f.dict, "V")) orelse continue;
+        const arr = (try doc.getArray(v, "ByteRange")) orelse continue;
+        if (arr.items.len < 2 or arr.items.len % 2 != 0) continue;
+        const start = (try doc.resolve(arr.items[arr.items.len - 2])).asInt() orelse continue;
+        const len = (try doc.resolve(arr.items[arr.items.len - 1])).asInt() orelse continue;
+        if (start < 0 or len < 0 or start +| len > file.len) continue;
+        var s: Signature = .{ .field = f.name, .signed = true };
+        s.document_timestamp = v.isType("DocTimeStamp");
+        s.certification = try docMdp(doc, v);
+        // Only a certification or a lock limits what may change.
+        if (s.certification == null and (mdp.lockOf(doc, a, f.dict, v) catch null) == null) continue;
+        ctx.field = f.dict;
+        const later = try ctx.laterChanges(@intCast(start + len));
+        try ctx.checkModifications(&s, v, @intCast(start + len), later);
+        if (!s.notPermitted()) continue;
+        try out.append(a, .{
+            .field = f.name,
+            .certification = s.certification,
+            .not_permitted = s.modifications.not_permitted,
+            .locked_fields = s.modifications.locked_fields,
+        });
+    }
     return out.items;
 }
 
@@ -287,6 +374,25 @@ fn dssMaterial(doc: *Document, a: Allocator) !revocation.Material {
         }
     }
     return m;
+}
+
+/// The catalog's /DSS dictionary.
+fn dssDict(doc: *Document) !?*Dict {
+    return doc.getDict(try doc.catalog(), "DSS");
+}
+
+/// Whether the DSS has a /VRI entry for the signature with these
+/// /Contents: its key is the hexadecimal SHA-1 of the bytes (uppercase in
+/// ETSI EN 319 142-1; lowercase is accepted too).
+fn hasVri(doc: *Document, dss: *const Dict, contents: []const u8) !bool {
+    const vri = (try doc.getDict(dss, "VRI")) orelse return false;
+    var sha1: [20]u8 = undefined;
+    std.crypto.hash.Sha1.hash(contents, &sha1, .{});
+    const key = std.fmt.bytesToHex(sha1, .upper);
+    for (vri.entries.items) |e| {
+        if (std.ascii.eqlIgnoreCase(e.key, &key)) return true;
+    }
+    return false;
 }
 
 fn dssArrays(doc: *Document, a: Allocator, d: *const Dict, keys: [3][]const u8, m: *revocation.Material, budget: *usize) !void {
@@ -398,8 +504,13 @@ const Ctx = struct {
     opts: Options,
     /// The DSS dictionary's data, for every signature.
     dss: revocation.Material = .{},
-    /// Index in the report of the signature being checked.
+    /// The DSS dictionary itself.
+    dss_dict: ?*Dict = null,
+    /// Index in the report of the signature being checked, and its field.
     index: usize = 0,
+    field: ?*const Dict = null,
+    /// Comparisons of a signed revision with the document left.
+    analyses_left: usize = 32,
     pending: std.ArrayList(Pending) = .empty,
     /// Public-key operations left for CRL and OCSP signatures, and the
     /// ones made.
@@ -433,6 +544,10 @@ const Ctx = struct {
             return;
         }
         c.contents_left -= contents.len;
+        if (c.dss_dict) |dss| s.ltv = .{ .dss = true, .vri = hasVri(doc, dss, contents) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => false,
+        } };
         const parts = try c.byteRange(s, v, contents);
 
         const sf = s.sub_filter orelse "";
@@ -604,6 +719,7 @@ const Ctx = struct {
         const later = try c.laterChanges(end);
         s.coverage.later_updates = later.updates;
         s.coverage.later_changes = later.changes;
+        try c.checkModifications(s, v, end, later);
         if (problems.items.len > 0) {
             s.coverage.check = .{ .status = .warning, .message = try std.fmt.allocPrint(a, "the signed range {s}", .{try std.mem.join(a, " and ", problems.items)}) };
         } else if (s.coverage.whole_file) {
@@ -611,9 +727,6 @@ const Ctx = struct {
         } else {
             s.coverage.check = .{ .status = .warning, .message = try std.fmt.allocPrint(a, "the signature covers its revision ({d} of {d} bytes); {d} incremental update(s) follow", .{ end, file.len, later.updates }) };
         }
-        if (s.certification) |p| if (later.updates > 0 and p == 1) {
-            s.coverage.check = .{ .status = .warning, .message = "certified with no changes allowed (DocMDP P=1), but the document was changed afterwards" };
-        };
         return parts.items;
     }
 
@@ -811,7 +924,7 @@ const Ctx = struct {
         return info;
     }
 
-    const Later = struct { updates: usize, changes: []const []const u8 };
+    const Later = struct { updates: usize, changes: []const []const u8, nums: []const u32 = &.{} };
 
     /// Incremental updates whose cross-reference sections start at or after
     /// file offset `end`, and a summary of the objects they define.
@@ -828,6 +941,7 @@ const Ctx = struct {
             for (sec.nums) |n| try nums.put(a, n, {});
         }
         if (updates == 0) return .{ .updates = 0, .changes = &.{} };
+        if (nums.count() > 100_000) return .{ .updates = updates, .changes = &.{try std.fmt.allocPrint(a, "{d} objects", .{nums.count()})}, .nums = nums.keys() };
 
         const info: ?Ref = if (doc.trailer.get("Info")) |iv| iv.asRef() else null;
         const Group = struct { label: []const u8, count: usize = 0, names: std.ArrayList([]const u8) = .empty };
@@ -853,9 +967,86 @@ const Ctx = struct {
                 try out.append(a, try std.fmt.allocPrint(a, "{d} {s}", .{ g.count, g.label }));
             }
         }
-        return .{ .updates = updates, .changes = out.items };
+        return .{ .updates = updates, .changes = out.items, .nums = nums.keys() };
+    }
+
+    /// Compare the revision a signature signed (the file's first `end`
+    /// bytes) with the document, and judge the changes against the
+    /// signature's certification and field lock.
+    fn checkModifications(c: *Ctx, s: *Signature, v: *const Dict, end: u64, later: Later) !void {
+        const a = c.a;
+        const m = &s.modifications;
+        m.lock = mdp.lockOf(c.doc, a, c.field, v) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        const lock_p: ?i64 = if (m.lock) |l| l.p else null;
+        m.permitted = if (s.certification orelse lock_p) |p| mdp.Level.permittedBy(p) else null;
+        const what: []const u8 = if (s.certification != null) "the certification" else "this signature's field lock";
+        if (later.updates == 0) {
+            if (m.permitted != null or m.lock != null) m.check = .{ .status = .ok, .message = "no changes since signing" };
+            return;
+        }
+        if (s.document_timestamp and m.permitted == null) return;
+        if (c.analyses_left == 0) {
+            m.check = .{ .status = .unknown, .message = "not analysed: the document has too many signed revisions" };
+            return;
+        }
+        c.analyses_left -= 1;
+        const result = c.compare(end, later.nums, m.lock) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                m.check = .{ .status = .unknown, .message = try std.fmt.allocPrint(a, "the signed revision cannot be compared with the document ({s})", .{@errorName(err)}) };
+                return;
+            },
+        };
+        m.changes = result.changes;
+        m.level = result.level();
+        m.locked_fields = result.locked;
+        var all: std.ArrayList([]const u8) = .empty;
+        for (result.changes) |ch| try all.append(a, try ch.describe(a));
+        if (m.permitted) |p| m.not_permitted = try result.beyond(a, p);
+
+        var problems: std.ArrayList([]const u8) = .empty;
+        if (m.not_permitted.len > 0) {
+            try problems.append(a, try std.fmt.allocPrint(a, "the document was modified in a way {s} does not permit (it allows {s}): {s}", .{
+                what, m.permitted.?.text(), try listText(a, m.not_permitted),
+            }));
+        }
+        if (m.locked_fields.len > 0) {
+            try problems.append(a, try std.fmt.allocPrint(a, "{s} locked by this signature changed: {s}", .{
+                if (m.locked_fields.len == 1) "a field" else "fields", try listText(a, m.locked_fields),
+            }));
+        }
+        if (problems.items.len > 0) {
+            m.check = .{ .status = .failed, .message = try std.mem.join(a, "; ", problems.items) };
+        } else if (m.level == .none) {
+            m.check = .{ .status = .ok, .message = "the later updates change nothing that is shown" };
+        } else if (m.level == .lta) {
+            m.check = .{ .status = .ok, .message = try std.fmt.allocPrint(a, "since signing, only validation data, time stamps or metadata were added, which every signature permits: {s}", .{try listText(a, all.items)}) };
+        } else if (m.permitted) |p| {
+            m.check = .{ .status = .ok, .message = try std.fmt.allocPrint(a, "changed since signing in ways {s} permits ({s}): {s}", .{ what, p.text(), try listText(a, all.items) }) };
+        } else if (m.level == .other) {
+            m.check = .{ .status = .warning, .message = try std.fmt.allocPrint(a, "changed since signing beyond form filling, signing and comments: {s}", .{try listText(a, try result.beyond(a, .annotations))}) };
+        } else {
+            m.check = .{ .status = .ok, .message = try std.fmt.allocPrint(a, "changed since signing: {s}", .{try listText(a, all.items)}) };
+        }
+    }
+
+    fn compare(c: *Ctx, end: u64, nums: []const u32, lock: ?mdp.Lock) !mdp.Result {
+        const prefix = c.file.len -| c.doc.data.len;
+        if (end <= prefix) return error.NotAPdf;
+        const old = try Document.open(c.a, c.file[0..end], .{ .borrow = true, .security = c.doc.security });
+        defer old.deinit();
+        return mdp.analyze(c.a, old, c.doc, nums, lock);
     }
 };
+
+/// Up to eight items, then how many more.
+fn listText(a: Allocator, items: []const []const u8) ![]const u8 {
+    if (items.len <= 8) return std.mem.join(a, "; ", items);
+    return std.fmt.allocPrint(a, "{s}; and {d} more", .{ try std.mem.join(a, "; ", items[0..8]), items.len - 8 });
+}
 
 /// The summary verdict over the per-certificate ones.
 fn revocationSummary(a: Allocator, r: *const Revocation, online: bool) !Check {
@@ -1140,6 +1331,7 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
     }
     var signed: usize = 0;
     var broken: usize = 0;
+    var not_permitted: usize = 0;
     var revoked: usize = 0;
     for (sigs, 0..) |s, i| {
         if (i > 0) try w.writeByte('\n');
@@ -1152,6 +1344,7 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
         }
         signed += 1;
         if (s.broken()) broken += 1;
+        if (!s.broken() and s.notPermitted()) not_permitted += 1;
         if (s.revocation.revoked) revoked += 1;
         try w.print("  Signed:       {s}\n", .{if (s.document_timestamp) "yes (document time stamp)" else "yes"});
         if (s.signer) |sg| {
@@ -1177,8 +1370,11 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
         try verdict(w, "Integrity", s.integrity);
         try verdict(w, "Coverage", s.coverage.check);
         if (s.coverage.later_changes.len > 0) try w.print("                later changes: {f}\n", .{safe(try std.mem.join(a, "; ", s.coverage.later_changes))});
+        if (s.modifications.lock) |l| try w.print("  Locks:        {f}\n", .{safe(try lockText(a, l))});
+        if (s.modifications.check.message.len > 0) try verdict(w, "Changes", s.modifications.check);
         try verdict(w, "Certificate", s.certificate);
         try verdict(w, "Trust", s.trust);
+        try w.print("  LTV data:     {s}\n", .{ltvText(s.ltv)});
         if (s.revocation.check.message.len > 0) {
             try verdict(w, "Revocation", s.revocation.check);
             // One line per certificate once there is any data.
@@ -1191,8 +1387,25 @@ pub fn writeText(w: *Writer, a: Allocator, sigs: []const Signature) !void {
         }
     }
     try w.print("\n{d} signature field(s), {d} signed, {d} broken", .{ sigs.len, signed, broken });
+    if (not_permitted > 0) try w.print(", {d} invalidated by changes made after signing", .{not_permitted});
     if (revoked > 0) try w.print(", {d} with a certificate revoked before signing", .{revoked});
     try w.writeByte('\n');
+}
+
+fn lockText(a: Allocator, l: mdp.Lock) ![]const u8 {
+    const fields = try std.mem.join(a, ", ", l.fields);
+    const what = switch (l.action) {
+        .all => try a.dupe(u8, "every form field"),
+        .include => if (l.fields.len > 0) try std.fmt.allocPrint(a, "the fields {s}", .{fields}) else try a.dupe(u8, "no fields"),
+        .exclude => if (l.fields.len > 0) try std.fmt.allocPrint(a, "every form field except {s}", .{fields}) else try a.dupe(u8, "every form field"),
+    };
+    if (l.p) |p| return std.fmt.allocPrint(a, "{s}; then {s} allowed", .{ what, mdp.Level.permittedBy(p).text() });
+    return what;
+}
+
+fn ltvText(l: Ltv) []const u8 {
+    if (!l.dss) return "none (the document has no DSS)";
+    return if (l.vri) "DSS, with a VRI entry for this signature" else "DSS, without a VRI entry for this signature";
 }
 
 fn verdict(w: *Writer, label: []const u8, c: Check) !void {
@@ -1323,16 +1536,45 @@ pub fn writeJson(jw: *std.json.Stringify, a: Allocator, sigs: []const Signature,
                 .laterUpdates = s.coverage.later_updates,
                 .laterChanges = s.coverage.later_changes,
             });
+            try jw.objectField("modifications");
+            try writeModificationsJson(jw, &s.modifications);
             try jw.objectField("certificate");
             try jw.write(s.certificate);
             try jw.objectField("trust");
             try jw.write(.{ .status = s.trust.status, .message = s.trust.message, .chain = s.chain });
             try jw.objectField("revocation");
             try writeRevocationJson(jw, a, &s.revocation);
+            try jw.objectField("ltv");
+            try jw.write(s.ltv);
         }
         try jw.endObject();
     }
     try jw.endArray();
+    try jw.endObject();
+}
+
+fn writeModificationsJson(jw: *std.json.Stringify, m: *const Modifications) !void {
+    try jw.beginObject();
+    try jw.objectField("status");
+    try jw.write(if (m.check.message.len > 0) m.check.status else Status.ok);
+    try jw.objectField("message");
+    try jw.write(m.check.message);
+    try jw.objectField("level");
+    try jw.write(m.level.name());
+    try jw.objectField("permitted");
+    try jw.write(if (m.permitted) |p| p.name() else null);
+    try jw.objectField("changes");
+    try jw.beginArray();
+    for (m.changes) |c| try jw.write(.{ .level = c.level.name(), .change = c.text, .count = c.count });
+    try jw.endArray();
+    try jw.objectField("notPermitted");
+    try jw.write(m.not_permitted);
+    try jw.objectField("lockedFieldsChanged");
+    try jw.write(m.locked_fields);
+    try jw.objectField("lock");
+    if (m.lock) |l| {
+        try jw.write(.{ .action = @tagName(l.action), .fields = l.fields, .p = l.p });
+    } else try jw.write(null);
     try jw.endObject();
 }
 
@@ -1520,6 +1762,55 @@ test "verify signatures made by other implementations" {
     try t.expect(!unsigned[0].signed and unsigned[0].visible and unsigned[0].page.? == 0);
 }
 
+test "changes after a certification or a field lock" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Case = struct { []const u8, Status, mdp.Level, []const u8 };
+    // The fixture, the verdict on the first signature, the strongest
+    // change, and a change named in the message.
+    const cases = [_]Case{
+        .{ "mdp-p1-timestamp.pdf", .ok, .lta, "document time stamp added" },
+        .{ "mdp-p1-fill.pdf", .failed, .form_filling, "form field Name filled in" },
+        .{ "mdp-p2-fill.pdf", .ok, .form_filling, "form field Name filled in" },
+        .{ "mdp-p2-annot.pdf", .failed, .annotations, "page 1: a comment added" },
+        .{ "mdp-p2-rotate.pdf", .failed, .other, "page 1 rotated" },
+        .{ "mdp-p3-annot.pdf", .ok, .annotations, "page 1: a comment added" },
+        .{ "mdp-lock.pdf", .failed, .form_filling, "a field locked by this signature changed: Name" },
+        .{ "mdp-lock-other.pdf", .ok, .form_filling, "form field Other filled in" },
+        .{ "mdp-xfa-fill.pdf", .ok, .form_filling, "XFA form data" },
+        .{ "pyhanko-two.pdf", .ok, .form_filling, "signature field Second added and signed" },
+        .{ "pyhanko-doctimestamp.pdf", .ok, .lta, "document time stamp added" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("{s}\n", .{case[0]});
+        const sigs = try verifyFixture(a, case[0], "", null);
+        var first: ?Signature = null;
+        for (sigs) |s| if (s.signed) {
+            first = s;
+            break;
+        };
+        const s = first orelse return error.TestUnexpectedResult;
+        errdefer std.debug.print("{s}: {s}\n", .{ @tagName(s.modifications.check.status), s.modifications.check.message });
+        try t.expectEqual(Status.ok, s.integrity.status);
+        try t.expectEqual(case[1], s.modifications.check.status);
+        try t.expectEqual(case[2], s.modifications.level);
+        try t.expect(std.mem.indexOf(u8, s.modifications.check.message, case[3]) != null);
+        try t.expectEqual(case[1] == .failed, s.invalid() and s.notPermitted() and !s.broken());
+    }
+    // The lock: FieldMDP Include [Name].
+    const lock = (try verifyFixture(a, "mdp-lock.pdf", "", null))[1];
+    try t.expectEqualStrings("Locked", lock.field);
+    try t.expectEqual(mdp.Lock.Action.include, lock.modifications.lock.?.action);
+    try t.expectEqualStrings("Name", lock.modifications.lock.?.fields[0]);
+    try t.expectEqualStrings("Name", lock.modifications.locked_fields[0]);
+    // A certification without later updates.
+    const p2 = (try verifyFixture(a, "pyhanko-two.pdf", "", null))[1];
+    try t.expectEqual(Status.unknown, p2.modifications.check.status);
+    try t.expectEqualStrings("", p2.modifications.check.message);
+}
+
 test "tampering breaks the signature" {
     const t = std.testing;
     var arena: std.heap.ArenaAllocator = .init(t.allocator);
@@ -1581,11 +1872,14 @@ test "revocation data in the document" {
     try t.expect(!early.invalid());
     try t.expectEqual(revocation.State.revoked, early.revocation.certificates[0].state);
     try t.expect(std.mem.indexOf(u8, early.revocation.check.message, "the signature stays valid") != null);
+    try t.expect(early.ltv.dss and early.ltv.vri);
     // Without the DSS, there is no data.
     const bytes = @import("keys.zig").readFixture(a, "revocation-dss.pdf").?;
     const first = std.mem.indexOf(u8, bytes, "%%EOF").? + "%%EOF\n".len;
     const bare = (try verifyFixture(a, "", "", bytes[0..first]))[0];
     try t.expectEqual(revocation.State.not_checked, bare.revocation.certificates[0].state);
+    try t.expect(!bare.ltv.dss and !bare.ltv.vri);
+    try t.expect(!late.ltv.dss);
 
     // A claimed time before the revocation: only a warning, since the
     // time cannot be trusted. The data is in the SignedData crls field.
@@ -1633,7 +1927,7 @@ test "revocation data in the document" {
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     try writeJson(&jw, a, &.{late}, null);
     const json = out.written();
-    for ([_][]const u8{ "\"revoked\":true", "\"revocation\":{\"status\":\"failed\"", "\"timeTrusted\":true", "\"status\":\"revoked\",\"method\":\"OCSP\",\"source\":\"document\"", "\"revokedAt\":\"2026-06-01T00:00:00Z\",\"reason\":\"key compromise\"" }) |part| {
+    for ([_][]const u8{ "\"ltv\":{\"dss\":false,\"vri\":false}", "\"revoked\":true", "\"revocation\":{\"status\":\"failed\"", "\"timeTrusted\":true", "\"status\":\"revoked\",\"method\":\"OCSP\",\"source\":\"document\"", "\"revokedAt\":\"2026-06-01T00:00:00Z\",\"reason\":\"key compromise\"" }) |part| {
         errdefer std.debug.print("{s}\n", .{json});
         try t.expect(std.mem.indexOf(u8, json, part) != null);
     }

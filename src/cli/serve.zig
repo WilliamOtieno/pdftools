@@ -21,6 +21,8 @@ pub const usage =
     \\  --port N, -p N    port (default 8080; 0 picks a free port)
     \\  --open            open the editor in the default browser
     \\  --password PW     password for the preloaded encrypted files
+    \\  --trust FILE      also trust these root certificates (PEM or DER) when
+    \\                    checking signatures (repeatable), as signatures --trust
     \\  --max-upload MB   request body limit in megabytes (default 200)
     \\  --quiet           do not log requests
     \\  --dev-assets DIR  serve the UI from DIR (src/server/assets) instead of
@@ -33,6 +35,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var allow_hosts: std.ArrayList([]const u8) = .empty;
     var open_browser = false;
     var password: []const u8 = "";
+    var trust: std.ArrayList([]const u8) = .empty;
     var a = common.Args.init(args);
     while (try a.nextFlag(ctx.arena)) |flag| {
         if (eql(flag, "--host")) {
@@ -49,6 +52,8 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             open_browser = true;
         } else if (eql(flag, "--password")) {
             password = try a.value(ctx, flag);
+        } else if (eql(flag, "--trust")) {
+            try trust.append(ctx.arena, try a.value(ctx, flag));
         } else if (eql(flag, "--max-upload")) {
             const mb = try a.number(ctx, flag);
             if (!(mb >= 1 and mb <= 1 << 20)) return ctx.fail("serve: --max-upload must be between 1 and 1048576 (MB)", .{});
@@ -68,6 +73,14 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     opts.allow_hosts = allow_hosts.items;
     var srv: server.Server = .init(ctx.gpa, ctx.io, opts);
     defer srv.deinit();
+    if (trust.items.len > 0) {
+        // Loaded now, with the system's, so that a bad file stops here.
+        var failed: []const u8 = "";
+        srv.store.roots = pdf.signature.Roots.load(ctx.gpa, ctx.io, true, trust.items, &failed) catch |err| switch (err) {
+            error.TrustFileUnreadable => return ctx.fail("serve: cannot read the certificates in '{s}'", .{failed}),
+            else => |e| return e,
+        };
+    }
 
     for (a.positional.items) |path| {
         const data = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.gpa, .limited(opts.max_body)) catch |err| {

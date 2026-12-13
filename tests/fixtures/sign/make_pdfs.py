@@ -4,6 +4,27 @@ unsigned.pdf is written here directly. openssl-sha1.pdf is signed with
 `openssl cms` (adbe.pkcs7.sha1). The pyhanko-*.pdf files need pyHanko
 (tested with 0.38.2) and are skipped when it is not installed.
 
+The mdp-*.pdf files (pyHanko; --mdp makes only them) test the analysis
+of changes after a certification (DocMDP) or a field lock (FieldMDP).
+They start from a form with text fields "Name" and "Other" and the empty
+signature field "Approval":
+
+  mdp-p1-timestamp.pdf  certified, no changes allowed (P=1); then a
+                        document time stamp (allowed)
+  mdp-p1-fill.pdf       P=1; then "Name" filled in (not allowed)
+  mdp-p2-fill.pdf       certified, form filling allowed (P=2); then "Name"
+                        filled in (allowed)
+  mdp-p2-annot.pdf      P=2; then a comment added (not allowed)
+  mdp-p2-rotate.pdf     P=2; then the page rotated (not allowed)
+  mdp-p3-annot.pdf      certified, annotations allowed too (P=3); then a
+                        comment added (allowed)
+  mdp-lock.pdf          an approval signature in a new field "Locked" that
+                        locks "Name" (FieldMDP Include); then "Name" filled
+                        in (not allowed)
+  mdp-lock-other.pdf    the same lock; then "Other" filled in (allowed)
+  mdp-xfa-fill.pdf      ../xfa/hybrid.pdf certified in a new invisible field
+                        (P=2); then new XFA form data (allowed)
+
 The revocation-*.pdf files (only with --revocation, which
 make_revocation.sh runs) carry the CRLs and OCSP responses of
 revocation/: their CMS signatures are assembled here, signed with
@@ -95,6 +116,96 @@ def base_objects(sig_field):
     ]
 
 
+def make_mdp_base():
+    """unsigned.pdf with two text fields, "Name" (object 7) and "Other"."""
+    objs = base_objects(b"")
+    objs[0] = b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [6 0 R 7 0 R 8 0 R] /DA (/Helv 0 Tf 0 g) >> >>"
+    objs[2] = objs[2].replace(b"/Annots [6 0 R]", b"/Annots [6 0 R 7 0 R 8 0 R]")
+    for n, (name, y) in enumerate(((b"Name", 680), (b"Other", 650)), 7):
+        objs.append(b"<< /FT /Tx /T (%s) /Type /Annot /Subtype /Widget /Rect [300 %d 500 %d] /F 4 /P 3 0 R"
+                    b" /DA (/Helv 12 Tf 0 g) >>" % (name, y, y + 20))
+    return write_pdf(objs)
+
+
+def make_mdp(sign, rsa, tsa):
+    """The mdp-*.pdf fixtures (see the top)."""
+    from pyhanko.pdf_utils import generic
+    from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+    from pyhanko.sign import fields, signers
+
+    base = path("mdp-base.tmp")
+    with open(base, "wb") as f:
+        f.write(make_mdp_base())
+    tmp = path("mdp.tmp")
+
+    def update(src, dst, change):
+        with open(src, "rb") as inf:
+            w = IncrementalPdfFileWriter(inf)
+            change(w)
+            with open(dst, "wb") as outf:
+                w.write(outf)
+
+    def fill(name):
+        def change(w):
+            for ref in w.root["/AcroForm"]["/Fields"]:
+                field = ref.get_object()
+                if field.get("/T") == name:
+                    field[generic.NameObject("/V")] = generic.TextStringObject("Filled in later")
+                    w.update_container(field)
+        return change
+
+    def annotate(w):
+        page = w.root["/Pages"]["/Kids"][0].get_object()
+        note = w.add_object(generic.DictionaryObject({
+            generic.NameObject("/Type"): generic.NameObject("/Annot"),
+            generic.NameObject("/Subtype"): generic.NameObject("/Text"),
+            generic.NameObject("/Rect"): generic.ArrayObject([generic.NumberObject(n) for n in (400, 700, 420, 720)]),
+            generic.NameObject("/Contents"): generic.TextStringObject("Added after certifying"),
+        }))
+        page["/Annots"].append(note)
+        w.update_container(page)
+
+    def rotate(w):
+        page = w.root["/Pages"]["/Kids"][0].get_object()
+        page[generic.NameObject("/Rotate")] = generic.NumberObject(90)
+        w.update_container(page)
+
+    def certified(p):
+        sign(base, tmp, rsa, "Approval", certify=True, docmdp_permissions=p, reason="Certified")
+
+    certified(fields.MDPPerm.NO_CHANGES)
+    with open(tmp, "rb") as inf:
+        w = IncrementalPdfFileWriter(inf)
+        with open(path("mdp-p1-timestamp.pdf"), "wb") as outf:
+            signers.PdfTimeStamper(tsa).timestamp_pdf(w, "sha256", output=outf)
+    update(tmp, path("mdp-p1-fill.pdf"), fill("Name"))
+    certified(fields.MDPPerm.FILL_FORMS)
+    update(tmp, path("mdp-p2-fill.pdf"), fill("Name"))
+    update(tmp, path("mdp-p2-annot.pdf"), annotate)
+    update(tmp, path("mdp-p2-rotate.pdf"), rotate)
+    certified(fields.MDPPerm.ANNOTATE)
+    update(tmp, path("mdp-p3-annot.pdf"), annotate)
+    lock = fields.FieldMDPSpec(action=fields.FieldMDPAction.INCLUDE, fields=["Name"])
+    sign(base, tmp, rsa, "Locked", new_field={"box": (300, 560, 500, 620), "field_mdp_spec": lock}, reason="Locks Name")
+    update(tmp, path("mdp-lock.pdf"), fill("Name"))
+    update(tmp, path("mdp-lock-other.pdf"), fill("Other"))
+
+    def xfa_data(w):
+        # A new datasets packet, as a form filler writes it.
+        xfa = w.root["/AcroForm"]["/XFA"]
+        for i in range(0, len(xfa), 2):
+            if xfa[i] == "datasets":
+                data = xfa[i + 1].get_object().data.replace(b"Jane Doe", b"Filled in later")
+                xfa[i + 1] = w.add_object(generic.StreamObject(stream_data=data))
+        w.update_container(w.root["/AcroForm"])
+
+    sign(os.path.join(HERE, "..", "xfa", "hybrid.pdf"), tmp, rsa, "Certification", new_field={},
+         certify=True, docmdp_permissions=fields.MDPPerm.FILL_FORMS, reason="Certified")
+    update(tmp, path("mdp-xfa-fill.pdf"), xfa_data)
+    os.remove(tmp)
+    os.remove(base)
+
+
 def make_unsigned():
     with open(path("unsigned.pdf"), "wb") as f:
         f.write(write_pdf(base_objects(b"")))
@@ -138,7 +249,7 @@ def make_openssl_sha1():
         f.write(pdf)
 
 
-def make_pyhanko():
+def make_pyhanko(only_mdp=False):
     from asn1crypto import keys, pem, x509
     from pyhanko.pdf_utils import generic
     from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
@@ -178,6 +289,10 @@ def make_pyhanko():
     tsa = DummyTimeStamper(
         tsa_cert=load_cert("tsa.pem"), tsa_key=tsa_key, certs_to_embed=[load_cert("ca.pem")]
     )
+
+    if only_mdp:
+        make_mdp(sign, rsa, tsa)
+        return
 
     # adbe.pkcs7.detached with a signingTime attribute, existing field.
     sign(path("unsigned.pdf"), path("pyhanko-rsa.pdf"), rsa, "Approval",
@@ -229,6 +344,8 @@ def make_pyhanko():
     sign(tmp, path("pyhanko-encrypted.pdf"), rsa, "Approval", password="secret",
          reason="Encrypted document", subfilter=fields.SigSeedSubFilter.PADES)
     os.remove(tmp)
+
+    make_mdp(sign, rsa, tsa)
 
     # A document time stamp (ETSI.RFC3161) after a signature.
     sign(path("unsigned.pdf"), tmp, ec, "Approval", subfilter=fields.SigSeedSubFilter.PADES)
@@ -528,6 +645,9 @@ def make_revocation():
 def main():
     if sys.argv[1:] == ["--revocation"]:
         make_revocation()
+        return
+    if sys.argv[1:] == ["--mdp"]:
+        make_pyhanko(only_mdp=True)
         return
     make_unsigned()
     make_openssl_sha1()
