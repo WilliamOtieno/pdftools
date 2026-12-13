@@ -2920,8 +2920,7 @@ fn flattenInternal(doc: *Document, gpa: Allocator, refresh: bool) !void {
                     if (!taken.contains(nm)) break;
                 }
                 try taken.put(a, nm, {});
-                // A new key: no need for Dict.put's search.
-                try xd.entries.append(a, .{ .key = nm, .value = .{ .ref = ref } });
+                try xd.put(a, nm, .{ .ref = ref });
                 gop.value_ptr.* = nm;
             }
             const name = gop.value_ptr.*;

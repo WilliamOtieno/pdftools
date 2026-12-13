@@ -133,10 +133,6 @@ pub const Parser = struct {
 
     fn parseDict(p: *Parser, depth: usize) Error!Object {
         const d = try obj.Dict.create(p.alloc);
-        // Keys to entries, once the dictionary is large: Dict.put looks
-        // keys up one by one, which took quadratic time for big ones.
-        var index: std.StringHashMapUnmanaged(usize) = .empty;
-        defer index.deinit(p.alloc);
         while (true) {
             const save = p.lex.pos;
             const t = try p.lex.next();
@@ -147,17 +143,17 @@ pub const Parser = struct {
                     const vt = try p.lex.next();
                     if (vt == .dict_end) {
                         // "/Key >>" — missing value
-                        try p.putKey(d, &index, key, .null);
+                        try d.put(p.alloc, key, .null);
                         break;
                     }
                     if (isTerminator(vt)) {
                         p.lex.pos = vsave;
-                        try p.putKey(d, &index, key, .null);
+                        try d.put(p.alloc, key, .null);
                         break;
                     }
                     const v = try p.objectFromToken(vt, depth);
                     // Keys with null values are equivalent to absent keys.
-                    if (v != .null) try p.putKey(d, &index, key, v);
+                    if (v != .null) try d.put(p.alloc, key, v);
                 },
                 else => {
                     if (isTerminator(t)) {
@@ -169,22 +165,6 @@ pub const Parser = struct {
             }
         }
         return .{ .dict = d };
-    }
-
-    /// Dict.put, through `index` once `d` has more than a few entries.
-    fn putKey(p: *Parser, d: *obj.Dict, index: *std.StringHashMapUnmanaged(usize), key: []const u8, v: Object) Allocator.Error!void {
-        const small = 16;
-        if (index.count() == 0) {
-            if (d.entries.items.len < small) return d.put(p.alloc, key, v);
-            for (d.entries.items, 0..) |e, i| try index.put(p.alloc, e.key, i);
-        }
-        const gop = try index.getOrPut(p.alloc, key);
-        if (gop.found_existing) {
-            d.entries.items[gop.value_ptr.*].value = v;
-            return;
-        }
-        gop.value_ptr.* = d.entries.items.len;
-        try d.entries.append(p.alloc, .{ .key = key, .value = v });
     }
 
     /// Parse "num gen obj <object> [stream...endstream] [endobj]" at the
