@@ -108,6 +108,15 @@ const max_data_depth = xml.max_depth - 4;
 /// thousand fields, and a stop (at a few hundred MB) for templates whose
 /// `occur` counts multiply.
 const max_work = 1 << 20;
+/// Of that, the work one merge may spend on subform instances that
+/// neither the data nor the template holds: those `occur` min and initial
+/// ask for past the data's groups (and the first), and those scripts add,
+/// with what they hold.
+/// Such instances cost memory (about 20 KB for a row of four fields with
+/// scripts, when laid out) without the input growing, so `<occur
+/// min="36000"/>` alone is refused rather than taking most of a GB; this
+/// leaves room for about 3,000 rows of four fields (some 70 MB laid out).
+const max_made = 1 << 16;
 /// Data nodes the `..` searches of one merge may look at.
 const max_search = 1 << 24;
 /// Most data nodes an index (`Item[n]`) may create past the existing ones.
@@ -675,6 +684,10 @@ pub const Form = struct {
     grown: std.ArrayList(*DNode) = .empty,
     /// Spent against max_work and max_search.
     work: usize = 0,
+    /// Of `work`, that spent on instances the data does not hold
+    /// (max_made), and whether one is being bound.
+    made: usize = 0,
+    making: usize = 0,
     searched: usize = 0,
     /// Build the form DOM for scripts while binding (`root_node`).
     dom: bool = false,
@@ -839,6 +852,10 @@ pub const Form = struct {
     fn spend(f: *Form, n: usize) Error!void {
         f.work += n;
         if (f.work > max_work) return error.TooComplex;
+        if (f.making > 0) {
+            f.made += n;
+            if (f.made > max_made) return error.TooComplex;
+        }
     }
 
     /// The children of `parent` called `name`; null when there are none.
@@ -993,13 +1010,21 @@ pub const Form = struct {
                 try f.bindChildren(c, scope, som, depth + 1, node, empty, tk);
             },
             .subform => {
-                const n = try f.instanceCount(c, scope, empty, tk);
+                const count = try f.instanceCount(c, scope, empty, tk);
+                const n = count.n;
                 // Instances beyond the minimum stay only if the data has
                 // a group for each (an XFA-only form is merged again from
                 // its data when opened).
                 const keep = f.dynamic and n > c.min;
                 for (0..n) |k| {
                     const som = try f.segment(prefix, c, &counts);
+                    // Past the data's groups (and the template's own
+                    // instance): counted against max_made.
+                    const made = k >= @max(count.data, 1);
+                    if (made) f.making += 1;
+                    defer if (made) {
+                        f.making -= 1;
+                    };
                     _ = try f.bindSubform(c, scope, som, k, depth, fp, empty, keep, tk);
                 }
             },
@@ -1050,6 +1075,9 @@ pub const Form = struct {
     pub fn newInstance(f: *Form, parent: *xfascript.FNode, c: *const TNode, scope: *DNode, k: usize, merge: bool) Error!*xfascript.FNode {
         if (f.added >= max_added) return error.TooComplex;
         f.added += 1;
+        f.making += 1;
+        defer f.making -= 1;
+        try f.spend(1);
         var depth: usize = 0;
         var up: ?*xfascript.FNode = parent;
         while (up) |u| : (up = u.parent) depth += 1;
@@ -1180,7 +1208,8 @@ pub const Form = struct {
     /// merge) there are `initial`, as XFA and PDF.js have it; a hybrid
     /// (static) form keeps at least `initial`, the instances its AcroForm
     /// fields were laid out for.
-    fn instanceCount(f: *Form, c: *const TNode, scope: *DNode, empty: bool, taken: *Taken) !usize {
+    /// `data`: how many of them the data's groups account for.
+    fn instanceCount(f: *Form, c: *const TNode, scope: *DNode, empty: bool, taken: *Taken) !struct { n: usize, data: usize } {
         var n: usize = 0;
         var counted = false;
         if (c.name) |name| switch (c.match) {
@@ -1201,8 +1230,8 @@ pub const Form = struct {
             },
             else => {},
         };
-        if (f.dynamic and !empty and counted) return @max(n, c.min);
-        return @max(n, @max(c.initial, c.min));
+        if (f.dynamic and !empty and counted) return .{ .n = @max(n, c.min), .data = n };
+        return .{ .n = @max(n, @max(c.initial, c.min)), .data = n };
     }
 
     /// How many data nodes the `[*]` step of a `bind ref` matches from
@@ -3645,6 +3674,42 @@ test "hostile forms fail cleanly" {
         const d = try testDoc(gpa, &.{.{ "", multiply }});
         defer d.deinit();
         try testing.expectError(error.TooComplex, listFields(d, gpa));
+    }
+}
+
+test "instances that neither the data nor the template holds are limited" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const row = "<subform name=\"Item\"><occur min=\"{d}\" max=\"-1\"/><field name=\"Qty\"/><field name=\"Price\"/>" ++
+        "<field name=\"Amount\"><calculate><script contentType=\"application/x-javascript\">Qty.rawValue * Price.rawValue</script></calculate></field>" ++
+        "<field name=\"Note\"/></subform>";
+    // occur min="36000" alone would make 36,000 rows (most of a GB once
+    // laid out): refused, as the other merge limits refuse a form.
+    for ([_]usize{ 36_000, 1_000_000_000 }) |min| {
+        const t = try std.fmt.allocPrint(a, preamble ++ "<template><subform name=\"form1\"><subform name=\"Items\">" ++ row ++ "</subform></subform></template>" ++ postamble, .{min});
+        const d = try testDoc(gpa, &.{.{ "", t }});
+        defer d.deinit();
+        try testing.expectError(error.TooComplex, listFields(d, gpa));
+        try testing.expectError(error.TooComplex, fill(d, gpa, &.{}, .{}));
+    }
+    // A few thousand are made, and as many from the data are not counted.
+    {
+        const t = try std.fmt.allocPrint(a, preamble ++ "<template><subform name=\"form1\"><subform name=\"Items\">" ++ row ++ "</subform></subform></template>" ++ postamble, .{2000});
+        const d = try testDoc(gpa, &.{.{ "", t }});
+        defer d.deinit();
+        try testing.expectEqual(@as(usize, 8000), (try listFields(d, gpa)).len);
+    }
+    {
+        var data: std.ArrayList(u8) = .empty;
+        try data.appendSlice(a, "<xfa:datasets xmlns:xfa=\"" ++ ns_datasets ++ "\"><xfa:data><form1><Items>");
+        for (0..20_000) |_| try data.appendSlice(a, "<Item><Qty>1</Qty></Item>");
+        try data.appendSlice(a, "</Items></form1></xfa:data></xfa:datasets>");
+        const t = try std.fmt.allocPrint(a, "<template><subform name=\"form1\"><subform name=\"Items\">" ++ row ++ "</subform></subform></template>", .{1});
+        const d = try testDoc(gpa, &.{ .{ "preamble", preamble }, .{ "template", t }, .{ "datasets", data.items }, .{ "postamble", postamble } });
+        defer d.deinit();
+        try testing.expectEqual(@as(usize, 80_000), (try listFields(d, gpa)).len);
     }
 }
 

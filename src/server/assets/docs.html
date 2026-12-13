@@ -692,8 +692,10 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           viewers keep imported data. A static (hybrid) form's rows are fixed, as in Adobe Reader.</p>
         <p>pdftk-syntax reports such as <code>dump_data_fields</code> list only AcroForm fields, as pdftk
           does. An XFA form nested more than 256 levels deep, or too large to merge (about a million fields
-          and data nodes), is refused with an error; filling a hybrid form then still fills its AcroForm
-          fields.</p>
+          and data nodes; or rows its data does not hold, from <code>occur</code> minimums and initial
+          counts, past about 3,000 rows of four fields, as <code>&lt;occur min="36000"/&gt;</code> asks), is refused with an
+          error; filling a hybrid form then still fills its AcroForm fields, and rendering draws the form's
+          placeholder page with a warning.</p>
       </section>
 
       <section id="text">
