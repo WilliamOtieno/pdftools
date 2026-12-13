@@ -236,7 +236,15 @@ JS_TOKENS = [b"get x() { return this.x; }", b"set x(v) { this.x = v; }", b"Objec
              b"util.printf(\"%,0.100f\", 1e300)", b"console.println(", b"app.alert(", b"globalThis",
              b"/[\\u{1F600}-\\u{1F64F}]+/giu", b"/(?:)/uy", b"/\\u{110000}/u", b"/(.+)\\1/iu.exec(\"\\u212a\\u212ak\")",
              b"[1, , 3].entries()", b"for (var [k, v] of [1, 2].entries()) ", b"var i = [].keys(); i.next(); i.next()",
-             b"\"o\\u0308\".localeCompare(\"\\u00f6\")", b"var a = []; a[4294967294] = 1; a.length"]
+             b"\"o\\u0308\".localeCompare(\"\\u00f6\")", b"var a = []; a[4294967294] = 1; a.length",
+             b"function* ", b"yield ", b"yield* ", b"function* g() { yield 1; yield* [2, 3]; return 4; } ",
+             b"{ *m() { yield this; } }", b"[...(function* () { yield 1; yield 2; })()]",
+             b"var g = (function* () { try { yield 1; } finally { yield 2; } })(); g.next(); g.return(5); g.next();",
+             b"g.throw(new Error(\"x\"))", b"for (var v of (function* () { while (1) yield; })()) ",
+             b"Object.getPrototypeOf(function* () {}).constructor(\"a\", \"yield a\")(1).next()",
+             b"var gs = []; for (var i = 0; i < 1e5; i++) { var q = (function* () { yield i; })(); q.next(); gs.push(q); }",
+             b"function* r() { yield* r(); } r().next();", b"(function* () { var x = yield; yield x; })()",
+             b"var [p = yield, ...q] = ", b"switch (yield) { case yield: }"]
 
 # AcroForm JavaScript: Acrobat's objects and the AForm functions.
 ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'this.getField("a.0")', b"event.value = ",
