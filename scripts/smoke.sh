@@ -158,8 +158,12 @@ printf '{"form1.Name": "ann"}' > "$out/actions.json"
 "$bin" fill "$actions" "$out/actions.json" --click form1.Send -o "$out/actions1.pdf" 2> "$out/actions1.err"
 grep -q 'submitting the form (xml) to https://forms.example.com/submit was not done' "$out/actions1.err" || fail "fill --click: submission not noted"
 expect "fill --click (submit events)" "<Submitted>submitting ann, done</Submitted>" "$("$bin" xfa export "$out/actions1.pdf" | grep -o '<Submitted>[^<]*</Submitted>')"
-"$bin" fill "$actions" "$out/none.json" --click form1.Export -o "$out/actions2.pdf" 2> "$out/actions2.err"
+"$bin" fill "$actions" "$out/actions.json" --click form1.Export --export-data "$out/exported.xml" -o "$out/actions2.pdf" 2> "$out/actions2.err"
 grep -q 'asks to export its data' "$out/actions2.err" || fail "fill --click: exportData not noted"
+grep -q '<Name>ann</Name>' "$out/exported.xml" || fail "fill --export-data: data not written"
+printf '<form1><Name>Imported</Name></form1>' > "$out/imported.xml"
+"$bin" fill "$actions" "$out/none.json" --click form1.Import --import-data "$out/imported.xml" -o "$out/actions4.pdf" 2> /dev/null
+expect "fill --import-data" "<Name>Imported</Name>" "$("$bin" xfa export "$out/actions4.pdf" | grep -o '<Name>[^<]*</Name>')"
 "$bin" fill "$actions" "$out/none.json" --click form1.Remerge -o "$out/actions3.pdf" 2> /dev/null
 expect "fill --click (remerge)" "<Merged>merged again with 2 row(s)</Merged>" "$("$bin" xfa export "$out/actions3.pdf" | grep -o '<Merged>[^<]*</Merged>')"
 

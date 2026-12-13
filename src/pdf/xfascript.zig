@@ -2527,7 +2527,7 @@ const Runner = struct {
                 else => true,
             };
             try r.request(.{ .kind = if (import) .import_data else .export_data, .file = file, .xdp = xdp });
-            try r.note(.info, "{s} ({s}): the form asks to {s} its data (the editor asks for the file; on the command line, use pdftools xfa {s})", .{ r.this.som, r.event.text(), if (import) "import" else "export", if (import) "import" else "export" });
+            try r.note(.info, "{s} ({s}): the form asks to {s} its data (the editor asks for the file; pdftools fill takes it with --{s}-data FILE)", .{ r.this.som, r.event.text(), if (import) "import" else "export", if (import) "import" else "export" });
             return if (import) .undefined else .{ .boolean = true };
         }
         return .undefined;

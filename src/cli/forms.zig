@@ -14,7 +14,8 @@ pub const fields_usage =
 ;
 pub const fill_usage =
     \\usage: pdftools fill <in.pdf> <data.fdf|data.xfdf|data.json|-> [-o out.pdf] [--flatten]
-    \\         [--need-appearances] [--drop-xfa] [--no-scripts] [--click FIELD] [--password PW]
+    \\         [--need-appearances] [--drop-xfa] [--no-scripts] [--click FIELD]
+    \\         [--import-data FILE] [--export-data FILE] [--password PW]
     \\  data format is detected from content; JSON: {"name": "text" | true | false | ["a","b"]}
     \\  XFA forms: the values also go into the XFA form data; XFA-only fields are named as
     \\  'pdftools fields' lists them ([0] may be left out); --drop-xfa removes the XFA instead
@@ -24,8 +25,10 @@ pub const fill_usage =
     \\  boxes and radio buttons); --click FIELD then clicks a button (its click event runs;
     \\  a submit, execute or signData button runs preSubmit/postSubmit, preExecute/postExecute
     \\  or preSign/postSign around what it would do, which is not done: nothing is sent);
-    \\  then calculations, validations, preSave and postSave. Notes go to stderr (also
-    \\  for xfa.host.exportData/importData: use 'pdftools xfa'); --no-scripts skips the scripts
+    \\  then calculations, validations, preSave and postSave. Notes go to stderr;
+    \\  --no-scripts skips the scripts. When a script calls xfa.host.importData, the data in
+    \\  --import-data FILE is imported once the scripts have run (as 'pdftools xfa import');
+    \\  xfa.host.exportData writes the data to --export-data FILE (as 'pdftools xfa export')
     \\  a dynamic (XFA-only) form gets the subform instances the values name (Item[3]),
     \\  and its scripts may add and remove instances; a static form's instances are fixed
     \\  output defaults to stdout
@@ -83,6 +86,8 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var password: ?[]const u8 = null;
     var output: []const u8 = "-";
     var opts: forms.FillOptions = .{};
+    var import_path: ?[]const u8 = null;
+    var export_path: ?[]const u8 = null;
     while (try a.nextFlag(ctx.arena)) |f| {
         if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
@@ -98,6 +103,10 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
             opts.scripts = false;
         } else if (common.eql(f, "--click")) {
             opts.click = try a.value(ctx, f);
+        } else if (common.eql(f, "--import-data")) {
+            import_path = try a.value(ctx, f);
+        } else if (common.eql(f, "--export-data")) {
+            export_path = try a.value(ctx, f);
         } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
             password = try a.value(ctx, f);
         } else return ctx.fail("fill: unknown option {s}", .{f});
@@ -133,6 +142,27 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
         ctx.stderr.writeByte('\n') catch {};
         ctx.stderr.flush() catch {};
     }
+    // What the scripts asked the viewer for: exporting or importing the data.
+    var exported = false;
+    var imported = false;
+    for (report.requests) |q| switch (q.kind) {
+        .export_data => if (export_path) |p| if (!exported) {
+            exported = true;
+            const bytes = xfa.exportXml(doc, ctx.gpa, q.xdp) catch |err| return ctx.fail("fill: exporting the data: {s}", .{xfa.describe(err)});
+            defer ctx.gpa.free(bytes);
+            try ctx.writeOutput(p, bytes);
+        },
+        .import_data => if (import_path) |p| if (!imported) {
+            imported = true;
+            const data2 = try ctx.readInput(p);
+            const res = xfa.importXml(doc, ctx.gpa, data2, .{ .scripts = opts.scripts, .now = opts.now }) catch |err| return switch (err) {
+                error.InvalidXfa => ctx.fail("fill: '{s}' is not XFA form data", .{p}),
+                else => ctx.fail("fill: importing '{s}': {s}", .{ p, xfa.describe(err) }),
+            };
+            printNotes(ctx, res.notes);
+        },
+        .print => {},
+    };
     try ctx.savePdf(doc, output, .{});
 }
 
