@@ -814,6 +814,8 @@ pub const Interp = struct {
     /// it would make a cycle.
     pub fn setProto(it: *Interp, o: *Object, p: ?*Object) Err!bool {
         if (o.proto == p) return true;
+        // %Object.prototype% keeps its (null) prototype.
+        if (it.intrinsics[@backingInt(Intrinsic.object_proto)] == o) return false;
         if (!o.extensible) return false;
         var q = p;
         var n: usize = 0;
