@@ -456,6 +456,16 @@ MINGW* | MSYS* | CYGWIN*) ;;
 *) [ -n "$(find "$out/dec-env.pdf" -perm 0600)" ] || fail "decrypt: the output is not its owner's only" ;;
 esac
 
+# pdftk's PROMPT asks on the terminal: without one it fails, and does not
+# encrypt with the password "PROMPT". A password without encrypt_* is AES-256.
+if "$bin" "$letter" output "$out/prompt.pdf" user_pw PROMPT < /dev/null 2> "$out/prompt.log"; then fail "pdftk user_pw PROMPT: passed without a terminal"; fi
+grep -q 'user_pw PROMPT asks for the password on the terminal' "$out/prompt.log" || fail "pdftk user_pw PROMPT: no error"
+[ ! -e "$out/prompt.pdf" ] || fail "pdftk user_pw PROMPT: output written"
+if "$bin" "$letter" input_pw PROMPT cat output "$out/prompt.pdf" < /dev/null 2> /dev/null; then fail "pdftk input_pw PROMPT: passed without a terminal"; fi
+"$bin" "$letter" output "$out/pdftk-enc.pdf" owner_pw "$doc_pw"
+grep -aq '/AESV3' "$out/pdftk-enc.pdf" || fail "pdftk owner_pw: not AES-256"
+echo "ok   pdftk PROMPT and encryption"
+
 # Unpacking never replaces a file unless asked to (--force, pdftk's
 # dont_ask); a refused unpack writes nothing.
 mkdir -p "$out/att" "$out/unpacked"

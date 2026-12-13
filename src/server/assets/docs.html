@@ -206,11 +206,17 @@ CONVERT_BIN=/usr/local/bin/pdftools</pre>
           replace existing files) and <code>do_ask</code> (the default). <code>replacement_font</code> is
           accepted and ignored. <code>fragments &lt;dir&gt;</code> (or
           <code>--fragments &lt;dir&gt;</code>), a pdftools addition, reads the XFA template fragments of the
-          forms under that directory instead of each PDF's own (see <a href="#xfa-prototypes">fragments</a>). As in pdftk, a password without an <code>encrypt_*</code>
-          keyword uses 128-bit RC4, and <code>allow</code> defaults to no permissions.</p>
+          forms under that directory instead of each PDF's own (see <a href="#xfa-prototypes">fragments</a>).</p>
+        <p>As in pdftk, <code>PROMPT</code> in place of a password (<code>input_pw PROMPT</code>,
+          <code>input_pw A=PROMPT</code>, <code>owner_pw PROMPT</code>, <code>user_pw PROMPT</code>) asks for it on
+          the terminal, with echo off; a new owner or user password is asked for twice. When stdin is not a
+          terminal the command fails rather than use the word as the password. A password without an
+          <code>encrypt_*</code> keyword encrypts with AES-256, as <code>pdftools encrypt</code> and the editor
+          do (pdftk uses 128-bit RC4: give <code>encrypt_128bit</code> for that), and <code>allow</code> defaults
+          to no permissions, as in pdftk.</p>
 <pre>pdftools A=in.pdf B=cover.pdf cat B1 A2-end output out.pdf
 pdftools in.pdf fill_form data.fdf output filled.pdf flatten
-pdftools in.pdf output secret.pdf encrypt_aes256 user_pw s3cret allow Printing</pre>
+pdftools in.pdf output secret.pdf encrypt_aes256 user_pw PROMPT allow Printing</pre>
 
         <h3 id="compat-pdfjam">pdfjam syntax</h3>
 <pre>pdftools [options] [--] &lt;in.pdf&gt; [pages] [&lt;in2.pdf&gt; [pages]…] [--outfile out.pdf]</pre>

@@ -28,6 +28,11 @@ pub const usage =
     \\page ranges: [handle][begin[-end[even|odd]]][north|south|east|west|left|right|down][~excl]
     \\  e.g. 1-5  A  B3-end  1-endodd  r1  5-1  A2east  1-end~3-5
     \\
+    \\passwords: PROMPT in place of a password (input_pw PROMPT, A=PROMPT, owner_pw PROMPT,
+    \\  user_pw PROMPT) asks for it on the terminal, without echo; a new password is asked
+    \\  for twice. stdin must be a terminal then.
+    \\encryption: owner_pw or user_pw without an encrypt_* keyword encrypts with AES-256
+    \\  (pdftk uses RC4 128-bit); allow defaults to no permissions
     \\unpack_files: a file that exists already in the output directory is not replaced
     \\  (nothing is written then) unless dont_ask is given
     \\
@@ -98,6 +103,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     }
     var cmd = try parse(ctx, args);
     defer for (cmd.inputs.items) |in| if (in.doc) |d| d.deinit();
+    try askPasswords(ctx, &cmd, common.promptPassword);
     try execute(ctx, &cmd);
 }
 
@@ -205,6 +211,39 @@ fn parse(ctx: *Ctx, args: []const []const u8) !Command {
     return cmd;
 }
 
+/// pdftk's keyword for a password to be asked for.
+const prompt_keyword = "PROMPT";
+
+/// Replace the passwords given as PROMPT with ones asked for by `ask`
+/// (common.promptPassword: on the terminal, without echo): an input's
+/// once, a new owner or user password twice. `ask` returns null when it
+/// cannot ask (stdin is not a terminal), which is an error.
+fn askPasswords(ctx: *Ctx, cmd: *Command, comptime ask: anytype) !void {
+    for (cmd.inputs.items) |*in| if (in.password) |pw| if (common.eql(pw, prompt_keyword)) {
+        const label = if (common.eql(in.path, "-")) "stdin" else in.path;
+        const prompt = try std.fmt.allocPrint(ctx.arena, "Password for '{s}': ", .{label});
+        in.password = try askOnce(ctx, ask, prompt, "input_pw");
+    };
+    if (cmd.owner_pw) |pw| if (common.eql(pw, prompt_keyword)) {
+        cmd.owner_pw = try askNew(ctx, ask, "Owner password for the output: ", "owner_pw");
+    };
+    if (cmd.user_pw) |pw| if (common.eql(pw, prompt_keyword)) {
+        cmd.user_pw = try askNew(ctx, ask, "User password for the output: ", "user_pw");
+    };
+}
+
+fn askOnce(ctx: *Ctx, comptime ask: anytype, prompt: []const u8, keyword: []const u8) ![]const u8 {
+    return (try ask(ctx, prompt)) orelse
+        ctx.fail("{s} PROMPT asks for the password on the terminal, but stdin is not a terminal", .{keyword});
+}
+
+fn askNew(ctx: *Ctx, comptime ask: anytype, prompt: []const u8, keyword: []const u8) ![]const u8 {
+    const pw = try askOnce(ctx, ask, prompt, keyword);
+    const again = try askOnce(ctx, ask, "Repeat it: ", keyword);
+    if (!common.eql(pw, again)) return ctx.fail("{s}: the passwords do not match", .{keyword});
+    return pw;
+}
+
 fn applyPermission(ctx: *Ctx, p: *pdf.crypt.Permissions, name: []const u8) !void {
     const eq = std.ascii.eqlIgnoreCase;
     if (eq(name, "Printing")) {
@@ -283,7 +322,8 @@ fn saveOptions(ctx: *Ctx, cmd: *const Command) pdf.SaveOptions {
     }
     if (cmd.encrypt != null or cmd.owner_pw != null or cmd.user_pw != null) {
         opts.encrypt = .{
-            .method = cmd.encrypt orelse .rc4_128, // pdftk default
+            // pdftk's default is RC4 128-bit; pdftools encrypt's and the editor's is AES-256.
+            .method = cmd.encrypt orelse .aes_256,
             .user_password = cmd.user_pw orelse "",
             .owner_password = cmd.owner_pw orelse "",
             .permissions = cmd.perms orelse .none,
@@ -626,6 +666,101 @@ test "formatPattern" {
     const v = try formatPattern(a, "%999999999x.pdf", 1);
     defer a.free(v);
     try std.testing.expectEqualStrings("%999999999x.pdf", v);
+}
+
+/// A password made at run time, for tests.
+fn testPassword(a: std.mem.Allocator) ![]const u8 {
+    var raw: [8]u8 = undefined;
+    std.testing.io.random(&raw);
+    return std.fmt.allocPrint(a, "{x}", .{&raw});
+}
+
+/// Answers for askPasswords in tests, in order; null: not a terminal.
+const TestAnswers = struct {
+    var answers: []const ?[]const u8 = &.{};
+    var asked: usize = 0;
+
+    fn set(list: []const ?[]const u8) void {
+        answers = list;
+        asked = 0;
+    }
+
+    fn ask(_: *Ctx, _: []const u8) !?[]const u8 {
+        defer asked += 1;
+        return answers[asked];
+    }
+};
+
+test "PROMPT asks for the passwords; a new one twice" {
+    const t = std.testing;
+    var tc: common.TestCtx = undefined;
+    tc.init();
+    defer tc.deinit();
+    const ctx = &tc.ctx;
+    const a = ctx.arena;
+    const in_pw = try testPassword(a);
+    const owner = try testPassword(a);
+    const user = try testPassword(a);
+
+    var cmd = try parse(ctx, &.{ "A=in.pdf", "B=b.pdf", "input_pw", "A=PROMPT", "output", "o.pdf", "owner_pw", "PROMPT", "user_pw", "PROMPT" });
+    TestAnswers.set(&.{ in_pw, owner, owner, user, user });
+    try askPasswords(ctx, &cmd, TestAnswers.ask);
+    try t.expectEqual(@as(usize, 5), TestAnswers.asked);
+    try t.expectEqualStrings(in_pw, cmd.inputs.items[0].password.?);
+    try t.expect(cmd.inputs.items[1].password == null);
+    try t.expectEqualStrings(owner, cmd.owner_pw.?);
+    try t.expectEqualStrings(user, cmd.user_pw.?);
+
+    // In input order, too.
+    cmd = try parse(ctx, &.{ "in.pdf", "input_pw", "PROMPT", "cat", "output", "o.pdf" });
+    TestAnswers.set(&.{in_pw});
+    try askPasswords(ctx, &cmd, TestAnswers.ask);
+    try t.expectEqualStrings(in_pw, cmd.inputs.items[0].password.?);
+
+    // Only PROMPT itself asks.
+    cmd = try parse(ctx, &.{ "in.pdf", "input_pw", "prompt", "output", "o.pdf", "user_pw", "PROMPTS" });
+    TestAnswers.set(&.{});
+    try askPasswords(ctx, &cmd, TestAnswers.ask);
+    try t.expectEqualStrings("prompt", cmd.inputs.items[0].password.?);
+    try t.expectEqualStrings("PROMPTS", cmd.user_pw.?);
+
+    // A new password typed differently the second time is refused.
+    cmd = try parse(ctx, &.{ "in.pdf", "output", "o.pdf", "user_pw", "PROMPT" });
+    TestAnswers.set(&.{ user, owner });
+    try t.expectError(error.CommandFailed, askPasswords(ctx, &cmd, TestAnswers.ask));
+    try t.expect(std.mem.indexOf(u8, tc.errors(), "do not match") != null);
+
+    // Without a terminal it fails rather than use "PROMPT" as the password.
+    cmd = try parse(ctx, &.{ "in.pdf", "output", "o.pdf", "owner_pw", "PROMPT" });
+    TestAnswers.set(&.{null});
+    try t.expectError(error.CommandFailed, askPasswords(ctx, &cmd, TestAnswers.ask));
+    try t.expect(std.mem.indexOf(u8, tc.errors(), "owner_pw PROMPT asks for the password on the terminal") != null);
+}
+
+test "a password without encrypt_* encrypts with AES-256" {
+    const t = std.testing;
+    var tc: common.TestCtx = undefined;
+    tc.init();
+    defer tc.deinit();
+    const ctx = &tc.ctx;
+    const pw = try testPassword(ctx.arena);
+    const cases = [_]struct { ?[]const u8, pdf.crypt.Method }{
+        .{ null, .aes_256 },
+        .{ "encrypt_40bit", .rc4_40 },
+        .{ "encrypt_128bit", .rc4_128 },
+        .{ "encrypt_aes128", .aes_128 },
+        .{ "encrypt_aes256", .aes_256 },
+    };
+    for (cases) |c| for ([_][]const u8{ "owner_pw", "user_pw" }) |kw| {
+        var args: std.ArrayList([]const u8) = .empty;
+        try args.appendSlice(ctx.arena, &.{ "in.pdf", "output", "o.pdf", kw, pw });
+        if (c[0]) |e| try args.append(ctx.arena, e);
+        const cmd = try parse(ctx, args.items);
+        try t.expectEqual(c[1], saveOptions(ctx, &cmd).encrypt.?.method);
+    };
+    // No password, no encryption keyword: not encrypted.
+    const plain = try parse(ctx, &.{ "in.pdf", "output", "o.pdf" });
+    try t.expect(saveOptions(ctx, &plain).encrypt == null);
 }
 
 test "unpack_files keeps existing files unless dont_ask" {

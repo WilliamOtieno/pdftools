@@ -510,10 +510,12 @@ pub const Secret = struct {
 pub fn promptPassword(ctx: *Ctx, prompt: []const u8) !?[]const u8 {
     const stdin = Io.File.stdin();
     if (!(stdin.isTty(ctx.io) catch false)) return null;
-    try ctx.stderr.writeAll(prompt);
-    try ctx.stderr.flush();
+    // Echo goes off before the prompt shows, so that nothing typed as soon
+    // as it does is echoed.
     const saved = echoOff(stdin.handle);
     defer if (saved) |s| echoRestore(stdin.handle, s);
+    try ctx.stderr.writeAll(prompt);
+    try ctx.stderr.flush();
     var buf: [max_password_len + 2]u8 = undefined;
     defer std.crypto.secureZero(u8, &buf);
     var r = stdin.readerStreaming(ctx.io, &buf);
