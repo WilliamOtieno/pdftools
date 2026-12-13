@@ -278,7 +278,9 @@ const Decoder = struct {
             switch (m.mode) {
                 .vertical => {
                     r.consume(m.len);
-                    const a1 = std.math.clamp(b1 + m.delta, @max(a0, 0), columns);
+                    // a0 < columns keeps the bounds in order; @min and
+                    // @max would not trap even if they were not.
+                    const a1 = @min(@max(b1 + m.delta, @max(a0, 0)), columns);
                     if (a1 < columns) d.push(@intCast(a1)) catch return .bad;
                     a0 = a1;
                     white = !white;
