@@ -318,7 +318,25 @@ JS_TOKENS = [b"get x() { return this.x; }", b"set x(v) { this.x = v; }", b"Objec
              b"Promise.resolve(1).then(function (v) { return v + 1; })", b"new Promise(function (res, rej) { rej(1); }).catch(String)",
              b"Promise.all([1, Promise.resolve(2), { then: function (r) { r(3); } }])", b"Promise.race([])",
              b"(function f() { Promise.resolve().then(f); })();", b"Promise.resolve({ get then() { throw 1; } })",
-             b"Promise.prototype.then.call(Object.create(Promise.prototype))", b"new Promise(function (r) { r(r); })"]
+             b"Promise.prototype.then.call(Object.create(Promise.prototype))", b"new Promise(function (r) { r(r); })",
+             # Classes, symbols, Proxy and Reflect
+             b"class ", b" extends ", b"super(", b"super.", b"new.target", b"static ", b"constructor() { super(); } ",
+             b"class A { constructor(x) { this.x = x; } get y() { return this.x; } static of() { return new this(1); } } ",
+             b"class B extends A { constructor() { super(2); return super.y; } m() { return super.m(); } } ",
+             b"class L extends Array {} new L(3).map(String)", b"class E extends Error {} new E(\"e\").stack",
+             b"class C extends null { constructor() { return Object.create(C.prototype); } } ", b"(class { [yield]() {} })",
+             b"var o = { __proto__: { m() { return 1; } }, m() { return super.m() + 1; } };",
+             b"function F() { return new.target; } Reflect.construct(F, [], Array)",
+             b"Symbol(", b"Symbol.for(\"k\")", b"Symbol.iterator", b"[Symbol.iterator]() { return this; } ", b"Symbol.toPrimitive",
+             b"{ [Symbol.toPrimitive](h) { return h; } }", b"{ [Symbol.toStringTag]: \"T\" }", b"Symbol.hasInstance",
+             b"Object.getOwnPropertySymbols(", b"Object.assign({}, ", b"Object.setPrototypeOf(", b"Object.is(-0, 0)",
+             b"new Proxy({}, {})", b"new Proxy(function () {}, { apply: function (t, h, a) { return a; } })",
+             b"new Proxy({}, { get: function (t, k, r) { return r; } })", b"new Proxy([], { ownKeys: function () { return [\"a\", \"a\"]; } })",
+             b"var r = Proxy.revocable({}, {}); r.revoke(); r.proxy", b"Object.preventExtensions(new Proxy({}, { preventExtensions: function () { return true; } }))",
+             b"var p = {}; for (var i = 0; i < 1e5; i++) p = new Proxy(p, {}); p.x",
+             b"Object.setPrototypeOf(Object.prototype, new Proxy({}, {}))",
+             b"Reflect.ownKeys(", b"Reflect.apply(", b"Reflect.construct(", b"Reflect.get(", b"Reflect.set(", b"Reflect.defineProperty(",
+             b"Reflect.getPrototypeOf(", b"Reflect.setPrototypeOf({}, null)", b"Reflect.has(", b"Reflect.deleteProperty("]
 
 # AcroForm JavaScript: Acrobat's objects and the AForm functions.
 ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'this.getField("a.0")', b"event.value = ",
