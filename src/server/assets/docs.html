@@ -488,11 +488,14 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           <code>with</code>, <code>eval</code>, <code>JSON</code>, regular expressions as the specification
           has them (with the <code>y</code>, <code>s</code> and <code>u</code> flags of later editions),
           and every built-in object and method of the specification. Of ES2015 it has arrow functions,
-          template literals (tagged too), <code>let</code> and <code>const</code>,
-          <code>for</code>&hellip;<code>of</code> over arrays, strings and their <code>keys()</code>,
-          <code>values()</code> and <code>entries()</code>, default and rest parameters, spread,
-          destructuring, and shorthand properties and methods; not classes, generators, symbols, modules,
-          or the newer built-in objects (<code>Map</code>, <code>Promise</code>&hellip;).
+          template literals (tagged too), <code>let</code> and <code>const</code>, generators
+          (<code>function*</code>, <code>*method()</code>, <code>yield</code> and <code>yield*</code>),
+          <code>for</code>&hellip;<code>of</code> over arrays, strings, generators and the
+          <code>keys()</code>, <code>values()</code> and <code>entries()</code> of arrays, default and
+          rest parameters, spread, destructuring, and shorthand properties and methods; not classes,
+          symbols, modules, or the newer built-in objects (<code>Map</code>, <code>Promise</code>&hellip;).
+          A generator left suspended keeps its place for later runs of the same document, and what it
+          does when resumed counts against the limits of that run.
           <code>localeCompare</code> finds canonically equivalent strings equal.
           Acrobat's <code>util.printd</code>, <code>printx</code>, <code>printf</code> and
           <code>scand</code>, <code>console.println</code> and <code>app.alert</code> (a note) are there too.
