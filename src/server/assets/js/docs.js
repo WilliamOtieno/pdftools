@@ -23,8 +23,8 @@ const EDITOR = {
       [
         'Fill form',
         '{F}',
-        'Type into the form fields on the page; each change is saved as you go. In an XFA form, the change and exit scripts of the field run, and buttons with click scripts can be clicked; ' +
-          'the fields of an XFA-only form, and its buttons (such as Add row), are listed in the Form tab instead (see XFA forms).',
+        "Type into the form fields on the page; each change is saved as you go. Push buttons can be clicked, and the form's scripts run as in a viewer (see Form scripts). " +
+          'In an XFA form, the change and exit scripts of the field run, and buttons with click scripts can be clicked; an XFA-only form is drawn from its template, and you fill it in on the page (see XFA forms).',
       ],
       [
         'Prepare form',

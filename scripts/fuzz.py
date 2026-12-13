@@ -15,8 +15,12 @@ certificates, put in a DSS added to signed fixtures, for signatures
 (offline: --online is never used), --kind script the FormCalc and
 JavaScript in the XFA fixtures' scripts and the activities of their
 events (rewrapped in a valid PDF), for fill (also clicking buttons that
-add and remove subform instances) and xfa import, --kind jpx the JPEG
-2000 fixtures
+add and remove subform instances) and xfa import, --kind acrojs the
+JavaScript of the AcroForm fixtures' field, page and document actions
+(tests/fixtures/acroform), for fill (with and without --answers), pdftk
+fill_form, and the editor's form events (a server is started for each
+mutant, which gets the events of each of its fields and pages, a fill,
+and the timers its scripts set), --kind jpx the JPEG 2000 fixtures
 (tests/fixtures/images/jpx), each mutant drawn by a small PDF at two
 sizes (full and reduced resolution) with one of several image
 dictionaries (/SMaskInData, /ColorSpace overrides, masks), for render,
@@ -43,6 +47,8 @@ import argparse
 import base64
 import ctypes
 import hashlib
+import http.client
+import json
 import os
 import random
 import re
@@ -125,6 +131,13 @@ KINDS = {
         ["render", "{in}", "-o", "{out}/n.png", "--dpi", "5", "--pages", "1", "--no-scripts"],
         ["flatten", "{in}", "-o", "{out}/f.pdf"],
         ["xfa", "layout", "{in}"],
+    ]),
+    "acrojs": (".pdf", [
+        ["fill", "{in}", "{acrojson}", "-o", "{out}/a.pdf"],
+        ["fill", "{in}", "{acrojson}", "--flatten", "-o", "{out}/a.pdf"],
+        ["fill", "{in}", "{acrojson}", "--answers", '["No", "Ann", null, 2, "Yes", ""]', "-o", "{out}/a.pdf"],
+        ["pdftk", "{in}", "fill_form", "{acrojson}", "output", "{out}/p.pdf"],
+        ["@events", "{in}"],
     ]),
     "pem": (".pem", [
         ["sign", "{plain}", "--cert", "{in}", "--key", "{key}", "-o", "{out}/s.pdf"],
@@ -254,6 +267,42 @@ ACTIVITIES = [b"click", b"change", b"enter", b"exit", b"full", b"initialize", b"
               b"postSave", b"docReady", b"ready", b"mouseDown", b"preOpen", b"validationState", b"calculate", b"x",
               b"preSubmit", b"postSubmit", b"preExecute", b"postExecute", b"prePrint", b"preSign", b"docClose"]
 ACTIVITY_RE = re.compile(rb'activity="[^"]*"')
+
+# AcroForm JavaScript: Acrobat's objects and the AForm functions.
+ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'this.getField("a.0")', b"event.value = ",
+                 b"event.value", b"event.rc = false;", b"event.change", b"event.willCommit", b"event.target.",
+                 b"event.source.", b".value = ", b".valueAsString", b'.setItems([["One", "1"], "Two", [3]])',
+                 b".currentValueIndices = [0, 1];", b".checkThisBox(0, true);", b".textColor = color.red;",
+                 b".display = display.hidden;", b".textSize = 1e9;", b'.fillColor = ["CMYK", 2, -1];',
+                 b'.setAction("Calculate", "event.value = 1");', b'.setAction("MouseUp", "x()");',
+                 b'this.addScript("s", "app.alert(1)");', b'this.info.title = "x";', b"this.calculateNow();",
+                 b'this.resetForm(["qty1"]);', b"this.resetForm();", b"this.calculate = false;",
+                 b'this.submitForm({cURL: "http://x"});', b'app.launchURL("http://x");', b"this.print();",
+                 b'app.alert("m", 1, 2);', b'app.response("q");', b'app.setTimeOut("f()", 1);',
+                 b'util.printf("%,0.2f|%x|%s", ', b'util.printd("dd mmmm yyyy", ', b'util.printx("(999) 999-9999", ',
+                 b'util.scand("mm/dd/yyyy", ', b'AFNumber_Format(2, 0, 3, 0, "$", true);',
+                 b'AFNumber_Keystroke(2, 1, 0, 0, "EUR", false);', b"AFPercent_Format(1e9, 0);",
+                 b'AFDate_FormatEx("dd mmm yyyy HH:MM");', b'AFDate_KeystrokeEx("yyyy-mm-dd");', b"AFTime_Format(3);",
+                 b"AFSpecial_Format(3);", b'AFSpecial_KeystrokeEx("999-AAA-OOO");',
+                 b'AFSimple_Calculate("AVG", ["qty1", "qty2", "nope"]);', b"AFRange_Validate(true, -1, false, 0);",
+                 b'AFParseDateEx("31 feb", "dd mmm")', b"AFMakeNumber(", b"AFMergeChange(event)",
+                 b'color.convert(["RGB", 1, 0, 0], "CMYK")', b"this.getNthFieldName(-1)", b"this.numFields",
+                 b"function f(n) { return f(n + 1) } f(0);", b"for (;;) {}", b"while (1) this.getField(\"a\").value += \"xx\";",
+                 b"new Array(4294967295)", b"var s = \"x\"; while (1) s += s;", b"try {", b"} catch (e) {}",
+                 b"throw ", b"\\\\", b"\\)", b"\\(", b"\\n", b"null", b"undefined", b"NaN", b"1e308", b"-0", b";", b"{", b"}"]
+
+# Form data filled into AcroForm JavaScript mutants (the fixtures' fields).
+ACRO_JSON = (b'{"qty1": "3", "price1": "12.5", "qty2": "-2", "price2": "1,000.25", "date": "2/29/2024", '
+             b'"longdate": "5 March 2024", "time": "14:30", "zip": "12345", "zip4": "123456789", "phone": "5551234567", '
+             b'"ssn": "123-45-6789", "rate": "0.075", "balance": "-1234.5", "age": "130", "code": "abc", '
+             b'"email": "x@y", "agree": true, "a": "5", "qty": "3", "price": "2.5", "name": "Ann"}')
+
+# Events sent to the editor's server for --kind acrojs: for each field (the
+# first 12), then for each page (the first 3), then for the document.
+FIELD_EVENTS = ["Focus", "Keystroke", "MouseEnter", "MouseDown", "MouseUp", "MouseExit", "Blur"]
+DOC_EVENTS = ["WillSave", "DidSave", "WillPrint", "DidPrint", "WillClose"]
+KEYS = ["a", "1", "-", "12.5", ".", "x\u00e9", "", "0123456789" * 30]
+ANSWERS = [[], [4], ["Ann"], ["Ann", 4], [None, 3], [1, 1, 1, 2]]
 
 NUM_RE = re.compile(rb"\d+")
 SCRIPT_RE = re.compile(rb"(<script[^>]*>)(.*?)(</script>)", re.S)
@@ -432,6 +481,61 @@ def mutate_script(rng, xdp, seeds):
     return xdp
 
 
+# A JavaScript action's script: a PDF literal string after /JS.
+JS_RE = re.compile(rb"(/JS \()((?:\\.|[^\\()])*)(\))", re.S)
+OBJ_RE = re.compile(rb"(?:^|\n)(\d+) 0 obj\b")
+
+
+def mutate_acrojs(rng, pdf, seeds):
+    """Mutate the scripts of an AcroForm fixture (uncompressed, scripts in
+    /JS literal strings), then rebuild its cross-reference table."""
+    for _ in range(rng.choice((1, 1, 2, 4))):
+        scripts = list(JS_RE.finditer(pdf))
+        if not scripts:
+            return mutate(rng, pdf, seeds, ACROJS_TOKENS)
+        m = rng.choice(scripts)
+        body = m.group(2)
+        op = rng.randrange(5)
+        if op == 0:  # another script's text
+            others = list(JS_RE.finditer(rng.choice(seeds)))
+            if others:
+                body = rng.choice(others).group(2)
+        elif op in (1, 2):  # tokens
+            body = bytearray(body)
+            for _ in range(rng.choice((1, 2, 5))):
+                pos = rng.randrange(len(body) + 1)
+                body[pos:pos] = rng.choice(ACROJS_TOKENS)
+            body = bytes(body)
+        else:  # bytes
+            body = mutate(rng, body or b" ", [body or b" "], ACROJS_TOKENS)
+        # Keep the string a string: escape what would end it.
+        body = re.sub(rb"(?<!\\)([()])", rb"\\\1", body)
+        if body.endswith(b"\\") and not body.endswith(b"\\\\"):
+            body += b" "
+        pdf = pdf[:m.start()] + m.group(1) + body + m.group(3) + pdf[m.end():]
+    return fix_xref(pdf)
+
+
+def fix_xref(pdf):
+    """The cross-reference table of a classic PDF made again for its objects."""
+    end = pdf.rfind(b"\nxref\n")
+    trailer = re.search(rb"trailer\s*(<<.*?>>)\s*startxref", pdf[end:], re.S) if end >= 0 else None
+    if not trailer:
+        return pdf
+    body = pdf[:end + 1]
+    offsets = {}
+    for m in OBJ_RE.finditer(body):
+        offsets[int(m.group(1))] = m.start(1)
+    size = max(offsets) + 1 if offsets else 1
+    out = bytearray(body)
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % size
+    for n in range(1, size):
+        out += (b"%010d 00000 n \n" % offsets[n]) if n in offsets else b"0000000000 65535 f \n"
+    out += b"trailer\n" + trailer.group(1) + b"\nstartxref\n%d\n%%%%EOF\n" % xref
+    return bytes(out)
+
+
 def xdp_of(pdf):
     """The XDP of an XFA fixture (its streams are not compressed): one
     stream, or the packets of an array joined."""
@@ -598,7 +702,7 @@ def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem,
     and (globals, (width, height)) for --kind jbig2."""
     exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
-            "script": (".pdf",), "xfa": (".pdf",), "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
+            "script": (".pdf",), "xfa": (".pdf",), "acrojs": (".pdf",), "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
     files = []
     for s in dirs:
         for root, _, names in os.walk(s):
@@ -632,6 +736,10 @@ def load_seeds(kind, binary, dirs, work):
             xdp = xdp_of(data)
             if xdp:
                 seeds.append((b"", xdp))
+        elif kind == "acrojs":
+            # The fixtures with JavaScript actions.
+            if JS_RE.search(data):
+                seeds.append((b"", data))
         elif kind == "revocation":
             if f.endswith(".pem"):
                 seeds += [(b"", d) for label, d in pem_parts(data) if label == b"CERTIFICATE"]
@@ -658,8 +766,105 @@ def load_seeds(kind, binary, dirs, work):
     return seeds
 
 
+def serve_events(binary, case_path, timeout, max_rss):
+    """Start the editor's server, open the case and send it the form events
+    of its fields, pages and document. A finding when the server dies, does
+    not answer in time, or grows above max_rss."""
+    errs = tempfile.TemporaryFile()
+    p = subprocess.Popen([binary, "serve", "--port", "0", "--quiet"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=errs)
+    argv = [binary, "@events", case_path]
+    start = time.monotonic()
+    rng = random.Random(case_path)
+
+    def finding(kind, why):
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+        errs.seek(0)
+        return (kind, argv, errs.read()[-4000:] + why.encode())
+
+    conn = None
+
+    def call(method, path, body=None, raw=None):
+        left = timeout - (time.monotonic() - start)
+        if left <= 0:
+            raise TimeoutError
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        # One connection, kept open: a connection a request would run the
+        # machine out of ports.
+        conn.timeout = left
+        if conn.sock:
+            conn.sock.settimeout(left)
+        conn.request(method, path, body=data, headers={"Content-Type": "application/json"})
+        r = conn.getresponse()
+        text = r.read()
+        if rss_of(p.pid) > max_rss:
+            raise MemoryError
+        return json.loads(text or b"null") if r.status < 300 else None
+
+    try:
+        line = p.stdout.readline().decode()
+        m = re.search(r"http://[^/\s]+:(\d+)/", line)
+        if not m:
+            return finding("crash", "\nthe server did not start")
+        conn = http.client.HTTPConnection("127.0.0.1", int(m.group(1)), timeout=timeout)
+        with open(case_path, "rb") as fh:
+            info = call("POST", "/api/docs?name=case.pdf", raw=fh.read())
+        if not info:
+            return None
+        doc = f"/api/docs/{info['id']}"
+        timers = set()
+
+        def event(body):
+            body["answers"] = rng.choice(ANSWERS)
+            r = call("POST", doc + "/events", body)
+            for t in (r or {}).get("script", {}).get("timers", []):
+                timers.add(t["id"])
+
+        event({"event": "Open"})
+        names = [a["widget"]["name"] for a in info.get("annotations", []) if a.get("widget")][:12]
+        for name in names:
+            for ev in FIELD_EVENTS:
+                body = {"event": ev, "field": name}
+                if ev == "Keystroke":
+                    body.update(value=rng.choice(KEYS), change=rng.choice(KEYS), selStart=rng.randrange(3), selEnd=rng.randrange(3))
+                event(body)
+        for page in range(min(info.get("pageCount", 0), 3)):
+            event({"event": "PageOpen", "page": page})
+            event({"event": "PageClose", "page": page})
+        call("POST", doc + "/ops", {"ops": [{"op": "fill", "values": {n: rng.choice(KEYS[:6]) for n in names[:4]}}],
+                                    "interactive": True, "answers": rng.choice(ANSWERS)})
+        for ev in DOC_EVENTS:
+            event({"event": ev})
+        for t in sorted(timers)[:5]:
+            for _ in range(3):
+                event({"event": "Timer", "timer": t})
+        call("DELETE", doc)
+        if p.poll() is not None:
+            return finding("crash", f"\nexit {p.returncode}")
+        return None
+    except TimeoutError:
+        return finding("timeout", "")
+    except MemoryError:
+        return finding("memory", f"killed above {max_rss >> 20} MiB")
+    except (OSError, http.client.HTTPException) as e:  # the server is gone, or slow
+        time.sleep(0.05)
+        return finding("crash" if p.poll() is not None else "timeout", f"\n{e}")
+    finally:
+        if conn:
+            conn.close()
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        p.stdout.close()
+        errs.close()
+
+
 def run_one(args):
     binary, case_path, cmd, timeout, max_rss, fixed = args
+    if cmd[0] == "@events":
+        return serve_events(binary, case_path, timeout, max_rss)
     out = tempfile.mkdtemp(prefix="fz")
     argv = [binary]
     for a in cmd:
@@ -725,15 +930,15 @@ def main():
 
     ext, commands = KINDS[args.kind]
     fixed = {k: os.path.abspath(os.path.join(args.fixtures, v)) for k, v in FIXED.items()}
-    for name, body in (("xfajson", XFA_JSON), ("xfaxml", XFA_XML)):
-        fixed[name] = os.path.join(work, name.replace("xfa", "xfa.", 1))
+    for name, body in (("xfajson", XFA_JSON), ("xfaxml", XFA_XML), ("acrojson", ACRO_JSON)):
+        fixed[name] = os.path.join(work, {"xfajson": "xfa.json", "xfaxml": "xfa.xml", "acrojson": "acro.json"}[name])
         with open(fixed[name], "wb") as fh:
             fh.write(body)
     seeds = load_seeds(args.kind, binary, args.seeds or [args.fixtures], work)
     if not seeds:
         sys.exit("no seeds found")
     tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS,
-              "script": SCRIPT_TOKENS, "xfa": LAYOUT_TOKENS, "pem": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
+              "script": SCRIPT_TOKENS, "xfa": LAYOUT_TOKENS, "acrojs": ACROJS_TOKENS, "pem": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
     bases = dss_bases(args.fixtures) if args.kind == "revocation" else []
     raw = [d for _, d in seeds]
     print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
@@ -752,6 +957,8 @@ def main():
                     data = wrap_xdp(mutate_script(rng, data, raw))
                 elif args.kind == "xfa":
                     data = wrap_xdp(mutate_layout(rng, data, raw))
+                elif args.kind == "acrojs":
+                    data = mutate_acrojs(rng, data, raw)
                 else:
                     if args.kind == "jbig2" and rng.randrange(3) == 0:
                         data = jbig2_flip(rng, data)

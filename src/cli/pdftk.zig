@@ -340,9 +340,17 @@ fn execute(ctx: *Ctx, cmd: *Command) !void {
     if (common.eql(op, "fill_form")) {
         if (cmd.op_args.items.len != 1) return ctx.fail("fill_form takes one FDF, XFDF or JSON file (or -)", .{});
         const data = try ctx.readInput(cmd.op_args.items[0]);
-        // As pdftk, without running the scripts of an XFA form.
-        _ = pdf.forms.fillForm(first, gpa, data, .{ .need_appearances = cmd.need_appearances, .scripts = false }) catch |err|
+        // As pdftk, without running the scripts of an XFA form; the
+        // AcroForm's JavaScript runs (pdftools fill --no-scripts skips it),
+        // and its warnings (rejected values, script errors) are shown.
+        const path = cmd.inputs.items[0].path;
+        const report = pdf.forms.fillForm(first, gpa, data, .{
+            .need_appearances = cmd.need_appearances,
+            .xfa_scripts = false,
+            .file_name = if (common.eql(path, "-")) "document.pdf" else path,
+        }) catch |err|
             return ctx.fail("fill_form failed: {s}", .{@errorName(err)});
+        for (report.notes) |n| if (n.level == .warning) ctx.warn("{s}", .{n.text});
         return finish(ctx, cmd, first, null);
     }
     if (common.eql(op, "generate_fdf")) {

@@ -97,6 +97,7 @@ export class Tools {
     this.image = null;
     /** True while a page's layers are rebuilt, so inputs removed then do not send their value. */
     this.rebuilding = false;
+    this.restoring = false;
     try {
       this.signature = JSON.parse(localStorage.getItem('pdftools.signature') || 'null');
     } catch {
@@ -216,9 +217,10 @@ export class Tools {
     if (!info?.annotations) return;
     const anns = info.annotations.filter((a) => a.page === v.index);
     const widgets = anns.filter((a) => a.widget && !a.hidden && FILLABLE.has(a.widget.kind));
-    // Buttons of an XFA form with click scripts can be clicked when filling.
-    const buttons = anns.filter((a) => a.widget && !a.hidden && a.widget.kind === 'button' && this.app.xfaClickable(a.widget.name));
-    if (this.tool === 'form') this.decorateForm(v, widgets.concat(buttons));
+    // Fill form also has the push buttons with an action, or (in an XFA
+    // form) a click script, to click.
+    const clickable = (w) => w.kind === 'button' && (w.actions?.length || this.app.xfaClickable(w.name));
+    if (this.tool === 'form') this.decorateForm(v, anns.filter((a) => a.widget && !a.hidden && (FILLABLE.has(a.widget.kind) || clickable(a.widget))));
     else if (this.tool !== 'prepare') this.decorateFields(v, widgets);
     for (const a of anns) {
       if (a.hidden || SKIP_SUBTYPES.has(a.subtype)) continue;
@@ -459,7 +461,8 @@ export class Tools {
         input.value = w.value || '';
         input.style.fontSize = `${fs}px`;
         this.sendValue(input, w);
-      } else if (w.kind === 'button') {
+      } else if (w.kind === 'button' && this.app.xfaClickable(w.name)) {
+        // An XFA form's button: its click script runs on the server.
         const f = this.app.xfaClickable(w.name);
         input = el('button', { type: 'button', class: 'xfa-button', title: `${f?.label || w.name}: runs the form's click script` });
         input.addEventListener('click', () => this.app.xfaClick(w.name));
@@ -469,12 +472,20 @@ export class Tools {
           const sig = this.signature || (await this.newSignature());
           if (sig) this.app.placeImage(a.page, a.rect, sig.dataUrl, 'Signature');
         });
+      } else if (w.kind === 'button') {
+        // The page shows the button; a click runs its action (formevents.js).
+        input = el('button', { type: 'button', class: 'push-field', title: w.caption || title, 'aria-label': w.caption || title });
       } else continue;
       input.classList.add('form-input');
       if (w.flags & FF_REQUIRED) input.classList.add('required');
       if (w.read_only) input.disabled = true;
       Object.assign(input.style, style);
       Object.assign(input.dataset, { page: String(a.page), index: String(a.index) });
+      // The form's scripts for focus, blur, the mouse and keystrokes.
+      // (An XFA button's click runs its XFA script only.)
+      if (w.actions?.length && !input.classList.contains('xfa-button')) this.app.formEvents?.bind(input, { field: w.name, page: a.page, index: a.index, kind: w.kind, events: w.actions });
+      // Out of focus, a field with a format script shows its formatted text.
+      if (w.kind === 'text' && !w.password && w.actions?.includes('F')) this.app.formEvents?.formatted(input, w.name, w.value || '', this.app.info?.display?.[w.name]);
       v.formLayer.append(input);
     }
   }
@@ -483,11 +494,15 @@ export class Tools {
    *  text put back after a rebuild fires no change event. */
   sendValue(input, w) {
     let sent = w.value || '';
+    // The value typed, not the formatted text a field may show (formevents.js).
+    const value = () => this.app.formEvents?.rawValue(input) ?? input.value;
     const send = async () => {
-      if (this.rebuilding || input.value === sent) return;
+      // The keystroke scripts see what was typed first.
+      await this.app.formEvents?.idle(input);
+      if (this.rebuilding || value() === sent) return;
       const prev = sent;
-      sent = input.value;
-      if (!(await this.app.fillFields({ [w.name]: input.value }))) sent = prev;
+      sent = value();
+      if (!(await this.app.fillFields({ [w.name]: sent }))) sent = prev;
     };
     input.addEventListener('change', send);
     input.addEventListener('blur', send);
@@ -525,8 +540,22 @@ export class Tools {
     const e = v.formLayer.querySelector(`.form-input[data-index="${f.index}"]`);
     if (!e) return;
     if (f.value != null) e.value = f.value;
-    e.focus({ preventScroll: true });
+    // The input had the focus already: no focus event for the form's scripts.
+    this.restoring = true;
+    try {
+      e.focus({ preventScroll: true });
+    } finally {
+      this.restoring = false;
+    }
     if (f.start != null) e.setSelectionRange(f.start, f.end);
+  }
+
+  /** Focus the Fill form input of field `name` (a script's setFocus). */
+  focusField(name) {
+    const a = this.app.info?.annotations?.find((x) => x.widget?.name === name && !x.hidden);
+    if (!a) return;
+    if (this.app.viewer.current !== a.page) this.app.viewer.scrollToPage(a.page);
+    document.querySelector(`.formLayer .form-input[data-page="${a.page}"][data-index="${a.index}"]`)?.focus({ preventScroll: true });
   }
 
   // Pointer interaction

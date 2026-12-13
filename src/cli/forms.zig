@@ -14,20 +14,27 @@ pub const fields_usage =
 ;
 pub const fill_usage =
     \\usage: pdftools fill <in.pdf> <data.fdf|data.xfdf|data.json|-> [-o out.pdf] [--flatten]
-    \\         [--need-appearances] [--drop-xfa] [--no-scripts] [--click FIELD]
+    \\         [--need-appearances] [--drop-xfa] [--no-scripts] [--answers JSON] [--click FIELD]
     \\         [--import-data FILE] [--export-data FILE] [--password PW]
     \\  data format is detected from content; JSON: {"name": "text" | true | false | ["a","b"]}
+    \\  the form's scripts run, sandboxed, with notes on stderr; --no-scripts skips them
+    \\  AcroForm JavaScript: the document's scripts first; each value goes through its
+    \\  field's keystroke and validate scripts (a value they reject is not set), then the
+    \\  calculations run in the form's order and format scripts set the text shown;
+    \\  a fill is not interactive: alerts are notes, answered with their first button (OK,
+    \\  Yes), app.response with null, unless --answers gives answers to the questions in
+    \\  order (e.g. '["No", "Jane"]'); timers set by scripts do not fire
     \\  XFA forms: the values also go into the XFA form data; XFA-only fields are named as
     \\  'pdftools fields' lists them ([0] may be left out); --drop-xfa removes the XFA instead
-    \\  the XFA form's scripts then run (FormCalc and JavaScript, sandboxed), as when it is
-    \\  opened, filled in and saved: initialize, docReady; then for each field given, in
-    \\  document order, enter, change (when the value differs), exit (and click for check
-    \\  boxes and radio buttons); --click FIELD then clicks a button (its click event runs;
-    \\  a submit, execute or signData button runs preSubmit/postSubmit, preExecute/postExecute
-    \\  or preSign/postSign around what it would do, which is not done: nothing is sent);
-    \\  then calculations, validations, preSave and postSave. Notes go to stderr;
-    \\  --no-scripts skips the scripts. When a script calls xfa.host.importData, the data in
-    \\  --import-data FILE is imported once the scripts have run (as 'pdftools xfa import');
+    \\  the XFA form's scripts run (FormCalc and JavaScript) in place of the AcroForm's,
+    \\  as when it is opened, filled in and saved: initialize, docReady; then for each
+    \\  field given, in document order, enter, change (when the value differs), exit (and
+    \\  click for check boxes and radio buttons); --click FIELD then clicks a button (its
+    \\  click event runs; a submit, execute or signData button runs preSubmit/postSubmit,
+    \\  preExecute/postExecute or preSign/postSign around what it would do, which is not
+    \\  done: nothing is sent); then calculations, validations, preSave and postSave.
+    \\  When a script calls xfa.host.importData, the data in --import-data FILE is
+    \\  imported once the scripts have run (as 'pdftools xfa import');
     \\  xfa.host.exportData writes the data to --export-data FILE (as 'pdftools xfa export')
     \\  a dynamic (XFA-only) form gets the subform instances the values name (Item[3]),
     \\  and its scripts may add and remove instances; a static form's instances are fixed
@@ -128,6 +135,9 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
             import_path = try a.value(ctx, f);
         } else if (common.eql(f, "--export-data")) {
             export_path = try a.value(ctx, f);
+        } else if (common.eql(f, "--answers")) {
+            opts.answers = parseAnswers(ctx.arena, try a.value(ctx, f)) catch
+                return ctx.fail("fill: --answers takes a JSON array of answers (\"Yes\", \"No\", \"Cancel\", text or null), at most {d}", .{pdf.acrojs.max_answers});
         } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
             password = try a.value(ctx, f);
         } else return ctx.fail("fill: unknown option {s}", .{f});
@@ -136,6 +146,8 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
     if (a.positional.items.len != 2) return ctx.fail("{s}", .{fill_usage});
     const in_path = a.positional.items[0];
     const data_path = a.positional.items[1];
+    // Scripts see the file's name (doc.documentFileName), without its directories.
+    if (!common.eql(in_path, "-")) opts.file_name = in_path;
     if (common.eql(in_path, "-") and common.eql(data_path, "-")) return ctx.fail("fill: the PDF and the form data cannot both come from stdin", .{});
     const data = try ctx.readInput(data_path);
     const doc = try ctx.openPdf(in_path, password);
@@ -188,6 +200,15 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
     };
     if (draw_xfa) try flattenXfa(ctx, doc, "fill", opts.scripts);
     try ctx.savePdf(doc, output, .{});
+}
+
+/// --answers: a JSON array, one answer for each question the AcroForm
+/// scripts ask, in order: a button of a Yes/No or OK/Cancel alert ("Yes",
+/// "No", "OK", "Cancel", or its number 1 OK, 2 Cancel, 3 No, 4 Yes), the
+/// text of an app.response, or null to cancel one.
+fn parseAnswers(a: std.mem.Allocator, text: []const u8) ![]const pdf.acrojs.Answer {
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, text, .{});
+    return (try pdf.acrojs.answersFromJson(a, v)) orelse error.InvalidAnswers;
 }
 
 /// What the scripts of an XFA form reported, on stderr.

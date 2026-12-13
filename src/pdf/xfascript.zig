@@ -833,7 +833,7 @@ const Runner = struct {
                 if (l.len == 1) return r.canonical(a, n, .{ .ref = l[0] });
                 return "";
             },
-            .method, .script => return "",
+            .method, .script, .array, .object => return "",
         }
     }
 

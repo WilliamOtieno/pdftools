@@ -559,6 +559,11 @@ select.form-input option { background: var(--paper); color: var(--page-ink); }
 /* An XFA button: its own appearance shows through. */
 .formLayer .xfa-button { background: transparent; border-color: transparent; cursor: pointer; }
 .formLayer .xfa-button:hover { border-color: var(--sel-line); background: var(--accent-soft); }
+/* A push button: the page draws it, the input only takes the clicks. */
+.formLayer .push-field, .formLayer .push-field:focus { background: transparent; border-color: transparent; cursor: pointer; }
+.formLayer .push-field:hover { border-color: var(--sel-line); }
+.formLayer .push-field:active { background: color-mix(in srgb, var(--sel) 18%, transparent); }
+.modal .script-message { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* PDF.js text layer (from pdfjs-dist web/pdf_viewer.css) */
 .textLayer {

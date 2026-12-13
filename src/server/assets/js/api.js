@@ -46,7 +46,9 @@ export const api = {
     const res = await check(await fetch(`/api/docs/${id}/pdf?v=${version}`, { cache: 'no-store' }));
     return new Uint8Array(await res.arrayBuffer());
   },
-  ops: (id, ops, version) => json('POST', `/api/docs/${id}/ops`, { ops, version }),
+  ops: (id, ops, version, extra) => json('POST', `/api/docs/${id}/ops`, { ops, version, ...extra }),
+  /** A form event (focus, a click, a keystroke...): the form's scripts run on the server. */
+  event: (id, body) => json('POST', `/api/docs/${id}/events`, body),
   undo: (id) => json('POST', `/api/docs/${id}/undo`),
   redo: (id) => json('POST', `/api/docs/${id}/redo`),
   text: (id, page) => json('GET', `/api/docs/${id}/text${page == null ? '' : `?page=${page}`}`),
