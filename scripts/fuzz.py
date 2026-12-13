@@ -309,7 +309,16 @@ JS_TOKENS = [b"get x() { return this.x; }", b"set x(v) { this.x = v; }", b"Objec
              b"Object.getPrototypeOf(function* () {}).constructor(\"a\", \"yield a\")(1).next()",
              b"var gs = []; for (var i = 0; i < 1e5; i++) { var q = (function* () { yield i; })(); q.next(); gs.push(q); }",
              b"function* r() { yield* r(); } r().next();", b"(function* () { var x = yield; yield x; })()",
-             b"var [p = yield, ...q] = ", b"switch (yield) { case yield: }"]
+             b"var [p = yield, ...q] = ", b"switch (yield) { case yield: }",
+             # Collections and promises
+             b"new Map([[1, 2], [NaN, 3]])", b"new Set([1, 1, -0, 0])", b"new WeakMap([[{}, 1]])", b"new WeakSet([{}])",
+             b".set(NaN, 1)", b".delete(-0)", b".forEach(function (v, k, m) { m.delete(k); m.set(k + 1, v); })",
+             b"for (var [k, v] of new Map([[1, 2]])) ", b"[...new Set('abc').entries()]", b"Map.prototype.get.call(new Set(), 1)",
+             b"var m = new Map(); for (var i = 0; i < 1e5; i++) m.set(i, i);",
+             b"Promise.resolve(1).then(function (v) { return v + 1; })", b"new Promise(function (res, rej) { rej(1); }).catch(String)",
+             b"Promise.all([1, Promise.resolve(2), { then: function (r) { r(3); } }])", b"Promise.race([])",
+             b"(function f() { Promise.resolve().then(f); })();", b"Promise.resolve({ get then() { throw 1; } })",
+             b"Promise.prototype.then.call(Object.create(Promise.prototype))", b"new Promise(function (r) { r(r); })"]
 
 # AcroForm JavaScript: Acrobat's objects and the AForm functions.
 ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'this.getField("a.0")', b"event.value = ",
