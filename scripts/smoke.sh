@@ -174,8 +174,15 @@ expect "fill --click (remerge)" "<Merged>merged again with 2 row(s)</Merged>" "$
 # What scripts change in how the form looks is kept (restoreState auto)
 # and is back when the form opens again.
 "$bin" fill "$state" "$out/none.json" --click form1.Change -o "$out/state1.pdf" 2> /dev/null
+sum=$("$bin" xfa export "$out/state1.pdf" --xdp | sed -n 's/.*<form checksum="\([A-Za-z0-9+/=]*\)".*/\1/p')
+expect "fill (form state checksum)" 28 "${#sum}"
 "$bin" fill "$out/state1.pdf" "$out/actions.json" -o "$out/state2.pdf" 2> /dev/null
 expect "fill (form state restored)" "<Seen>hidden, readOnly, 3 choices, kept in the form state</Seen>" "$("$bin" xfa export "$out/state2.pdf" | grep -o '<Seen>[^<]*</Seen>')"
+# New data without scripts gets a new checksum: the state is still restored.
+printf '{"form1.Name": "bob"}' > "$out/state.json"
+"$bin" fill "$out/state2.pdf" "$out/state.json" --no-scripts -o "$out/state3.pdf" 2> /dev/null
+"$bin" fill "$out/state3.pdf" "$out/none.json" -o "$out/state4.pdf" 2> /dev/null
+expect "fill (form state after new data)" "<Seen>hidden, readOnly, 3 choices, kept in the form state</Seen>" "$("$bin" xfa export "$out/state4.pdf" | grep -o '<Seen>[^<]*</Seen>')"
 
 # Prototypes (use, usehref) and data in XML attributes.
 expect "fields (XFA prototypes)" "form1[0].Name[0] form1[0].Email[0] form1[0].Home[0].Street[0] form1[0].Home[0].City[0] form1[0].Work[0].Street[0] form1[0].Work[0].City[0] form1[0].Total[0] form1[0].Customer[0].Id[0] form1[0].Customer[0].Level[0]" "$("$bin" fields "$prototypes" | tr -d '\r' | sed -n 's/^FieldName: //p' | tr '\n' ' ' | sed 's/ $//')"

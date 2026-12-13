@@ -4155,7 +4155,9 @@ test "the form state is saved with restoreState auto and restored on open" {
     const data = try xfa.exportXml(doc, gpa, true);
     defer gpa.free(data);
     try testing.expect(std.mem.indexOf(u8, data, "<Seen>hidden/unbound/Changed/0,0,255/2</Seen>") != null);
-    try testing.expect(std.mem.indexOf(u8, data, "<form xmlns=\"http://www.xfa.org/schema/xfa-form/2.8/\">") != null);
+    // The form packet, in the template's version, with its checksum.
+    const form = std.mem.indexOf(u8, data, "<form checksum=\"").?;
+    try testing.expect(std.mem.startsWith(u8, data[form + 44 ..], "\" xmlns=\"http://www.xfa.org/schema/xfa-form/3.3/\">"));
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const info = (try xfa.formInfo(doc, arena.allocator())).?;
@@ -4173,7 +4175,7 @@ test "the form state is saved with restoreState auto and restored on open" {
     _ = try xfa.fill(plain, gpa, &.{}, .{ .click = "form1.Go" });
     const xdp = try xfa.exportXml(plain, gpa, true);
     defer gpa.free(xdp);
-    try testing.expect(std.mem.indexOf(u8, xdp, "xfa-form/2.8") == null);
+    try testing.expect(std.mem.indexOf(u8, xdp, "xfa-form/") == null);
 }
 
 test "the data DOM: createNode, nodes, resolveNode, loadXML, saveXML" {

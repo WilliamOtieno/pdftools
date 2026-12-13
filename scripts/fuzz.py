@@ -260,6 +260,9 @@ XDP_TOKENS = [b' use="#TextBase"', b' usehref="#TextBase"', b' usehref=".#som($t
               b'<form xmlns="http://www.xfa.org/schema/xfa-form/2.8/"><subform name="form1"><field name="Note" presence="invisible">'
               b'<value><text>x</text></value><items><text>a</text></items><caption><value><text>C</text></value></caption></field>'
               b'<subform name="Rows"><instanceManager name="_Row"/><subform name="Row" w="1in"/></subform></subform></form>',
+              b'<form checksum="AAAAAAAAAAAAAAAAAAAAAAAAAAA=" xmlns="http://www.xfa.org/schema/xfa-form/3.3/">'
+              b'<subform name="form1"><field name="Note" presence="hidden"/></subform></form>',
+              b'<![CDATA[it\'s <x> & "y"]]>',
               b'<bind match="dataRef" ref="$.id"/>', b'<bind match="global"/>', b' id="a1" Level="x"']
 
 # Event activities, for --kind script.
