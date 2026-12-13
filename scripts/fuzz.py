@@ -61,10 +61,12 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 
 # Each entry: arguments after the binary; {in} is the input, {out} a temp dir.
+# Commands that read XFA forms read template fragments under the fixtures
+# (--fragments), not beside the mutants.
 COMMANDS = [
     ["info", "{in}"],
     ["pdftk", "{in}", "dump_data"],
-    ["fields", "{in}"],
+    ["fields", "{in}", "--fragments", "{fragments}"],
     ["text", "{in}"],
     ["content", "{in}"],
     ["unpack", "{in}", "--list"],
@@ -74,11 +76,11 @@ COMMANDS = [
     ["merge", "-o", "{out}/m.pdf", "{in}", "{in}"],
     ["split", "{in}", "-o", "{out}/p_%d.pdf"],
     ["rotate", "{in}", "90", "-o", "{out}/r.pdf"],
-    ["flatten", "{in}", "-o", "{out}/fl.pdf"],
+    ["flatten", "{in}", "-o", "{out}/fl.pdf", "--fragments", "{fragments}"],
     ["unpack", "{in}", "-d", "{out}/u"],
-    ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "20"],
-    ["xfa", "export", "{in}", "--xdp"],
-    ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf"],
+    ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "20", "--fragments", "{fragments}"],
+    ["xfa", "export", "{in}", "--xdp", "--fragments", "{fragments}"],
+    ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf", "--fragments", "{fragments}"],
 ]
 
 # Fixed inputs ({form}, {plain}, ...) are paths under the fixtures directory.
@@ -89,6 +91,7 @@ FIXED = {
     "cert": "sign/signer-ec.pem",
     "key": "sign/signer-ec.key",
     "ca": "sign/ca.pem",
+    "fragments": "xfa",
 }
 
 # Each kind: file extension of the mutants and the commands run on them.
@@ -115,22 +118,22 @@ KINDS = {
         ["fill", "{form}", "{in}", "--flatten", "-o", "{out}/f.pdf"],
     ]),
     "script": (".pdf", [
-        ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf"],
-        ["fill", "{in}", "{xfajson}", "--click", "form1.AddRow", "-o", "{out}/c.pdf"],
-        ["fill", "{in}", "{xfajson}", "--click", "form1.Items.Item[1].Remove", "-o", "{out}/r.pdf"],
-        ["fill", "{in}", "{xfajson}", "--click", "form1.Remerge", "-o", "{out}/m.pdf"],
-        ["fill", "{in}", "{xfajson}", "--click", "form1.Send", "-o", "{out}/s.pdf"],
-        ["fill", "{in}", "{xfajson}", "--click", "form1.Change", "-o", "{out}/t.pdf"],
-        ["fill", "{in}", "{xfajson}", "--click", "form1.Import", "--import-data", "{xfaxml}", "-o", "{out}/d.pdf"],
-        ["fill", "{in}", "{xfajson}", "--click", "form1.Export", "--export-data", "{out}/e.xml", "-o", "{out}/e.pdf"],
-        ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf"],
-        ["fields", "{in}"],
+        ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.AddRow", "-o", "{out}/c.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Items.Item[1].Remove", "-o", "{out}/r.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Remerge", "-o", "{out}/m.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Send", "-o", "{out}/s.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Change", "-o", "{out}/t.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Import", "--import-data", "{xfaxml}", "-o", "{out}/d.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Export", "--export-data", "{out}/e.xml", "-o", "{out}/e.pdf", "--fragments", "{fragments}"],
+        ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf", "--fragments", "{fragments}"],
+        ["fields", "{in}", "--fragments", "{fragments}"],
     ]),
     "xfa": (".pdf", [
-        ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "5"],
-        ["render", "{in}", "-o", "{out}/n.png", "--dpi", "5", "--pages", "1", "--no-scripts"],
-        ["flatten", "{in}", "-o", "{out}/f.pdf"],
-        ["xfa", "layout", "{in}"],
+        ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "5", "--fragments", "{fragments}"],
+        ["render", "{in}", "-o", "{out}/n.png", "--dpi", "5", "--pages", "1", "--no-scripts", "--fragments", "{fragments}"],
+        ["flatten", "{in}", "-o", "{out}/f.pdf", "--fragments", "{fragments}"],
+        ["xfa", "layout", "{in}", "--fragments", "{fragments}"],
     ]),
     "acrojs": (".pdf", [
         ["fill", "{in}", "{acrojson}", "-o", "{out}/a.pdf"],
@@ -251,10 +254,16 @@ SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { ret
                  b"while (1) xfa.form.remerge();", b"xfa.host.importData();", b"xfa.host.exportData(\"x\", 0);",
                  b"xfa.host.print(1, \"0\", \"0\", 0, 1, 0, 0, 0);", b"xfa.host.gotoURL(\"http://x\");"]
 
-# Template and form packet pieces, for --kind script: prototypes, the
-# saved form state, data attributes.
+# Template and form packet pieces, for --kind script: prototypes (also in
+# fragment files, under the fixtures or refused), the saved form state,
+# data attributes.
 XDP_TOKENS = [b' use="#TextBase"', b' usehref="#TextBase"', b' usehref=".#som($template.form1.#proto.Address)"',
               b' use="$template.form1.#proto.Address"', b' use="#Big"', b' usehref="lib.xdp#x"', b' id="TextBase"',
+              b' usehref="fragments/lib.xdp#TextBase"', b' usehref="fragments/lib.xdp#som($template.#subform.Address)"',
+              b' usehref="fragments/parts/contact.xdp#ContactId"', b' usehref="fragments/../fragments/lib.xdp#Address"',
+              b' usehref="fragments/missing.xdp#x"', b' usehref="fragments.pdf#x"', b' usehref="../x.xdp#a"',
+              b' usehref="%2e%2e/x.xdp#a"', b' usehref="http://127.0.0.1/x.xdp#a"', b' usehref="/etc/hosts#x"',
+              b' usehref="C:\\x.xdp#y"', b' usehref="\\\\host\\share\\x.xdp#y"', b' usehref="fragments/lib.xdp"',
               b'<proto><field id="L1" use="#L2"/><field id="L2" use="#L1"/><subform id="S" use="#S"><field/></subform></proto>',
               b' restoreState="auto"', b' presence="hidden"', b' access="readOnly"',
               b'<form xmlns="http://www.xfa.org/schema/xfa-form/2.8/"><subform name="form1"><field name="Note" presence="invisible">'
