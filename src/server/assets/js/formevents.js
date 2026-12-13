@@ -22,6 +22,15 @@ import { api as defaultApi } from './api.js';
 import * as dialogs from './dialogs.js';
 import { el } from './util.js';
 
+/**
+ * The status line after undo or redo (`verb`, the step's label): with the
+ * reply's notes, which say when the form scripts' state of that step was
+ * not kept (too large, or dropped to save memory).
+ */
+export function stepStatus(verb, label, notes) {
+  return `${verb}: ${label || 'edit'}${notes?.length ? ` (${notes.join('; ')})` : ''}`;
+}
+
 /** The DOM events that stand for the field events, by /AA key. */
 export const DOM_EVENTS = {
   Fo: ['focus', 'Focus'],

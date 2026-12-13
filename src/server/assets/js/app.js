@@ -7,7 +7,7 @@ import { Viewer, loadPdf, destroyPdf, printDocument } from './viewer.js';
 import { Thumbs } from './thumbs.js';
 import { Tools, TOOL_INFO, FIELD_TYPES, imageRect } from './tools.js';
 import { ContentEditor } from './content.js';
-import { FormEvents } from './formevents.js';
+import { FormEvents, stepStatus } from './formevents.js';
 import { Panels } from './panels.js';
 import * as dialogs from './dialogs.js';
 import { $, $$, el, formatBytes, hydrateIcons, icon, isTyping, loadImage, pickFile, readFile, saveBlob, toast } from './util.js';
@@ -223,7 +223,7 @@ class App {
         this.tools.selected = null;
         await this.load(this.docId, { keepScroll: true, info });
         this.formEvents.moved(info);
-        this.status(`Undid: ${info.redoLabel || 'edit'}`);
+        this.status(stepStatus('Undid', info.redoLabel, info.notes));
       } catch (err) {
         this.error(err);
       }
@@ -239,7 +239,7 @@ class App {
         this.tools.selected = null;
         await this.load(this.docId, { keepScroll: true, info });
         this.formEvents.moved(info);
-        this.status(`Redid: ${info.undoLabel || 'edit'}`);
+        this.status(stepStatus('Redid', info.undoLabel, info.notes));
       } catch (err) {
         this.error(err);
       }
