@@ -7,6 +7,7 @@
 //   willPrint, didPrint    around printing
 //   willSign, didSign      around signing a document (a signing dialog
 //                          calls these two)
+//   didOpen                once a document is opened (shown the first time)
 //   willClose              before a document is closed
 // Handlers registered with onViewerEvent run in turn (async); one that
 // answers {cancel: true} to a will* event stops the action.

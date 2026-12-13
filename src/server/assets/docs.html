@@ -580,8 +580,12 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           loads them: a field reaches one through a data reference (<code>&lt;bind match="dataRef"
           ref="$.id"/&gt;</code> for <code>&lt;Customer id="C-42"&gt;</code>) or by being a global field of
           that name (normal binding passes them over), and filling it writes the attribute.</p>
-        <p>In the editor, filling a field of an XFA form runs its events, as above, and the page and the Form
-          tab show the result. The pages of an XFA-only form are drawn from the form (by PDF.js's XFA layer),
+        <p>When the editor opens a document with an XFA form, the scripts a viewer runs on opening it run once
+          (<code>initialize</code>, <code>indexChange</code>, calculations, <code>ready</code> and
+          <code>docReady</code>; the <code>xfa_open</code> op), so the form shows what they set, a saved form
+          state included; what they change is one revision (Form opened), and none is made when they change
+          nothing. Filling a field of an XFA form runs its events, as above, and the page and the Form tab show
+          the result. The pages of an XFA-only form are drawn from the form (by PDF.js's XFA layer),
           not from the PDF's placeholder page: its fields can be filled and its buttons clicked there, each
           change runs as a <code>fill</code> or <code>xfa_click</code> op, and the pages are drawn again
           from the new data (with added or removed rows), showing what the scripts set. The Form tab switches

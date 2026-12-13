@@ -1059,6 +1059,9 @@ const ApplyCtx = struct {
     select: ?annots.Location = null,
     requests: std.ArrayList(pdf.xfa.Request) = .empty,
     cancelled: bool = false,
+    /// Ops that left the document as it was (xfa_open when the scripts
+    /// changed nothing): when all did, no revision is made.
+    unchanged: usize = 0,
     /// Reason for BadRequest.
     message: []const u8 = "",
     /// The form scripts' dialogs: a user answers them (the editor), and
@@ -1141,6 +1144,7 @@ pub const op_docs = [_]OpDoc{
     .{ .name = "fill", .label = "Fill form", .fields = "values: {name: value} | [{name, value}] (a list of values selects several items of a list), need_appearances?, flatten?, scripts?; " ++
         "the form's scripts run: the AcroForm fields' keystroke, validate, calculate and format scripts, or an XFA form's fields' enter, change and exit events, then calculations, validations, preSave and postSave" },
     .{ .name = "xfa_click", .label = "Click form button", .fields = "name (an XFA field's SOM path, as info.xfa lists it): runs its click event and then the form's calculations, validations, preSave and postSave; a submit, execute or signData button runs preSubmit and postSubmit (preExecute, postExecute; preSign, postSign) and notes that it sent nothing" },
+    .{ .name = "xfa_open", .label = "Form opened", .fields = "(none): runs the XFA form's scripts that run when a viewer opens it (initialize, calculate, ready, docReady), once a session; the changes they make are one revision, and none is made when they change nothing" },
     .{ .name = "xfa_event", .label = "Form event", .fields = "event: prePrint, postPrint, preSign or postSign: runs the XFA form's scripts for it, as a viewer does around printing and signing (docClose runs when the document is closed)" },
     .{ .name = "xfa_import", .label = "Import form data", .fields = "blob | data | doc: XML form data (a datasets packet, an XDP file or a data record), as pdftools xfa import; scripts? (default true)" },
     .{ .name = "flatten", .label = "Flatten form", .fields = "annotations? (also draw annotations, images and signatures into the page content)" },
@@ -1261,6 +1265,12 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
             };
         }
 
+        if (c.unchanged == ops.items.len) {
+            // Nothing changed: no revision.
+            const o = try JsonOut.create(arena);
+            try writeInfo(x, &o.jw, sess, .{ .notes = c.notes.items, .script = &c.script, .requests = c.requests.items });
+            return x.sendJson(.ok, o.bytes());
+        }
         const out = pdf.writer.saveToBytes(doc, gpa, .{}) catch |err|
             return x.sendError(.internal_server_error, @errorName(err), "cannot serialize the edited document");
         const label = if (ops.items.len == 1) opLabel(ops.items[0].op) else blk: {
@@ -1545,6 +1555,20 @@ fn applyOne(c: *ApplyCtx, op: OpReq) !void {
         if (!res.clicked) return c.fail("the XFA form has no field {s} with scripts to run", .{field});
         for (res.notes) |n| c.note("{s}", .{n.text});
         try c.requests.appendSlice(arena, res.requests);
+    } else if (eql(name, "xfa_open")) {
+        // Once a session: the scripts a viewer runs when it opens the form.
+        if (c.sess.xfa_opened or !(pdf.xfa.hasXfa(doc) catch false)) {
+            c.unchanged += 1;
+            return;
+        }
+        c.sess.xfa_opened = true;
+        const res = pdf.xfa.openForm(doc, gpa, .{ .now = c.now() * 1000 }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return c.fail("{s}", .{pdf.xfa.describe(err)}),
+        };
+        for (res.notes) |n| c.note("{s}", .{n.text});
+        try c.requests.appendSlice(arena, res.requests);
+        if (!res.modified) c.unchanged += 1;
     } else if (eql(name, "xfa_event")) {
         const which = op.event orelse return c.fail("missing 'event'", .{});
         const event = pdf.xfa.FormEvent.parse(which) orelse return c.fail("'event' must be prePrint, postPrint, preSign, postSign or docClose", .{});

@@ -477,6 +477,16 @@ curl -sf "$url/api/docs/$id/pdf?print=1" -o "$out/state-print.pdf" || fail "serv
 grep -q 'Full name' <<< "$("$bin" text "$out/state-print.pdf")" || fail "serve pdf?print=1: XFA pages not drawn"
 curl -sf -X DELETE "$url/api/docs/$id" > /dev/null
 echo "ok   serve XFA form state"
+
+# The editor runs the scripts a viewer runs when the form opens, once.
+id=$(curl -sf --data-binary "@$out/state1.pdf" "$url/api/docs?name=state1.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: state1 upload returned no id"
+resp=$(curl -sf -H "$json" -d '{"op":"xfa_open"}' "$url/api/docs/$id/ops")
+grep -q '"value":"hidden, readOnly, 3 choices, kept in the form state"' <<< "$resp" || fail "serve xfa_open: open scripts not run"
+grep -q '"version":2' <<< "$resp" || fail "serve xfa_open: no revision"
+grep -q '"version":2' <<< "$(curl -sf -H "$json" -d '{"op":"xfa_open"}' "$url/api/docs/$id/ops")" || fail "serve xfa_open: ran twice"
+curl -sf -X DELETE "$url/api/docs/$id" > /dev/null
+echo "ok   serve xfa_open"
 # The editor's fill op runs AcroForm JavaScript: a rejected value, then a
 # value that is calculated on, and the same without scripts.
 id=$(curl -sf --data-binary "@$invoice" "$url/api/docs?name=invoice.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')

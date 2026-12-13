@@ -1680,6 +1680,8 @@ pub const ScriptOptions = struct {
     click: ?[]const u8 = null,
     /// An event of the form as a whole to run then (see FormEvent).
     event: ?FormEvent = null,
+    /// Only open the form (see `openForm`).
+    opening: bool = false,
 };
 
 /// Events of the form as a whole that a viewer runs around what it does:
@@ -1742,6 +1744,8 @@ pub const FillResult = struct {
     requests: []const Request = &.{},
     /// What the scripts reported: errors, failed validations, messages.
     notes: []const Note = &.{},
+    /// `openForm`: the scripts changed the form (its data or saved state).
+    modified: bool = false,
 };
 
 /// Write values into the XFA data, then run the form's scripts (unless
@@ -1841,6 +1845,25 @@ pub fn formEvent(doc: *Document, gpa: Allocator, event: FormEvent, opts: ScriptO
     return fill(doc, gpa, &.{}, o);
 }
 
+/// Open the form as a viewer does when it opens the document: the
+/// initialize, indexChange, calculate, ready and docReady scripts run,
+/// and what they change (values, instances, the form state) is saved;
+/// nothing is validated and preSave and postSave do not run.
+/// `modified` says whether the form changed.
+pub fn openForm(doc: *Document, gpa: Allocator, opts: ScriptOptions) Error!FillResult {
+    const before = try exportXml(doc, gpa, true);
+    defer gpa.free(before);
+    var o = opts;
+    o.opening = true;
+    o.click = null;
+    o.event = null;
+    var res = try fill(doc, gpa, &.{}, o);
+    const after = try exportXml(doc, gpa, true);
+    defer gpa.free(after);
+    res.modified = !std.mem.eql(u8, before, after);
+    return res;
+}
+
 /// Click field `name` of the XFA form (by SOM path), as the editor does:
 /// the form opens, the field's click events (and the mouse, enter and
 /// exit events around them) run, then calculations, validations,
@@ -1866,7 +1889,7 @@ const ScriptRun = struct {
 /// Run the scripts of a form bound with its DOM; notes go to the
 /// document arena.
 fn runScripts(f: *Form, gpa: Allocator, a: Allocator, root: *xfascript.FNode, opts: ScriptOptions) Error!ScriptRun {
-    const r = xfascript.run(f, gpa, a, root, .{ .now = opts.now, .click = opts.click, .event = if (opts.event) |e| e.activity() else null }) catch |e| return switch (e) {
+    const r = xfascript.run(f, gpa, a, root, .{ .now = opts.now, .click = opts.click, .event = if (opts.event) |e| e.activity() else null, .opening = opts.opening }) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.TooComplex,
     };
@@ -2971,4 +2994,38 @@ test "prototypes shape the form: fields and their properties from proto elements
     var got: std.ArrayList(u8) = .empty;
     for (info.fields) |fld| try got.print(arena.allocator(), "{s}:{s}:{s}:{d};", .{ fld.name, fld.kind, fld.value, fld.options.len });
     try testing.expectEqualStrings("form1[0].Rows[0].Row[0].A[0]:combo::2;form1[0].Rows[0].Row[1].A[0]:combo::2;form1[0].Five[0]:numeric:5:0;", got.items);
+}
+
+test "open: the scripts a viewer runs on opening, saved once" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const doc = try openFixture(gpa, "state.pdf");
+    defer doc.deinit();
+    // Opened the first time: the initialize script fills Seen in.
+    const first = try openForm(doc, gpa, .{});
+    try testing.expect(first.modified);
+    const doc2 = try roundTrip(doc, gpa);
+    defer doc2.deinit();
+    const info = (try formInfo(doc2, a)).?;
+    var seen: []const u8 = "";
+    for (info.fields) |fld| if (std.mem.eql(u8, fld.name, "form1[0].Seen[0]")) {
+        seen = fld.value;
+    };
+    try testing.expectEqualStrings("visible, open, 2 choices, no note", seen);
+    // Opened again: the same results, so nothing changes.
+    const again = try openForm(doc2, gpa, .{});
+    try testing.expect(!again.modified);
+    // After a click that changes the form, opening shows the saved state.
+    _ = try click(doc2, gpa, "form1.Change", .{});
+    const doc3 = try roundTrip(doc2, gpa);
+    defer doc3.deinit();
+    const third = try openForm(doc3, gpa, .{});
+    try testing.expect(third.modified);
+    const info3 = (try formInfo(doc3, a)).?;
+    for (info3.fields) |fld| if (std.mem.eql(u8, fld.name, "form1[0].Seen[0]")) {
+        seen = fld.value;
+    };
+    try testing.expectEqualStrings("hidden, readOnly, 3 choices, kept in the form state", seen);
 }

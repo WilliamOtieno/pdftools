@@ -111,6 +111,8 @@ class App {
       // A document new to the editor opens: its form scripts and the open
       // action of the page shown run.
       this.formEvents.loaded(inf, same, this.viewer.current);
+      // (Not awaited: what handlers do is queued after this load.)
+      if (!same) viewerEvent('didOpen', { id });
     } finally {
       this.busy(false);
     }

@@ -573,6 +573,11 @@ pub const Options = struct {
     /// Only open the form (initialize, calculations, ready, docReady),
     /// as a viewer does to show it.
     open_only: bool = false,
+    /// Open the form as a viewer does when the document is opened, and
+    /// report what the scripts changed so that it is saved (the values,
+    /// added instances, the form state); no validations, preSave or
+    /// postSave.
+    opening: bool = false,
     /// An event of the form as a whole to run after the click (prePrint,
     /// postPrint, preSign, postSign, docClose), as a viewer does around
     /// printing, signing and closing. After docClose nothing is saved.
@@ -708,8 +713,9 @@ const Runner = struct {
     calculating: bool = false,
     /// After the save (postSave): changes are not kept.
     saved: bool = false,
-    /// Only open the form (Options.open_only).
+    /// Only open the form (Options.open_only, Options.opening).
     open_only: bool = false,
+    opening: bool = false,
     /// Options.event.
     app_event: ?Activity = null,
     value_bytes: usize = 0,
@@ -1331,36 +1337,37 @@ const Runner = struct {
             res.notes = r.notes.items;
             return res;
         }
+        if (r.opening) try r.ensureCalculated() else {
+            // The values given are entered, field by field in document order.
+            try r.refreshOrder();
+            for (r.order) |n| if (n.user) |u| if (!n.detached and !r.stopped) try r.enterValue(n, u);
 
-        // The values given are entered, field by field in document order.
-        try r.refreshOrder();
-        for (r.order) |n| if (n.user) |u| if (!n.detached and !r.stopped) try r.enterValue(n, u);
+            // A click.
+            if (click) |som| if (try r.findSom(som)) |n| {
+                res.clicked = true;
+                try r.clickField(n);
+            };
 
-        // A click.
-        if (click) |som| if (try r.findSom(som)) |n| {
-            res.clicked = true;
-            try r.clickField(n);
-        };
-
-        // An event of the form as a whole: printing, signing, closing.
-        if (r.app_event) |act| {
-            try r.ensureCalculated();
-            res.cancelled = try r.formEvent(act, null);
-            if (act == .doc_close) {
-                // The form is closed: nothing is validated or saved.
-                res.notes = r.notes.items;
-                res.requests = r.requests.items;
-                return res;
+            // An event of the form as a whole: printing, signing, closing.
+            if (r.app_event) |act| {
+                try r.ensureCalculated();
+                res.cancelled = try r.formEvent(act, null);
+                if (act == .doc_close) {
+                    // The form is closed: nothing is validated or saved.
+                    res.notes = r.notes.items;
+                    res.requests = r.requests.items;
+                    return res;
+                }
             }
+
+            // Calculations, until the values settle; then validations.
+            try r.ensureCalculated();
+            try r.validateAll();
+
+            // Saving: preSave may still change values.
+            try r.fireAll(.pre_save);
+            try r.ensureCalculated();
         }
-
-        // Calculations, until the values settle; then validations.
-        try r.ensureCalculated();
-        try r.validateAll();
-
-        // Saving: preSave may still change values.
-        try r.fireAll(.pre_save);
-        try r.ensureCalculated();
 
         // What changed (before a remerge too).
         var changed: std.ArrayList(*FNode) = .empty;
@@ -1384,9 +1391,11 @@ const Runner = struct {
         var kept: std.ArrayList([]const u8) = .empty;
         for (r.order) |n| try kept.append(r.a, n.value);
         const order = r.order;
-        r.saved = true;
-        try r.fireAll(.post_save);
-        for (order, kept.items) |n, v| n.value = v;
+        if (!r.opening) {
+            r.saved = true;
+            try r.fireAll(.post_save);
+            for (order, kept.items) |n, v| n.value = v;
+        }
 
         if (changed.items.len > 0) {
             var names: std.ArrayList(u8) = .empty;
@@ -3135,6 +3144,7 @@ pub fn run(f: *xfa.Form, gpa: Allocator, a: Allocator, root: *FNode, opts: Optio
         .this = root,
         .tmp = a,
         .open_only = opts.open_only,
+        .opening = opts.opening,
         .app_event = opts.event,
     };
     for (r.order) |n| {

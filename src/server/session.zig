@@ -57,6 +57,8 @@ pub const Session = struct {
     /// The last change was made by the form's scripts (an event), and the
     /// next one they make joins its undo step.
     scripted: bool = false,
+    /// The XFA form's open scripts ran (op xfa_open): once a session.
+    xfa_opened: bool = false,
     // Guarded by the store mutex:
     refs: u32 = 1,
     removed: bool = false,

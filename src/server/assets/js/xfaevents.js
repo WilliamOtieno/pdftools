@@ -1,6 +1,7 @@
-// XFA forms in the editor: the form's prePrint, postPrint, preSign and
-// postSign scripts run on the server (op xfa_event) around printing and
-// signing, and what scripts ask the editor to do once an op has run
+// XFA forms in the editor: the form's open scripts run on the server (op
+// xfa_open) once the document is opened, its prePrint, postPrint, preSign
+// and postSign scripts (op xfa_event) around printing and signing, and
+// what scripts ask the editor to do once an op has run
 // (xfa.host.exportData, importData, print) is done here.
 
 import { api } from './api.js';
@@ -13,6 +14,12 @@ const XFA_EVENTS = { willPrint: 'prePrint', didPrint: 'postPrint', willSign: 'pr
 /** Run XFA form events for `app`'s document. */
 export function installXfaEvents(app) {
   onViewerEvent(async (name) => {
+    // Opened: the scripts a viewer runs when it opens the form
+    // (initialize, calculate, ready, docReady), once a session.
+    if (name === 'didOpen') {
+      if (app.info?.xfa?.scripts) await app.runOps([{ op: 'xfa_open' }]);
+      return;
+    }
     const event = XFA_EVENTS[name];
     if (!event || !app.info?.xfa?.form_events?.includes(event)) return;
     const ok = await app.runOps([{ op: 'xfa_event', event }]);
