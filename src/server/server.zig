@@ -987,13 +987,24 @@ pub const Conn = struct {
             .code = code,
             .in = in,
         } });
-        batch.awaitConcurrent(c.io, .{ .deadline = deadline }) catch |err| {
+        const awaited = batch.awaitConcurrent(c.io, .{ .deadline = deadline });
+        if (batch.pending.head != .none) {
             // The request is cancelled, and done with its buffers, before
-            // they go out of scope.
-            batch.cancel(c.io);
-            return err;
+            // they go out of scope. Not with Batch.cancel, which on Windows
+            // waits for an APC before it cancels anything (Zig 0.17.1), so
+            // for as long as the request takes: NtCancelIoFile cancels the
+            // requests this thread made on the socket, which is this one.
+            var cancel_iosb: windows.IO_STATUS_BLOCK = undefined;
+            _ = windows.ntdll.NtCancelIoFile(c.stream.socket.handle, &cancel_iosb);
+            while (batch.pending.head != .none) Io.Threaded.waitForApcOrAlert();
+        }
+        awaited catch |err| switch (err) {
+            // A request that finished before it could be cancelled counts,
+            // so that what it received or sent is not lost.
+            error.Timeout => {},
+            else => return err,
         };
-        const iosb = batch.next().?.result.device_io_control;
+        const iosb = (batch.next() orelse return error.Timeout).result.device_io_control;
         return switch (iosb.u.Status) {
             .SUCCESS => iosb.Information,
             .CANCELLED => error.Timeout,
