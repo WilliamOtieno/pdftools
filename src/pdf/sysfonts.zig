@@ -525,16 +525,25 @@ fn fontconfigDirs(a: Allocator, io: Io, env: *const std.process.Environ.Map, con
         rest = rest[end..];
         if (d.len == 0) continue;
         const resolved = if (std.mem.indexOf(u8, attrs, "prefix=\"xdg\"") != null) blk: {
-            const base = env.get("XDG_DATA_HOME") orelse (if (env.get("HOME")) |h| try std.fs.path.join(a, &.{ h, ".local/share" }) else continue);
-            break :blk try std.fs.path.join(a, &.{ base, d });
+            const base = env.get("XDG_DATA_HOME") orelse (if (env.get("HOME")) |h| try joinPosix(a, h, ".local/share") else continue);
+            break :blk try joinPosix(a, base, d);
         } else if (d[0] == '~') blk: {
             const h = env.get("HOME") orelse continue;
-            break :blk try std.fs.path.join(a, &.{ h, d[1..] });
-        } else if (std.fs.path.isAbsolute(d)) d else continue;
+            break :blk try joinPosix(a, h, d[1..]);
+        } else if (std.fs.path.isAbsolutePosix(d)) d else continue;
         for (out.items) |o| {
             if (std.mem.eql(u8, o, resolved)) break;
         } else try out.append(a, resolved);
     }
+}
+
+/// `base` and `rest` joined by one '/': fontconfig's paths are POSIX paths
+/// whatever system the code was built for.
+fn joinPosix(a: Allocator, base: []const u8, rest: []const u8) Allocator.Error![]const u8 {
+    const b = std.mem.trimEnd(u8, base, "/");
+    const r = std.mem.trimStart(u8, rest, "/");
+    if (r.len == 0) return a.dupe(u8, if (b.len == 0) "/" else b);
+    return std.mem.concat(a, u8, &.{ b, "/", r });
 }
 
 // Tests
@@ -597,9 +606,8 @@ test "the cache: one index while the folders stay the same, fonts bounded by mem
     try testing.expect(try c.find(a, 'Q', null) == null);
     try testing.expectEqual(@as(usize, 1), c.builds);
     // A font installed: the folder's mtime changes, the index is built
-    // again. (Set, for file systems whose mtimes are coarse.)
-    try tmp.dir.writeFile(io, .{ .sub_path = "b-sans.ttf", .data = sans });
-    try tmp.dir.setTimestamps(io, ".", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
+    // again.
+    try changeFolder(io, tmp.dir, "b-sans.ttf", sans, 1);
     const p_sans = (try c.find(a, 'Q', null)).?;
     try testing.expect(std.mem.endsWith(u8, p_sans, "b-sans.ttf"));
     try testing.expectEqual(@as(usize, 2), c.builds);
@@ -624,7 +632,7 @@ test "the cache: one index while the folders stay the same, fonts bounded by mem
     try testing.expectEqual(sans.len, c.loaded_bytes);
     try testing.expect(c.loaded_bytes <= c.limits.max_loaded_bytes);
     // A folder changing while a font is held: it lasts until released.
-    try tmp.dir.setTimestamps(io, ".", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 2_000_000_000 } } });
+    try changeFolder(io, tmp.dir, "c-notes.txt", "", 2);
     _ = try c.find(a, 'Q', null);
     try testing.expectEqual(@as(usize, 3), c.builds);
     try testing.expect(f3.stale);
@@ -643,6 +651,17 @@ test "the cache: one index while the folders stay the same, fonts bounded by mem
     small.limits.max_index_memory = 64;
     try testing.expect(try small.find(a, 0x65E5, null) == null);
     try testing.expect(small.built.?.budget.used <= 64);
+}
+
+/// Writes a file into `dir` so that its mtime changes. Where it can, the
+/// mtime is then set to `seconds`, for file systems whose mtimes are
+/// coarse. Zig cannot set a folder's times on Windows, whose clock ticks
+/// every 15.6 ms or so, so there it waits past a tick before writing.
+fn changeFolder(io: Io, dir: Io.Dir, name: []const u8, data: []const u8, seconds: i96) !void {
+    if (builtin.os.tag == .windows) try io.sleep(.fromMilliseconds(50), .awake);
+    try dir.writeFile(io, .{ .sub_path = name, .data = data });
+    if (builtin.os.tag != .windows)
+        try dir.setTimestamps(io, ".", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = seconds * std.time.ns_per_s } } });
 }
 
 test "the cache is shared by threads" {
@@ -702,4 +721,6 @@ test "fontconfig dirs" {
     try testing.expectEqualStrings("/usr/share/fonts", out.items[0]);
     try testing.expectEqualStrings("/home/u/.local/share/fonts", out.items[1]);
     try testing.expectEqualStrings("/home/u/.fonts", out.items[2]);
+    try testing.expectEqualStrings("/a/b", try joinPosix(a, "/a/", "/b"));
+    try testing.expectEqualStrings("/", try joinPosix(a, "/", ""));
 }
