@@ -38,8 +38,10 @@ pub const Error = error{ InvalidJpeg, Unsupported, ImageTooLarge } || Allocator.
 
 pub const Options = struct {
     /// Frames with more pixels (width × height) return error.ImageTooLarge
-    /// before anything large is allocated. Decoding needs about 2 bytes per
-    /// pixel and full-resolution component, 4 for progressive images.
+    /// before anything large is allocated, and so do frames larger than
+    /// their data could describe (see `pixels_per_byte`). Decoding needs
+    /// about 2 bytes per pixel and full-resolution component, 4 for
+    /// progressive images.
     max_pixels: u64 = 1 << 28,
     /// PDF /DecodeParms /ColorTransform: null = automatic, 0 = keep the
     /// stored values, 1 = convert YCbCr to RGB or YCCK to CMYK. An Adobe
@@ -112,6 +114,16 @@ const zigzag = [80]u8{
 /// Scans beyond this are ignored: each one may revisit every block, and
 /// real progressive files use a few dozen at most.
 const max_scans = 256;
+
+/// Frame pixels allowed per byte of input, beyond `min_data_pixels`. Every
+/// block a scan reaches costs at least one bit of entropy-coded data (its
+/// DC code, or a sequential block's DC and end-of-block codes), so n bytes
+/// reach at most 8n blocks of 64 pixels: 512 per byte, here with a margin.
+/// A larger frame would be mostly the mid-gray of blocks never reached, yet
+/// allocated in full: a few hundred bytes could ask for gigabytes.
+const pixels_per_byte = 1024;
+/// Frames up to this size are accepted whatever the size of the data.
+const min_data_pixels = 1 << 22;
 
 // Markers
 
@@ -575,7 +587,9 @@ const Decoder = struct {
     fn readFrame(d: *Decoder, m: u8, body: []const u8, after: usize) Error!void {
         if (d.frame != null) return error.InvalidJpeg; // a second frame ends the image
         const fh = try parseFrameHeader(m, body, d.bytes, after);
-        if (@as(u64, fh.width) * fh.height > d.opts.max_pixels) return error.ImageTooLarge;
+        const pixels = @as(u64, fh.width) * fh.height;
+        if (pixels > d.opts.max_pixels) return error.ImageTooLarge;
+        if (pixels > @max(min_data_pixels, @as(u64, d.bytes.len) *| pixels_per_byte)) return error.ImageTooLarge;
         var hmax: u8 = 1;
         var vmax: u8 = 1;
         for (0..fh.ncomp) |i| {
@@ -612,14 +626,22 @@ const Decoder = struct {
                 .rows = @as(usize, mcuy) * fh.v[i] * 8,
             };
         }
-        // Allocated after the frame is recorded so deinit frees partial work.
-        for (f.comps[0..f.ncomp]) |*c| {
+        // The planes (sequential) or coefficients (progressive) of a
+        // component are allocated at its first scan (`allocComponent`).
+    }
+
+    /// The buffer a component's scans decode into, allocated at its first
+    /// scan: a component without scans costs nothing until `render`, which
+    /// gives it a single mid-gray row.
+    fn allocComponent(d: *Decoder, f: *const Frame, c: *Component) Allocator.Error!void {
+        if (f.progressive) {
+            if (c.coefs.len > 0) return;
+            c.coefs = try d.gpa.alloc(i16, c.stride * c.rows);
+            @memset(c.coefs, 0);
+        } else {
+            if (c.plane.len > 0) return;
             c.plane = try d.gpa.alloc(u8, c.stride * c.rows);
             @memset(c.plane, 128);
-            if (f.progressive) {
-                c.coefs = try d.gpa.alloc(i16, c.stride * c.rows);
-                @memset(c.coefs, 0);
-            }
         }
     }
 
@@ -676,6 +698,7 @@ const Decoder = struct {
                 .dc_refine => {},
             }
         }
+        for (comps[0..ns]) |s| try d.allocComponent(f, &f.comps[s.ci]);
         var br: BitReader = .{ .data = d.bytes, .pos = pos.* };
         var st: ScanState = .{ .br = &br, .ss = ss, .se = se, .al = @intCast(al) };
         if (kind == .ac_refine) {
@@ -756,10 +779,22 @@ const Decoder = struct {
 
     fn render(d: *Decoder) Error!Image {
         const f = &d.frame.?;
-        if (f.progressive) {
-            for (f.comps[0..f.ncomp]) |*c| idctCoefficients(c);
-        }
         const gpa = d.gpa;
+        for (f.comps[0..f.ncomp]) |*c| {
+            if (f.progressive and c.coefs.len > 0) {
+                c.plane = try gpa.alloc(u8, c.stride * c.rows);
+                @memset(c.plane, 128);
+                idctCoefficients(c);
+                gpa.free(c.coefs);
+                c.coefs = &.{};
+            } else if (c.plane.len == 0) {
+                // No scan reached this component: every row is the same
+                // mid-gray row (stride 0), as wide as the widest row read.
+                c.plane = try gpa.alloc(u8, f.width);
+                @memset(c.plane, 128);
+                c.stride = 0;
+            }
+        }
         const w: usize = f.width;
         const nc: usize = f.ncomp;
         const out = try gpa.alloc(u8, w * f.height * nc);
@@ -1593,6 +1628,88 @@ test "pixel limit" {
     try testing.expectError(error.ImageTooLarge, decodeTest(bytes, .{ .max_pixels = 37 * 23 - 1 }));
     var img = try decodeTest(bytes, .{ .max_pixels = 37 * 23 });
     img.deinit(gpa);
+}
+
+/// Fails allocations once more than `cap` bytes would be live at once.
+const CappedAllocator = struct {
+    child: Allocator,
+    cap: usize,
+    live: usize = 0,
+
+    fn allocator(c: *CappedAllocator) Allocator {
+        return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const c: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        if (c.live + len > c.cap) return null;
+        const p = c.child.rawAlloc(len, al, ra) orelse return null;
+        c.live += len;
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, mem: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const c: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        if (c.live - mem.len + new_len > c.cap or !c.child.rawResize(mem, al, new_len, ra)) return false;
+        c.live = c.live - mem.len + new_len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, mem: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const c: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        if (c.live - mem.len + new_len > c.cap) return null;
+        const p = c.child.rawRemap(mem, al, new_len, ra) orelse return null;
+        c.live = c.live - mem.len + new_len;
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, mem: []u8, al: std.mem.Alignment, ra: usize) void {
+        const c: *CappedAllocator = @ptrCast(@alignCast(ctx));
+        c.child.rawFree(mem, al, ra);
+        c.live -= mem.len;
+    }
+};
+
+/// SOI, a quantisation table and a frame header (SOF0 or SOF2) of `nc`
+/// components sampled 1x1, without any scan.
+fn testFrame(comptime sof: u8, comptime w: u16, comptime h: u16, comptime nc: u8) []const u8 {
+    var comps: []const u8 = "";
+    for (1..nc + 1) |i| comps = comps ++ [_]u8{ @intCast(i), 0x11, 0 };
+    return "\xFF\xD8\xFF\xDB\x00\x43\x00" ++ @as([64]u8, @splat(1)) ++
+        [_]u8{ 0xFF, sof, 0, 8 + 3 * nc, 8, h >> 8, h & 0xFF, w >> 8, w & 0xFF, nc } ++ comps;
+}
+
+test "frames larger than their data could describe" {
+    const gpa = testing.allocator;
+    // A few hundred bytes asked for 65535 x 4096 pixels of four components:
+    // over a gigabyte of planes and output.
+    try testing.expectError(error.ImageTooLarge, decodeTest(comptime testFrame(0xC0, 65535, 4096, 4) ++ "\xFF\xD9", .{}));
+    // Up to min_data_pixels whatever the data: mid-gray.
+    const small = comptime testFrame(0xC0, 2048, 2048, 1);
+    var img = try decodeTest(small, .{});
+    for (img.data) |v| try testing.expectEqual(128, v);
+    img.deinit(gpa);
+    // One more row needs about 4 KiB of data, which a comment provides.
+    const bigger = comptime testFrame(0xC0, 2048, 2049, 1);
+    try testing.expectError(error.ImageTooLarge, decodeTest(bigger, .{}));
+    const padded = try std.mem.concat(gpa, u8, &.{ bigger[0..2], "\xFF\xFE\x10\x02", &@as([0x1000]u8, @splat(0)), bigger[2..] });
+    defer gpa.free(padded);
+    img = try decodeTest(padded, .{});
+    try testing.expectEqual(2049, img.height);
+    img.deinit(gpa);
+}
+
+test "components without scans take no planes" {
+    // Without scans only the output is allocated (3 MiB here), not the
+    // planes (3 MiB more) or the coefficients of progressive frames
+    // (6 MiB).
+    inline for (.{ 0xC0, 0xC2 }) |sof| {
+        var capped: CappedAllocator = .{ .child = testing.allocator, .cap = (3 << 20) + (64 << 10) };
+        var img = try decode(capped.allocator(), comptime testFrame(sof, 1024, 1024, 3), .{});
+        defer img.deinit(capped.allocator());
+        try testing.expectEqual(1024 * 1024 * 3, img.data.len);
+        for (img.data) |v| try testing.expectEqual(128, v);
+    }
 }
 
 test "truncated data decodes what is there" {
