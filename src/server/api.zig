@@ -9,7 +9,8 @@
 //!                                             attachments, form fields, annotations)
 //!   DELETE /api/docs/:id                      close (an XFA form's docClose scripts run;
 //!                                             the reply has their `notes`)
-//!   GET    /api/docs/:id/pdf                  current PDF bytes (for PDF.js)
+//!   GET    /api/docs/:id/pdf                  current PDF bytes (for PDF.js); ?print=1: to
+//!                                             print (an XFA-only form's pages drawn)
 //!   GET    /api/docs/:id/download?object_streams=1&name=
 //!   POST   /api/docs/:id/download             JSON {object_streams, name, encrypt:{...}}
 //!   POST   /api/docs/:id/ops                  JSON op, or {"ops":[...], "version":N}; the
@@ -89,7 +90,7 @@ pub fn handle(x: *Exchange) !void {
     };
     const sub = p[2];
     if (n == 3) {
-        if (eql(sub, "pdf")) return if (x.method == .GET or x.method == .HEAD) sendPdf(x, sess, false) else methodNotAllowed(x);
+        if (eql(sub, "pdf")) return if (x.method == .GET or x.method == .HEAD) (if (x.queryFlag("print")) sendPrintPdf(x, sess) else sendPdf(x, sess, false)) else methodNotAllowed(x);
         if (eql(sub, "download")) return switch (x.method) {
             .GET, .HEAD => download(x, sess, null),
             .POST => downloadPost(x, sess),
@@ -484,6 +485,34 @@ fn sendPdf(x: *Exchange, sess: *Session, attachment: bool) !void {
     });
 }
 
+/// The PDF to print: an XFA-only form with its pages drawn from the form
+/// (laid out as pdftools render draws it), else the document as it is.
+fn sendPrintPdf(x: *Exchange, sess: *Session) !void {
+    sess.mutex.lockUncancelable(x.io());
+    const bytes = x.arena.dupe(u8, sess.bytes) catch |err| {
+        sess.mutex.unlock(x.io());
+        return err;
+    };
+    const name = try x.arena.dupe(u8, sess.name);
+    sess.mutex.unlock(x.io());
+    var out = bytes;
+    drawn: {
+        const doc = pdf.Document.open(x.gpa(), bytes, .{ .borrow = true }) catch break :drawn;
+        defer doc.deinit();
+        if (!(pdf.xfa.isXfaOnly(doc) catch false)) break :drawn;
+        const now = std.Io.Timestamp.now(x.io(), .real).toMilliseconds();
+        const res = pdf.xfapages.drawForm(doc, x.gpa(), .{ .now = now }) catch break :drawn;
+        if (res == null) break :drawn;
+        const saved = pdf.writer.saveToBytes(doc, x.gpa(), .{}) catch break :drawn;
+        defer x.gpa().free(saved);
+        out = try x.arena.dupe(u8, saved);
+    }
+    try x.send(.ok, "application/pdf", out, &.{
+        .{ .name = "cache-control", .value = "no-store" },
+        .{ .name = "content-disposition", .value = try contentDisposition(x.arena, "inline", name) },
+    });
+}
+
 const EncryptReq = struct {
     user_password: []const u8 = "",
     owner_password: []const u8 = "",
@@ -703,6 +732,9 @@ fn renderPage(x: *Exchange, sess: *Session) !void {
 
     const doc = pdf.Document.open(gpa, bytes, .{ .borrow = true }) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
     defer doc.deinit();
+    // An XFA-only form: its pages laid out from the form, as pdftools
+    // render draws them (the placeholder page when that fails).
+    if (pdf.xfa.isXfaOnly(doc) catch false) _ = pdf.xfapages.drawForm(doc, gpa, .{ .now = std.Io.Timestamp.now(x.io(), .real).toMilliseconds() }) catch null;
     const count = doc.pageCount() catch 0;
     if (pi >= count) return x.sendError(.bad_request, "PageOutOfRange", "page index out of range");
     var r = pdf.render.Renderer.init(gpa, doc, .{
