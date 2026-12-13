@@ -518,14 +518,18 @@ fn decodeJpx(ctx: Ctx, d: *const Dict, data: []const u8, interpolate: bool, targ
     if (target[0] > 0 and target[1] > 0 and std.math.isFinite(target[0]) and std.math.isFinite(target[1])) {
         want = .{ @intFromFloat(@min(@ceil(target[0]), 1 << 20)), @intFromFloat(@min(@ceil(target[1]), 1 << 20)) };
     }
+    // Of the JPX colour specifications the first by precedence that can be
+    // used (ISO 32000-2 7.4.9): an ICC profile only with colour management
+    // and when it reads. Chroma keys are ignored there too.
     var img = jpx.decode(ctx.gpa, data, .{
         .max_pixels = ctx.max_pixels,
         .reduce_to = want,
         .palette = !indexed,
+        .chroma_key = false,
+        .icc_usable = .{ .ctx = &ctx, .func = jpxIccUsable },
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.ImageTooLarge => return error.ImageTooLarge,
-        error.Unsupported => return error.UnsupportedImage,
         error.InvalidJpx => return error.InvalidImage,
     };
     defer img.deinit(ctx.gpa);
@@ -619,6 +623,17 @@ fn decodeJpx(ctx: Ctx, d: *const Dict, data: []const u8, interpolate: bool, targ
         .codec_cs = cs,
         .alpha = alpha,
     }, false, interpolate, target, depth);
+}
+
+/// jpx.Options.icc_usable: whether an ICC profile from a JPX colour
+/// specification can be applied to so many channels.
+fn jpxIccUsable(p: *const anyopaque, profile: []const u8, channels: usize) bool {
+    const ctx: *const Ctx = @ptrCast(@alignCast(p));
+    if (ctx.cms == null) return false;
+    var arena: std.heap.ArenaAllocator = .init(ctx.gpa);
+    defer arena.deinit();
+    const cs = color.fromProfile(arena.allocator(), profile, channels) catch return false;
+    return cs != null;
 }
 
 fn sample(data: []const u8, wide: bool, i: usize) u32 {

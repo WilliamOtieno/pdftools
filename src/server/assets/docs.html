@@ -685,8 +685,30 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
               compensation, absolute colorimetric keeps the media white</td></tr>
             <tr><td>a JPEG image with an embedded (APP2) profile</td><td>the image's <code>/ColorSpace</code>
               wins, as in Ghostscript and pdftoppm; the embedded profile is ignored</td></tr>
+            <tr><td>a JPEG 2000 image (<code>/JPXDecode</code>) without <code>/ColorSpace</code></td><td>the
+              file's first usable colour specification by precedence, then approximation: an ICC profile
+              when colour management can apply it; every enumerated space (sRGB, greyscale, bi-level, CMYK,
+              sYCC, YCbCr, YPbPr, PhotoYCC, CMY, YCCK, CIELab, CIEJab, ROMM-RGB, e-sRGB, e-sYCC, scRGB) and
+              parameterized (H.273) space, converted to sRGB, CMYK or gray, with colours outside sRGB
+              mapped to the nearest sRGB colour. Vendor colour specifications are skipped for the next
+              one, and with none usable the channel count picks gray, RGB or CMYK. Opacity from channel
+              definitions or an Opacity box is used with <code>/SMaskInData</code>; chroma keys are
+              ignored, as PDF requires</td></tr>
+            <tr><td>a JPEG 2000 image with <code>/ColorSpace</code></td><td>the dictionary's space, as PDF
+              requires; samples the file encodes as a luma and chroma space (sYCC, YCbCr, YCCK and the
+              like) are first turned back into the components that space names, since drawing them as
+              they are stored would show the wrong colours</td></tr>
           </tbody>
         </table>
+        <p>JPEG 2000 images are decoded with every Part 1 and HTJ2K (Part 15) feature and the Part 2
+          extensions that change samples: arbitrary wavelet kernels and decompositions, single sample
+          overlap, trellis coded quantisation, variable deadzones, visual masking, arbitrary regions of
+          interest, multiple component transforms, DC offsets, non-linearities and the block coder
+          extensions, with up to 16384 components of up to 38 bits. Raw codestreams and JP2, JPX and JPH
+          files are read; of a JPX file the first compositing layer is drawn with the first codestream,
+          as PDF limits JPEG 2000 to the JPX baseline, with its header boxes, fragment tables and
+          cross-references; other layers, composition and animation are not part of PDF images. Large
+          images are decoded at a reduced resolution when they are drawn small.</p>
         <p>Without any of these, DeviceCMYK is converted with a fixed table close to the default of
           Ghostscript and pdftoppm, and DeviceRGB is taken to be sRGB. CalGray, CalRGB
           and Lab spaces are converted from their white point and parameters. Images in ICC spaces go
