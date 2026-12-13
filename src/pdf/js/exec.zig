@@ -258,6 +258,23 @@ fn makeArguments(it: *Interp, fo: *Object, f: *const ast.Func, env: *Env, args: 
     return o;
 }
 
+/// Source text run as a script of its own in the realm, from within a
+/// run (a host's way for scripts to run more scripts, as test262's
+/// $262.evalScript): its declarations are global ones, as a script's.
+pub fn evalScript(it: *Interp, src: []const u8) Err!Value {
+    var d: sandbox.Diag = .{};
+    try it.step(src.len / 32 + 1);
+    const script = parse.parse(it.a, src, &d, .{ .budget = it.budget }) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.TooDeep => return error.TooDeep,
+        error.ScriptError => return it.throwError(.syntax_error, "{s}", .{stripPrefix(d.message)}),
+    };
+    const saved = save(it);
+    defer restore(it, saved);
+    it.this_val = .{ .object = it.global };
+    return runScript(it, script);
+}
+
 /// Eval code (ES5 10.4.2): `direct` runs in the caller's scope.
 pub fn evalCode(it: *Interp, env0: *Env, src: []const u8, direct: bool) Err!Value {
     var d: sandbox.Diag = .{};

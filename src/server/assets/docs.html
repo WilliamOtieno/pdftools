@@ -494,7 +494,8 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           built-in objects (<code>Map</code>, <code>Promise</code>&hellip;).
           Acrobat's <code>util.printd</code>, <code>printx</code>, <code>printf</code> and
           <code>scand</code>, <code>console.println</code> and <code>app.alert</code> (a note) are there too.
-          An array may have at most a million elements and a string a million bytes.</p>
+          An array holds at most a million elements in a row (and as many more far apart), and a string a
+          million bytes.</p>
         <p>Not run: scripts of other events (click, change, exit),
           scripts marked to run at the server, and scripts that add or remove subform instances (reported as
           errors).</p>

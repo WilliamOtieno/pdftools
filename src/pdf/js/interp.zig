@@ -814,8 +814,9 @@ pub const Interp = struct {
                 o.elems.items[i] = p.value;
                 return;
             }
-            if (i <= o.elems.items.len + 64 or i <= o.elems.items.len * 2) {
-                if (i >= it.budget.limits.max_array) return it.throwError(.range_error, "array too long", .{});
+            // Dense up to the cap; past it, and far past the end, an
+            // element is a property of its own (a sparse array).
+            if ((i <= o.elems.items.len + 64 or i <= o.elems.items.len * 2) and i < it.budget.limits.max_array) {
                 try it.step(i + 1 - o.elems.items.len);
                 try o.elems.appendNTimes(it.a, null, i - o.elems.items.len);
                 try o.elems.append(it.a, p.value);
@@ -825,6 +826,7 @@ pub const Interp = struct {
         p.key = switch (key) {
             .str => |s| s,
             .idx => |i| blk: {
+                if (o.props.list.items.len >= it.budget.limits.max_array) return it.throwError(.range_error, "too many elements", .{});
                 o.index_props = true;
                 break :blk try std.fmt.allocPrint(it.a, "{d}", .{i});
             },

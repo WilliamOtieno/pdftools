@@ -70,6 +70,7 @@ pub const Value = interp.Value;
 pub const Class = interp.Class;
 pub const Object = interp.Object;
 pub const Interp = interp.Interp;
+pub const Call = interp.Call;
 
 /// Parse a script; error.ScriptError (described in `d`) when it is not
 /// valid. The script may be run many times.
@@ -189,6 +190,14 @@ pub const Context = struct {
         return runChecked(it, script);
     }
 };
+
+/// Source text (a script's string) run as a script of its own in the
+/// realm of a running interpreter, for a host function that lets scripts
+/// run more scripts (test262's $262.evalScript): its declarations are
+/// global ones, its errors exceptions of the script that called it.
+pub fn evalScript(it: *Interp, src: []const u8) interp.Err!Value {
+    return exec.evalScript(it, src);
+}
 
 /// Compile and run `src` in one go (tests, and scripts run once).
 pub fn eval(a: Allocator, src: []const u8, host: Host, budget: *sandbox.Budget, d: *Diag) Error!HValue {
@@ -568,7 +577,9 @@ test "budgets stop hostile scripts" {
     t.budget.limits.steps_per_run = 2_000_000;
     try t.expectError(error.TooDeep, "", "function f() { return f(); } f()");
     try t.expectError(error.ScriptError, "too long", "var s = 'x'; while (true) s += s;");
-    try t.expectError(error.ScriptError, "array too long", "var a = [1]; while (true) a[a.length * 2] = 1;");
+    try t.expectNum(4294967295, "var a = [1]; while (a.length < 4e9) a[a.length * 2] = 1; a.length");
+    try t.expectNum(32, "var a = [1]; while (a.length < 4e9) a[a.length * 2] = 1; Object.keys(a).length");
+    try t.expectError(error.ScriptError, "too many arguments", "Array.apply(null, { length: 2e6 })");
     try t.expectError(error.StepLimit, "", "eval('while (true) {}')");
     try t.expectError(error.TooDeep, "", "var f = new Function('f()'); f()");
     var src: std.ArrayList(u8) = .empty;
@@ -781,6 +792,44 @@ test "context and structured host values" {
     try testing.expectError(error.StepLimit, ctx.run(try parse(a, "for (;;) {}", &pd)));
     budget.begin();
     try testing.expectEqual(@as(f64, 6), (try ctx.run(try parse(a, "inc()", &pd))).number);
+}
+
+test "a script run from a script" {
+    // As test262's $262.evalScript: a script of its own in the realm.
+    const S = struct {
+        fn evalScriptFn(it: *Interp, c: *const Call) interp.Err!Value {
+            const v = c.arg(0);
+            return if (v == .string) evalScript(it, v.string) else v;
+        }
+    };
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var host: sandbox.NullHost = .{};
+    var budget: sandbox.Budget = .{};
+    var d: Diag = .{};
+    const ctx = try Context.init(a, host.host(), &budget, &d);
+    ctx.it.redeclare = false;
+    const f = try ctx.it.newNative(S.evalScriptFn, 1, "evalScript");
+    try ctx.it.put(ctx.it.global, .{ .str = "evalScript" }, .{ .object = f }, true);
+    var pd: Diag = .{};
+    const src =
+        \\var r = [];
+        \\evalScript('function g() {} let l = 1; var v = 2;');
+        \\var dg = Object.getOwnPropertyDescriptor(this, 'g');
+        \\r.push(typeof g, dg.configurable, delete v, l);
+        \\try { evalScript('let l;'); } catch (e) { r.push(e.name); }
+        \\try { evalScript('let v;'); } catch (e) { r.push(e.name); }
+        \\try { evalScript('let undefined;'); } catch (e) { r.push(e.name); }
+        \\eval('var ev;');
+        \\evalScript('let ev = 3;');
+        \\try { evalScript('throw new RangeError("x")'); } catch (e) { r.push(e instanceof RangeError); }
+        \\r.push(ev, evalScript('1 + 1'));
+        \\r.join()
+    ;
+    budget.begin();
+    const v = try ctx.run(try parse(a, src, &pd));
+    try testing.expectEqualStrings("function,false,false,1,SyntaxError,SyntaxError,SyntaxError,true,3,2", v.string);
 }
 
 // ECMAScript 5.1 (cases after test262, BSD-3-Clause, rewritten)
