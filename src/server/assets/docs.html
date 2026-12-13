@@ -589,8 +589,13 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           to no data that scripts set are kept as Adobe Reader keeps them: when the form's root subform has
           <code>restoreState="auto"</code> (Designer's default for dynamic forms), the state of the form is
           saved in its <code>form</code> packet, and read back when the form is opened again, before its
-          scripts run, so a re-opened form shows what the scripts left. The packet has no checksum: Adobe
-          Reader then ignores it and runs the form's scripts again, which normally leads to the same state.
+          scripts run, so a re-opened form shows what the scripts left. The packet carries a checksum of the
+          form's template and data, computed as PDFium computes it (Adobe does not document it), and set again
+          whenever pdftools saves the data; a viewer that checks it restores the state only while it matches.
+          A form packet whose checksum no longer matches, because a program that leaves the packet alone
+          changed the data, is ignored, as PDFium ignores it, and the form's scripts start from the template
+          again; one without a checksum, as earlier versions of pdftools wrote them, is still read back. A
+          form saved with its state but no data gets an empty data packet for the checksum to cover.
           Without <code>restoreState="auto"</code> the form restores its look itself, and these changes last
           only while the scripts run. <code>pdftools fields</code>, the document info and the editor's Form
           tab follow the saved state: hidden, invisible and inactive fields are left out of the Form tab, and

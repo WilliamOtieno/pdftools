@@ -29,7 +29,9 @@
 //! values they change go into the data and the AcroForm fields. With
 //! `restoreState="auto"` on the root subform, what they change in how the
 //! form looks is saved in the form packet and read back when the form is
-//! bound again (xfastate.zig).
+//! bound again (xfastate.zig), while the packet's checksum matches the
+//! template and datasets as stored (xfachecksum.zig): each save of the
+//! form packet or the datasets sets it again.
 //!
 //! Prototypes (`use`, `usehref`) are applied first (xfaproto.zig), with
 //! template fragments in other files read through doc.xfa_fragments
@@ -66,6 +68,7 @@ const document = @import("document.zig");
 const forms = @import("forms.zig");
 const xfascript = @import("xfascript.zig");
 const xfastate = @import("xfastate.zig");
+const xfachecksum = @import("xfachecksum.zig");
 const xfaproto = @import("xfaproto.zig");
 const xfadd = @import("xfadd.zig");
 const Document = document.Document;
@@ -705,6 +708,9 @@ pub const Form = struct {
     missing_fragments: []const []const u8 = &.{},
     /// Fragment files read.
     fragments_read: usize = 0,
+    /// The form keeps its state and the form packet is to be restored:
+    /// its checksum matches, or it has none.
+    form_ok: bool = false,
 
     fn load(doc: *Document, a: Allocator) Error!?*Form {
         const src = (try source(doc)) orelse return null;
@@ -762,6 +768,11 @@ pub const Form = struct {
             f.fragments_read = expanded.read;
             f.template = try buildTemplate(a, expanded.template);
         }
+        // The saved state, unless its checksum says it was saved with
+        // another template or other data.
+        if (f.form_el) |el| if (f.template) |t| if (xfastate.enabled(t)) {
+            f.form_ok = if (el.attr("checksum")) |sum| (if (try f.stored()) |x| try xfachecksum.matches(a, sum, x) else false) else true;
+        };
         if (f.datasets) |ds| for (ds.children.items) |c| if (c.is(null, "data")) {
             data.el = c;
             try wrapChildren(a, data, c, 0);
@@ -861,26 +872,29 @@ pub const Form = struct {
         try f.containers.put(f.a, som, .{ .t = t, .scope = rec });
         try f.bindChildren(t, rec, som, 0, f.root_node, f.empty_merge, null);
         // The state the form was saved in, before any script runs.
-        if (f.root_node) |root| if (f.form_el) |el| if (xfastate.enabled(t)) try xfastate.restore(f.a, root, el);
+        if (f.root_node) |root| if (f.form_el) |el| if (f.form_ok) try xfastate.restore(f.a, root, el);
     }
 
-    /// Save the state of the form (its form packet) when it keeps one.
+    /// Save the state of the form (its form packet) when it keeps one, with
+    /// its checksum. A form without datasets gets an empty datasets packet
+    /// (written by `save`) for the checksum to cover: PDFium accepts no
+    /// checksum without both packets.
     fn saveState(f: *Form) Error!void {
         const t = f.template orelse return;
         const root = f.root_node orelse return;
         if (!xfastate.enabled(t)) return;
+        _ = try f.ensureDatasets();
         const da = f.doc.allocator();
         const bytes = try xfastate.write(f.a, root);
+        const d = xml.parse(f.a, bytes) catch |err| return mapXml(err);
+        const fresh = d.root().?;
         switch (f.src) {
             .single => |s| {
                 const xroot = f.xdp.?.root() orelse return error.InvalidXfa;
-                const d = xml.parse(f.a, bytes) catch |err| return mapXml(err);
-                const fresh = d.root().?;
                 if (f.form_el) |old| if (xroot.indexOf(old)) |i| {
                     xroot.children.items[i] = fresh;
                     fresh.parent = xroot;
                 } else try xroot.insertChild(f.a, insertionIndex(xroot), fresh) else try xroot.insertChild(f.a, insertionIndex(xroot), fresh);
-                f.form_el = fresh;
                 try s.setDecoded(da, try da.dupe(u8, try f.xdp.?.toBytes(f.a)));
             },
             .packets => |arr| {
@@ -895,6 +909,38 @@ pub const Form = struct {
                 }
             },
         }
+        f.form_el = fresh;
+        f.form_ok = true;
+        try f.stamp();
+    }
+
+    /// Set the form packet's checksum to that of the template and datasets
+    /// as now stored, when the form keeps its state there.
+    fn stamp(f: *Form) Error!void {
+        if (!f.form_ok) return;
+        const el = f.form_el orelse return;
+        const sum = (try xfachecksum.ofXdp(f.a, (try f.stored()) orelse return)) orelse return;
+        if (std.mem.eql(u8, el.attr("checksum") orelse "", &sum)) return;
+        try xfastate.setChecksum(f.a, el, &sum);
+        const da = f.doc.allocator();
+        switch (f.src) {
+            .single => |s| try s.setDecoded(da, try da.dupe(u8, try f.xdp.?.toBytes(f.a))),
+            .packets => {
+                const s = f.form_stream orelse return;
+                var aw: Writer.Allocating = .init(f.a);
+                xml.writeNode(f.a, &aw.writer, el.parent orelse el) catch return error.OutOfMemory;
+                try s.setDecoded(da, try da.dupe(u8, aw.written()));
+            },
+        }
+    }
+
+    /// The XDP as a viewer reads it (see exportXml); null when a packet
+    /// cannot be decoded.
+    fn stored(f: *Form) Error!?[]const u8 {
+        return exportXml(f.doc, f.a, true) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
     }
 
     /// Bind the children of `t` (recursion bounded by max_depth), adding
@@ -2112,6 +2158,8 @@ pub const Form = struct {
             },
         }
         f.changed = false;
+        // The saved state goes with the data now stored.
+        try f.stamp();
     }
 
     /// The current value of a field: its data, or the template default.

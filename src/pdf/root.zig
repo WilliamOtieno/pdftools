@@ -26,6 +26,7 @@ pub const formcalc = @import("formcalc.zig");
 pub const js = @import("js.zig");
 pub const xfascript = @import("xfascript.zig");
 pub const xfastate = @import("xfastate.zig");
+pub const xfachecksum = @import("xfachecksum.zig");
 pub const xfaproto = @import("xfaproto.zig");
 pub const xfadd = @import("xfadd.zig");
 pub const acrojs = @import("acrojs.zig");
