@@ -224,6 +224,11 @@ if ln -s "../../linkout/lib.xdp" "$out/linked/fragments/lib.xdp" 2> /dev/null &&
 else
 	echo "skip fields (link out of the fragment root): no symbolic links here"
 fi
+# The pdftk syntax: fragments DIR.
+printf '{"form1.Home.Street": "2 High St"}' > "$out/street.json"
+"$bin" pdftk "$out/elsewhere/form.pdf" fill_form "$out/street.json" output "$out/pk_frag.pdf" fragments "$fx/xfa" 2> /dev/null
+grep -q '<Street>2 High St</Street>' <<< "$("$bin" xfa export "$out/pk_frag.pdf")" || fail "pdftk fill_form fragments DIR: the fragment's field was not filled"
+echo "ok   pdftk fragments DIR"
 
 # XFA-only forms are laid out from their template: render and flatten
 # draw the form's pages instead of its "Please wait..." page.

@@ -18,6 +18,7 @@ pub const usage =
     \\           [allow <perms...>] [owner_pw <pw>] [user_pw <pw>]
     \\           [flatten] [need_appearances] [compress | uncompress]
     \\           [keep_first_id | keep_final_id] [drop_xfa] [drop_xmp] [verbose]
+    \\           [fragments <dir>]
     \\
     \\operations: cat, shuffle, burst, rotate, generate_fdf, fill_form,
     \\  background, multibackground, stamp, multistamp, dump_data, dump_data_utf8,
@@ -26,6 +27,10 @@ pub const usage =
     \\
     \\page ranges: [handle][begin[-end[even|odd]]][north|south|east|west|left|right|down][~excl]
     \\  e.g. 1-5  A  B3-end  1-endodd  r1  5-1  A2east  1-end~3-5
+    \\
+    \\fragments <dir> (or --fragments <dir>; a pdftools addition): read the XFA
+    \\  template fragments the forms name (usehref="lib.xdp#...") under <dir>
+    \\  instead of each PDF's own directory, as 'pdftools fill --fragments DIR'
 ;
 
 const operations = [_][]const u8{
@@ -39,7 +44,7 @@ const option_words = [_][]const u8{
     "output",     "input_pw",      "encrypt_40bit", "encrypt_128bit", "encrypt_aes128",   "encrypt_aes256",
     "allow",      "owner_pw",      "user_pw",       "flatten",        "need_appearances", "compress",
     "uncompress", "keep_first_id", "keep_final_id", "drop_xfa",       "drop_xmp",         "replacement_font",
-    "verbose",    "dont_ask",      "do_ask",
+    "verbose",    "dont_ask",      "do_ask",        "fragments",      "--fragments",
 };
 
 pub fn isOperation(s: []const u8) bool {
@@ -77,6 +82,8 @@ const Command = struct {
     drop_xfa: bool = false,
     drop_xmp: bool = false,
     verbose: bool = false,
+    /// `fragments DIR`: where XFA template fragments are read.
+    fragments: ?[]const u8 = null,
 };
 
 pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
@@ -178,6 +185,10 @@ fn parse(ctx: *Ctx, args: []const []const u8) !Command {
             if (i < args.len) i += 1; // accepted for compatibility; not used
         } else if (common.eql(kw, "verbose")) {
             cmd.verbose = true;
+        } else if (common.eql(kw, "fragments") or common.eql(kw, "--fragments")) {
+            if (i >= args.len) return ctx.fail("missing directory after '{s}'", .{kw});
+            cmd.fragments = args[i];
+            i += 1;
         } else if (common.eql(kw, "dont_ask") or common.eql(kw, "do_ask")) {
             // never prompts
         } else {
@@ -215,6 +226,7 @@ fn applyPermission(ctx: *Ctx, p: *pdf.crypt.Permissions, name: []const u8) !void
 }
 
 fn openInputs(ctx: *Ctx, cmd: *Command) !void {
+    if (cmd.fragments) |dir| try ctx.setFragments(dir);
     var stdin_used = false;
     for (cmd.inputs.items) |*in| {
         if (common.eql(in.path, "-")) {

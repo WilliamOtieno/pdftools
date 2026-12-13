@@ -185,7 +185,9 @@ CONVERT_BIN=/usr/local/bin/pdftools</pre>
           <code>AllFeatures</code>), <code>flatten</code>, <code>need_appearances</code>, <code>compress</code>,
           <code>uncompress</code>, <code>keep_first_id</code>, <code>keep_final_id</code>, <code>drop_xfa</code>,
           <code>drop_xmp</code>, <code>verbose</code>. <code>replacement_font</code>, <code>dont_ask</code> and
-          <code>do_ask</code> are accepted and ignored. As in pdftk, a password without an <code>encrypt_*</code>
+          <code>do_ask</code> are accepted and ignored. <code>fragments &lt;dir&gt;</code> (or
+          <code>--fragments &lt;dir&gt;</code>), a pdftools addition, reads the XFA template fragments of the
+          forms under that directory instead of each PDF's own (see <a href="#xfa-prototypes">fragments</a>). As in pdftk, a password without an <code>encrypt_*</code>
           keyword uses 128-bit RC4, and <code>allow</code> defaults to no permissions.</p>
 <pre>pdftools A=in.pdf B=cover.pdf cat B1 A2-end output out.pdf
 pdftools in.pdf fill_form data.fdf output filled.pdf flatten
@@ -615,7 +617,8 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           circle are left out. A file that cannot be read leaves the element with only what it says itself:
           the commands that read the form (<code>fields</code>, <code>fill</code>, <code>flatten</code>,
           <code>xfa</code>, <code>render</code>) warn once for each such file, and the document info lists
-          them as <code>xfa.missing_fragments</code>, as the reference writes them. A PDF read from standard
+          them as <code>xfa.missing_fragments</code>, as the reference writes them. The pdftk syntax reads them
+          the same way, with <code>fragments DIR</code> for another root. A PDF read from standard
           input reads fragments only with <code>--fragments</code>. Attributes of the data are data values too, as XFA
           loads them: a field reaches one through a data reference (<code>&lt;bind match="dataRef"
           ref="$.id"/&gt;</code> for <code>&lt;Customer id="C-42"&gt;</code>) or by being a global field of

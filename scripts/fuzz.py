@@ -129,6 +129,7 @@ KINDS = {
         ["fill", "{in}", "{xfajson}", "--click", "form1.Export", "--export-data", "{out}/e.xml", "-o", "{out}/e.pdf", "--fragments", "{fragments}"],
         ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf", "--fragments", "{fragments}"],
         ["fields", "{in}", "--fragments", "{fragments}"],
+        ["pdftk", "{in}", "fill_form", "{xfajson}", "output", "{out}/k.pdf", "fragments", "{fragments}"],
     ]),
     "xfa": (".pdf", [
         ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "5", "--fragments", "{fragments}"],
