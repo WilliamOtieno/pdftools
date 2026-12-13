@@ -3410,8 +3410,9 @@ test "script errors, refused functions and budgets become notes" {
         \\ <field name="SpinFc"><calculate><script>while (1) do endwhile</script></calculate></field>
         \\ <field name="Eval"><calculate><script>Eval("1+")</script></calculate></field>
         \\ <field name="Get"><calculate><script>Get("http://example.com/")</script></calculate></field>
-        \\ <field name="JsEval"><calculate><script contentType="application/x-javascript">eval("1")</script></calculate></field>
-        \\ <field name="Fn"><calculate><script contentType="application/x-javascript">new Function("return 1")()</script></calculate></field>
+        \\ <field name="JsEval"><calculate><script contentType="application/x-javascript">eval("while (true) {}")</script></calculate></field>
+        \\ <field name="FnDeep"><calculate><script contentType="application/x-javascript">var f = new Function("return f()"); f()</script></calculate></field>
+        \\ <field name="EvalOk"><calculate><script contentType="application/x-javascript">eval("1 + 1") + new Function("a", "b", "return a * b")(2, 3)</script></calculate></field>
         \\ <field name="Deep"><calculate><script contentType="application/x-javascript">function f(n) { return f(n + 1); } f(0)</script></calculate></field>
         \\ <field name="Grow"><calculate><script contentType="application/x-javascript">var s = "x"; while (true) s += s;</script></calculate></field>
         \\ <field name="Hog"><calculate><script contentType="application/x-javascript">
@@ -3432,7 +3433,8 @@ test "script errors, refused functions and budgets become notes" {
     try testing.expect(t.hasNote("script error in form1[0].Eval[0]"));
     try testing.expect(t.hasNote("script error in form1[0].Get[0]"));
     try testing.expect(t.hasNote("script error in form1[0].JsEval[0]"));
-    try testing.expect(t.hasNote("script error in form1[0].Fn[0]"));
+    try testing.expect(t.hasNote("script error in form1[0].FnDeep[0]"));
+    try expectValue(&t, "EvalOk", "8");
     try testing.expect(t.hasNote("script error in form1[0].Deep[0]"));
     try testing.expect(t.hasNote("script error in form1[0].Grow[0]"));
     try testing.expect(t.hasNote("script error in form1[0].Hog[0]"));

@@ -395,7 +395,9 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
           <code>app.mailMsg</code> and the like are each reported as a note.</p>
         <p>All the scripts of one fill share one context, so the functions and variables of the document's
           scripts are there for the field scripts; on the command line nothing is kept from one fill to the
-          next. Scripts run in
+          next. The language is the same as in an XFA form's JavaScript (see
+          <a href="#xfa-javascript">below</a>); as a field's script runs again in the same context, its
+          top-level <code>let</code> and <code>const</code> may declare their names again. Scripts run in
           the same sandbox, with the same limits, as an XFA form's (see <a href="#xfa-scripts">below</a>):
           a script that fails or goes over a limit is reported with its field, event and line, and the fill
           goes on; scripts that change the form endlessly are stopped. Scripts see the current time in
@@ -598,13 +600,28 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           memory and string length; a script that goes over a limit, or events that set each other off more
           than 8 deep, are stopped and reported. FormCalc's <code>Eval</code> runs its text as FormCalc.
           FormCalc's <code>Get</code>, <code>Post</code> and <code>Put</code> are refused, as the sandbox
-          has no network; JavaScript's <code>eval</code> and <code>Function</code> are refused.
+          has no network; JavaScript's <code>eval</code> and <code>Function</code> work, with the code they
+          make held to the same limits.
           <code>xfa.host.messageBox</code> becomes a note (and answers OK, or Yes when asked Yes or No).
-          Scripts see the current time in UTC and the <code>en_US</code> locale. JavaScript is ES5 (no arrow
-          functions, classes, template strings, <code>JSON</code>, getters or setters). Scripts marked
+          Scripts see the current time in UTC and the <code>en_US</code> locale. Scripts marked
           <code>runAt="server"</code> do not run: pdftools acts as the client, as Adobe Reader does. A value
           longer than a field's <code>maxChars</code> is kept as given (with the <code>full</code> event), as
           viewers keep imported data. A static (hybrid) form's rows are fixed, as in Adobe Reader.</p>
+        <p id="xfa-javascript">JavaScript is ECMAScript 5.1: strict mode, getters and setters and property
+          descriptors (<code>Object.defineProperty</code>, <code>Object.freeze</code> and the rest),
+          <code>with</code>, <code>eval</code>, <code>JSON</code>, regular expressions as the specification
+          has them (with the <code>y</code>, <code>s</code> and <code>u</code> flags of later editions),
+          and every built-in object and method of the specification. Of ES2015 it has arrow functions,
+          template literals (tagged too), <code>let</code> and <code>const</code>,
+          <code>for</code>&hellip;<code>of</code> over arrays, strings and their <code>keys()</code>,
+          <code>values()</code> and <code>entries()</code>, default and rest parameters, spread,
+          destructuring, and shorthand properties and methods; not classes, generators, symbols, modules,
+          or the newer built-in objects (<code>Map</code>, <code>Promise</code>&hellip;).
+          <code>localeCompare</code> finds canonically equivalent strings equal.
+          Acrobat's <code>util.printd</code>, <code>printx</code>, <code>printf</code> and
+          <code>scand</code>, <code>console.println</code> and <code>app.alert</code> (a note) are there too.
+          An array holds at most a million elements in a row (and as many more far apart), and a string a
+          million bytes.</p>
         <p>pdftk-syntax reports such as <code>dump_data_fields</code> list only AcroForm fields, as pdftk
           does. An XFA form nested more than 256 levels deep, or too large to merge (about a million fields
           and data nodes), is refused with an error; filling a hybrid form then still fills its AcroForm
