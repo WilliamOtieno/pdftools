@@ -220,16 +220,17 @@ jobs:
           name: site
           path: site
       # The VM has had the work tree since it started; only site/ is new.
-      # Not the action's freebsd shell, which pushes the whole work tree
-      # (the runner's busy _temp too) before every step and fails the step
-      # if that push fails: under emulation it once died of a corrupt rsync
-      # stream. This copies site/ alone, and tries again if that fails.
+      # Not the action's freebsd shell, which pushes the whole work tree with
+      # rsync before every step and fails the step if that fails: under
+      # emulation the VM's rsync (3.5.1) has broken off with "Invalid block
+      # index" (protocol incompatibility), even when it copied site/ alone.
+      # tar over ssh instead, tried again if it fails.
       - name: Copy the repository into the VM
         run: |
           for try in 1 2 3; do
-            if rsync -a --timeout 600 --rsync-path /usr/local/bin/rsync \
-              -e 'ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=20' \
-              site/ "freebsd:$GITHUB_WORKSPACE/site/"; then
+            # shellcheck disable=SC2029 # the path is the runner's, expanded here
+            if tar -cf - site | ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=20 freebsd \
+              "rm -rf '$GITHUB_WORKSPACE/site' && tar -xf - -C '$GITHUB_WORKSPACE'"; then
               exit 0
             fi
             echo "::warning::copying site/ into the VM failed (try $try)"
