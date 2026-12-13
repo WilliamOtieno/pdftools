@@ -283,6 +283,10 @@ expect "convert stdin" 1 "$(pages "$out/sig.pdf")"
 "$bin" "$fx/images/jpeg/gs_rgb.jpg" "$out/photo.pdf"
 expect "convert image" 1 "$(pages "$out/photo.pdf")"
 
+"$bin" convert "$fx/images/raster/g89_trans.gif" "$fx/images/raster/b32_alpha.bmp" \
+    "$fx/images/raster/t_g4.tif" "$fx/images/raster/t_jpeg.tif" -o "$out/raster.pdf"
+expect "convert gif bmp tiff" 4 "$(pages "$out/raster.pdf")"
+
 # Rendering: PNG signature and IHDR size (US Letter at 50 dpi is 425x550).
 png_head() { od -An -tx1 -N24 "$1" | tr -d ' \r\n'; }
 letter50=89504e470d0a1a0a0000000d49484452000001a900000226
