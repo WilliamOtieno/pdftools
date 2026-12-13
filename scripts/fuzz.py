@@ -15,8 +15,11 @@ certificates, put in a DSS added to signed fixtures, for signatures
 (offline: --online is never used), --kind script the FormCalc and
 JavaScript in the XFA fixtures' scripts (rewrapped in a valid PDF), for
 fill and xfa import, --kind acrojs the JavaScript of the AcroForm
-fixtures' field and document actions (tests/fixtures/acroform), for
-fill and pdftk fill_form, --kind jpx the JPEG 2000 fixtures
+fixtures' field, page and document actions (tests/fixtures/acroform), for
+fill (with and without --answers), pdftk fill_form, and the editor's form
+events (a server is started for each mutant, which gets the events of
+each of its fields and pages, a fill, and the timers its scripts set),
+--kind jpx the JPEG 2000 fixtures
 (tests/fixtures/images/jpx), each mutant drawn by a small PDF at two
 sizes (full and reduced resolution) with one of several image
 dictionaries (/SMaskInData, /ColorSpace overrides, masks), for render,
@@ -40,6 +43,8 @@ import argparse
 import base64
 import ctypes
 import hashlib
+import http.client
+import json
 import os
 import random
 import re
@@ -113,7 +118,9 @@ KINDS = {
     "acrojs": (".pdf", [
         ["fill", "{in}", "{acrojson}", "-o", "{out}/a.pdf"],
         ["fill", "{in}", "{acrojson}", "--flatten", "-o", "{out}/a.pdf"],
+        ["fill", "{in}", "{acrojson}", "--answers", '["No", "Ann", null, 2, "Yes", ""]', "-o", "{out}/a.pdf"],
         ["pdftk", "{in}", "fill_form", "{acrojson}", "output", "{out}/p.pdf"],
+        ["@events", "{in}"],
     ]),
     "pem": (".pem", [
         ["sign", "{plain}", "--cert", "{in}", "--key", "{key}", "-o", "{out}/s.pdf"],
@@ -231,7 +238,14 @@ ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'th
 ACRO_JSON = (b'{"qty1": "3", "price1": "12.5", "qty2": "-2", "price2": "1,000.25", "date": "2/29/2024", '
              b'"longdate": "5 March 2024", "time": "14:30", "zip": "12345", "zip4": "123456789", "phone": "5551234567", '
              b'"ssn": "123-45-6789", "rate": "0.075", "balance": "-1234.5", "age": "130", "code": "abc", '
-             b'"email": "x@y", "agree": true, "a": "5"}')
+             b'"email": "x@y", "agree": true, "a": "5", "qty": "3", "price": "2.5", "name": "Ann"}')
+
+# Events sent to the editor's server for --kind acrojs: for each field (the
+# first 12), then for each page (the first 3), then for the document.
+FIELD_EVENTS = ["Focus", "Keystroke", "MouseEnter", "MouseDown", "MouseUp", "MouseExit", "Blur"]
+DOC_EVENTS = ["WillSave", "DidSave", "WillPrint", "DidPrint", "WillClose"]
+KEYS = ["a", "1", "-", "12.5", ".", "x\u00e9", "", "0123456789" * 30]
+ANSWERS = [[], [4], ["Ann"], ["Ann", 4], [None, 3], [1, 1, 1, 2]]
 
 NUM_RE = re.compile(rb"\d+")
 SCRIPT_RE = re.compile(rb"(<script[^>]*>)(.*?)(</script>)", re.S)
@@ -606,8 +620,105 @@ def load_seeds(kind, binary, dirs, work):
     return seeds
 
 
+def serve_events(binary, case_path, timeout, max_rss):
+    """Start the editor's server, open the case and send it the form events
+    of its fields, pages and document. A finding when the server dies, does
+    not answer in time, or grows above max_rss."""
+    errs = tempfile.TemporaryFile()
+    p = subprocess.Popen([binary, "serve", "--port", "0", "--quiet"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=errs)
+    argv = [binary, "@events", case_path]
+    start = time.monotonic()
+    rng = random.Random(case_path)
+
+    def finding(kind, why):
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+        errs.seek(0)
+        return (kind, argv, errs.read()[-4000:] + why.encode())
+
+    conn = None
+
+    def call(method, path, body=None, raw=None):
+        left = timeout - (time.monotonic() - start)
+        if left <= 0:
+            raise TimeoutError
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        # One connection, kept open: a connection a request would run the
+        # machine out of ports.
+        conn.timeout = left
+        if conn.sock:
+            conn.sock.settimeout(left)
+        conn.request(method, path, body=data, headers={"Content-Type": "application/json"})
+        r = conn.getresponse()
+        text = r.read()
+        if rss_of(p.pid) > max_rss:
+            raise MemoryError
+        return json.loads(text or b"null") if r.status < 300 else None
+
+    try:
+        line = p.stdout.readline().decode()
+        m = re.search(r"http://[^/\s]+:(\d+)/", line)
+        if not m:
+            return finding("crash", "\nthe server did not start")
+        conn = http.client.HTTPConnection("127.0.0.1", int(m.group(1)), timeout=timeout)
+        with open(case_path, "rb") as fh:
+            info = call("POST", "/api/docs?name=case.pdf", raw=fh.read())
+        if not info:
+            return None
+        doc = f"/api/docs/{info['id']}"
+        timers = set()
+
+        def event(body):
+            body["answers"] = rng.choice(ANSWERS)
+            r = call("POST", doc + "/events", body)
+            for t in (r or {}).get("script", {}).get("timers", []):
+                timers.add(t["id"])
+
+        event({"event": "Open"})
+        names = [a["widget"]["name"] for a in info.get("annotations", []) if a.get("widget")][:12]
+        for name in names:
+            for ev in FIELD_EVENTS:
+                body = {"event": ev, "field": name}
+                if ev == "Keystroke":
+                    body.update(value=rng.choice(KEYS), change=rng.choice(KEYS), selStart=rng.randrange(3), selEnd=rng.randrange(3))
+                event(body)
+        for page in range(min(info.get("pageCount", 0), 3)):
+            event({"event": "PageOpen", "page": page})
+            event({"event": "PageClose", "page": page})
+        call("POST", doc + "/ops", {"ops": [{"op": "fill", "values": {n: rng.choice(KEYS[:6]) for n in names[:4]}}],
+                                    "interactive": True, "answers": rng.choice(ANSWERS)})
+        for ev in DOC_EVENTS:
+            event({"event": ev})
+        for t in sorted(timers)[:5]:
+            for _ in range(3):
+                event({"event": "Timer", "timer": t})
+        call("DELETE", doc)
+        if p.poll() is not None:
+            return finding("crash", f"\nexit {p.returncode}")
+        return None
+    except TimeoutError:
+        return finding("timeout", "")
+    except MemoryError:
+        return finding("memory", f"killed above {max_rss >> 20} MiB")
+    except (OSError, http.client.HTTPException) as e:  # the server is gone, or slow
+        time.sleep(0.05)
+        return finding("crash" if p.poll() is not None else "timeout", f"\n{e}")
+    finally:
+        if conn:
+            conn.close()
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        p.stdout.close()
+        errs.close()
+
+
 def run_one(args):
     binary, case_path, cmd, timeout, max_rss, fixed = args
+    if cmd[0] == "@events":
+        return serve_events(binary, case_path, timeout, max_rss)
     out = tempfile.mkdtemp(prefix="fz")
     argv = [binary]
     for a in cmd:
