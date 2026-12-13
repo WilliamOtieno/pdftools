@@ -1670,11 +1670,11 @@ const Decoder = struct {
         var n: u64 = 0;
         for (d.siz.comps) |c| {
             const sz = d.compSize(c.dx, c.dy, reduce);
-            n += sz[0] * sz[1];
+            n +|= sz[0] *| sz[1];
         }
         if (d.main.cbd != null) for (d.outs) |o| {
             const sz = d.compSize(o.dx, o.dy, reduce);
-            n += sz[0] * sz[1];
+            n +|= sz[0] *| sz[1];
         };
         return n;
     }
@@ -1725,7 +1725,8 @@ const Decoder = struct {
         try d.setOutputs();
         // Every tile-component must have the levels to drop, made by
         // splits in both directions.
-        var min_levels: u32 = 32;
+        // (At most 31: Image.reduced is a u5.)
+        var min_levels: u32 = 31;
         var checks: u32 = 0;
         for (0..d.siz.comps.len) |c| {
             if (try d.decompFor(d.arena, null, c)) |x| min_levels = @min(min_levels, hvLevels(x.spec));
@@ -3669,8 +3670,9 @@ fn Wide(comptime T: type) type {
 
         /// 1D_FILTR_SSO (I.3.1.6): every sample is computed from its own
         /// cell, extended symmetrically at the cell's edges. Samples on
-        /// the cell boundaries stay as they are (reversible), or undo the
-        /// gain B_s / B_s-2 that a constant signal gets at that step: the
+        /// the cell boundaries stay as they are (reversible, and odd
+        /// positions), or at even positions undo the gain B_s / B_s-2
+        /// that a constant signal gets at that step: the
         /// factors I-38 and I-45 show (I-13 as printed divides by B_s at
         /// every step, which the examples and the normalisation of G.2.1
         /// contradict).
@@ -3699,7 +3701,9 @@ fn Wide(comptime T: type) type {
                 while (i < n) : (i += 2) {
                     const abs = a0 + @as(i64, @intCast(i));
                     if (@mod(abs, dci) == 0) {
-                        if (!reversible) {
+                        // Cells of one sample make high-pass samples
+                        // boundaries too; their gain B_s is about 0.
+                        if (!reversible and @mod(abs, 2) == 0) {
                             const f = bs[s] / (if (s >= 2) bs[s - 2] else 1);
                             if (f != 0 and std.math.isFinite(f)) v[i] /= f;
                         }
@@ -3951,14 +3955,18 @@ fn roiMask(d: *Decoder, a: Allocator, tc: *TileComp) (Allocator.Error || error{S
     const yc: u4 = @intCast(tc.style.sso >> 4 & 15);
     for (tc.rois) |roi| {
         for (0..h0) |y| for (0..w0) |x| {
-            const gx: i64 = @as(i64, tc.x0 + @as(u32, @intCast(x))) * tc.comp.dx;
-            const gy: i64 = @as(i64, tc.y0 + @as(u32, @intCast(y))) * tc.comp.dy;
+            const gx: i64 = (@as(i64, tc.x0) + @as(i64, @intCast(x))) * tc.comp.dx;
+            const gy: i64 = (@as(i64, tc.y0) + @as(i64, @intCast(y))) * tc.comp.dy;
             const inside = if (roi.ellipse) blk: {
-                const ex = gx - roi.xa;
-                const ey = gy - roi.ya;
-                const xb: i128 = roi.xb;
-                const yb: i128 = roi.yb;
-                break :blk yb * yb * ex * ex + xb * xb * ey * ey <= xb * xb * yb * yb;
+                // (ex/xb)² + (ey/yb)² ≤ 1 in integers: each product is
+                // below 2^64, each square below 2^128.
+                const ex = @abs(gx - roi.xa);
+                const ey = @abs(gy - roi.ya);
+                if (ex > roi.xb or ey > roi.yb) break :blk false;
+                const p: u128 = @as(u128, roi.yb) * ex;
+                const q: u128 = @as(u128, roi.xb) * ey;
+                const r: u128 = @as(u128, roi.xb) * roi.yb;
+                break :blk p * p +| q * q <= r * r;
             } else gx >= roi.xa and gx < @as(i64, roi.xa) + roi.xb and gy >= roi.ya and gy < @as(i64, roi.ya) + roi.yb;
             m[y * w0 + x] = @intFromBool(inside);
         };
@@ -4181,7 +4189,10 @@ fn components(d: *Decoder, a: Allocator, t: *Tile, p: u64, q: u64) (Allocator.Er
     const mco: ?[]const u8 = if (cod.mct & 6 != 0) h.params.mco orelse d.main.mco else null;
     const dco = h.params.dco orelse d.main.dco;
     var simple = mco == null and dco == null and !d.nlt and d.outs.len == t.comps.len;
-    for (t.comps) |*tc| simple = simple and !tc.wide and tc.comp.prec <= 16;
+    if (simple) for (t.comps, d.outs) |*tc, o| {
+        // Component bit depths (CBD) may differ from the codestream's.
+        simple = simple and !tc.wide and tc.comp.prec <= 16 and o.depth.prec == tc.comp.prec and o.depth.signed == tc.comp.signed;
+    };
     if (simple) return simpleOutput(d, t, p, q);
 
     var cur = try a.alloc(?Samples, t.comps.len);
