@@ -83,10 +83,17 @@ fn globalDeclarations(it: *Interp, vars: []const []const u8, funcs: []const *ast
     }
 }
 
-const Saved = struct { this: Value, strict: bool, var_env: *Env, in_params: bool };
+const Saved = struct { this: Value, strict: bool, var_env: *Env, in_params: bool, flow: I.Flow, label: ?[]const u8, ret: Value };
 
+/// Save the running code's state for a call (or eval), which starts with
+/// no completion of its own: a call may come while a break, continue
+/// or return is on its way (closing an iterator), which it must not
+/// see or lose.
 fn save(it: *Interp) Saved {
-    return .{ .this = it.this_val, .strict = it.strict, .var_env = it.var_env, .in_params = it.in_params };
+    const s: Saved = .{ .this = it.this_val, .strict = it.strict, .var_env = it.var_env, .in_params = it.in_params, .flow = it.flow, .label = it.label, .ret = it.ret };
+    it.flow = .normal;
+    it.label = null;
+    return s;
 }
 
 fn restore(it: *Interp, s: Saved) void {
@@ -299,11 +306,12 @@ pub fn evalCode(it: *Interp, env0: *Env, src: []const u8, direct: bool) Err!Valu
     if (!f.strict) {
         // A var may not hoist over a let of the same name.
         for (f.vars) |name| {
+            // (A function's own let/const are with its vars.)
             var e: ?*Env = env;
             while (e) |x| : (e = x.parent) {
-                if (x == var_env) break;
                 if (x.obj == null) if (x.find(name)) |bi| if (x.binds.items[bi].lexical)
                     return it.throwError(.syntax_error, "redeclaration of '{s}'", .{name});
+                if (x == var_env) break;
             }
             if (var_env.obj != null and it.global_env.find(name) != null)
                 return it.throwError(.syntax_error, "redeclaration of '{s}'", .{name});
