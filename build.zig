@@ -49,7 +49,10 @@ pub fn build(b: *std.Build) void {
     // in zig-out/release/. ReleaseSafe keeps the runtime safety checks: a
     // bug reached by a hostile file stops the program instead of corrupting
     // memory, for about 10-25% more time than ReleaseFast.
+    // -Drelease-target=<name>, once or more, builds only those platforms,
+    // so CI can build them in parallel jobs.
     const release_step = b.step("release", "Build release binaries for all platforms");
+    const release_only = b.option([]const []const u8, "release-target", "Build only this release platform, e.g. linux-x86_64; repeat for more (default: all)");
     const freebsd_min: std.Target.Query.OsVersion = .{ .semver = .{ .major = 14, .minor = 0, .patch = 0 } };
     const release_targets = [_]struct { name: []const u8, query: std.Target.Query }{
         .{ .name = "linux-x86_64", .query = .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .musl } },
@@ -62,7 +65,21 @@ pub fn build(b: *std.Build) void {
         .{ .name = "freebsd-x86_64", .query = .{ .cpu_arch = .x86_64, .os_tag = .freebsd, .os_version_min = freebsd_min } },
         .{ .name = "freebsd-aarch64", .query = .{ .cpu_arch = .aarch64, .os_tag = .freebsd, .os_version_min = freebsd_min } },
     };
+    for (release_only orelse &.{}) |name| {
+        for (release_targets) |rt| {
+            if (std.mem.eql(u8, name, rt.name)) break;
+        } else {
+            var names: std.ArrayList(u8) = .empty;
+            for (release_targets) |rt| names.print(b.allocator, " {s}", .{rt.name}) catch @panic("OOM");
+            release_step.dependOn(&b.addFail(b.fmt("unknown release target '{s}'; the targets are:{s}", .{ name, names.items })).step);
+        }
+    }
     for (release_targets) |rt| {
+        if (release_only) |only| {
+            for (only) |name| {
+                if (std.mem.eql(u8, name, rt.name)) break;
+            } else continue;
+        }
         const rel_target = b.resolveTargetQuery(rt.query);
         const rel_pdf = b.createModule(.{
             .root_source_file = b.path("src/pdf/root.zig"),
@@ -102,8 +119,30 @@ pub fn build(b: *std.Build) void {
     const test_filter = b.option([]const u8, "test-filter", "Only run tests whose name contains this");
     const filters: []const []const u8 = if (test_filter) |f| &.{f} else &.{};
 
-    const lib_tests = b.addTest(.{ .root_module = pdf_mod, .filters = filters });
-    const exe_tests = b.addTest(.{ .root_module = exe.root_module, .filters = filters });
+    // -Dtest-optimize builds the tests in another mode than the program, so
+    // one run can build Debug tests and a ReleaseSafe program side by side.
+    const test_optimize = b.option(std.builtin.OptimizeMode, "test-optimize", "Optimization mode of the unit tests (default: -Doptimize)") orelse optimize;
+    var test_pdf_mod = pdf_mod;
+    var test_exe_mod = exe.root_module;
+    if (test_optimize != optimize) {
+        test_pdf_mod = b.createModule(.{
+            .root_source_file = b.path("src/pdf/root.zig"),
+            .target = target,
+            .optimize = test_optimize,
+        });
+        test_exe_mod = b.createModule(.{
+            .root_source_file = b.path("src/main.zig"),
+            .target = target,
+            .optimize = test_optimize,
+            .imports = &.{
+                .{ .name = "pdf", .module = test_pdf_mod },
+                .{ .name = "build_options", .module = options_mod },
+            },
+        });
+    }
+
+    const lib_tests = b.addTest(.{ .root_module = test_pdf_mod, .filters = filters });
+    const exe_tests = b.addTest(.{ .root_module = test_exe_mod, .filters = filters });
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&b.addRunArtifact(lib_tests).step);
     test_step.dependOn(&b.addRunArtifact(exe_tests).step);

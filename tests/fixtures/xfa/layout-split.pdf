@@ -1,0 +1,136 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 7 0 R /NeedsRendering true >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<<  /Length 241 >>
+stream
+BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL
+(Please wait...) Tj T*
+() Tj T*
+(If this message is not eventually replaced by the proper contents of the document, your PDF) Tj T*
+(viewer may not be able to display this type of document.) Tj T*
+ET
+
+endstream
+endobj
+6 0 obj
+<<  /Length 12909 >>
+stream
+<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/" timeStamp="2024-05-02T09:30:00Z" uuid="6c1f8a6e-3f0b-4a7d-9c42-1d2f3e4a5b6c">
+<config xmlns="http://www.xfa.org/schema/xci/3.1/">
+<agent name="designer">
+   <destination>pdf</destination>
+   <pdf>
+      <fontInfo/>
+   </pdf>
+</agent>
+<present>
+   <pdf>
+      <version>1.7</version>
+      <adobeExtensionLevel>8</adobeExtensionLevel>
+   </pdf>
+   <common/>
+   <xdp>
+      <packets>*</packets>
+   </xdp>
+</present>
+</config>
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" locale="en_US">
+<pageSet>
+<pageArea name="Page" id="Page"><medium stock="letter" short="8.5in" long="11in"/>
+<contentArea name="Left" x="0.5in" y="0.5in" w="3.5in" h="3in"/>
+<contentArea name="Right" x="4.5in" y="0.5in" w="3.5in" h="3in"/>
+</pageArea>
+</pageSet>
+<subform name="Text" layout="tb" w="3.5in">
+<draw name="Gap" w="3.5in" h="1.8in"><font typeface="Helvetica" size="9pt"/><value><text></text></value></draw><draw name="Story" w="3.5in"><font typeface="Helvetica" size="10pt"/><para orphans="2" widows="2"/><keep intact="none"/><value><text>The layout processor splits text between its lines, at the bottom of a line. Orphan and widow controls ask for a number of a paragraph's lines above and below the split, and a paragraph moves on when it cannot have them.
+This second paragraph has four lines here, so it may split after its second line, but not after its first or third, with two lines of it wanted on each side of the split. It goes on long enough for that.</text></value></draw><draw name="Gap2" w="3.5in" h="130.8pt"><font typeface="Helvetica" size="9pt"/><value><text></text></value></draw><draw name="Story2" w="3.5in"><font typeface="Helvetica" size="10pt"/><para orphans="2" widows="2"/><keep intact="none"/><value><text>The layout processor splits text between its lines, at the bottom of a line. Orphan and widow controls ask for a number of a paragraph's lines above and below the split, and a paragraph moves on when it cannot have them.
+This second paragraph has four lines here, so it may split after its second line, but not after its first or third, with two lines of it wanted on each side of the split. It goes on long enough for that.</text></value></draw></subform>
+<subform name="Field" layout="tb" w="3.5in"><breakBefore targetType="pageArea" startNew="1"/>
+<draw name="Gap" w="3.5in" h="2in"><font typeface="Helvetica" size="9pt"/><value><text></text></value></draw><field name="Remarks" w="3.5in"><ui><textEdit multiLine="1"><margin/></textEdit></ui><font typeface="Helvetica" size="10pt"/><para vAlign="top"/><value><text>Remark line 1
+Remark line 2
+Remark line 3
+Remark line 4
+Remark line 5
+Remark line 6
+Remark line 7
+Remark line 8</text></value></field><draw name="Gap2" w="3.5in" h="2in"><font typeface="Helvetica" size="9pt"/><value><text></text></value></draw><draw name="Whole" w="3.5in" h="1.5in"><font typeface="Helvetica" size="9pt"/><border><edge/></border><value><text>A draw is kept whole</text></value></draw></subform>
+<subform name="Panel" layout="tb" w="3.5in"><breakBefore targetType="pageArea" startNew="1"/>
+<subform name="Board" layout="position" w="3.5in" h="4in"><field name="A" w="3.5in" x="0in" y="0in"><ui><textEdit multiLine="1"><margin/></textEdit></ui><font typeface="Helvetica" size="10pt"/><para vAlign="top"/><value><text>A line 1
+A line 2
+A line 3</text></value></field><draw name="Box" w="3.5in" h="1in" x="0in" y="2.5in"><value><rectangle><edge/></rectangle></value></draw><field name="C" w="3.5in" h="0.4in" x="0in" y="3.6in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field></subform></subform>
+<subform name="Keep" layout="tb" w="3.5in"><breakBefore targetType="pageArea" startNew="1"/>
+<draw name="Gap" w="3.5in" h="2in"><font typeface="Helvetica" size="9pt"/><value><text></text></value></draw><subform name="Kept" layout="tb" w="3.5in"><keep intact="contentArea"/><field name="K" w="3.5in"><ui><textEdit multiLine="1"><margin/></textEdit></ui><font typeface="Helvetica" size="10pt"/><para vAlign="top"/><value><text>Kept line 1
+Kept line 2
+Kept line 3
+Kept line 4
+Kept line 5
+Kept line 6
+Kept line 7
+Kept line 8</text></value></field></subform><subform name="PageKept" layout="tb" w="3.5in"><keep intact="pageArea"/><field name="P" w="3.5in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="P" w="3.5in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="P" w="3.5in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="P" w="3.5in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="P" w="3.5in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="P" w="3.5in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="P" w="3.5in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="P" w="3.5in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field></subform></subform>
+<subform name="Lines" layout="tb" w="3.5in"><breakBefore targetType="pageArea" startNew="1"/>
+<draw name="Gap" w="3.5in" h="2in"><font typeface="Helvetica" size="9pt"/><value><text></text></value></draw><subform name="Tiles" layout="lr-tb" w="3.5in"><field name="T" w="1.75in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="T" w="1.75in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="Long" w="3.5in"><ui><textEdit multiLine="1"><margin/></textEdit></ui><font typeface="Helvetica" size="10pt"/><para vAlign="top"/><value><text>Long line 1
+Long line 2
+Long line 3
+Long line 4
+Long line 5
+Long line 6</text></value></field><field name="T" w="1.75in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="T" w="1.75in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field></subform></subform>
+<subform name="Chain" layout="tb" w="3.5in"><breakBefore targetType="pageArea" startNew="1"/>
+<draw name="Gap" w="3.5in" h="2.3in"><font typeface="Helvetica" size="9pt"/><value><text></text></value></draw><draw name="Heading" w="3.5in" h="0.3in"><font typeface="Helvetica" size="9pt"/><keep next="contentArea"/><value><text>Heading kept with what follows</text></value></draw><field name="Detail" w="3.5in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/><caption placement="left" reserve="0.8in"><para vAlign="middle"/><value><text>Detail</text></value></caption></field><draw name="Gap2" w="3.5in" h="1.5in"><font typeface="Helvetica" size="9pt"/><value><text></text></value></draw><subform name="Strip" layout="lr-tb" w="3.5in"><field name="S" w="1.75in" h="0.4in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="S" w="1.75in" h="0.4in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/><keep next="contentArea"/></field><field name="S" w="1.75in" h="0.4in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="S" w="1.75in" h="0.4in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field></subform></subform>
+<subform name="Rows" layout="tb" w="3.5in"><breakBefore targetType="pageArea" startNew="1"/>
+<draw name="Gap" w="3.5in" h="2.5in"><font typeface="Helvetica" size="9pt"/><value><text></text></value></draw><subform name="Grid" layout="table" columnWidths="1.75in 1.75in"><subform name="Split" layout="row"><keep intact="none"/><field name="L" w="1in"><ui><textEdit multiLine="1"><margin/></textEdit></ui><font typeface="Helvetica" size="10pt"/><para vAlign="top"/><value><text>Left line 1
+Left line 2
+Left line 3
+Left line 4</text></value></field><field name="R" w="1in"><ui><textEdit multiLine="1"><margin/></textEdit></ui><font typeface="Helvetica" size="10pt"/><para vAlign="top"/><value><text>Right line 1
+Right line 2
+Right line 3
+Right line 4</text></value></field></subform><draw name="Pad" w="3.5in" h="2.4in"><font typeface="Helvetica" size="9pt"/><value><text></text></value></draw><subform name="Whole" layout="row"><field name="L" w="1in"><ui><textEdit multiLine="1"><margin/></textEdit></ui><font typeface="Helvetica" size="10pt"/><para vAlign="top"/><value><text>Left line 1
+Left line 2
+Left line 3
+Left line 4</text></value></field><field name="R" w="1in"><ui><textEdit multiLine="1"><margin/></textEdit></ui><font typeface="Helvetica" size="10pt"/><para vAlign="top"/><value><text>Right line 1
+Right line 2
+Right line 3
+Right line 4</text></value></field></subform></subform></subform>
+<subform name="Open" layout="tb" w="3.5in"><breakBefore targetType="pageArea" startNew="1"/>
+<draw name="Gap" w="3.5in" h="2.5in"><font typeface="Helvetica" size="9pt"/><value><text></text></value></draw><subform name="Framed" layout="tb" w="3.5in"><border break="open"><edge/></border><field name="F" w="3.5in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="F" w="3.5in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="F" w="3.5in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field></subform></subform>
+</subform>
+</template>
+</xdp:xdp>
+
+endstream
+endobj
+7 0 obj
+<< /Fields [] /XFA 6 0 R >>
+endobj
+8 0 obj
+<< /Title (XFA layout: content split over content areas) /Producer (pdftools make_xfa_fixtures.py) >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000015 00000 n 
+0000000101 00000 n 
+0000000158 00000 n 
+0000000284 00000 n 
+0000000381 00000 n 
+0000000674 00000 n 
+0000013637 00000 n 
+0000013680 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R /Info 8 0 R >>
+startxref
+13797
+%%EOF
