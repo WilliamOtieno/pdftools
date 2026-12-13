@@ -49,12 +49,44 @@ pub const Options = struct {
 
 const Label = struct { name: []const u8, loop: bool };
 
+/// The names of a list by content, once there are more than a few: a
+/// scan of the list for each name declared would take time in proportion
+/// to the square of their number (a script may declare tens of
+/// thousands). The list only grows; what was added since is indexed when
+/// next asked.
+const NameIndex = struct {
+    map: std.StringHashMapUnmanaged(u32) = .empty,
+    /// The first `n` of the list are indexed.
+    n: u32 = 0,
+
+    const scan_max = 8;
+
+    fn nameOf(x: anytype) []const u8 {
+        return if (@TypeOf(x) == LexName) x.name else x;
+    }
+
+    /// The position of the first of `list` named `name`.
+    fn find(ix: *NameIndex, a: Allocator, list: anytype, name: []const u8) Error!?usize {
+        if (list.len <= scan_max) {
+            for (list, 0..) |x, i| if (std.mem.eql(u8, nameOf(x), name)) return i;
+            return null;
+        }
+        while (ix.n < list.len) : (ix.n += 1) {
+            const gop = try ix.map.getOrPut(a, nameOf(list[ix.n]));
+            if (!gop.found_existing) gop.value_ptr.* = ix.n;
+        }
+        return if (ix.map.get(name)) |k| k else null;
+    }
+};
+
 const FnCtx = struct {
     parent: ?*FnCtx,
     strict: bool,
     arrow: bool = false,
     is_fn: bool,
     vars: std.ArrayList([]const u8) = .empty,
+    vars_ix: NameIndex = .{},
+    params_ix: NameIndex = .{},
     funcs: std.ArrayList(*Func) = .empty,
     uses_args: bool = false,
     has_eval: bool = false,
@@ -78,9 +110,12 @@ const FnCtx = struct {
 const BlockCtx = struct {
     parent: ?*BlockCtx,
     lex: std.ArrayList(LexName) = .empty,
+    lex_ix: NameIndex = .{},
     funcs: std.ArrayList(*Func) = .empty,
     /// var names declared in this block or blocks inside it.
     vars: std.ArrayList([]const u8) = .empty,
+    vars_ix: NameIndex = .{},
+    catch_ix: NameIndex = .{},
     /// The body of a function or the script.
     top: bool = false,
     /// The parameter of a catch block (whose own block this is).
@@ -268,19 +303,28 @@ pub const Parser = struct {
 
     // Declarations and scopes
 
+    // (A name declared twice in one list has the same kind each time,
+    // and in a block a function's generator flag too: the first one met
+    // stands for them all.)
+
     fn declareVar(p: *Parser, name: []const u8, line: u32) Error!void {
         var b: ?*BlockCtx = p.bc;
         while (b) |x| : (b = x.parent) {
-            for (x.lex.items) |l| if (std.mem.eql(u8, l.name, name)) {
-                if (!(x.top and l.kind == .func))
+            if (try x.lex_ix.find(p.a, x.lex.items, name)) |k| {
+                if (!(x.top and x.lex.items[k].kind == .func))
                     return p.failAt(line, try std.fmt.allocPrint(p.a, "syntax error: redeclaration of '{s}'", .{name}));
-            };
-            if (!x.catch_simple) for (x.catch_names) |c| if (std.mem.eql(u8, c, name))
+            }
+            if (!x.catch_simple and try x.catch_ix.find(p.a, x.catch_names, name) != null)
                 return p.failAt(line, try std.fmt.allocPrint(p.a, "syntax error: redeclaration of '{s}'", .{name}));
-            try x.vars.append(p.a, name);
+            if (try x.vars_ix.find(p.a, x.vars.items, name) == null) try x.vars.append(p.a, name);
             if (x.top) break;
         }
-        for (p.fc.vars.items) |v| if (std.mem.eql(u8, v, name)) return;
+        try p.addVar(name);
+    }
+
+    /// A var of the function (once).
+    fn addVar(p: *Parser, name: []const u8) Error!void {
+        if (try p.fc.vars_ix.find(p.a, p.fc.vars.items, name) != null) return;
         try p.fc.vars.append(p.a, name);
     }
 
@@ -291,20 +335,21 @@ pub const Parser = struct {
     fn declareLexGen(p: *Parser, name: []const u8, kind: ast.LexKind, line: u32, generator: bool) Error!void {
         const b = p.bc;
         if (kind != .func and std.mem.eql(u8, name, "let")) return p.failAt(line, "syntax error: 'let' cannot be a lexically bound name");
-        for (b.lex.items) |l| if (std.mem.eql(u8, l.name, name)) {
+        if (try b.lex_ix.find(p.a, b.lex.items, name)) |k| {
+            const l = b.lex.items[k];
             // Annex B: duplicate function declarations in sloppy blocks
             // (not generators).
             const twice_ok = b.top or (!p.strict() and !generator and !l.generator);
             if (!(kind == .func and l.kind == .func and twice_ok))
                 return p.failAt(line, try std.fmt.allocPrint(p.a, "syntax error: redeclaration of '{s}'", .{name}));
-        };
-        for (b.vars.items) |v| if (std.mem.eql(u8, v, name)) {
+        }
+        if (try b.vars_ix.find(p.a, b.vars.items, name) != null) {
             if (!(b.top and kind == .func))
                 return p.failAt(line, try std.fmt.allocPrint(p.a, "syntax error: redeclaration of '{s}'", .{name}));
-        };
-        for (b.catch_names) |c| if (std.mem.eql(u8, c, name))
+        }
+        if (try b.catch_ix.find(p.a, b.catch_names, name) != null)
             return p.failAt(line, try std.fmt.allocPrint(p.a, "syntax error: redeclaration of '{s}'", .{name}));
-        if (b.top and kind != .func) for (p.fc.params) |pn| if (std.mem.eql(u8, pn, name))
+        if (b.top and kind != .func and try p.fc.params_ix.find(p.a, p.fc.params, name) != null)
             return p.failAt(line, try std.fmt.allocPrint(p.a, "syntax error: redeclaration of '{s}'", .{name}));
         try b.lex.append(p.a, .{ .name = name, .kind = kind, .generator = generator });
     }
@@ -814,7 +859,7 @@ pub const Parser = struct {
                 const pat = try p.bindingPattern();
                 var names: std.ArrayList([]const u8) = .empty;
                 try boundNames(p.a, pat, &names);
-                for (names.items, 0..) |n, i| for (names.items[0..i]) |m| if (std.mem.eql(u8, n, m)) return p.fail("duplicate name '{s}' in catch", .{n});
+                if (try firstDuplicate(p.a, names.items)) |n| return p.fail("duplicate name '{s}' in catch", .{n});
                 cb.catch_names = names.items;
                 cb.catch_simple = pat.* == .ident;
                 param = pat;
@@ -883,7 +928,7 @@ pub const Parser = struct {
         var annex_b = false;
         if (b.top) {
             try p.declareLexGen(name, .func, t.line, generator);
-            try addUnique(p.a, &p.fc.vars, name);
+            try p.addVar(name);
             try p.fc.funcs.append(p.a, f);
         } else {
             try p.declareLexGen(name, .func, t.line, generator);
@@ -899,19 +944,18 @@ pub const Parser = struct {
     fn annexBVar(p: *Parser, name: []const u8) Error!bool {
         var b: ?*BlockCtx = p.bc.parent;
         while (b) |x| : (b = x.parent) {
-            for (x.lex.items) |l| if (std.mem.eql(u8, l.name, name) and !(x.top and l.kind == .func)) return false;
-            if (!x.catch_simple) for (x.catch_names) |c| if (std.mem.eql(u8, c, name)) return false;
+            if (try x.lex_ix.find(p.a, x.lex.items, name)) |k| if (!(x.top and x.lex.items[k].kind == .func)) return false;
+            if (!x.catch_simple and try x.catch_ix.find(p.a, x.catch_names, name) != null) return false;
             if (x.top) break;
         }
-        for (p.fc.params) |pn| if (std.mem.eql(u8, pn, name)) return false;
+        if (try p.fc.params_ix.find(p.a, p.fc.params, name) != null) return false;
         if (std.mem.eql(u8, name, "arguments") and p.fc.is_fn) return false;
         b = p.bc.parent;
         while (b) |x| : (b = x.parent) {
-            try x.vars.append(p.a, name);
+            if (try x.vars_ix.find(p.a, x.vars.items, name) == null) try x.vars.append(p.a, name);
             if (x.top) break;
         }
-        for (p.fc.vars.items) |v| if (std.mem.eql(u8, v, name)) return true;
-        try p.fc.vars.append(p.a, name);
+        try p.addVar(name);
         return true;
     }
 
@@ -1005,16 +1049,16 @@ pub const Parser = struct {
 
     fn checkParams(p: *Parser, params: Params, kind: ast.FuncKind, was_strict: bool) Error!void {
         const strict_now = p.fc.strict;
+        const unique = strict_now or !params.simple or kind == .arrow or kind == .method or kind == .getter or kind == .setter;
+        var seen: NameIndex = .{};
         for (params.names, 0..) |n, i| {
             if (strict_now and !was_strict) {
                 // Retroactively strict: names checked again.
                 if (lex.strictReserved(n) or std.mem.eql(u8, n, "eval") or std.mem.eql(u8, n, "arguments"))
                     return p.failAt(params.line, try std.fmt.allocPrint(p.a, "syntax error: '{s}' cannot be a parameter in strict mode", .{n}));
             }
-            if (strict_now or !params.simple or kind == .arrow or kind == .method or kind == .getter or kind == .setter) {
-                for (params.names[0..i]) |m| if (std.mem.eql(u8, n, m))
-                    return p.failAt(params.line, try std.fmt.allocPrint(p.a, "syntax error: duplicate parameter '{s}'", .{n}));
-            }
+            if (unique and try seen.find(p.a, params.names[0..i], n) != null)
+                return p.failAt(params.line, try std.fmt.allocPrint(p.a, "syntax error: duplicate parameter '{s}'", .{n}));
         }
         if (kind == .getter and (params.list.len != 0 or params.rest != null)) return p.failAt(params.line, "syntax error: a getter takes no parameters");
         if (kind == .setter and (params.list.len != 1 or params.rest != null)) return p.failAt(params.line, "syntax error: a setter takes one parameter");
@@ -1906,9 +1950,12 @@ pub const Parser = struct {
     }
 };
 
-fn addUnique(a: Allocator, list: *std.ArrayList([]const u8), name: []const u8) Error!void {
-    for (list.items) |v| if (std.mem.eql(u8, v, name)) return;
-    try list.append(a, name);
+/// The first name of `names` that one before it has (with a set for
+/// many).
+fn firstDuplicate(a: Allocator, names: []const []const u8) Error!?[]const u8 {
+    var ix: NameIndex = .{};
+    for (names, 0..) |n, i| if (try ix.find(a, names[0..i], n) != null) return n;
+    return null;
 }
 
 /// The names a pattern binds.

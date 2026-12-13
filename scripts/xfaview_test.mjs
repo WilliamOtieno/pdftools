@@ -115,3 +115,21 @@ test('a list gets the items scripts set, and its selection', () => {
     ],
   );
 });
+
+// What a form's scripts ask the editor (src/server/assets/js/xfaevents.js):
+// exported data is saved under the name the script gives, as .xml or .xdp
+// only.
+const { exportName } = await import(pathToFileURL(`${dir}/xfaevents.js`).href);
+
+test('exported form data is saved as .xml or .xdp', () => {
+  const app = { info: { name: 'Tax Form.pdf' } };
+  assert.equal(exportName(app, { file: 'data.xml', xdp: false }), 'data.xml');
+  assert.equal(exportName(app, { file: 'C:\\forms\\data.XDP', xdp: true }), 'data.XDP');
+  assert.equal(exportName(app, { file: '../x.html', xdp: true }), 'x.xdp');
+  assert.equal(exportName(app, { file: 'page.html', xdp: false }), 'page.xml');
+  assert.equal(exportName(app, { file: 'run.sh.exe', xdp: false }), 'run.sh.xml');
+  assert.equal(exportName(app, { file: 'notes', xdp: false }), 'notes.xml');
+  assert.equal(exportName(app, { file: '.xml', xdp: false }), 'Tax Form.xml');
+  assert.equal(exportName(app, { file: '', xdp: true }), 'Tax Form.xdp');
+  assert.equal(exportName({}, { xdp: false }), 'form.xml');
+});

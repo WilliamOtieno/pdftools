@@ -9,6 +9,9 @@ const Allocator = std.mem.Allocator;
 const ustr = @import("str.zig");
 const unicode = @import("unicode.zig");
 
+/// Longest name (identifier), in bytes of the source.
+pub const max_name = 256;
+
 pub const Tag = enum {
     eof,
     ident,
@@ -609,6 +612,9 @@ pub const Lexer = struct {
             }
             first = false;
         }
+        // Names are hashed and compared each time they are looked up,
+        // in one step: a long one would make a step a long pass.
+        if (l.i - start > max_name) return l.fail("a name is too long (more than 256 bytes)");
         if (plain) {
             t.text = l.src[start..l.i];
             if (keyword(l.src[start..l.i])) |k| t.tag = k;

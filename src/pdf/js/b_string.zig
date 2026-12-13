@@ -152,6 +152,7 @@ fn startsWith(it: *Interp, c: *const Call) Err!Value {
     const s = try thisStr(it, c);
     const needle = try searchArg(it, c);
     const off = try offsetOf(it, s, try it.toInteger(c.arg(1)));
+    try it.step(needle.len / 64);
     return Value.bool_(std.mem.startsWith(u8, s[off..], needle));
 }
 
@@ -159,6 +160,7 @@ fn endsWith(it: *Interp, c: *const Call) Err!Value {
     const s = try thisStr(it, c);
     const needle = try searchArg(it, c);
     const end = if (c.arg(1) == .undefined) s.len else try offsetOf(it, s, try it.toInteger(c.arg(1)));
+    try it.step(needle.len / 64);
     return Value.bool_(std.mem.endsWith(u8, s[0..end], needle));
 }
 
@@ -166,8 +168,8 @@ fn includes(it: *Interp, c: *const Call) Err!Value {
     const s = try thisStr(it, c);
     const needle = try searchArg(it, c);
     const off = try offsetOf(it, s, try it.toInteger(c.arg(1)));
-    try it.step(s.len / 64 + 1);
-    return Value.bool_(std.mem.indexOf(u8, s[off..], needle) != null);
+    try it.step((s.len + needle.len) / 64 + 1);
+    return Value.bool_(ustr.find(s, needle, off) != null);
 }
 
 /// String.prototype.normalize(form).
@@ -262,7 +264,7 @@ fn indexOf(it: *Interp, c: *const Call) Err!Value {
     const pos = try it.toInteger(c.arg(1));
     const len = it.unitLength(s);
     const start = clampPos(pos, len);
-    try it.step(s.len / 64 + 1);
+    try it.step((s.len + needle.len) / 64 + 1);
     if (needle.len == 0) return Value.num(@floatFromInt(start));
     const at = ustr.indexOf(s, needle, start) orelse return Value.num(-1);
     return Value.num(@floatFromInt(at));
@@ -275,7 +277,7 @@ fn lastIndexOf(it: *Interp, c: *const Call) Err!Value {
     const len = it.unitLength(s);
     const pos: f64 = if (std.math.isNan(n)) std.math.inf(f64) else num.toInteger(n);
     const start = clampPos(pos, len);
-    try it.step(s.len / 64 + 1);
+    try it.step((s.len + needle.len) / 64 + 1);
     const nlen = it.unitLength(needle);
     if (nlen > len) return Value.num(-1);
     const at = ustr.lastIndexOf(s, needle, @min(start, len - nlen)) orelse return Value.num(-1);
@@ -387,13 +389,20 @@ fn toUpperCase(it: *Interp, c: *const Call) Err!Value {
 }
 
 fn trim(it: *Interp, c: *const Call) Err!Value {
-    return Value.str(ustr.trim(try thisStr(it, c), true, true));
+    return trimmed(it, try thisStr(it, c), true, true);
 }
 
 fn trimLeft(it: *Interp, c: *const Call) Err!Value {
-    return Value.str(ustr.trim(try thisStr(it, c), true, false));
+    return trimmed(it, try thisStr(it, c), true, false);
 }
 
 fn trimRight(it: *Interp, c: *const Call) Err!Value {
-    return Value.str(ustr.trim(try thisStr(it, c), false, true));
+    return trimmed(it, try thisStr(it, c), false, true);
+}
+
+/// The blanks read are counted.
+fn trimmed(it: *Interp, s: []const u8, front: bool, back: bool) Err!Value {
+    const r = ustr.trim(s, front, back);
+    try it.chargeBytes(s.len - r.len);
+    return Value.str(r);
 }

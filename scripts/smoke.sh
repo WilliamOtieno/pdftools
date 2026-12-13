@@ -987,6 +987,26 @@ id=$(curl -sf --data-binary "@$out/events_price.pdf" "$url/api/docs?name=price.p
 grep -qF "\"display\":{\"price\":\"\$1,234.50\"}" <<< "$(event '{"event":"Open"}')" || fail "serve events: Open did not format the fields"
 echo "ok   serve form events"
 
+# Scripts that say a megabyte of text over and over, or give a value of
+# hundreds of megabytes: each run stays small and quick (a note, a script
+# error), and the server goes on. The form: one field, f, with the
+# document script $1 and the calculate script $2.
+js_form() {
+	printf '%%PDF-1.7\n1 0 obj << /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] /DA (/Helv 0 Tf 0 g) >> /Names << /JavaScript << /Names [(init) << /S /JavaScript /JS (%s) >>] >> >> >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Annots [4 0 R] >> endobj\n4 0 obj << /Type /Annot /Subtype /Widget /FT /Tx /T (f) /Rect [10 10 200 30] /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /C << /S /JavaScript /JS (%s) >> >> >> endobj\ntrailer << /Root 1 0 R >>\n%%%%EOF\n' "$1" "$2" > "$3"
+}
+js_form "var s = 'x'.repeat((1 << 20) - 100); for (var i = 0; i < 600; i++) { app.alert(s); this.submitForm(s); }" \
+	"var s = 'y'.repeat((1 << 20) - 100), a = []; for (var i = 0; i < 100; i++) a.push(s); event.value = a;" "$out/limits.pdf"
+printf '{"f": "1"}' > "$out/limits.json"
+"$bin" fill "$out/limits.pdf" "$out/limits.json" -o "$out/limits_out.pdf" 2> "$out/limits.err"
+grep -q "a value's text grew too long" "$out/limits.err" || fail "fill: a value of hundreds of megabytes not refused"
+expect "fill: one note for an alert said over and over" 1 "$(grep -c 'message: xxxx' "$out/limits.err")"
+id=$(curl -sf --data-binary "@$out/limits.pdf" "$url/api/docs?name=limits.pdf" | json_str id)
+[ -n "$id" ] || fail "serve: limits upload returned no id"
+expect "serve events: alerts of a megabyte over and over" 200 "$(status -m 60 -H "$json" -d '{"event":"Open"}' "$url/api/docs/$id/events")"
+expect "serve fill: a value of hundreds of megabytes" 200 "$(status -m 60 -H "$json" -d '{"op":"fill","values":{"f":"2"},"scripts":true}' "$url/api/docs/$id/ops")"
+grep -q '"pdftools"' <<< "$(curl -sf "$url/api/version")" || fail "serve: down after scripts that flood"
+echo "ok   serve scripts within their limits"
+
 # A change the form's scripts make to a signed document is an incremental
 # update: the signature stays valid for what it signed.
 "$bin" sign "$acro_events" --rect '300 20 150 40' --page 1 --cert "$sign/signer-ec.pem" --key "$(testkey signer-ec.key)" -o "$out/events-signed.pdf"

@@ -559,7 +559,7 @@ fn sortLess(it: *Interp, cmp: Value, x: Value, y: Value) Err!bool {
     }
     const xs = try it.toString(x);
     const ys = try it.toString(y);
-    return std.mem.order(u8, xs, ys) == .lt;
+    return (try it.orderStr(xs, ys)) == .lt;
 }
 
 /// A stable merge sort whose comparisons may fail.
@@ -705,7 +705,7 @@ fn indexOf(it: *Interp, c: *const Call) Err!Value {
     while (k < len) : (k += 1) {
         try it.step(1);
         if (try hasAt(it, o, k)) {
-            if (I.strictEquals(try getAt(it, o, k), c.arg(0))) return Value.num(k);
+            if (try it.strictEq(try getAt(it, o, k), c.arg(0))) return Value.num(k);
         }
     }
     return Value.num(-1);
@@ -723,7 +723,7 @@ fn lastIndexOf(it: *Interp, c: *const Call) Err!Value {
     while (k >= 0) : (k -= 1) {
         try it.step(1);
         if (try hasAt(it, o, k)) {
-            if (I.strictEquals(try getAt(it, o, k), c.arg(0))) return Value.num(k);
+            if (try it.strictEq(try getAt(it, o, k), c.arg(0))) return Value.num(k);
         }
     }
     return Value.num(-1);

@@ -648,6 +648,82 @@ test "budgets stop hostile scripts" {
     try t.expectError(error.ScriptError, "nests too deeply", src.items);
 }
 
+test "work in proportion to a string's length is counted" {
+    var t = T.init();
+    defer t.deinit();
+    t.budget.limits.steps_per_run = 2_000_000;
+    // Each loop would take minutes were a pass over a megabyte one step:
+    // the budget ends it after a few hundred (the counter never gets to
+    // its error).
+    const loops = [_][]const u8{
+        "var a = 'x'.repeat(1 << 20), b = 'x'.repeat(1 << 20), n = 0; for (;;) { if (a === b) n++; if (n > 5000) throw 'uncounted'; }",
+        "var a = 'x'.repeat(1 << 20), b = 'x'.repeat(1 << 20), n = 0; for (;;) { if (a == b && a <= b) n++; if (n > 5000) throw 'uncounted'; }",
+        "var a = 'x'.repeat(1 << 20), b = 'x'.repeat(1 << 20), n = 0; for (;;) { switch (a) { case b: n++; } if (n > 5000) throw 'uncounted'; }",
+        "var a = 'a'.repeat((1 << 20) - 16), nd = 'a'.repeat(500000) + 'b', n = 0; for (;;) { a.indexOf(nd); if (++n > 5000) throw 'uncounted'; }",
+        "var a = 'a'.repeat((1 << 20) - 16), nd = 'a'.repeat(500000) + 'b', n = 0; for (;;) { a.lastIndexOf(nd); a.includes(nd); if (++n > 5000) throw 'uncounted'; }",
+        "var a = 'a'.repeat((1 << 20) - 16), nd = 'a'.repeat(500000) + 'b', n = 0; for (;;) { a.split(nd); a.replace(nd, ''); if (++n > 5000) throw 'uncounted'; }",
+        "var s = ' '.repeat(1 << 20), n = 0; for (;;) { s.trim(); if (++n > 5000) throw 'uncounted'; }",
+        "var s = '1'.repeat(1 << 20), n = 0; for (;;) { +s; isNaN(s); parseInt(s); parseFloat(s); if (++n > 5000) throw 'uncounted'; }",
+        "var s = ' '.repeat((1 << 20) - 16) + '1', n = 0; for (;;) { JSON.parse(s); Date.parse(s); if (++n > 5000) throw 'uncounted'; }",
+        "var k = 'k'.repeat(1 << 20), m = new Map([[k, 1]]), o = {}, n = 0; o[k] = 1; for (;;) { m.has(k); o[k]; if (++n > 5000) throw 'uncounted'; }",
+        "var o = {}; for (var i = 0; i < 100000; i++) o = Object.create(o); var n = 0; for (;;) { o.missing; if (++n > 5000) throw 'uncounted'; }",
+    };
+    for (loops) |src| try t.expectError(error.StepLimit, "", src);
+    // A name longer than any a form needs is refused.
+    var long: std.ArrayList(u8) = .empty;
+    defer long.deinit(testing.allocator);
+    try long.appendSlice(testing.allocator, "var ");
+    try long.appendNTimes(testing.allocator, 'v', 300);
+    try long.appendSlice(testing.allocator, " = 1;");
+    try t.expectError(error.ScriptError, "too long", long.items);
+    // What the counting must not change.
+    try t.expectNum(948000, "('a'.repeat(1048000) + 'b').indexOf('a'.repeat(100000) + 'b')");
+    try t.expectNum(-1, "'a'.repeat(1048000).indexOf('a'.repeat(100000) + 'b')");
+    try t.expectNum(2, "'abcabcab'.lastIndexOf('cab', 4)");
+    try t.expectNum(5, "'abcabcab'.lastIndexOf('cab')");
+    try t.expectNum(2, "'xyzab'.repeat(3).lastIndexOf('zabxyz', 6)");
+    try t.expectNum(7, "'xyzab'.repeat(3).lastIndexOf('zabxyz')");
+    try t.expectNum(7, "'xyzab'.repeat(3).indexOf('zabxyz', 3)");
+    try t.expectStr("x,y,z", "'xAAAAAyAAAAAz'.split('AAAAA').join()");
+    // A replacer's keys: the first of each, found in a set.
+    try t.expectStr("{\"a\":1,\"0\":3,\"b\":2}", "JSON.stringify({ a: 1, b: 2, 0: 3 }, ['a', 'a', 0, '0', new String('b')])");
+    try t.expectStr("{\"k5\":1}", "var k = []; for (var i = 0; i < 200000; i++) k.push('k' + i % 100000); JSON.stringify({ k5: 1, x: 2 }, k)");
+    try t.expectBool(true, "var a = 'q'.repeat(5000), b = 'q'.repeat(4999) + 'q'; a === b && a == b && !(a < b) && Object.is(a, b) && [b].indexOf(a) === 0");
+    try t.expectBool(true, "var a = 'q'.repeat(5000), b = 'q'.repeat(4999) + 'r'; a !== b && a < b && new Set([a, b]).size === 2");
+}
+
+test "functions with many variables find them by name" {
+    var t = T.init();
+    defer t.deinit();
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(testing.allocator);
+    const a = testing.allocator;
+    try src.appendSlice(a, "function f(p) { var ");
+    for (0..300) |i| try src.print(a, "{s}v{d} = {d}", .{ if (i > 0) ", " else "", i, i });
+    try src.appendSlice(a, "; eval('var late = 7'); { let v5 = 'inner'; var seen = v5; } " ++
+        "try { throw 1; } catch (v6) { seen += v6; } var g = function () { return v299 + late; }; " ++
+        "var r = [p, v0, v150, v299, seen, g(), v6]; delete late; r.push(typeof late); return r.join(); } f(9)");
+    try t.expectStr("9,0,150,299,inner1,306,6,undefined", src.items);
+
+    // Declared names are checked against those before them with a set:
+    // tens of thousands parse at once, and conflicts are still found.
+    try t.expectNum(20000, "var a = []; for (var i = 0; i < 20000; i++) a.push('q' + i.toString(36)); " ++
+        "eval('var ' + a.join(',') + '; { let ' + a.join('x,') + 'x; }'); Function(a.join(','), 'return arguments.length').apply(null, a)");
+    const conflicts = [_][2][]const u8{
+        .{ "redeclaration of 'a5'", "{ let a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10; var a5; }" },
+        .{ "redeclaration of 'a5'", "{ var a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10; let a5; }" },
+        .{ "redeclaration of 'j'", "function f(a, b, c, d, e, g, h, i, j, k) { let j; }" },
+        .{ "duplicate parameter 'c'", "'use strict'; function f(a, b, c, d, e, g, h, i, j, k, c) {}" },
+        .{ "duplicate name 'a3' in catch", "try {} catch ({ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, b: a3 }) {}" },
+        .{ "redeclaration of 'a9'", "try {} catch ({ a0, a1, a2, a3, a4, a5, a6, a7, a8, a9 }) { var a9; }" },
+    };
+    for (conflicts) |c| try t.expectError(error.ScriptError, c[0], c[1]);
+    // A later parameter of the same name takes the binding.
+    try t.expectNum(5, "function f(a, b, c, d, e, g, h, i, j, a) { arguments[9] = 5; return a; } f(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)");
+    try t.expectNum(10, "function f(a, b, c, d, e, g, h, i, j, a) { arguments[0] = 7; return a; } f(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)");
+    try t.expectNum(7, "function f(a, b, c, d, e, g, h, i, j, k) { arguments[0] = 7; return a; } f(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)");
+}
+
 test "host objects" {
     // A host with one object, `field`, whose rawValue is settable.
     const H = struct {
@@ -1644,6 +1720,33 @@ test "a script's template strings: the same object when the script runs again, i
     try testing.expectEqualStrings("true", (try t2.ctx.run(known)).string);
     // Parsed apart, it is another site, with another object.
     try testing.expectEqualStrings("false", (try t2.run(src)).string);
+}
+
+test "a generator whose code is deeper than the stack is saved and put back" {
+    var t: SnapT = undefined;
+    try t.init();
+    defer t.deinit();
+    var tmp: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer tmp.deinit();
+    const a = testing.allocator;
+    // A chain the parser builds in a loop, in a branch never taken: the
+    // walk of the generator's code once recursed for each link.
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(a);
+    try src.appendSlice(a, "function* g() { if (false) { x");
+    for (0..120_000) |_| try src.appendSlice(a, ".b");
+    try src.appendSlice(a, "; } var got = yield 1; yield got * 2; } var it = g(); it.next();");
+    _ = try t.run(src.items);
+    var saved_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer saved_arena.deinit();
+    const saved = try t.ctx.save(saved_arena.allocator(), tmp.allocator(), .{}, null);
+    try testing.expect(saved.complete);
+    var t2: SnapT = undefined;
+    try t2.init();
+    defer t2.deinit();
+    const got = try t2.ctx.restore(&saved, tmp.allocator(), null);
+    try testing.expectEqual(@as(usize, 0), got.functions_gone);
+    try testing.expectEqual(@as(f64, 42), (try t2.run("it.next(21).value")).number);
 }
 
 test "a state a snapshot cannot copy exactly is not kept, and the variables stay" {

@@ -2,7 +2,10 @@
 // xfa_open) once the document is opened, its prePrint, postPrint, preSign
 // and postSign scripts (op xfa_event) around printing and signing, and
 // what scripts ask the editor to do once an op has run
-// (xfa.host.exportData, importData, print) is done here.
+// (xfa.host.exportData, importData, print) is done here, each once the
+// user agrees: a form's scripts run on their own when it opens, so they
+// never save, open or print anything unasked. Data is saved as .xml or
+// .xdp whatever name the script gives.
 
 import { api } from './api.js';
 import * as dialogs from './dialogs.js';
@@ -31,8 +34,12 @@ export function installXfaEvents(app) {
 export async function xfaRequests(app, requests) {
   for (const q of requests || []) {
     if (q.kind === 'export_data') {
+      const name = exportName(app, q);
+      const what = q.xdp ? 'XDP' : 'XML form data';
+      const go = await dialogs.confirmDialog('Export form data', `The form asks to save its data (${what}) as ${name}.`, 'Save…');
+      if (!go) continue;
       const blob = await api.xfaData(app.docId, q.xdp).catch((e) => app.error(e));
-      if (blob) saveBlob(blob, exportName(app, q));
+      if (blob) saveBlob(blob, name);
     } else if (q.kind === 'import_data') {
       const go = await dialogs.confirmDialog('Import form data', 'The form asks to import its data from an XML file (form data or XDP).', 'Choose file…');
       if (!go) continue;
@@ -46,9 +53,15 @@ export async function xfaRequests(app, requests) {
   }
 }
 
-function exportName(app, q) {
-  const base = (q.file || '').split(/[\\/]/).pop();
-  if (base) return base;
-  const stem = (app.info?.name || 'form').replace(/\.pdf$/i, '');
-  return `${stem}.${q.xdp ? 'xdp' : 'xml'}`;
+/**
+ * The name to save exported data as: the file name the script gave (its
+ * folders dropped), else the document's; ending in .xml or .xdp (another
+ * extension is replaced), so that a form cannot save a page or a program.
+ */
+export function exportName(app, q) {
+  const ext = q.xdp ? 'xdp' : 'xml';
+  const base = (q.file || '').split(/[\\/]/).pop().trim();
+  if (/^.+\.(xml|xdp)$/i.test(base)) return base;
+  const stem = base.replace(/\.[^.]*$/, '') || (app.info?.name || 'form').replace(/\.pdf$/i, '');
+  return `${stem}.${ext}`;
 }

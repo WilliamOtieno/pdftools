@@ -203,6 +203,8 @@ const Parser = struct {
 
 fn parse(it: *Interp, c: *const Call) Err!Value {
     const text = try it.toString(c.arg(0));
+    // The scan of the text (blanks, strings, numbers), at once.
+    try it.chargeBytes(text.len);
     var p: Parser = .{ .it = it, .s = text };
     const v = try p.value();
     p.ws();
@@ -391,6 +393,9 @@ fn stringify(it: *Interp, c: *const Call) Err!Value {
         s.replacer = replacer;
     } else if (try it.isArray(replacer)) {
         var keys: std.ArrayList(Key) = .empty;
+        // The keys so far, by their text (a scan of them for each would
+        // take time in proportion to the square of their number).
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
         const r = replacer.object;
         const len = try it.lengthOf(r);
         var i: u32 = 0;
@@ -408,13 +413,13 @@ fn stringify(it: *Interp, c: *const Call) Err!Value {
             }
             const t = item orelse continue;
             const k = Key.of(t);
-            var dup = false;
-            for (keys.items) |x| {
-                var b1: [10]u8 = undefined;
-                var b2: [10]u8 = undefined;
-                if (std.mem.eql(u8, x.text(&b1), k.text(&b2))) dup = true;
-            }
-            if (!dup) try keys.append(it.a, k);
+            var b: [10]u8 = undefined;
+            const text = k.text(&b);
+            try it.chargeBytes(text.len);
+            const gop = try seen.getOrPut(it.a, text);
+            if (gop.found_existing) continue;
+            if (k == .idx) gop.key_ptr.* = try it.a.dupe(u8, text);
+            try keys.append(it.a, k);
         }
         s.keys = keys.items;
     }

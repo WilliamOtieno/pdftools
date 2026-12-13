@@ -35,6 +35,9 @@ export function imageRect(img, x, y, max = 200) {
   return [x - w / 2, y - h / 2, x + w / 2, y + h / 2];
 }
 
+/** The box (points) a clicked signature is fitted into, keeping its shape. */
+export const SIGNATURE_BOX = [180, 54];
+
 /** Field types of the Prepare form tool; `size` (points) is used for a plain click. */
 export const FIELD_TYPES = {
   text: { label: 'Text field', key: '1', size: [160, 22] },
@@ -257,6 +260,17 @@ export class Tools {
     return box;
   }
 
+  /** The signature placed on signature field `a`: a Signature stamp centred inside it. */
+  placedSignature(a) {
+    const [x0, y0, x1, y1] = a.rect;
+    const inside = (r) => {
+      const cx = (r[0] + r[2]) / 2;
+      const cy = (r[1] + r[3]) / 2;
+      return cx >= Math.min(x0, x1) && cx <= Math.max(x0, x1) && cy >= Math.min(y0, y1) && cy <= Math.max(y0, y1);
+    };
+    return this.app.info?.annotations?.find((b) => b.page === a.page && !b.widget && !b.hidden && b.subtype === 'Stamp' && b.contents === 'Signature' && inside(b.rect)) || null;
+  }
+
   selectedAnnot() {
     const s = this.selected;
     if (!s) return null;
@@ -306,7 +320,9 @@ export class Tools {
       left: box.style.left,
       top: below ? `${top + parseFloat(box.style.height) + 8}px` : `${top - 36}px`,
     });
-    box.parentElement.append(bar);
+    // On the page rather than in the annotation layer, so that it stays above
+    // the overlay that the placing tools (Sign, Image, shapes) draw on.
+    (box.closest('.page') || box.parentElement).append(bar);
   }
 
   // Moving and resizing
@@ -488,8 +504,17 @@ export class Tools {
         input = el('button', { type: 'button', class: 'xfa-button', title: `${f?.label || w.name}: runs the form's click script` });
         input.addEventListener('click', () => this.app.xfaClick(w.name));
       } else if (w.kind === 'signature') {
-        input = el('button', { class: 'sig-field', title }, 'Click to sign');
+        // A signature placed on the field shows through, and a click selects
+        // it (to move, resize or delete it) rather than adding another.
+        const placed = this.placedSignature(a);
+        input = el('button', { class: `sig-field${placed ? ' signed' : ''}`, title: placed ? `${title}: signed; click to select the signature` : title }, placed ? '' : 'Click to sign');
         input.addEventListener('click', async () => {
+          const done = this.placedSignature(a);
+          if (done) {
+            await this.setTool('select');
+            this.select({ page: done.page, index: done.index });
+            return;
+          }
           const sig = this.signature || (await this.newSignature());
           if (sig) this.app.placeImage(a.page, a.rect, sig.dataUrl, 'Signature');
         });
@@ -779,15 +804,17 @@ export class Tools {
     if (!sig) return;
     const scale = this.app.viewer.scale;
     let [x, y, w, h] = box;
-    const aspect = sig.height / Math.max(1, sig.width);
     if (clicked) {
-      w = 160 * scale;
-      h = w * aspect;
+      // A click centres it there, fitted to the size of a signature line.
+      const k = Math.min((SIGNATURE_BOX[0] * scale) / Math.max(1, sig.width), (SIGNATURE_BOX[1] * scale) / Math.max(1, sig.height));
+      w = sig.width * k;
+      h = sig.height * k;
       x -= w / 2;
       y -= h / 2;
     }
     const rect = this.pdfRect(v, x, y, x + w, y + h);
-    this.app.placeImage(v.index, rect, sig.dataUrl, 'Signature');
+    // Then select it, to move or resize it, as the Image tool does.
+    if (await this.app.placeImage(v.index, rect, sig.dataUrl, 'Signature')) await this.setTool('select');
   }
 
   /**
