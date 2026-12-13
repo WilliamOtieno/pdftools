@@ -7,6 +7,11 @@ const ustr = @import("str.zig");
 const lex = @import("lex.zig");
 
 pub fn jsMod(x: f64, y: f64) f64 {
+    // Small integers (the common case) without fmod.
+    if (@abs(x) < 2147483648.0 and @abs(y) < 2147483648.0 and @trunc(x) == x and @trunc(y) == y and y != 0 and x > 0) {
+        const r = @rem(@as(i64, @intFromFloat(x)), @as(i64, @intFromFloat(y)));
+        return @floatFromInt(r);
+    }
     if (std.math.isNan(x) or std.math.isNan(y) or std.math.isInf(x) or y == 0) return std.math.nan(f64);
     if (std.math.isInf(y)) return x;
     if (x == 0) return x;

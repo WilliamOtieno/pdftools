@@ -816,6 +816,8 @@ test "enumeration order and operators" {
     try t.expectBool(true, "function A() {} function B() {} B.prototype = new A(); new B() instanceof A");
     try t.expectError(error.ScriptError, "TypeError", "({}) instanceof {}");
     try t.expectNum(8, "2 ** 3");
+    try t.expectNum(1, "5 % -2");
+    try t.expectBool(true, "1 / (-4 % 2) === -Infinity && 1 / (4 % -2) === Infinity && 5.5 % 2 === 1.5");
     try t.expectNum(-0.0, "-0");
     try t.expectBool(true, "1 / Math.round(-0.4) === -Infinity");
 }

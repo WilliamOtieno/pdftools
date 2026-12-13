@@ -129,12 +129,22 @@ pub const PropMap = struct {
     list: std.ArrayList(Prop) = .empty,
     index: std.StringHashMapUnmanaged(u32) = .empty,
     dead: u32 = 0,
+    /// The last lookups by where the key text is (names in the syntax
+    /// tree stay put): checked against the key found, so never stale.
+    recent: [4]struct { at: u32 = 0, i: u32 = 0 } = @splat(.{}),
 
     const indexed = 8;
 
     pub fn find(m: *PropMap, key: []const u8) ?*Prop {
         if (m.list.items.len > indexed) {
+            const at: u32 = @truncate(@intFromPtr(key.ptr));
+            const r = &m.recent[(at ^ (at >> 5)) & 3];
+            if (r.at == at and r.i < m.list.items.len) {
+                const p = &m.list.items[r.i];
+                if (!p.attrs.deleted and std.mem.eql(u8, p.key, key)) return p;
+            }
             const i = m.index.get(key) orelse return null;
+            r.* = .{ .at = at, .i = i };
             return &m.list.items[i];
         }
         for (m.list.items) |*p| if (!p.attrs.deleted and std.mem.eql(u8, p.key, key)) return p;
@@ -912,6 +922,16 @@ pub const Interp = struct {
         if (o.class == .array and key == .idx and key.idx < o.elems.items.len and o.elems.items[key.idx] != null) {
             o.elems.items[key.idx] = v;
             return;
+        }
+        switch (o.class) {
+            .object, .function, .error_, .date, .regexp, .math, .json, .boolean, .number => if (!o.fn_pending and o.lazy.len == 0) {
+                var buf: [10]u8 = undefined;
+                if (o.props.find(key.text(&buf))) |p| if (!p.attrs.accessor and p.attrs.writable) {
+                    p.value = v;
+                    return;
+                };
+            },
+            else => {},
         }
         if (o.class == .host) {
             var buf: [10]u8 = undefined;
