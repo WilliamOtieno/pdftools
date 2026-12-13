@@ -694,6 +694,10 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
               one, and with none usable the channel count picks gray, RGB or CMYK. Opacity from channel
               definitions or an Opacity box is used with <code>/SMaskInData</code>; chroma keys are
               ignored, as PDF requires</td></tr>
+            <tr><td>a JPEG 2000 image with <code>/ColorSpace</code></td><td>the dictionary's space, as PDF
+              requires; samples the file encodes as a luma and chroma space (sYCC, YCbCr, YCCK and the
+              like) are first turned back into the components that space names, since drawing them as
+              they are stored would show the wrong colours</td></tr>
           </tbody>
         </table>
         <p>JPEG 2000 images are decoded with every Part 1 and HTJ2K (Part 15) feature and the Part 2
