@@ -10,7 +10,10 @@
 //! two- and five-digit add-ons and price check digits). Matrix: QR Code
 //! (model 2, versions 1-40, numeric, alphanumeric and byte segments),
 //! Data Matrix (ECC 200, every size, ASCII, C40, Text and Base 256) and
-//! PDF417 (text, byte and numeric compaction, truncated).
+//! PDF417 (text, byte and numeric compaction, truncated), Aztec Code
+//! (compact and full, the shortest mix of modes). Postal: POSTNET, Royal
+//! Mail 4-State, Australia Post (standard, reply paid, customer 2 and 3),
+//! and the Facing Identification Marks.
 //!
 //! Each type computes its check characters as its specification says
 //! (`checksum` picks the optional ones), and the human-readable text goes
@@ -69,6 +72,16 @@ pub const Kind = enum {
     QRCode,
     dataMatrix,
     pdf417,
+    postUSStandard,
+    postUS5Zip,
+    postUSDPBC,
+    postUKRM4SCC,
+    postAUSStandard,
+    postAUSCust2,
+    postAUSCust3,
+    postAUSReplyPaid,
+    fim,
+    aztec,
 };
 
 /// The kind of an XFA `type` attribute (case-insensitive); null for
@@ -226,6 +239,16 @@ pub fn encode(a: Allocator, kind: Kind, data: []const u8, opts: Options) Error!S
         .QRCode => .{ .matrix = try qrCode(a, data, opts) },
         .dataMatrix => .{ .matrix = try dataMatrix(a, data, opts) },
         .pdf417 => .{ .matrix = try pdf417(a, data, opts) },
+        .postUSStandard => .{ .postal = try postnet(a, data, &.{ 5, 9, 11 }) },
+        .postUS5Zip => .{ .postal = try postnet(a, data, &.{5}) },
+        .postUSDPBC => .{ .postal = try postnet(a, data, &.{11}) },
+        .postUKRM4SCC => .{ .postal = try rm4scc(a, data) },
+        .postAUSStandard => .{ .postal = try ausPost(a, data, "11", 1) },
+        .postAUSCust2 => .{ .postal = try ausPost(a, data, "59", 16) },
+        .postAUSCust3 => .{ .postal = try ausPost(a, data, "62", 31) },
+        .postAUSReplyPaid => .{ .postal = try ausPost(a, data, "45", 1) },
+        .fim => .{ .linear = try fim(a, data) },
+        .aztec => .{ .matrix = try aztec(a, data, opts) },
     };
 }
 
@@ -2751,6 +2774,638 @@ const pdf417_patterns = [3][929]u16{
     },
 };
 
+// Galois fields GF(2^m) with words up to 12 bits
+
+fn Gf2m(comptime m: u4, comptime poly: u16) type {
+    return struct {
+        const size: usize = @as(usize, 1) << m;
+        const tables = blk: {
+            @setEvalBranchQuota(100000);
+            var exp: [2 * size]u16 = undefined;
+            var log: [size]u16 = @splat(0);
+            var x: u32 = 1;
+            for (0..size - 1) |i| {
+                exp[i] = x;
+                log[x] = i;
+                x <<= 1;
+                if (x & size != 0) x ^= poly;
+            }
+            for (size - 1..2 * size) |i| exp[i] = exp[i - (size - 1)];
+            break :blk .{ .exp = exp, .log = log };
+        };
+
+        fn mul(x: u16, y: u16) u16 {
+            if (x == 0 or y == 0) return 0;
+            return tables.exp[@as(usize, tables.log[x]) + tables.log[y]];
+        }
+
+        /// The generator polynomial with roots a^1 .. a^n, after its
+        /// leading 1, highest degree first.
+        fn generator(a: Allocator, n: usize) Error![]u16 {
+            const g = try a.alloc(u16, n);
+            @memset(g, 0);
+            g[n - 1] = 1;
+            var root: u16 = 2;
+            for (0..n) |_| {
+                for (0..n) |j| {
+                    g[j] = mul(g[j], root);
+                    if (j + 1 < n) g[j] ^= g[j + 1];
+                }
+                root = mul(root, 2);
+            }
+            return g;
+        }
+
+        fn remainder(data: []const u16, gen: []const u16, out: []u16) void {
+            const n = gen.len;
+            @memset(out, 0);
+            for (data) |b| {
+                const factor = b ^ out[0];
+                std.mem.copyForwards(u16, out[0 .. n - 1], out[1..n]);
+                out[n - 1] = 0;
+                for (gen, 0..) |g, i| out[i] ^= mul(g, factor);
+            }
+        }
+    };
+}
+
+// Aztec Code
+
+const AzMode = enum(u3) { upper, lower, mixed, punct, digit };
+
+const az_mixed = [28]u8{ 0, ' ', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 27, 28, 29, 30, 31, '@', '\\', '^', '_', '`', '|', '~', 127 };
+const az_punct = "\x00\r\x00\x00\x00\x00!\"#$%&'()*+,-./:;<=>?[]{}";
+
+fn azWidth(m: AzMode) u5 {
+    return if (m == .digit) 4 else 5;
+}
+
+/// The code of `c` in mode `m`.
+fn azCode(m: AzMode, c: u8) ?u8 {
+    switch (m) {
+        .upper => {
+            if (c == ' ') return 1;
+            if (std.ascii.isUpper(c)) return c - 'A' + 2;
+        },
+        .lower => {
+            if (c == ' ') return 1;
+            if (std.ascii.isLower(c)) return c - 'a' + 2;
+        },
+        .digit => {
+            if (c == ' ') return 1;
+            if (std.ascii.isDigit(c)) return c - '0' + 2;
+            if (c == ',') return 12;
+            if (c == '.') return 13;
+        },
+        .mixed => {
+            // NUL is not in the set (code 0 is the punctuation shift).
+            if (c == 0) return null;
+            if (std.mem.indexOfScalar(u8, &az_mixed, c)) |i| return @intCast(i);
+        },
+        .punct => {
+            if (c == '\r') return 1;
+            if (c == 0) return null;
+            if (std.mem.indexOfScalarPos(u8, az_punct, 6, c)) |i| return @intCast(i);
+        },
+    }
+    return null;
+}
+
+/// Two characters punctuation encodes as one: CR LF, ". ", ", ", ": ".
+fn azPair(d: []const u8, i: usize) ?u8 {
+    if (i + 1 >= d.len) return null;
+    const p = d[i .. i + 2];
+    if (std.mem.eql(u8, p, "\r\n")) return 2;
+    if (std.mem.eql(u8, p, ". ")) return 3;
+    if (std.mem.eql(u8, p, ", ")) return 4;
+    if (std.mem.eql(u8, p, ": ")) return 5;
+    return null;
+}
+
+/// Codes (value, bits) that latch from one mode to another.
+fn azLatch(from: AzMode, to: AzMode) []const [2]u8 {
+    return switch (from) {
+        .upper => switch (to) {
+            .lower => &.{.{ 28, 5 }},
+            .mixed => &.{.{ 29, 5 }},
+            .digit => &.{.{ 30, 5 }},
+            .punct => &.{ .{ 29, 5 }, .{ 30, 5 } },
+            .upper => &.{},
+        },
+        .lower => switch (to) {
+            .upper => &.{ .{ 30, 5 }, .{ 14, 4 } },
+            .mixed => &.{.{ 29, 5 }},
+            .digit => &.{.{ 30, 5 }},
+            .punct => &.{ .{ 29, 5 }, .{ 30, 5 } },
+            .lower => &.{},
+        },
+        .mixed => switch (to) {
+            .upper => &.{.{ 29, 5 }},
+            .lower => &.{.{ 28, 5 }},
+            .digit => &.{ .{ 29, 5 }, .{ 30, 5 } },
+            .punct => &.{.{ 30, 5 }},
+            .mixed => &.{},
+        },
+        .punct => switch (to) {
+            .upper => &.{.{ 31, 5 }},
+            .lower => &.{ .{ 31, 5 }, .{ 28, 5 } },
+            .mixed => &.{ .{ 31, 5 }, .{ 29, 5 } },
+            .digit => &.{ .{ 31, 5 }, .{ 30, 5 } },
+            .punct => &.{},
+        },
+        .digit => switch (to) {
+            .upper => &.{.{ 14, 4 }},
+            .lower => &.{ .{ 14, 4 }, .{ 28, 5 } },
+            .mixed => &.{ .{ 14, 4 }, .{ 29, 5 } },
+            .punct => &.{ .{ 14, 4 }, .{ 29, 5 }, .{ 30, 5 } },
+            .digit => &.{},
+        },
+    };
+}
+
+fn azLatchBits(from: AzMode, to: AzMode) u32 {
+    var n: u32 = 0;
+    for (azLatch(from, to)) |c| n += c[1];
+    return n;
+}
+
+/// What a step of the encoding does at a position, in its mode.
+const AzStep = struct {
+    kind: enum { char, pair, shift_punct, shift_punct_pair, shift_upper, binary, latch },
+    /// Characters used (binary: the run length), or the mode latched to.
+    n: u16 = 1,
+    to: AzMode = .upper,
+};
+
+fn azBinaryBits(k: usize) u32 {
+    return @intCast(5 + (if (k <= 31) @as(usize, 5) else 16) + 8 * k);
+}
+
+/// The data as Aztec bits, the shortest mix of modes, shifts and binary
+/// runs.
+fn aztecBits(a: Allocator, d: []const u8) Error!BitBuf {
+    const n = d.len;
+    const inf = std.math.maxInt(u32) / 2;
+    const best = try a.alloc([5]u32, n + 1);
+    const step = try a.alloc([5]AzStep, n + 1);
+    const direct = try a.alloc([5]u32, n + 1);
+    const dstep = try a.alloc([5]AzStep, n + 1);
+    best[n] = @splat(0);
+    var i = n;
+    while (i > 0) {
+        i -= 1;
+        const c = d[i];
+        for (0..5) |mi| {
+            const m: AzMode = @fromBackingInt(@intCast(mi));
+            const w = azWidth(m);
+            var cost: u32 = inf;
+            var st: AzStep = .{ .kind = .char };
+            if (azCode(m, c) != null) {
+                cost = w + best[i + 1][mi];
+            }
+            if (m == .punct) if (azPair(d, i) != null) {
+                const x = w + best[i + 2][mi];
+                if (x < cost) {
+                    cost = x;
+                    st = .{ .kind = .pair, .n = 2 };
+                }
+            };
+            if (m != .punct) {
+                if (azCode(.punct, c) != null) {
+                    const x = w + 5 + best[i + 1][mi];
+                    if (x < cost) {
+                        cost = x;
+                        st = .{ .kind = .shift_punct };
+                    }
+                }
+                if (azPair(d, i) != null) {
+                    const x = w + 5 + best[i + 2][mi];
+                    if (x < cost) {
+                        cost = x;
+                        st = .{ .kind = .shift_punct_pair, .n = 2 };
+                    }
+                }
+            }
+            if ((m == .lower or m == .digit) and azCode(.upper, c) != null) {
+                const x = w + 5 + best[i + 1][mi];
+                if (x < cost) {
+                    cost = x;
+                    st = .{ .kind = .shift_upper };
+                }
+            }
+            if (m == .upper or m == .lower or m == .mixed) {
+                const max_k = @min(n - i, 2078);
+                for (1..max_k + 1) |k| {
+                    const x = azBinaryBits(k) + best[i + k][mi];
+                    if (x < cost) {
+                        cost = x;
+                        st = .{ .kind = .binary, .n = @intCast(k) };
+                    }
+                }
+            }
+            direct[i][mi] = cost;
+            dstep[i][mi] = st;
+        }
+        for (0..5) |mi| {
+            const m: AzMode = @fromBackingInt(@intCast(mi));
+            best[i][mi] = direct[i][mi];
+            step[i][mi] = dstep[i][mi];
+            for (0..5) |ti| {
+                if (ti == mi) continue;
+                const x = azLatchBits(m, @fromBackingInt(@intCast(ti))) + direct[i][ti];
+                if (x < best[i][mi]) {
+                    best[i][mi] = x;
+                    step[i][mi] = .{ .kind = .latch, .to = @fromBackingInt(@intCast(ti)) };
+                }
+            }
+        }
+    }
+    var bb: BitBuf = .{ .a = a };
+    var m: AzMode = .upper;
+    i = 0;
+    while (i < n) {
+        var st = step[i][@backingInt(m)];
+        if (st.kind == .latch) {
+            for (azLatch(m, st.to)) |code| try bb.put(code[0], @intCast(code[1]));
+            m = st.to;
+            st = dstep[i][@backingInt(m)];
+        }
+        const w = azWidth(m);
+        switch (st.kind) {
+            .char => try bb.put(azCode(m, d[i]).?, w),
+            .pair => try bb.put(azPair(d, i).?, w),
+            .shift_punct => {
+                try bb.put(0, w);
+                try bb.put(azCode(.punct, d[i]).?, 5);
+            },
+            .shift_punct_pair => {
+                try bb.put(0, w);
+                try bb.put(azPair(d, i).?, 5);
+            },
+            .shift_upper => {
+                try bb.put(if (m == .digit) 15 else 28, w);
+                try bb.put(azCode(.upper, d[i]).?, 5);
+            },
+            .binary => {
+                try bb.put(31, 5);
+                if (st.n <= 31) {
+                    try bb.put(st.n, 5);
+                } else {
+                    try bb.put(0, 5);
+                    try bb.put(st.n - 31, 11);
+                }
+                for (d[i .. i + st.n]) |c| try bb.put(c, 8);
+            },
+            .latch => unreachable,
+        }
+        i += st.n;
+    }
+    return bb;
+}
+
+/// Words of `wsize` bits, a word of all ones or all zeros (but its last
+/// bit) taking one bit less; the end padded with ones.
+fn azStuff(a: Allocator, bits: []const u1, wsize: u5) Error![]u16 {
+    var out: std.ArrayList(u16) = .empty;
+    const mask: u16 = @intCast((@as(u32, 1) << wsize) - 2);
+    var i: usize = 0;
+    while (i < bits.len) {
+        var word: u16 = 0;
+        for (0..wsize) |j| {
+            if (i + j >= bits.len or bits[i + j] == 1) word |= @as(u16, 1) << @intCast(wsize - 1 - j);
+        }
+        if (word & mask == mask) {
+            try out.append(a, word & mask);
+            i += wsize - 1;
+        } else if (word & mask == 0) {
+            try out.append(a, word | 1);
+            i += wsize - 1;
+        } else {
+            try out.append(a, word);
+            i += wsize;
+        }
+    }
+    return out.items;
+}
+
+fn azWordSize(layers: usize) u5 {
+    if (layers <= 2) return 6;
+    if (layers <= 8) return 8;
+    if (layers <= 22) return 10;
+    return 12;
+}
+
+/// Data words followed by `total - data.len` check words.
+fn azCheck(a: Allocator, data: []const u16, total: usize, wsize: u5) Error![]u16 {
+    const out = try a.alloc(u16, total);
+    @memcpy(out[0..data.len], data);
+    const ec = out[data.len..];
+    if (ec.len == 0) return out;
+    switch (wsize) {
+        4 => {
+            const F = Gf2m(4, 0x13);
+            F.remainder(data, try F.generator(a, ec.len), ec);
+        },
+        6 => {
+            const F = Gf2m(6, 0x43);
+            F.remainder(data, try F.generator(a, ec.len), ec);
+        },
+        8 => {
+            const F = Gf2m(8, 0x12D);
+            F.remainder(data, try F.generator(a, ec.len), ec);
+        },
+        10 => {
+            const F = Gf2m(10, 0x409);
+            F.remainder(data, try F.generator(a, ec.len), ec);
+        },
+        else => {
+            const F = Gf2m(12, 0x1069);
+            F.remainder(data, try F.generator(a, ec.len), ec);
+        },
+    }
+    return out;
+}
+
+fn aztec(a: Allocator, data: []const u8, opts: Options) Error!Matrix {
+    if (data.len > 3832) return error.TooLong;
+    const bb = try aztecBits(a, data);
+    const bits = bb.bits.items;
+    const pct: usize = if (opts.ec_level) |l| std.math.clamp(l, 5, 95) else 23;
+    const ecc_bits = bits.len * pct / 100 + 11;
+    // The smallest symbol, compact (1-4 layers) or full (4-32 layers).
+    var compact = true;
+    var layers: usize = 0;
+    var words: []u16 = &.{};
+    var wsize: u5 = 0;
+    for (0..33) |i| {
+        const c = i <= 3;
+        const l = if (c) i + 1 else i;
+        const cap = ((if (c) @as(usize, 88) else 112) + 16 * l) * l;
+        if (bits.len + ecc_bits > cap) continue;
+        const ws = azWordSize(l);
+        if (ws != wsize) {
+            wsize = ws;
+            words = try azStuff(a, bits, ws);
+        }
+        const usable = cap - cap % ws;
+        if (c and words.len > 64) continue;
+        if (words.len * ws + ecc_bits <= usable) {
+            compact = c;
+            layers = l;
+            break;
+        }
+    }
+    if (layers == 0) return error.TooLong;
+    const total_bits = ((if (compact) @as(usize, 88) else 112) + 16 * layers) * layers;
+    const msg = try azCheck(a, words, total_bits / wsize, wsize);
+    var mb: BitBuf = .{ .a = a };
+    try mb.put(0, @intCast(total_bits % wsize));
+    for (msg) |w| try mb.put(w, wsize);
+    // The mode message: layers and data words, with check words in GF(16).
+    var mode: BitBuf = .{ .a = a };
+    if (compact) {
+        try mode.put(@intCast(layers - 1), 2);
+        try mode.put(@intCast(words.len - 1), 6);
+    } else {
+        try mode.put(@intCast(layers - 1), 5);
+        try mode.put(@intCast(words.len - 1), 11);
+    }
+    var mwords: [4]u16 = undefined;
+    for (0..mode.len() / 4) |k| {
+        var w: u16 = 0;
+        for (0..4) |j| w = w << 1 | mode.bits.items[4 * k + j];
+        mwords[k] = w;
+    }
+    const mmsg = try azCheck(a, mwords[0 .. mode.len() / 4], if (compact) 7 else 10, 4);
+    var mbits: BitBuf = .{ .a = a };
+    for (mmsg) |w| try mbits.put(w, 4);
+    return azDraw(a, compact, layers, mb.bits.items, mbits.bits.items);
+}
+
+fn azDraw(a: Allocator, compact: bool, layers: usize, msg: []const u1, mode: []const u1) Error!Matrix {
+    const base: usize = (if (compact) @as(usize, 11) else 14) + layers * 4;
+    const amap = try a.alloc(usize, base);
+    var size = base;
+    if (compact) {
+        for (amap, 0..) |*x, k| x.* = k;
+    } else {
+        size = base + 1 + 2 * ((base / 2 - 1) / 15);
+        const oc = base / 2;
+        const center = size / 2;
+        for (0..oc) |k| {
+            const off = k + k / 15;
+            amap[oc - k - 1] = center - off - 1;
+            amap[oc + k] = center + off + 1;
+        }
+    }
+    var g = try Grid.init(a, size, size);
+    var row_off: usize = 0;
+    for (0..layers) |i| {
+        const row_size = (layers - i) * 4 + (if (compact) @as(usize, 9) else 12);
+        for (0..row_size) |j| {
+            const col = j * 2;
+            for (0..2) |k| {
+                if (msg[row_off + col + k] == 1) g.set(amap[i * 2 + k], amap[i * 2 + j], true);
+                if (msg[row_off + row_size * 2 + col + k] == 1) g.set(amap[i * 2 + j], amap[base - 1 - i * 2 - k], true);
+                if (msg[row_off + row_size * 4 + col + k] == 1) g.set(amap[base - 1 - i * 2 - k], amap[base - 1 - i * 2 - j], true);
+                if (msg[row_off + row_size * 6 + col + k] == 1) g.set(amap[base - 1 - i * 2 - j], amap[i * 2 + k], true);
+            }
+        }
+        row_off += row_size * 8;
+    }
+    const center = size / 2;
+    if (compact) {
+        for (0..7) |i| {
+            const off = center - 3 + i;
+            if (mode[i] == 1) g.set(off, center - 5, true);
+            if (mode[i + 7] == 1) g.set(center + 5, off, true);
+            if (mode[20 - i] == 1) g.set(off, center + 5, true);
+            if (mode[27 - i] == 1) g.set(center - 5, off, true);
+        }
+    } else {
+        for (0..10) |i| {
+            const off = center - 5 + i + i / 5;
+            if (mode[i] == 1) g.set(off, center - 7, true);
+            if (mode[i + 10] == 1) g.set(center + 7, off, true);
+            if (mode[29 - i] == 1) g.set(off, center + 7, true);
+            if (mode[39 - i] == 1) g.set(center - 7, off, true);
+        }
+    }
+    // Bull's eye and orientation marks; full symbols' reference grid.
+    const eye: usize = if (compact) 5 else 7;
+    var r: usize = 0;
+    while (r < eye) : (r += 2) {
+        for (center - r..center + r + 1) |j| {
+            g.set(j, center - r, true);
+            g.set(j, center + r, true);
+            g.set(center - r, j, true);
+            g.set(center + r, j, true);
+        }
+    }
+    g.set(center - eye, center - eye, true);
+    g.set(center - eye + 1, center - eye, true);
+    g.set(center - eye, center - eye + 1, true);
+    g.set(center + eye, center - eye, true);
+    g.set(center + eye, center - eye + 1, true);
+    g.set(center + eye, center + eye - 1, true);
+    if (!compact) {
+        var i: usize = 0;
+        var j: usize = 0;
+        while (i < base / 2 - 1) : ({
+            i += 15;
+            j += 16;
+        }) {
+            var k: usize = center & 1;
+            while (k < size) : (k += 2) {
+                g.set(center - j, k, true);
+                g.set(center + j, k, true);
+                g.set(k, center - j, true);
+                g.set(k, center + j, true);
+            }
+        }
+    }
+    return g.matrix(0);
+}
+
+// Postal symbols
+
+const full_bar: Bar = .{ .top = 0, .bottom = 1 };
+const ascender: Bar = .{ .top = 0, .bottom = 2.0 / 3.0 };
+const descender: Bar = .{ .top = 1.0 / 3.0, .bottom = 1 };
+const tracker: Bar = .{ .top = 1.0 / 3.0, .bottom = 2.0 / 3.0 };
+
+/// Digits of a postal code, spaces and hyphens left out.
+fn postalDigits(a: Allocator, data: []const u8) Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (data) |c| {
+        if (std.ascii.isDigit(c)) {
+            try out.append(a, c);
+        } else if (c != ' ' and c != '-') return error.InvalidData;
+        if (out.items.len > 64) return error.TooLong;
+    }
+    return out.items;
+}
+
+/// POSTNET: ZIP (5 digits), ZIP+4 (9) or delivery point (11), with a
+/// mod 10 check digit between full-height frame bars.
+fn postnet(a: Allocator, data: []const u8, lengths: []const usize) Error!Postal {
+    const d = try postalDigits(a, data);
+    if (std.mem.indexOfScalar(usize, lengths, d.len) == null) return error.InvalidData;
+    const patterns = [10]u5{ 0b11000, 0b00011, 0b00101, 0b00110, 0b01001, 0b01010, 0b01100, 0b10001, 0b10010, 0b10100 };
+    const half: Bar = .{ .top = 0.6, .bottom = 1 };
+    var bars: std.ArrayList(Bar) = .empty;
+    try bars.append(a, full_bar);
+    var sum: u32 = 0;
+    for (d) |c| sum += c - '0';
+    const check: u8 = @intCast((10 - sum % 10) % 10);
+    for (0..d.len + 1) |i| {
+        const v = if (i < d.len) d[i] - '0' else check;
+        for (0..5) |k| try bars.append(a, if ((patterns[v] >> @intCast(4 - k)) & 1 == 1) full_bar else half);
+    }
+    try bars.append(a, full_bar);
+    return .{ .bars = bars.items, .text = d };
+}
+
+/// Royal Mail 4-State Customer Code: letters and digits, each four bars,
+/// a check character, start and stop bars.
+fn rm4scc(a: Allocator, data: []const u8) Error!Postal {
+    const set = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    const halves = [6]u4{ 0b0011, 0b0101, 0b0110, 0b1001, 0b1010, 0b1100 };
+    if (data.len > 50) return error.TooLong;
+    var text: std.ArrayList(u8) = .empty;
+    var bars: std.ArrayList(Bar) = .empty;
+    try bars.append(a, ascender);
+    var rows: usize = 0;
+    var cols: usize = 0;
+    const put = struct {
+        fn f(al: Allocator, list: *std.ArrayList(Bar), i: usize) Error!void {
+            const up = halves[i / 6];
+            const down = halves[i % 6];
+            for (0..4) |k| {
+                const asc = (up >> @intCast(3 - k)) & 1 == 1;
+                const desc = (down >> @intCast(3 - k)) & 1 == 1;
+                try list.append(al, if (asc and desc) full_bar else if (asc) ascender else if (desc) descender else tracker);
+            }
+        }
+    }.f;
+    for (data) |c0| {
+        if (c0 == ' ') continue;
+        const c = std.ascii.toUpper(c0);
+        const i = std.mem.indexOfScalar(u8, set, c) orelse return error.InvalidData;
+        try text.append(a, c);
+        rows += i / 6 + 1;
+        cols += i % 6 + 1;
+        try put(a, &bars, i);
+    }
+    if (text.items.len == 0) return error.InvalidData;
+    try put(a, &bars, (rows + 5) % 6 * 6 + (cols + 5) % 6);
+    try bars.append(a, full_bar);
+    return .{ .bars = bars.items, .text = text.items };
+}
+
+/// Australia Post 4-state: the format control code of the type, the
+/// 8-digit delivery point identifier, customer information (digits, or
+/// letters, digits, space and '#') and Reed-Solomon parity over GF(64).
+fn ausPost(a: Allocator, data: []const u8, fcc: []const u8, info_bars: usize) Error!Postal {
+    const n_table = [10]*const [2]u8{ "00", "01", "02", "10", "11", "12", "20", "21", "22", "30" };
+    const c_set = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz #";
+    const c_table = [64]*const [3]u8{
+        "222", "300", "301", "302", "310", "311", "312", "320", "321", "322",
+        "000", "001", "002", "010", "011", "012", "020", "021", "022", "100",
+        "101", "102", "110", "111", "112", "120", "121", "122", "200", "201",
+        "202", "210", "211", "212", "220", "221", "023", "030", "031", "032",
+        "033", "103", "113", "123", "130", "131", "132", "133", "203", "213",
+        "223", "230", "231", "232", "233", "303", "313", "323", "330", "331",
+        "332", "333", "003", "013",
+    };
+    if (data.len > 64) return error.TooLong;
+    if (data.len < 8 or !allDigits(data[0..8])) return error.InvalidData;
+    const info = data[8..];
+    var v: std.ArrayList(u8) = .empty; // bar values 0-3
+    for (fcc) |c| try v.appendSlice(a, n_table[c - '0']);
+    for (data[0..8]) |c| try v.appendSlice(a, n_table[c - '0']);
+    if (allDigits(info)) {
+        for (info) |c| try v.appendSlice(a, n_table[c - '0']);
+    } else for (info) |c| {
+        try v.appendSlice(a, c_table[std.mem.indexOfScalar(u8, c_set, c) orelse return error.InvalidData]);
+    }
+    if (v.items.len > 20 + info_bars) return error.TooLong;
+    try v.appendNTimes(a, '3', 20 + info_bars - v.items.len);
+    for (v.items) |*x| x.* -= '0';
+    // Reed-Solomon over bar triples.
+    const syms = try a.alloc(u16, v.items.len / 3);
+    for (syms, 0..) |*sym, i| sym.* = @as(u16, v.items[3 * i]) * 16 + v.items[3 * i + 1] * 4 + v.items[3 * i + 2];
+    const F = Gf2m(6, 0x43);
+    var parity: [4]u16 = undefined;
+    F.remainder(syms, try F.generator(a, 4), &parity);
+    for (parity) |p| for (0..3) |k| try v.append(a, @intCast((p >> @intCast(4 - 2 * k)) & 3));
+    var bars: std.ArrayList(Bar) = .empty;
+    const bar = [4]Bar{ full_bar, ascender, descender, tracker };
+    try bars.appendSlice(a, &.{ ascender, tracker });
+    for (v.items) |x| try bars.append(a, bar[x]);
+    try bars.appendSlice(a, &.{ ascender, tracker });
+    return .{ .bars = bars.items, .text = data };
+}
+
+/// Facing Identification Marks A to E: nine positions, a bar or none.
+fn fim(a: Allocator, data: []const u8) Error!Linear {
+    const t = std.mem.trim(u8, data, " ");
+    if (t.len != 1) return error.InvalidData;
+    const marks = [5]u9{ 0b110010011, 0b101101101, 0b110101011, 0b111010111, 0b101000101 };
+    const i = std.ascii.toUpper(t[0]) -% 'A';
+    if (i >= marks.len) return error.InvalidData;
+    var b: Bars = .{ .a = a };
+    var gap: f64 = 0;
+    for (0..9) |k| {
+        if ((marks[i] >> @intCast(8 - k)) & 1 == 1) {
+            if (k > 0) try b.elem(gap, false);
+            try b.elem(1, false);
+            gap = 1;
+        } else gap += 2;
+    }
+    return b.finish(&.{}, 0);
+}
+
 // Tests
 
 const testing = std.testing;
@@ -2925,6 +3580,47 @@ test "PDF417 compaction" {
     try testing.expectEqual(@as(u32, 69 + 2 * 17), m.width);
     const t = (try encode(a, .pdf417, "PDF417", .{ .data_columns = 2, .truncate = true })).matrix;
     try testing.expectEqual(@as(u32, 35 + 2 * 17), t.width);
+}
+
+/// Postal bars as letters: F full, A ascender, D descender, T tracker.
+fn testBars(a: Allocator, p: Postal) ![]const u8 {
+    const out = try a.alloc(u8, p.bars.len);
+    for (p.bars, out) |b, *c| {
+        const top = b.top < 0.1;
+        const bottom = b.bottom > 0.9;
+        c.* = if (top and bottom) 'F' else if (top) 'A' else if (bottom) 'D' else 'T';
+    }
+    return out;
+}
+
+test "postal bars" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The same bars from zint.
+    try testing.expectEqualStrings("AFTFTFDTADTAFDTFAFTADTFADTDAFDADAADDAF", try testBars(a, (try encode(a, .postUKRM4SCC, "SN34RD1A", .{})).postal));
+    try testing.expectEqualStrings("FDDDFFDDFDFDDFFDDFDDFDFDFDDFDFDF", try testBars(a, (try encode(a, .postUSStandard, "12345", .{})).postal));
+    try testing.expectEqualStrings("ATFAFAAFTFTFDDDAADFDFFTTFDADATAFTFDAT", try testBars(a, (try encode(a, .postAUSStandard, "39987520", .{})).postal));
+    try testing.expectEqual(@as(usize, 52), (try encode(a, .postAUSCust2, "39987520abc", .{})).postal.bars.len);
+    try testing.expectEqual(@as(usize, 67), (try encode(a, .postAUSCust3, "39987520123", .{})).postal.bars.len);
+    try testing.expectError(error.InvalidData, encode(a, .postUS5Zip, "1234", .{}));
+    try testing.expectError(error.InvalidData, encode(a, .postAUSStandard, "3998752", .{}));
+    const f = (try encode(a, .fim, "a", .{})).linear;
+    try testing.expectEqualStrings("10100000100000101", try testModules(a, f));
+}
+
+test "Aztec Code" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // ISO/IEC 24778's example message; the same symbol from zint.
+    const m = (try encode(a, .aztec, "Code 2D!", .{})).matrix;
+    try testing.expectEqualStrings("000110001100000/000000110000010/101100001000101/011111111111100/111100000001101/000101111101100/100101000101111/001101010101001/001101000101010/010101111101001/100100000001011/100111111111101/010001100010010/011000011011010/111001101100000", try testGrid(a, m));
+    // Full-range symbols have a reference grid: 32 layers are 151 modules.
+    const big = try a.alloc(u8, 3833);
+    @memset(big, '7');
+    try testing.expectEqual(@as(u32, 151), (try encode(a, .aztec, big[0..3832], .{})).matrix.width);
+    try testing.expectError(error.TooLong, encode(a, .aztec, big, .{}));
 }
 
 test "hostile input" {
