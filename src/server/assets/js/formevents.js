@@ -10,6 +10,10 @@
 //   bind(element, target)        send the events `target.events` names when
 //                                they happen on `element`
 //   fire(event, target, detail)  send one event now
+// and for text fields with a format script, formatted(element, name, raw)
+// shows what the script formats the value as (info.display) while the
+// field does not have the focus, as Acrobat does; rawValue(element) is
+// the value to send.
 // where `target` is {field, page, index, kind, events}: the field, its
 // widget (page and annotation index), the widget's kind, and the events it
 // has scripts or actions for (/AA keys, A for the widget's action).
@@ -67,17 +71,22 @@ export function rebase(sent, reply, now) {
   return now;
 }
 
+/** An input's text, read and written as such. */
+const plainText = { get: (input) => input.value, set: (input, v) => (input.value = v) };
+
 /**
  * Keystroke checks of one text input: one at a time, each on what was
  * typed since the text the scripts last accepted, so the input stays
  * responsive and nothing typed is lost while a check is under way.
  * `send({value, change, selStart, selEnd})` resolves with the server's
- * event reply ({rc, value, selStart, selEnd}) or null.
+ * event reply ({rc, value, selStart, selEnd}) or null. `text` reads and
+ * writes the input's value (not the formatted text it may show).
  */
 export class Keystrokes {
-  constructor(send, value) {
+  constructor(send, value, text = plainText) {
     this.send = send;
     this.accepted = value;
+    this.text = text;
     this.running = null;
   }
 
@@ -94,7 +103,7 @@ export class Keystrokes {
 
   async check(input) {
     for (let round = 0; round < 1000; round++) {
-      const sent = input.value;
+      const sent = this.text.get(input);
       if (sent === this.accepted) return;
       let reply = null;
       try {
@@ -104,10 +113,10 @@ export class Keystrokes {
       }
       // Without an answer the text stands (the commit checks it again).
       const result = reply && typeof reply.value === 'string' ? reply.value : sent;
-      const now = input.value;
+      const now = this.text.get(input);
       const next = rebase(sent, result, now);
       if (next !== now) {
-        input.value = next;
+        this.text.set(input, next);
         const caret = now === sent && reply ? Math.min(reply.selStart ?? next.length, next.length) : next.length;
         input.setSelectionRange?.(caret, caret);
       }
@@ -231,6 +240,10 @@ export class FormEvents {
     this.hover = null;
     this.shownAt = 0;
     this.now = () => Date.now();
+    /** Text fields with a format script: their state, and those shown. */
+    this.formats = new WeakMap();
+    this.live = new Set();
+    this.focused = (input) => globalThis.document?.activeElement === input;
     this.timers = new Timers((id) => this.fire('Timer', null, { timer: id }), clock);
   }
 
@@ -297,9 +310,69 @@ export class FormEvents {
       element.addEventListener(target.kind === 'button' ? 'click' : 'pointerup', () => this.fire('MouseUp', target));
     }
     if (keys.has('K') && isText(element)) {
-      const ks = new Keystrokes((k) => this.keystroke(target, k), element.value);
+      const text = { get: (input) => this.rawValue(input), set: (input, v) => this.setRaw(input, v) };
+      const ks = new Keystrokes((k) => this.keystroke(target, k), this.rawValue(element), text);
       this.inputs.set(element, ks);
       element.addEventListener('input', () => ks.changed(element));
+    }
+  }
+
+  /**
+   * A text field with a format script: `input` shows `text`, what the
+   * script formats its value `raw` as, while it does not have the focus,
+   * and `raw` while it is edited. A value typed in shows its own text once
+   * the fill is done (the input is made again).
+   */
+  formatted(input, name, raw, text) {
+    const st = { name, raw, text: text ?? null, showing: false };
+    this.formats.set(input, st);
+    this.live.add(input);
+    input.addEventListener('focus', () => {
+      if (!st.showing) return;
+      st.showing = false;
+      // Unless something else was put in (the text typed before the page was made again).
+      if (input.value === st.text) input.value = st.raw;
+    });
+    input.addEventListener('blur', () => {
+      if (!this.app.tools?.rebuilding) this.show(input, st);
+    });
+    this.show(input, st);
+  }
+
+  show(input, st) {
+    if (st.text == null || st.showing || this.focused(input) || input.value !== st.raw) return;
+    input.value = st.text;
+    st.showing = true;
+  }
+
+  /** The value of a field's input: what was typed, not the formatted text shown. */
+  rawValue(input) {
+    const st = this.formats.get(input);
+    return st?.showing ? st.raw : input.value;
+  }
+
+  setRaw(input, v) {
+    const st = this.formats.get(input);
+    if (st) st.showing = false;
+    input.value = v;
+  }
+
+  /** What the fields show changed (`display`: {name: text}). */
+  setDisplay(display) {
+    for (const input of this.live) {
+      if (input.isConnected === false) {
+        this.live.delete(input);
+        continue;
+      }
+      const st = this.formats.get(input);
+      const text = display?.[st.name] ?? null;
+      if (text === st.text) continue;
+      if (st.showing) {
+        input.value = st.raw;
+        st.showing = false;
+      }
+      st.text = text;
+      this.show(input, st);
     }
   }
 
@@ -349,6 +422,9 @@ export class FormEvents {
   async apply(docId, reply) {
     if (reply.changed && reply.info && this.docId === docId) {
       await this.app.load(docId, { keepScroll: true, info: reply.info });
+    } else if (reply.display && this.docId === docId && this.app.info) {
+      this.app.info.display = reply.display;
+      this.setDisplay(reply.display);
     }
     if (reply.notes?.length) this.app.status?.(reply.notes.join('; '));
     await this.after(reply.script);
