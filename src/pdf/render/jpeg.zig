@@ -39,7 +39,7 @@ pub const Error = error{ InvalidJpeg, Unsupported, ImageTooLarge } || Allocator.
 pub const Options = struct {
     /// Frames with more pixels (width × height) return error.ImageTooLarge
     /// before anything large is allocated, and so do frames larger than
-    /// their data could describe (see `pixels_per_byte`). Decoding needs
+    /// their data could describe (see `samples_per_byte`). Decoding needs
     /// about 2 bytes per pixel and full-resolution component, 4 for
     /// progressive images.
     max_pixels: u64 = 1 << 28,
@@ -115,15 +115,17 @@ const zigzag = [80]u8{
 /// real progressive files use a few dozen at most.
 const max_scans = 256;
 
-/// Frame pixels allowed per byte of input, beyond `min_data_pixels`. Every
-/// block a scan reaches costs at least one bit of entropy-coded data (its
-/// DC code, or a sequential block's DC and end-of-block codes), so n bytes
-/// reach at most 8n blocks of 64 pixels: 512 per byte, here with a margin.
-/// A larger frame would be mostly the mid-gray of blocks never reached, yet
+/// Component samples (of all components, padded to whole MCUs) a frame
+/// may have per byte of input, beyond `min_data_samples`. Every block a
+/// scan reaches costs at least one bit of entropy-coded data (its DC code,
+/// or a sequential block's DC and end-of-block codes), so n bytes reach at
+/// most 8n blocks of 64 samples: 512 per byte, here with a margin. A
+/// larger frame would be mostly the mid-gray of blocks never reached, yet
 /// allocated in full: a few hundred bytes could ask for gigabytes.
-const pixels_per_byte = 1024;
-/// Frames up to this size are accepted whatever the size of the data.
-const min_data_pixels = 1 << 22;
+const samples_per_byte = 1024;
+/// Frames up to this many samples are accepted whatever the size of the
+/// data.
+const min_data_samples = 1 << 22;
 
 // Markers
 
@@ -587,9 +589,7 @@ const Decoder = struct {
     fn readFrame(d: *Decoder, m: u8, body: []const u8, after: usize) Error!void {
         if (d.frame != null) return error.InvalidJpeg; // a second frame ends the image
         const fh = try parseFrameHeader(m, body, d.bytes, after);
-        const pixels = @as(u64, fh.width) * fh.height;
-        if (pixels > d.opts.max_pixels) return error.ImageTooLarge;
-        if (pixels > @max(min_data_pixels, @as(u64, d.bytes.len) *| pixels_per_byte)) return error.ImageTooLarge;
+        if (@as(u64, fh.width) * fh.height > d.opts.max_pixels) return error.ImageTooLarge;
         var hmax: u8 = 1;
         var vmax: u8 = 1;
         for (0..fh.ncomp) |i| {
@@ -598,6 +598,9 @@ const Decoder = struct {
         }
         const mcux = std.math.divCeil(u32, fh.width, 8 * @as(u32, hmax)) catch unreachable;
         const mcuy = std.math.divCeil(u32, fh.height, 8 * @as(u32, vmax)) catch unreachable;
+        var samples: u64 = 0;
+        for (0..fh.ncomp) |i| samples += @as(u64, mcux) * fh.h[i] * 8 * (@as(u64, mcuy) * fh.v[i] * 8);
+        if (samples > @max(min_data_samples, @as(u64, d.bytes.len) *| samples_per_byte)) return error.ImageTooLarge;
         d.frame = .{
             .progressive = fh.progressive,
             .width = fh.width,
@@ -1684,12 +1687,13 @@ test "frames larger than their data could describe" {
     // A few hundred bytes asked for 65535 x 4096 pixels of four components:
     // over a gigabyte of planes and output.
     try testing.expectError(error.ImageTooLarge, decodeTest(comptime testFrame(0xC0, 65535, 4096, 4) ++ "\xFF\xD9", .{}));
-    // Up to min_data_pixels whatever the data: mid-gray.
+    // Up to min_data_samples whatever the data: mid-gray.
     const small = comptime testFrame(0xC0, 2048, 2048, 1);
     var img = try decodeTest(small, .{});
     for (img.data) |v| try testing.expectEqual(128, v);
     img.deinit(gpa);
-    // One more row needs about 4 KiB of data, which a comment provides.
+    // One more row of blocks needs some 4 KiB of data, which a comment
+    // provides.
     const bigger = comptime testFrame(0xC0, 2048, 2049, 1);
     try testing.expectError(error.ImageTooLarge, decodeTest(bigger, .{}));
     const padded = try std.mem.concat(gpa, u8, &.{ bigger[0..2], "\xFF\xFE\x10\x02", &@as([0x1000]u8, @splat(0)), bigger[2..] });
@@ -1697,6 +1701,9 @@ test "frames larger than their data could describe" {
     img = try decodeTest(padded, .{});
     try testing.expectEqual(2049, img.height);
     img.deinit(gpa);
+    // Samples of all components count: three components of 1024 x 2048
+    // are too many for the floor.
+    try testing.expectError(error.ImageTooLarge, decodeTest(comptime testFrame(0xC0, 1024, 2048, 3), .{}));
 }
 
 test "components without scans take no planes" {
