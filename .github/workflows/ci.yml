@@ -63,7 +63,7 @@ jobs:
       - name: Vendored PDF.js
         run: bash scripts/pdfjs.sh
       - name: Editor scripts
-        run: node --test scripts/formevents_test.mjs
+        run: node --test scripts/formevents_test.mjs scripts/xfaview_test.mjs
       - name: Workflows
         run: |
           v=1.7.12

@@ -47,7 +47,7 @@ lint:
 	shellcheck scripts/*.sh
 	$(PYTHON) -m py_compile scripts/*.py
 	bash scripts/pdfjs.sh
-	@if command -v node > /dev/null; then node --test scripts/formevents_test.mjs; else echo "node is not installed: editor scripts not tested"; fi
+	@if command -v node > /dev/null; then node --test scripts/formevents_test.mjs scripts/xfaview_test.mjs; else echo "node is not installed: editor scripts not tested"; fi
 	@if command -v actionlint > /dev/null; then actionlint; else echo "actionlint is not installed: workflows not checked"; fi
 
 check: test smoke lint
