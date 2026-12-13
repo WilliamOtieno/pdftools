@@ -311,11 +311,16 @@ class Pages:
         self.page_aa = [None] * n
         self.y = [700] * n
 
-    def _place(self, page, w, h, label):
+    def _place(self, page, w, h, label, down=False):
+        """The next row of `page`: a widget `h` high, its label on its
+        first line. A list box (`down`) grows down from the top of a text
+        field's row, so that it keeps the gap to the rows around it."""
         y = self.y[page]
         self.y[page] -= h + 12
         if label:
             self.labels[page].append((40, y + 5, label))
+        if down:
+            return [160, y + 18 - h, 160 + w, y + 18]
         return [160, y, 160 + w, y + h]
 
     def _add(self, page, d):
@@ -362,7 +367,7 @@ class Pages:
         (multi: one that takes several items); options are texts or
         (export, text) pairs."""
         h = 18 if combo else 14 * len(options) + 4
-        r = self._place(page, w, h, label)
+        r = self._place(page, w, h, label, down=not combo)
         ap = self.p.add(self.p.stream("0.5 0.5 0.5 RG 0.5 0.5 %g %g re s\n/Tx BMC\nEMC\n" % (w - 1, h - 1),
                                       "/Type /XObject /Subtype /Form /BBox [0 0 %g %g] /Resources << /Font << /Helv %d 0 R >> >>" % (w, h, self.helv)))
         opt = " ".join("[%s %s]" % (pstr(o[0]), pstr(o[1])) if isinstance(o, tuple) else pstr(o) for o in options)
