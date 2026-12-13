@@ -1138,6 +1138,26 @@ test "generators" {
     try t.expectError(error.StepLimit, "", "function* g() { while (true) yield 1; } for (var x of g());");
 }
 
+test "ES2015 library" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("1,2,3|2,4|a,b|0,1", "[Array.from([1, 2, 3]), Array.from({ length: 2, 0: 1, 1: 2 }, function (x) { return x * 2; }), Array.from('ab'), Array.from(new Array(2).keys())].join('|')");
+    try t.expectStr("3|7|3|-1|undefined", "[Array.of(1, 2, 3).length, Array.of(7)[0], [1, 2, 3, 4].find(function (x) { return x > 2; }), [1].findIndex(function (x) { return x > 1; }), typeof [].find(function () { return true; })].join('|')");
+    try t.expectStr("1,0,0,1|4,5,3,4,5", "[[1, 1, 1, 1].fill(0, 1, -1), [1, 2, 3, 4, 5].copyWithin(0, 3)].join('|')");
+    try t.expectStr("true,true,true,false", "[Number.parseInt === parseInt, Number.isSafeInteger(9007199254740991), Number.EPSILON > 0, Number.isInteger(0.5)].join()");
+    try t.expectStr("3,26,-5,5,1,0,2", "[Math.cbrt(27), Math.clz32(32), Math.imul(-1, 5), Math.hypot(3, 4), Math.sign(7), Math.trunc(0.9), Math.log2(4)].join()");
+    try t.expectStr("true,true,true", "[Math.fround(5.5) === 5.5, Math.fround(5.05) !== 5.05, Math.hypot(Infinity, NaN) === Infinity].join()");
+    try t.expectStr("\u{e9},e\u{301},fi,2", "['e\\u0301'.normalize(), '\\u00e9'.normalize('NFD'), '\\ufb01'.normalize('NFKC'), '\\u00b2'.normalize('NFKD')].join()");
+    try t.expectStr("RangeError", "try { 'a'.normalize('nope'); } catch (e) { e.name }");
+    try t.expectStr("gimuy|x-y-z|2|a,b,c|ab", "[/a/yumig.flags, 'x1y2z'.replace(/\\d/g, '-'), 'abcd'.search(/c/), 'a1b2c'.split(/\\d/), 'a1b'.replace('1', '')].join('|')");
+    // The argument's @@match, @@replace, @@search and @@split are used.
+    try t.expectStr("m:s|r:s,x|1|sp:s", "var o = { [Symbol.match](s) { return 'm:' + s; }, [Symbol.replace](s, r) { return 'r:' + s + ',' + r; }, " ++
+        "[Symbol.search]() { return 1; }, [Symbol.split](s) { return 'sp:' + s; } }; ['s'.match(o), 's'.replace(o, 'x'), 's'.search(o), 's'.split(o)].join('|')");
+    try t.expectStr("$1-b|a$b|aXc", "['ab'.replace(/(a)/, '$$1-'), 'a$b'.replace('x', 'y'), 'abc'.replace(/(?:b)/, function (m) { return m.toUpperCase() === 'B' ? 'X' : ''; })].join('|')");
+    try t.expectStr("true,true,false", "var r = /a/g; [RegExp(r) === r, RegExp[Symbol.species] === RegExp, new RegExp(r) === r].join()");
+    try t.expectStr("TypeError", "try { Object.setPrototypeOf(Object.prototype, {}); } catch (e) { e.name }");
+}
+
 test "symbols" {
     var t = T.init();
     defer t.deinit();

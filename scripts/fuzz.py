@@ -246,6 +246,13 @@ JS_TOKENS = [b"get x() { return this.x; }", b"set x(v) { this.x = v; }", b"Objec
              b"function* r() { yield* r(); } r().next();", b"(function* () { var x = yield; yield x; })()",
              b"var [p = yield, ...q] = ", b"switch (yield) { case yield: }"]
 
+JS_TOKENS += [b"Array.from(", b"Array.of(1, 2)", b".find(function (x) { return x; })", b".findIndex(", b".fill(0, 1)",
+              b".copyWithin(0, 1)", b"Math.hypot(", b"Math.imul(", b"Math.fround(", b"Math.clz32(", b"Math.cbrt(",
+              b"Number.isSafeInteger(", b".normalize('NFKC')", b".normalize('NFD')", b"'\\ufdfa'.normalize('NFKD')",
+              b"/(a)|b/gy", b"[Symbol.match]", b"[Symbol.replace]", b"[Symbol.split]", b"[Symbol.search]",
+              b"RegExp.prototype[Symbol.split].call(", b"Object.defineProperty(RegExp, Symbol.species, { value: ",
+              b"'aaaa'.replace(/a/g, '$`$&$\\'$1')", b"'abc'.split(/(?:)/u)"]
+
 # AcroForm JavaScript: Acrobat's objects and the AForm functions.
 ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'this.getField("a.0")', b"event.value = ",
                  b"event.value", b"event.rc = false;", b"event.change", b"event.willCommit", b"event.target.",
