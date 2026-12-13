@@ -338,7 +338,12 @@ fn execute(ctx: *Ctx, cmd: *Command) !void {
         // As pdftk, without running the scripts of an XFA form; the
         // AcroForm's JavaScript runs (pdftools fill --no-scripts skips it),
         // and its warnings (rejected values, script errors) are shown.
-        const report = pdf.forms.fillForm(first, gpa, data, .{ .need_appearances = cmd.need_appearances, .xfa_scripts = false }) catch |err|
+        const path = cmd.inputs.items[0].path;
+        const report = pdf.forms.fillForm(first, gpa, data, .{
+            .need_appearances = cmd.need_appearances,
+            .xfa_scripts = false,
+            .file_name = if (common.eql(path, "-")) "document.pdf" else path,
+        }) catch |err|
             return ctx.fail("fill_form failed: {s}", .{@errorName(err)});
         for (report.notes) |n| if (n.level == .warning) ctx.warn("{s}", .{n.text});
         return finish(ctx, cmd, first, null);
