@@ -45,8 +45,12 @@ pub const Error = Allocator.Error;
 const max_pdf_fonts = 64;
 /// Glyph names read from one name-keyed program, at most.
 const max_names = 1 << 16;
-/// Characters a face remembers the glyph of, at most.
+/// Characters a face remembers the glyph of, at most. Past them it still
+/// remembers which characters no font has (a bit each), the costly ones
+/// to look up again.
 const max_cached = 1 << 16;
+/// Characters (Unicode scalar values and surrogates) a bit set covers.
+const code_points = 0x110000;
 
 pub const Class = enum { sans, serif, fixed, symbol, dingbats };
 
@@ -366,6 +370,8 @@ pub const Face = struct {
     /// The fonts tried for a character, in order; empty without fonts.
     chain: []const *Source,
     cache: std.AutoHashMapUnmanaged(u21, Glyph) = .empty,
+    /// Once the cache is full: the characters no font has, by a bit each.
+    missing: ?std.DynamicBitSetUnmanaged = null,
 
     /// The font the face's metrics come from.
     pub fn primary(f: *const Face) ?*Source {
@@ -391,8 +397,14 @@ pub const Face = struct {
     /// The glyph for a character.
     pub fn glyph(f: *Face, cp: u21) Glyph {
         if (f.cache.get(cp)) |g| return g;
+        if (f.missing) |m| if (cp < code_points and m.isSet(cp)) return f.missingGlyph();
         const g = f.find(cp);
-        if (f.cache.count() < max_cached) f.cache.put(f.book.a, cp, g) catch {};
+        if (f.cache.count() < max_cached) {
+            f.cache.put(f.book.a, cp, g) catch {};
+        } else if (g.missing and cp < code_points and f.chain.len > 0) {
+            if (f.missing == null) f.missing = std.DynamicBitSetUnmanaged.initEmpty(f.book.a, code_points) catch null;
+            if (f.missing) |*m| m.set(cp);
+        }
         return g;
     }
 
@@ -405,7 +417,12 @@ pub const Face = struct {
         }
         if (f.book.otherPdfFont(f.chain, cp)) |g| return g;
         if (f.book.systemGlyph(cp)) |g| return g;
-        // The missing-glyph box of the first font whose outlines can be copied.
+        return f.missingGlyph();
+    }
+
+    /// The missing-glyph box of the first font whose outlines can be
+    /// copied.
+    fn missingGlyph(f: *const Face) Glyph {
         for (f.chain) |s| if (s.reuse == .none) {
             const k = s.notdef();
             var adv = s.advance(k);
@@ -466,6 +483,12 @@ pub const Book = struct {
     system_loaded: std.StringHashMapUnmanaged(?*Source) = .empty,
     /// The font files they are read from, held until deinit.
     system_held: std.ArrayList(*sysfonts.Font) = .empty,
+    /// The characters looked up in the system's fonts: the glyphs found,
+    /// those none has (a bit each), and how many were looked up
+    /// (max_system_lookups).
+    system_found: std.AutoHashMapUnmanaged(u21, Glyph) = .empty,
+    system_lacks: ?std.DynamicBitSetUnmanaged = null,
+    system_asked: usize = 0,
 
     /// A book of the fonts `doc` embeds (in its AcroForm's /DR and its
     /// pages' resources) and the bundled `std_fonts`. Memory belongs to
@@ -593,16 +616,34 @@ pub const Book = struct {
 
     /// System font files read to draw with, at most.
     const max_system_fonts = 8;
+    /// Characters looked up in the system's fonts, at most, for one
+    /// drawing: each lookup may read the cmap of every font installed
+    /// (thousands), so a form with tens of thousands of characters no
+    /// other font has would take minutes. The rest are drawn as the
+    /// missing-glyph box. A text in a script no PDF font covers uses a
+    /// few thousand.
+    pub const max_system_lookups = 8192;
 
-    /// A character from the first system font (in path order) that has it.
+    /// A character from the first system font (in path order) that has
+    /// it; each character looked up once.
     fn systemGlyph(b: *Book, cp: u21) ?Glyph {
         const cache = b.system orelse return null;
-        if (cp < 0x20 or (cp >= 0x7F and cp < 0xA0)) return null;
+        if (cp < 0x20 or (cp >= 0x7F and cp < 0xA0) or cp >= code_points) return null;
+        if (b.system_found.get(cp)) |g| return g;
+        if (b.system_lacks == null) b.system_lacks = std.DynamicBitSetUnmanaged.initEmpty(b.a, code_points) catch return null;
+        const lacks = &b.system_lacks.?;
+        if (lacks.isSet(cp) or b.system_asked >= max_system_lookups) return null;
+        b.system_asked += 1;
         var after: ?[]const u8 = null;
         while (cache.find(b.a, cp, after) catch null) |p| : (after = p) {
             const s = b.systemSource(cache, p) orelse continue;
-            if (s.lookup(cp)) |k| return .{ .src = s, .key = k, .adv = s.advance(k) };
+            if (s.lookup(cp)) |k| {
+                const g: Glyph = .{ .src = s, .key = k, .adv = s.advance(k) };
+                b.system_found.put(b.a, cp, g) catch {};
+                return g;
+            }
         }
+        lacks.set(cp);
         return null;
     }
 
@@ -1177,4 +1218,44 @@ test "characters no font has come from the system's fonts" {
     // still the box.
     try testing.expectEqualStrings("LiberationSans", face.glyph('A').src.?.name);
     try testing.expect(face.glyph(0xAC00).missing);
+}
+
+test "system fonts: each character looked up once, and so many at most; a full cache still remembers what is missing" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const sf = try testFonts(a);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const font = try std.Io.Dir.cwd().readFileAlloc(io, "tests/fixtures/cjk/NotoSansJP-subset.ttf", a, .limited(1 << 20));
+    try tmp.dir.writeFile(io, .{ .sub_path = "NotoSansJP-subset.ttf", .data = font });
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try a.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
+    var cache: sysfonts.Cache = .init(testing.allocator, io, &.{root});
+    defer cache.deinit();
+    const book = try Book.init(a, null, sf);
+    book.useSystemFonts(&cache);
+    defer book.deinit();
+
+    // A character the system's fonts have, then the Hangul syllables
+    // (11,172), which no font has: looked up in the system's fonts up to
+    // the limit, each once.
+    const face = try book.face("Helvetica", false, false);
+    try testing.expect(!face.glyph(0x65E5).missing);
+    for (0xAC00..0xD7A4) |cp| try testing.expect(face.glyph(@intCast(cp)).missing);
+    try testing.expectEqual(Book.max_system_lookups, book.system_asked);
+    const other = try book.face("Times", false, false);
+    for (0xAC00..0xD7A4) |cp| try testing.expect(other.glyph(@intCast(cp)).missing);
+    try testing.expectEqual(Book.max_system_lookups, book.system_asked);
+    // What was found is still found, past the limit.
+    try testing.expect(!other.glyph(0x65E5).missing);
+
+    // Past the characters a face remembers: those no font has, by a bit.
+    const many = try book.face("Courier", false, false);
+    for (0x20000..0x20000 + max_cached + 100) |cp| try testing.expect(many.glyph(@intCast(cp)).missing);
+    try testing.expectEqual(@as(usize, max_cached), many.cache.count());
+    try testing.expect(many.missing.?.isSet(0x20000 + max_cached + 99));
+    try testing.expect(many.glyph(0x20000 + max_cached + 99).missing);
+    try testing.expect(!many.glyph('A').missing);
 }
