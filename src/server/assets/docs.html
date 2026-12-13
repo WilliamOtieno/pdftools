@@ -246,7 +246,8 @@ pdftools -density 300 -background white -flatten in.pdf[0] cover.png</pre>
         <h2>Form data</h2>
         <p><code>pdftools fill</code>, pdftk's <code>fill_form</code> and the editor's <code>fill</code> op read
           FDF, XFDF and JSON; the format is detected from the content.</p>
-<pre>pdftools fill in.pdf data.json -o out.pdf [--flatten] [--need-appearances] [--drop-xfa] [--no-scripts] [--click FIELD] [--password PW]</pre>
+<pre>pdftools fill in.pdf data.json -o out.pdf [--flatten] [--need-appearances] [--drop-xfa] [--no-scripts] [--click FIELD]
+    [--import-data FILE] [--export-data FILE] [--password PW]</pre>
         <p>Without <code>-o</code> the PDF goes to standard output. Names that match no field are reported on
           standard error. The values also go into the data of an XFA form, and its scripts run (see
           <a href="#xfa">XFA forms</a>); <code>--drop-xfa</code> removes the XFA instead. <code>pdftools fdf in.pdf [--xfdf]</code> exports the
@@ -367,34 +368,76 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           form does not have yet (<code>form1.Items.Item[4].Qty</code>, or the records of an imported data
           file) add the rows, which is noted. A hybrid (static) form's pages and AcroForm fields are fixed, so its scripts can read the
           instance managers but adding, removing or moving rows is refused with a script error.</p>
+        <p id="xfa-actions">Buttons that act outside the form run the events around what they do. A submit
+          button checks the form first (calculations and validations; a failed validation stops it, as in
+          Adobe Reader), runs <code>preSubmit</code>, where a script may set
+          <code>xfa.event.cancelAction</code> to stop it, notes the submission it would make (the format and
+          the address), and runs <code>postSubmit</code>. Nothing is sent: pdftools has no network access,
+          as for the AcroForm <code>submitForm</code> action. An execute button runs <code>preExecute</code>
+          and <code>postExecute</code> around the web service call it names, which is not made, and a sign
+          button runs <code>preSign</code> and <code>postSign</code>. The editor runs <code>prePrint</code>
+          and <code>postPrint</code> around printing (the menu's Print…), <code>preSign</code> and
+          <code>postSign</code> around signing, and <code>docClose</code> when the document is closed (its
+          messages are shown; what it changes is not saved). The <code>xfa_event</code> op runs one of these
+          form events.</p>
+        <p>Some host calls are answered by the viewer once the scripts have run: <code>xfa.host.print</code>
+          opens the print dialog in the editor; <code>xfa.host.importData</code> asks for an XML or XDP file
+          there and imports it, and <code>xfa.host.exportData</code> downloads the form data (XML, or the whole
+          XDP when asked), with the XML handling of <code>pdftools xfa import</code> and
+          <code>export</code>. On the command line <code>pdftools fill</code> imports the file given with
+          <code>--import-data</code> and writes the data to <code>--export-data</code>; otherwise each is a
+          note. <code>xfa.form.remerge</code> merges the form with its data again (the values entered so far
+          go into the data first, and the merged form runs its <code>initialize</code> events and
+          calculations), at most 16 times in one run. <code>xfa.host.gotoURL</code> is noted: pdftools does
+          not open links from forms.</p>
+        <p id="xfa-state">Presence, captions, colours, borders, fonts, list items and the values of fields bound
+          to no data that scripts set are kept as Adobe Reader keeps them: when the form's root subform has
+          <code>restoreState="auto"</code> (Designer's default for dynamic forms), the state of the form is
+          saved in its <code>form</code> packet, and read back when the form is opened again, before its
+          scripts run, so a re-opened form shows what the scripts left. The packet has no checksum: Adobe
+          Reader then ignores it and runs the form's scripts again, which normally leads to the same state.
+          Without <code>restoreState="auto"</code> the form restores its look itself, and these changes last
+          only while the scripts run. <code>pdftools fields</code>, the document info and the editor's Form
+          tab follow the saved state: hidden, invisible and inactive fields are left out of the Form tab, and
+          read-only, protected and non-interactive ones cannot be changed there.</p>
+        <p id="xfa-prototypes">Forms made from Designer's styles and fragments use prototypes: an element with
+          <code>use="#id"</code> or a SOM expression (<code>use="$template.form1.#proto.Address"</code>), or
+          <code>usehref="#id"</code> or <code>usehref=".#som(...)"</code>, takes what it does not say itself
+          from that element: its attributes, its properties (font, border, caption, ui ...), which may in turn
+          say part of it again, and its fields, subforms and events after its own. Prototypes may use other
+          prototypes. Fragments kept in other files (<code>usehref="lib.xdp#Address"</code>) cannot be read,
+          and the element keeps only what it says itself. Attributes of the data are data values too, as XFA
+          loads them: a field reaches one through a data reference (<code>&lt;bind match="dataRef"
+          ref="$.id"/&gt;</code> for <code>&lt;Customer id="C-42"&gt;</code>) or by being a global field of
+          that name (normal binding passes them over), and filling it writes the attribute.</p>
         <p>In the editor, filling a field of an XFA form runs its events, as above, and the page and the Form
-          tab show the result. The Form tab lists the fields of an XFA-only form (whose pages the editor
-          cannot draw) by subform and row, with its buttons: clicking Add row, or a row's Remove, runs the
-          click script and shows the rows as they are now. Buttons of a hybrid form that have click scripts
-          can be clicked with the Fill form tool. The <code>xfa</code> section of the document info lists
-          the fields, and the <code>xfa_click</code> op clicks one.</p>
+          tab show the result. The pages of an XFA-only form are drawn from the form (by PDF.js's XFA layer),
+          not from the PDF's placeholder page: its fields can be filled and its buttons clicked there, each
+          change runs as a <code>fill</code> or <code>xfa_click</code> op, and the pages are drawn again
+          from the new data (with added or removed rows), showing what the scripts set. The Form tab switches
+          between the drawn form and the PDF pages, which the thumbnails and page tools always show, and
+          also lists the form's fields by subform and row with its buttons. Buttons of a hybrid form that
+          have click scripts can be clicked with the Fill form tool. The <code>xfa</code> section of the
+          document info lists the fields; the <code>xfa_click</code>, <code>xfa_event</code> and
+          <code>xfa_import</code> ops click one, run a form event and import data, and
+          <code>GET /api/docs/:id/xfa</code> (<code>?xdp=1</code>) gives the form data.</p>
         <p>Scripts run in a sandbox: they see only the form (its fields, subforms and data, SOM names,
           <code>xfa.resolveNode</code>, instance managers, script objects, list items, presentation
           properties), cannot reach files or the network, and each run is limited in steps, call depth,
           memory and string length; a script that goes over a limit, or events that set each other off more
           than 8 deep, are stopped and reported. FormCalc's <code>Eval</code> runs its text as FormCalc.
-          FormCalc's <code>Get</code>, <code>Post</code> and <code>Put</code>, and JavaScript's
-          <code>eval</code> and <code>Function</code>, are refused; <code>xfa.host.messageBox</code> becomes
-          a note (and answers OK, or Yes when asked Yes or No), as do <code>xfa.host.print</code> and
-          <code>gotoURL</code>; <code>xfa.host.importData</code>, <code>exportData</code> and
-          <code>xfa.form.remerge</code> are refused. Scripts see the current time in UTC and the
-          <code>en_US</code> locale. JavaScript is ES5 (no arrow functions, classes, template strings,
-          <code>JSON</code>, getters or setters). Not run: the events of printing, submitting, signing and
-          closing (<code>prePrint</code>, <code>postPrint</code>, <code>preSubmit</code>,
-          <code>postSubmit</code>, <code>preSign</code>, <code>postSign</code>, <code>docClose</code>,
-          <code>preExecute</code>, <code>postExecute</code>), submit, execute and sign actions of buttons
-          (noted), and scripts marked to run at the server. Layout is not computed, and the template is not
-          changed: presentation properties and list items that scripts set (<code>presence</code>, captions,
-          colours, <code>addItem</code>) last while the scripts run, and only values and rows are saved.</p>
-        <p>Not handled: template prototypes, and values bound to XML attributes. pdftk-syntax reports such as
-          <code>dump_data_fields</code> list only AcroForm fields, as pdftk does. An XFA form nested more
-          than 256 levels deep, or too large to merge (about a million fields and data nodes), is refused
-          with an error; filling a hybrid form then still fills its AcroForm fields.</p>
+          FormCalc's <code>Get</code>, <code>Post</code> and <code>Put</code> are refused, as the sandbox
+          has no network; JavaScript's <code>eval</code> and <code>Function</code> are refused.
+          <code>xfa.host.messageBox</code> becomes a note (and answers OK, or Yes when asked Yes or No).
+          Scripts see the current time in UTC and the <code>en_US</code> locale. JavaScript is ES5 (no arrow
+          functions, classes, template strings, <code>JSON</code>, getters or setters). Scripts marked
+          <code>runAt="server"</code> do not run: pdftools acts as the client, as Adobe Reader does. A value
+          longer than a field's <code>maxChars</code> is kept as given (with the <code>full</code> event), as
+          viewers keep imported data. A static (hybrid) form's rows are fixed, as in Adobe Reader.</p>
+        <p>pdftk-syntax reports such as <code>dump_data_fields</code> list only AcroForm fields, as pdftk
+          does. An XFA form nested more than 256 levels deep, or too large to merge (about a million fields
+          and data nodes), is refused with an error; filling a hybrid form then still fills its AcroForm
+          fields.</p>
       </section>
 
       <section id="text">
