@@ -121,6 +121,7 @@ KINDS = {
         ["fill", "{in}", "{xfajson}", "--click", "form1.Remerge", "-o", "{out}/m.pdf"],
         ["fill", "{in}", "{xfajson}", "--click", "form1.Send", "-o", "{out}/s.pdf"],
         ["fill", "{in}", "{xfajson}", "--click", "form1.Change", "-o", "{out}/t.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Build", "-o", "{out}/b.pdf"],
         ["fill", "{in}", "{xfajson}", "--click", "form1.Import", "--import-data", "{xfaxml}", "-o", "{out}/d.pdf"],
         ["fill", "{in}", "{xfajson}", "--click", "form1.Export", "--export-data", "{out}/e.xml", "-o", "{out}/e.pdf"],
         ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf"],
@@ -249,7 +250,19 @@ SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { ret
                  b"this.border.fill.color.value = ", b"this.caption.value.text.value = ", b"this.presence = \"hidden\";",
                  b"Eval(\"Eval(\\\"1\\\")\")", b"Eval(", b"$event.change", b"xfa.form.remerge();",
                  b"while (1) xfa.form.remerge();", b"xfa.host.importData();", b"xfa.host.exportData(\"x\", 0);",
-                 b"xfa.host.print(1, \"0\", \"0\", 0, 1, 0, 0, 0);", b"xfa.host.gotoURL(\"http://x\");"]
+                 b"xfa.host.print(1, \"0\", \"0\", 0, 1, 0, 0, 0);", b"xfa.host.gotoURL(\"http://x\");",
+                 # The data DOM.
+                 b"xfa.datasets.data.nodes.item(0).nodes.append(xfa.datasets.createNode(\"dataGroup\", \"g\"));",
+                 b"var r = xfa.datasets.data.nodes.item(0); r.nodes.append(r);", b"xfa.datasets.createNode(\"dataValue\", \"a b\")",
+                 b"var r = xfa.datasets.data.nodes.item(0); r.nodes.insert(xfa.datasets.createNode(\"dataValue\", \"v\"), r.nodes.item(0));",
+                 b"xfa.datasets.data.nodes.item(0).loadXML(\"&lt;a x=\\\"1\\\"&gt;&lt;b/&gt;&lt;/a&gt;\", false, true);",
+                 b"while (1) xfa.datasets.data.nodes.item(0).loadXML(\"&lt;a&gt;&lt;b&gt;1&lt;/b&gt;&lt;/a&gt;\");",
+                 b"xfa.datasets.loadXML(\"&lt;xfa:data&gt;&lt;form1/&gt;&lt;/xfa:data&gt;\", true, true);",
+                 b"xfa.datasets.saveXML(\"pretty\")", b"xfa.datasets.data.nodes.item(0).clone(true)",
+                 b"var r = xfa.datasets.data.nodes.item(0); r.nodes.remove(r.nodes.item(0));",
+                 b"xfa.datasets.resolveNodes(\"data..*\").length", b"xfa.datasets.data.nodes.item(0).setAttribute(\"1\", \"a\");",
+                 b"xfa.datasets.data.nodes.item(0).isNull = 1;", b"xfa.datasets.data.nodes.item(0).name = \"n\";",
+                 b"while (1) { var c = xfa.datasets.data.nodes.item(0).clone(true); xfa.datasets.data.nodes.item(0).nodes.append(c); }"]
 
 # Template and form packet pieces, for --kind script: prototypes, the
 # saved form state, data attributes.
@@ -260,7 +273,13 @@ XDP_TOKENS = [b' use="#TextBase"', b' usehref="#TextBase"', b' usehref=".#som($t
               b'<form xmlns="http://www.xfa.org/schema/xfa-form/2.8/"><subform name="form1"><field name="Note" presence="invisible">'
               b'<value><text>x</text></value><items><text>a</text></items><caption><value><text>C</text></value></caption></field>'
               b'<subform name="Rows"><instanceManager name="_Row"/><subform name="Row" w="1in"/></subform></subform></form>',
-              b'<bind match="dataRef" ref="$.id"/>', b'<bind match="global"/>', b' id="a1" Level="x"']
+              b'<bind match="dataRef" ref="$.id"/>', b'<bind match="global"/>', b' id="a1" Level="x"',
+              # Merge modes, data descriptions and null data.
+              b' mergeMode="matchTemplate"', b' mergeMode="consumeData"', b'<bind match="dataRef" ref="$.section[*]"/>',
+              b'<dd:dataDescription xmlns:dd="http://ns.adobe.com/data-description/" name="form1"><form1 dd:nullType="xsi">'
+              b'<a dd:reqAttrs="x y:z" dd:nullType="exclude"/><dd:group dd:model="choice"><b/><dd:group><c/></dd:group></dd:group>'
+              b'<d xmlns="urn:x" dd:model="unordered"><e/></d></form1></dd:dataDescription>',
+              b' xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true"', b' dd:nullType="exclude"']
 
 # Event activities, for --kind script.
 ACTIVITIES = [b"click", b"change", b"enter", b"exit", b"full", b"initialize", b"indexChange", b"preSave",

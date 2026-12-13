@@ -1,0 +1,231 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 20 0 R /Names 22 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Helv 4 0 R >> >> /Contents 15 0 R /Annots [8 0 R 10 0 R 12 0 R 14 0 R] >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /Helv >>
+endobj
+5 0 obj
+<< /T (form1[0]) /Kids [6 0 R] >>
+endobj
+6 0 obj
+<< /T (Page1[0]) /Parent 5 0 R /Kids [8 0 R 10 0 R 12 0 R 14 0 R] >>
+endobj
+7 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 269.29 22.68] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 268.29 21.68 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+8 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (Name[0]) /Parent 6 0 R /Rect [117.21 694.63 386.5 717.31] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 7 0 R >> /AA << /Fo << /S /JavaScript /JS (this.getField\("form1[0].Page1[0].Log[0]"\).value = "acro focus Name";) >> >> >>
+endobj
+9 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 269.29 22.68] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 268.29 21.68 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+10 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (Other[0]) /Parent 6 0 R /Rect [117.21 666.28 386.5 688.96] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 9 0 R >> /AA << /Fo << /S /JavaScript /JS (this.getField\("form1[0].Page1[0].Log[0]"\).value = "acro focus Other";) >> >> >>
+endobj
+11 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 269.29 22.67] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 268.29 21.67 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+12 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (Log[0]) /Parent 6 0 R /Rect [117.21 637.94 386.5 660.61] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 11 0 R >> >>
+endobj
+13 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 269.29 22.68] /Resources << /Font << /Helv 4 0 R >> >> /Length 53 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 268.29 21.68 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+14 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (Doc[0]) /Parent 6 0 R /Rect [117.21 609.59 386.5 632.27] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N 13 0 R >> >>
+endobj
+15 0 obj
+<<  /Length 191 >>
+stream
+BT /Helv 10 Tf 0 g 46.35 702.63 Td (Name) Tj ET
+BT /Helv 10 Tf 0 g 46.35 674.28 Td (Other) Tj ET
+BT /Helv 10 Tf 0 g 46.35 645.94 Td (Log) Tj ET
+BT /Helv 10 Tf 0 g 46.35 617.59 Td (Doc) Tj ET
+
+endstream
+endobj
+16 0 obj
+<<  /Length 123 >>
+stream
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/" timeStamp="2024-05-02T09:30:00Z" uuid="6c1f8a6e-3f0b-4a7d-9c42-1d2f3e4a5b6c">
+endstream
+endobj
+17 0 obj
+<<  /Length 344 >>
+stream
+<config xmlns="http://www.xfa.org/schema/xci/3.1/">
+<agent name="designer">
+   <destination>pdf</destination>
+   <pdf>
+      <fontInfo/>
+   </pdf>
+</agent>
+<present>
+   <pdf>
+      <version>1.7</version>
+      <adobeExtensionLevel>8</adobeExtensionLevel>
+   </pdf>
+   <common/>
+   <xdp>
+      <packets>*</packets>
+   </xdp>
+</present>
+</config>
+endstream
+endobj
+18 0 obj
+<<  /Length 2271 >>
+stream
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0static?>
+<subform name="form1" layout="tb" locale="en_US">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+<subform w="8in" h="10.5in" name="Page1">
+<field name="Name" x="10mm" y="20mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Name</text>
+      </value>
+   </caption>
+   <event activity="enter"><script contentType="application/x-javascript">Log.rawValue = "xfa enter Name";</script></event>
+</field>
+<field name="Other" x="10mm" y="30mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Other</text>
+      </value>
+   </caption>
+</field>
+<field name="Log" x="10mm" y="40mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Log</text>
+      </value>
+   </caption>
+</field>
+<field name="Doc" x="10mm" y="50mm" w="120mm" h="8mm">
+   <ui>
+      <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+   </ui>
+   <font typeface="Helvetica"/>
+   <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+   <para vAlign="middle"/>
+   <caption reserve="25mm">
+      <para vAlign="middle"/>
+      <value>
+         <text>Doc</text>
+      </value>
+   </caption>
+</field>
+</subform>
+<proto/>
+</subform>
+</template>
+endstream
+endobj
+19 0 obj
+<<  /Length 10 >>
+stream
+</xdp:xdp>
+endstream
+endobj
+20 0 obj
+<< /Fields [5 0 R] /DR << /Font << /Helv 4 0 R >> >> /DA (/Helv 0 Tf 0 g) /XFA [(preamble) 16 0 R (config) 17 0 R (template) 18 0 R (postamble) 19 0 R] >>
+endobj
+21 0 obj
+<< /S /JavaScript /JS (this.getField\("form1[0].Page1[0].Doc[0]"\).value = "doc js";) >>
+endobj
+22 0 obj
+<< /JavaScript << /Names [(init) 21 0 R] >> >>
+endobj
+23 0 obj
+<< /Title (Hybrid XFA form with widget actions) /Producer (pdftools make_xfa_fixtures.py) >>
+endobj
+xref
+0 24
+0000000000 65535 f 
+0000000015 00000 n 
+0000000095 00000 n 
+0000000152 00000 n 
+0000000318 00000 n 
+0000000427 00000 n 
+0000000476 00000 n 
+0000000560 00000 n 
+0000000759 00000 n 
+0000001053 00000 n 
+0000001252 00000 n 
+0000001549 00000 n 
+0000001749 00000 n 
+0000001932 00000 n 
+0000002132 00000 n 
+0000002315 00000 n 
+0000002559 00000 n 
+0000002735 00000 n 
+0000003132 00000 n 
+0000005457 00000 n 
+0000005519 00000 n 
+0000005690 00000 n 
+0000005795 00000 n 
+0000005858 00000 n 
+trailer
+<< /Size 24 /Root 1 0 R /Info 23 0 R >>
+startxref
+5967
+%%EOF

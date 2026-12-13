@@ -435,10 +435,14 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
         </ul>
         <p>The API's <code>fill</code> op takes <code>scripts: false</code> to fill without them; see
           <a href="#api-events">form events</a> for the events and the answers to dialogs.</p>
-        <p>A hybrid form (AcroForm fields and an XFA form) has the same calculations in both; its XFA scripts
-          run, and its AcroForm JavaScript only when the XFA form has no scripts or they do not run (pdftk's
-          <code>fill_form</code> runs no XFA scripts). Values set by AcroForm scripts go into the XFA data
-          too.</p>
+        <p>A hybrid form (AcroForm fields and an XFA form) gives its form events to the XFA form (ISO
+          32000-1 12.7.8). Both sets of scripts run: the AcroForm's document scripts and its widgets'
+          keystroke, format and calculate actions first, then the XFA scripts (pdftk's <code>fill_form</code>
+          runs no XFA scripts). A widget's own action for an event runs only when its XFA field has no
+          script for that event, as PDFium does: focus and blur stand for <code>enter</code> and
+          <code>exit</code>, typing for <code>change</code>, the mouse events for <code>mouseEnter</code>,
+          <code>mouseExit</code>, <code>mouseDown</code> and <code>mouseUp</code>, and a widget's validate
+          action for the field's validation. Values set by AcroForm scripts go into the XFA data too.</p>
         <p>On the command line, only the scripts of filling run: the keystroke scripts with the whole value
           (committed), not the other events of the editor (focus, the mouse, pages, saving and
           closing).</p>
@@ -560,6 +564,22 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           go into the data first, and the merged form runs its <code>initialize</code> events and
           calculations), at most 16 times in one run. <code>xfa.host.gotoURL</code> is noted: pdftools does
           not open links from forms.</p>
+        <p id="xfa-data-dom">Scripts change the form data as Acrobat's data DOM lets them:
+          <code>xfa.datasets.createNode("dataGroup" or "dataValue", name, namespace)</code>,
+          <code>xfa.datasets.loadXML</code>, <code>saveXML</code>, <code>resolveNode</code> and
+          <code>resolveNodes</code>; and on each data node <code>nodes</code> (with <code>length</code>,
+          <code>item</code>, <code>namedItem</code>, <code>append</code>, <code>insert</code> and
+          <code>remove</code>), <code>resolveNode</code> and <code>resolveNodes</code> from that node,
+          <code>loadXML(xml, ignoreRoot, overwrite)</code> (the root element is left out unless
+          <code>ignoreRoot</code> is false; <code>overwrite</code> replaces the node's children),
+          <code>saveXML("pretty")</code>, <code>clone(deep)</code>, <code>getAttribute</code>,
+          <code>setAttribute(value, name)</code>, <code>name</code> and <code>isNull</code> to set, and
+          <code>value</code>, <code>parent</code>, <code>index</code>, <code>all</code>,
+          <code>isRecord</code>, <code>contains</code>, <code>contentType</code> and
+          <code>namespaceURI</code> to read. A node appended elsewhere moves there; a node put under itself,
+          an invalid name or XML that does not parse is a script error. Fields bound to a node keep it when it
+          moves. Nothing changes after <code>postSave</code>. <code>applyXSL</code> is a script error:
+          pdftools runs no XSL transforms.</p>
         <p id="xfa-state">Presence, captions, colours, borders, fonts, list items and the values of fields bound
           to no data that scripts set are kept as Adobe Reader keeps them: when the form's root subform has
           <code>restoreState="auto"</code> (Designer's default for dynamic forms), the state of the form is
@@ -580,6 +600,22 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           loads them: a field reaches one through a data reference (<code>&lt;bind match="dataRef"
           ref="$.id"/&gt;</code> for <code>&lt;Customer id="C-42"&gt;</code>) or by being a global field of
           that name (normal binding passes them over), and filling it writes the attribute.</p>
+        <p id="xfa-merge">The root subform's <code>mergeMode</code> chooses how the template is merged with its
+          data (XFA 3.3). With <code>consumeData</code>, the default, a data node binds to one field or
+          subform only, and a field with no data of its name in its subform's data takes one a level or two up;
+          a subform whose data reference ends in <code>[*]</code> skips the groups bound already. With
+          <code>matchTemplate</code> only data directly under the subform's data binds, and fields in
+          different subforms bind to the same data: a value entered in one shows in the others. Data
+          references may bind data bound already in either mode.</p>
+        <p id="xfa-data-description">A data description (<code>dd:dataDescription</code> in the
+          <code>datasets</code> packet, the one named after the root subform) describes the data's shape.
+          When a field has no data, its data goes where the description puts it (one or two levels up when
+          that is where the description has it); new data elements get the description's namespace and
+          order, and the attributes its <code>dd:reqAttrs</code> lists, empty. Null (empty) values follow
+          <code>dd:nullType</code>: an empty element, nothing (<code>exclude</code>) or
+          <code>xsi:nil="true"</code> (<code>xsi</code>). On reading, <code>xsi:nil="true"</code> makes a value
+          null with or without a description. <code>dd:minOccur</code>, <code>dd:maxOccur</code> and the
+          relational markup (<code>dd:association</code>) do not change binding or output.</p>
         <p>When the editor opens a document with an XFA form, the scripts a viewer runs on opening it run once
           (<code>initialize</code>, <code>indexChange</code>, calculations, <code>ready</code> and
           <code>docReady</code>; the <code>xfa_open</code> op), so the form shows what they set, a saved form

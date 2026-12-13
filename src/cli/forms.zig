@@ -26,7 +26,10 @@ pub const fill_usage =
     \\  order (e.g. '["No", "Jane"]'); timers set by scripts do not fire
     \\  XFA forms: the values also go into the XFA form data; XFA-only fields are named as
     \\  'pdftools fields' lists them ([0] may be left out); --drop-xfa removes the XFA instead
-    \\  the XFA form's scripts run (FormCalc and JavaScript) in place of the AcroForm's,
+    \\  fields bind to data as the root subform's mergeMode says (consumeData or
+    \\  matchTemplate), and new data takes the shape of the form's data description
+    \\  the XFA form's scripts run (FormCalc and JavaScript) after the AcroForm's (a
+    \\  hybrid form's widget validate action gives way to its XFA field's validation),
     \\  as when it is opened, filled in and saved: initialize, docReady; then for each
     \\  field given, in document order, enter, change (when the value differs), exit (and
     \\  click for check boxes and radio buttons); --click FIELD then clicks a button (its

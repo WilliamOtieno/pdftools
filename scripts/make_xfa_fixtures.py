@@ -965,6 +965,105 @@ def state():
     xfa_only_pdf("state.pdf", STATE_TEMPLATE, "XFA form that keeps its state")
 
 
+# merge.pdf: mergeMode="matchTemplate" (XFA 3.3 p.200). Two subforms bind
+# $.section[*] (each gets both sections, where consumeData would give the
+# second none); two unnamed subforms each have a Name field, which share
+# the one Name value.
+# datadesc.pdf: a data description: phone is placed in the order (the
+# template has it in customer), new elements take its order and
+# namespace, customer requires custid, note is null as xsi:nil and memo
+# is left out when null.
+# datadom.pdf: a Build button whose click changes the data DOM: createNode
+# and nodes.append, insert and remove, loadXML, saveXML, resolveNodes,
+# clone and setAttribute.
+PAGESET = """<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>"""
+
+
+def plain(name):
+    return '<field name="%s" w="80mm" h="9mm"><ui><textEdit/></ui></field>' % name
+
+
+MERGE_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="root" layout="tb" locale="en_US" mergeMode="matchTemplate">
+{PAGESET}
+<subform name="section" layout="tb"><occur min="0" max="-1"/><bind match="dataRef" ref="$.section[*]"/>{plain("item")}</subform>
+<subform name="section" layout="tb"><occur min="0" max="-1"/><bind match="dataRef" ref="$.section[*]"/>{plain("item")}</subform>
+<subform layout="tb">{plain("Name")}</subform>
+<subform layout="tb">{plain("Name")}</subform>
+</subform>
+</template>"""
+
+MERGE_DATASETS = """<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><root><section><item>item1</item></section><section><item>item2</item></section><Name>Ann</Name></root></xfa:data></xfa:datasets>"""
+
+DATADESC_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="order" layout="tb" locale="en_US">
+{PAGESET}
+{plain("orderid")}
+<subform name="customer" layout="tb">{plain("lastname")}{plain("phone")}{plain("email")}</subform>
+{plain("note")}{plain("memo")}
+</subform>
+</template>"""
+
+DATADESC_DATASETS = """<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+<dd:dataDescription xmlns:dd="http://ns.adobe.com/data-description/" name="order">
+<order>
+ <orderid/>
+ <phone/>
+ <customer dd:reqAttrs="custid"><lastname/><email xmlns="urn:mail"/></customer>
+ <note dd:nullType="xsi"/>
+ <memo dd:nullType="exclude"/>
+</order>
+</dd:dataDescription>
+<xfa:data><order><customer><lastname>Coyote</lastname></customer></order></xfa:data>
+</xfa:datasets>"""
+
+DATADOM_BUILD = """var root = xfa.datasets.data.form1;
+var g = xfa.datasets.createNode("dataGroup", "Extra");
+var v = xfa.datasets.createNode("dataValue", "Note");
+v.value = "made";
+g.nodes.append(v);
+root.nodes.append(g);
+var first = xfa.datasets.createNode("dataValue", "First");
+first.value = "1";
+root.nodes.insert(first, root.nodes.item(0));
+root.loadXML("<Batch><X>x1</X><X>x2</X></Batch>", false, false);
+root.nodes.remove(root.resolveNode("Drop"));
+var c = g.clone(true);
+c.name = "Copy";
+c.setAttribute("7", "id");
+root.nodes.append(c);
+Count.rawValue = root.resolveNodes("Batch.X[*]").length + " " + root.nodes.length;
+Saved.rawValue = g.saveXML();"""
+
+DATADOM_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" locale="en_US">
+{PAGESET}
+{plain("A")}
+<field name="Build" w="30mm" h="9mm"><ui><button/></ui><caption><value><text>Build</text></value></caption>{event("click", DATADOM_BUILD, js=True)}</field>
+{plain("Count")}{plain("Saved")}
+</subform>
+</template>"""
+
+DATADOM_DATASETS = """<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1><A>a</A><Drop>gone</Drop></form1></xfa:data></xfa:datasets>"""
+
+
+def merge():
+    xfa_only_pdf("merge.pdf", MERGE_TEMPLATE, "XFA form merged with matchTemplate", MERGE_DATASETS)
+
+
+def datadesc():
+    xfa_only_pdf("datadesc.pdf", DATADESC_TEMPLATE, "XFA form with a data description", DATADESC_DATASETS)
+
+
+def datadom():
+    xfa_only_pdf("datadom.pdf", DATADOM_TEMPLATE, "XFA form whose script changes the data DOM", DATADOM_DATASETS)
+
+
 PROTOTYPES_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
 <subform name="form1" layout="tb" locale="en_US" restoreState="auto">
 <pageSet>
@@ -1025,6 +1124,74 @@ PROTOTYPES_DATASETS = """<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-
 
 def prototypes():
     xfa_only_pdf("prototypes.pdf", PROTOTYPES_TEMPLATE, "XFA form built from prototypes", PROTOTYPES_DATASETS)
+
+
+# hybrid-actions.pdf: a static form whose widgets have actions too
+# (ISO 32000-1 12.7.8 gives a hybrid form's events to its XFA form). Name
+# has an XFA enter script and a widget focus action, which does not run;
+# Other has only a widget focus action, which does; a document-level
+# script fills Doc.
+HYBRID_ACTIONS_FIELDS = [
+    ("Name", "Name", event("enter", 'Log.rawValue = "xfa enter Name";', js=True), 10, 20, 120),
+    ("Other", "Other", "", 10, 30, 120),
+    ("Log", "Log", "", 10, 40, 120),
+    ("Doc", "Doc", "", 10, 50, 120),
+]
+
+
+def hybrid_actions_template():
+    body = "\n".join(text_field(name, "%dmm" % x, "%dmm" % y, "%dmm" % w, caption, extra=extra) for name, caption, extra, x, y, w in HYBRID_ACTIONS_FIELDS)
+    return f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0static?>
+<subform name="form1" layout="tb" locale="en_US">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+<subform w="8in" h="10.5in" name="Page1">
+{body}
+</subform>
+<proto/>
+</subform>
+</template>"""
+
+
+def hybrid_actions():
+    p = Pdf()
+    cat = p.add()
+    pages = p.add()
+    page = p.add()
+    helv = p.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /Helv >>")
+    form1 = p.add()
+    page1 = p.add()
+    kids = []
+    content = ""
+    log = "this.getField(\"form1[0].Page1[0].Log[0]\").value = \"acro focus %s\";"
+    for name, caption, _extra, x, y, w in HYBRID_ACTIONS_FIELDS:
+        r = rect(x + 25, y, w - 25, 8)
+        fw, fh = r[2] - r[0], r[3] - r[1]
+        ap = p.add(p.stream("0.5 0.5 0.5 RG 0.5 0.5 %g %g re s\n/Tx BMC\nEMC\n" % (fw - 1, fh - 1), "/Type /XObject /Subtype /Form /BBox [0 0 %g %g] /Resources << /Font << /Helv %d 0 R >> >>" % (fw, fh, helv)))
+        aa = ""
+        if name in ("Name", "Other"):
+            aa = " /AA << /Fo << /S /JavaScript /JS %s >> >>" % pstr(log % name)
+        kids.append(p.add("<< /Type /Annot /Subtype /Widget /FT /Tx /T %s /Parent %d 0 R /Rect [%s] /F 4 /P %d 0 R /DA (/Helv 10 Tf 0 g) /Ff 0 /AP << /N %d 0 R >>%s >>" % (
+            pstr(name + "[0]"), page1, " ".join(str(v) for v in r), page, ap, aa)))
+        lr = rect(x, y, 25, 8)
+        content += "BT /Helv 10 Tf 0 g %g %g Td %s Tj ET\n" % (lr[0], lr[1] + 8, pstr(caption))
+    p.set(form1, "<< /T (form1[0]) /Kids [%d 0 R] >>" % page1)
+    p.set(page1, "<< /T (Page1[0]) /Parent %d 0 R /Kids [%s] >>" % (form1, " ".join("%d 0 R" % k for k in kids)))
+    contents = p.add(p.stream(content))
+    p.set(page, "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Helv %d 0 R >> >> /Contents %d 0 R /Annots [%s] >>" % (
+        pages, helv, contents, " ".join("%d 0 R" % k for k in kids)))
+    p.set(pages, "<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % page)
+    packets = [("preamble", PREAMBLE), ("config", CONFIG), ("template", hybrid_actions_template()), ("postamble", POSTAMBLE)]
+    xfa = " ".join("%s %d 0 R" % (pstr(name), p.add(p.stream(body))) for name, body in packets)
+    af = p.add("<< /Fields [%d 0 R] /DR << /Font << /Helv %d 0 R >> >> /DA (/Helv 0 Tf 0 g) /XFA [%s] >>" % (form1, helv, xfa))
+    doc_js = p.add("<< /S /JavaScript /JS %s >>" % pstr("this.getField(\"form1[0].Page1[0].Doc[0]\").value = \"doc js\";"))
+    names = p.add("<< /JavaScript << /Names [(init) %d 0 R] >> >>" % doc_js)
+    p.set(cat, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R /Names %d 0 R >>" % (pages, af, names))
+    p.write(os.path.join(OUT, "hybrid-actions.pdf"), cat, "Hybrid XFA form with widget actions")
 
 
 def events_hybrid():
@@ -1322,6 +1489,10 @@ scripted()
 scripted_hybrid()
 events()
 events_hybrid()
+hybrid_actions()
+merge()
+datadesc()
+datadom()
 actions()
 state()
 prototypes()

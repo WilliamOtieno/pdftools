@@ -19,6 +19,7 @@ scripted=$fx/xfa/scripted.pdf
 scripted_hybrid=$fx/xfa/scripted-hybrid.pdf
 events=$fx/xfa/events.pdf
 events_hybrid=$fx/xfa/events-hybrid.pdf
+hybrid_actions=$fx/xfa/hybrid-actions.pdf
 actions=$fx/xfa/actions.pdf
 state=$fx/xfa/state.pdf
 prototypes=$fx/xfa/prototypes.pdf
@@ -153,6 +154,18 @@ printf '{"form1[0].Page1[0].Name[0]": "bob"}' > "$out/events_hybrid.json"
 "$bin" fill "$events_hybrid" "$out/events_hybrid.json" --click form1.Page1.CopyName -o "$out/events_hybrid.pdf" 2> /dev/null
 expect "fill --click (hybrid)" "FieldValue: BOB FieldValue: bob" "$("$bin" fields "$out/events_hybrid.pdf" | tr -d '\r' | awk '/^FieldName: form1\[0\].Page1\[0\].(Shout|Copy)\[0\]$/ { f = 1; next } f && /^FieldValue:/ { printf "%s%s", sep, $0; sep = " "; f = 0 }')"
 "$bin" fill "$events_hybrid" "$out/none.json" --click form1.Page1.AddRow -o "$out/events_static.pdf" 2> "$out/events_static.err"
+# A hybrid form runs its AcroForm document scripts as well as its XFA's.
+"$bin" fill "$hybrid_actions" "$out/none.json" -o "$out/hybrid_actions.pdf" 2> /dev/null
+expect "fill (hybrid document script)" "FieldValue: doc js" "$("$bin" fields "$out/hybrid_actions.pdf" | tr -d '\r' | awk '/^FieldName: form1\[0\].Page1\[0\].Doc\[0\]$/ { f = 1; next } f && /^FieldValue:/ { print; f = 0 }')"
+# Merge modes, data descriptions and the data DOM (XFA 3.3).
+printf '{"root.#subform[1].Name": "Bea"}' > "$out/merge.json"
+"$bin" fill "$fx/xfa/merge.pdf" "$out/merge.json" -o "$out/merge.pdf" 2> /dev/null
+expect "fill (matchTemplate)" "item1 item2 item1 item2 Bea Bea" "$("$bin" fields "$out/merge.pdf" | tr -d '\r' | sed -n 's/^FieldValue: //p' | tr '\n' ' ' | sed 's/ $//')"
+printf '{"order.orderid": "A1", "order.customer.phone": "555", "order.customer.email": "w@e", "order.note": "", "order.memo": ""}' > "$out/datadesc.json"
+"$bin" fill "$fx/xfa/datadesc.pdf" "$out/datadesc.json" -o "$out/datadesc.pdf" 2> /dev/null
+expect "fill (data description)" '<order><orderid>A1</orderid><phone>555</phone><customer custid=""><lastname>Coyote</lastname><email xmlns="urn:mail">w@e</email></customer><note xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true"/></order>' "$("$bin" xfa export "$out/datadesc.pdf" | tr -d '\r' | grep -o '<order>.*</order>')"
+"$bin" fill "$fx/xfa/datadom.pdf" "$out/none.json" --click form1.Build -o "$out/datadom.pdf" 2> /dev/null
+expect "fill --click (data DOM)" '<Extra><Note>made</Note></Extra><Batch><X>x1</X><X>x2</X></Batch><Copy id="7"><Note>made</Note></Copy></form1>' "$("$bin" xfa export "$out/datadom.pdf" | tr -d '\r' | grep -o '<Extra>.*</form1>')"
 grep -q 'cannot be added, removed or moved in a static form' "$out/events_static.err" || fail "fill --click: static form's rows changed"
 echo "ok   fill --click (static form)"
 
@@ -535,6 +548,17 @@ resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"
 grep -q '"ask":{"kind":"alert","message":"'"'"'bob'"'"' has no @. Keep it?"' <<< "$resp" || fail "serve fill: no question"
 resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"interactive":true,"answers":[3]}' "$url/api/docs/$id/ops")
 grep -q "email: 'bob' was rejected by its validate script" <<< "$resp" || fail "serve fill: the answer No was not used"
+# A hybrid form's widget action runs only for events its XFA field has no
+# script for: Name's focus is its XFA enter script's, Other's its own.
+hid=$(curl -sf --data-binary "@$hybrid_actions" "$url/api/docs?name=hybrid-actions.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$hid" ] || fail "serve: hybrid-actions upload returned no id"
+curl -sf -H "$json" -d '{"event":"Focus","field":"form1[0].Page1[0].Name[0]"}' "$url/api/docs/$hid/events" > /dev/null || fail "serve events: hybrid focus failed"
+curl -sf "$url/api/docs/$hid/pdf" -o "$out/hybrid_focus1.pdf"
+if grep -q 'acro focus' <<< "$("$bin" fields "$out/hybrid_focus1.pdf" | tr -d '\r')"; then fail "serve events: a widget action ran for an XFA enter script"; fi
+curl -sf -H "$json" -d '{"event":"Focus","field":"form1[0].Page1[0].Other[0]"}' "$url/api/docs/$hid/events" > /dev/null || fail "serve events: hybrid focus failed"
+curl -sf "$url/api/docs/$hid/pdf" -o "$out/hybrid_focus2.pdf"
+grep -q '^FieldValue: acro focus Other$' <<< "$("$bin" fields "$out/hybrid_focus2.pdf" | tr -d '\r')" || fail "serve events: a hybrid widget's own action did not run"
+echo "ok   serve hybrid widget actions"
 printf '{"price": "1234.5"}' > "$out/price.json"
 "$bin" fill "$acro_events" "$out/price.json" -o "$out/events_price.pdf" 2> /dev/null
 id=$(curl -sf --data-binary "@$out/events_price.pdf" "$url/api/docs?name=price.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
