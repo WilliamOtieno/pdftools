@@ -55,6 +55,9 @@ pub const Font = struct {
     num_hmetrics: u32 = 0,
     cmap_ids: []const CmapId = &.{},
     subtables: []const Subtable = &.{},
+    /// Indexes of `subtables` sorted by (platform, encoding), for lookups:
+    /// a font may list thousands, and every glyph is looked up in several.
+    sub_order: []const u32 = &.{},
     /// PostScript glyph name -> glyph id, from post (first glyph wins).
     names: std.StringHashMapUnmanaged(u32) = .empty,
 
@@ -119,6 +122,7 @@ pub const Font = struct {
         f.gpa.free(f.tables);
         f.gpa.free(f.cmap_ids);
         f.gpa.free(f.subtables);
+        f.gpa.free(f.sub_order);
         f.names.deinit(f.gpa);
         f.* = undefined;
     }
@@ -189,10 +193,21 @@ pub const Font = struct {
     }
 
     fn subtable(f: *const Font, platform: u16, encoding: u16) ?*const Subtable {
-        for (f.subtables) |*st| {
-            if (st.id.platform == platform and st.id.encoding == encoding) return st;
+        const key = cmapKey(.{ .platform = platform, .encoding = encoding });
+        var lo: usize = 0;
+        var hi: usize = f.sub_order.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const st = &f.subtables[f.sub_order[mid]];
+            const k = cmapKey(st.id);
+            if (k == key) return st;
+            if (k < key) lo = mid + 1 else hi = mid;
         }
         return null;
+    }
+
+    fn cmapKey(id: CmapId) u32 {
+        return (@as(u32, id.platform) << 16) | id.encoding;
     }
 
     fn readCmaps(f: *Font) Allocator.Error!void {
@@ -202,19 +217,30 @@ pub const Font = struct {
         defer ids.deinit(f.gpa);
         var subs: std.ArrayList(Subtable) = .empty;
         defer subs.deinit(f.gpa);
-        outer: for (0..n) |i| {
+        var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        defer seen.deinit(f.gpa);
+        for (0..n) |i| {
             const rec = 4 + 8 * i;
             const id: CmapId = .{ .platform = rd16(cmap, rec), .encoding = rd16(cmap, rec + 2) };
             const off = rd32(cmap, rec + 4);
             if (off >= cmap.len) continue;
             // The first usable subtable for an id wins.
-            for (subs.items) |s| {
-                if (s.id.platform == id.platform and s.id.encoding == id.encoding) continue :outer;
-            }
+            const key = cmapKey(id);
+            if (seen.contains(key)) continue;
             const st = Subtable.init(id, cmap[off..]) orelse continue;
+            try seen.put(f.gpa, key, {});
             try ids.append(f.gpa, id);
             try subs.append(f.gpa, st);
         }
+        // Font.parse frees what was set when this fails.
+        const order = try f.gpa.alloc(u32, subs.items.len);
+        for (order, 0..) |*o, i| o.* = @intCast(i);
+        std.mem.sort(u32, order, subs.items, struct {
+            fn lt(ss: []const Subtable, x: u32, y: u32) bool {
+                return cmapKey(ss[x].id) < cmapKey(ss[y].id);
+            }
+        }.lt);
+        f.sub_order = order;
         f.cmap_ids = try ids.toOwnedSlice(f.gpa);
         f.subtables = try subs.toOwnedSlice(f.gpa);
     }
@@ -383,16 +409,19 @@ fn readDirectory(gpa: Allocator, data: []const u8) Error![]const TableEntry {
     var list: std.ArrayList(TableEntry) = .empty;
     errdefer list.deinit(gpa);
     try list.ensureTotalCapacity(gpa, n);
+    // The first record of a tag wins. A set, not a scan of the tables kept
+    // so far: 65535 distinct tags took seconds per font.
+    var seen: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    defer seen.deinit(gpa);
+    try seen.ensureTotalCapacity(gpa, n);
     var recognised = false;
-    outer: for (0..n) |i| {
+    for (0..n) |i| {
         const rec: usize = @intCast(dir + 12 + 16 * i);
         const tag = data[rec..][0..4].*;
         const off = rd32(data, rec + 8);
         const len = rd32(data, rec + 12);
         if (off > data.len) continue;
-        for (list.items) |t| {
-            if (std.mem.eql(u8, &t.tag, &tag)) continue :outer;
-        }
+        if (seen.getOrPutAssumeCapacity(std.mem.readInt(u32, &tag, .big)).found_existing) continue;
         const end = @min(@as(u64, off) + len, data.len);
         list.appendAssumeCapacity(.{ .tag = tag, .data = data[off..@intCast(end)] });
         inline for (.{ "head", "glyf", "loca", "cmap", "maxp", "hmtx", "hhea", "post", "CFF ", "name", "OS/2" }) |known| {
@@ -649,7 +678,7 @@ const Outline = struct {
         // Keep the ends ordered and inside the glyph even when endPts is not.
         var prev = base;
         for (ol.ends.items[e0..]) |*e| {
-            e.* = std.math.clamp(e.*, prev, base + n_pts);
+            e.* = @max(prev, @min(e.*, base + n_pts));
             prev = e.*;
         }
         try r.skip(try r.int16()); // instructions
@@ -2044,6 +2073,56 @@ test "data without a usable table directory is rejected" {
     var f = try Font.parse(gpa, "ABCD\x00\x01\x00\x00\x00\x00\x00\x00cmap\x00\x00\x00\x00\x00\x00\x00\x1c\x00\x00\x00\x00");
     defer f.deinit();
     try testing.expectEqual(@as(usize, 0), f.cmaps().len);
+}
+
+test "table directories and cmaps with thousands of entries" {
+    const gpa = testing.allocator;
+    // 65535 table records, record 1 repeating the tag of record 0 (the
+    // first one wins): checking each against the tables kept so far took
+    // seconds per font.
+    var b: TestBuf = .init(gpa);
+    defer b.deinit();
+    try b.int(u32, 0x00010000);
+    try b.int(u16, 0xFFFF);
+    try b.zeros(6);
+    for (0..0xFFFF) |i| {
+        try b.int(u32, if (i == 1) 0 else @as(u32, @intCast(i)));
+        try b.int(u32, 0);
+        try b.int(u32, if (i == 1) 4 else 0);
+        try b.int(u32, 4);
+    }
+    var big = try Font.parse(gpa, b.bytes.items);
+    defer big.deinit();
+    try testing.expectEqual(@as(usize, 0xFFFE), big.tables.len);
+    try testing.expectEqualSlices(u8, b.bytes.items[0..4], big.table("\x00\x00\x00\x00").?);
+
+    // 3000 cmap subtables: each glyph lookup searched all of them.
+    const sub_a = try testFormat4(gpa, &.{ .{ .start = 'A', .end = 'A', .delta = 5 -% @as(u16, 'A') }, .{ .start = 0xFFFF, .end = 0xFFFF, .delta = 1 } });
+    defer gpa.free(sub_a);
+    const sub_b = try testFormat4(gpa, &.{ .{ .start = 'A', .end = 'A', .delta = 6 -% @as(u16, 'A') }, .{ .start = 0xFFFF, .end = 0xFFFF, .delta = 1 } });
+    defer gpa.free(sub_b);
+    var subs: std.ArrayList(TestSubtable) = .empty;
+    defer subs.deinit(gpa);
+    for (0..3000) |i| try subs.append(gpa, .{ .platform = 7, .encoding = @intCast(3000 - i), .data = sub_b });
+    try subs.append(gpa, .{ .platform = 3, .encoding = 1, .data = sub_a });
+    try subs.append(gpa, .{ .platform = 3, .encoding = 1, .data = sub_b }); // ignored
+    try subs.append(gpa, .{ .platform = 1, .encoding = 0, .data = sub_b });
+    const cmap = try testCmap(gpa, subs.items);
+    defer gpa.free(cmap);
+    const data = try testFont(gpa, .{ .cmap = cmap });
+    defer gpa.free(data);
+    var f = try Font.parse(gpa, data);
+    defer f.deinit();
+    try testing.expectEqual(@as(usize, 3002), f.cmaps().len);
+    try testing.expectEqual(Font.CmapId{ .platform = 7, .encoding = 3000 }, f.cmaps()[0]);
+    try testing.expectEqual(@as(?u32, 5), f.cmapLookup(3, 1, 'A'));
+    try testing.expectEqual(@as(?u32, 6), f.cmapLookup(1, 0, 'A'));
+    try testing.expectEqual(@as(?u32, 6), f.cmapLookup(7, 1500, 'A'));
+    try testing.expect(!f.hasCmap(7, 3001));
+    try testing.expect(!f.hasCmap(2, 2));
+    var sum: u64 = 0;
+    for (0..200_000) |i| sum += f.cmapLookup(7, @intCast(1 + i % 3000), 'A') orelse 0;
+    try testing.expectEqual(@as(u64, 6 * 200_000), sum);
 }
 
 /// Parse `data` and use everything: no crash, no hang, consistent paths.
