@@ -437,6 +437,9 @@ pub const Interp = struct {
     /// again a name an earlier script declared (as consoles allow), so a
     /// script can run more than once.
     redeclare: bool = false,
+    /// A Context's: the code eval and the Function constructor parse,
+    /// with its functions (ast.Code), so that it can name them.
+    code_log: ?*std.ArrayList(ast.Code) = null,
 
     pub fn init(a: Allocator, host: Host, budget: *sandbox.Budget, d: *Diag) Err!*Interp {
         const it = try a.create(Interp);

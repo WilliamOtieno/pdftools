@@ -22,6 +22,15 @@ import { api as defaultApi } from './api.js';
 import * as dialogs from './dialogs.js';
 import { el } from './util.js';
 
+/**
+ * The status line after undo or redo (`verb`, the step's label): with the
+ * reply's notes, which say when the form scripts' state of that step was
+ * not kept (too large, or dropped to save memory).
+ */
+export function stepStatus(verb, label, notes) {
+  return `${verb}: ${label || 'edit'}${notes?.length ? ` (${notes.join('; ')})` : ''}`;
+}
+
 /** The DOM events that stand for the field events, by /AA key. */
 export const DOM_EVENTS = {
   Fo: ['focus', 'Focus'],
@@ -75,12 +84,25 @@ export function rebase(sent, reply, now) {
 const plainText = { get: (input) => input.value, set: (input, v) => (input.value = v) };
 
 /**
+ * The item of an editable combo box's list (`input.list`, options with
+ * the item's text as value and its export value as data-export) that the
+ * input event `ev` picked: {change, changeEx}, or null when it was typed.
+ */
+export function pickedItem(input, ev) {
+  if (ev?.inputType && ev.inputType !== 'insertReplacementText') return null;
+  const o = Array.from(input.list?.options || []).find((x) => x.value === input.value);
+  return o ? { change: o.value, changeEx: o.dataset?.export ?? o.value } : null;
+}
+
+/**
  * Keystroke checks of one text input: one at a time, each on what was
  * typed since the text the scripts last accepted, so the input stays
  * responsive and nothing typed is lost while a check is under way.
- * `send({value, change, selStart, selEnd})` resolves with the server's
- * event reply ({rc, value, selStart, selEnd}) or null. `text` reads and
- * writes the input's value (not the formatted text it may show).
+ * `send({value, change, selStart, selEnd, changeEx?})` resolves with the
+ * server's event reply ({rc, value, selStart, selEnd}) or null. `text`
+ * reads and writes the input's value (not the formatted text it may
+ * show). An item picked from an editable combo box's list is one
+ * keystroke that replaces the text, with its export value (changeEx).
  */
 export class Keystrokes {
   constructor(send, value, text = plainText) {
@@ -88,10 +110,12 @@ export class Keystrokes {
     this.accepted = value;
     this.text = text;
     this.running = null;
+    this.pick = null;
   }
 
-  /** The input changed. */
-  changed(input) {
+  /** The input changed; `pick` ({change, changeEx}): an item of its list was picked. */
+  changed(input, pick = null) {
+    if (pick) this.pick = pick;
     if (!this.running) this.running = this.check(input).finally(() => (this.running = null));
     return this.running;
   }
@@ -105,9 +129,14 @@ export class Keystrokes {
     for (let round = 0; round < 1000; round++) {
       const sent = this.text.get(input);
       if (sent === this.accepted) return;
+      const pick = this.pick?.change === sent ? this.pick : null;
+      this.pick = null;
+      const k = pick
+        ? { value: this.accepted, change: pick.change, changeEx: pick.changeEx, selStart: 0, selEnd: this.accepted.length }
+        : { value: this.accepted, ...textChange(this.accepted, sent) };
       let reply = null;
       try {
-        reply = await this.send({ value: this.accepted, ...textChange(this.accepted, sent) });
+        reply = await this.send(k);
       } catch {
         reply = null;
       }
@@ -121,6 +150,83 @@ export class Keystrokes {
         input.setSelectionRange?.(caret, caret);
       }
       this.accepted = result;
+    }
+  }
+}
+
+/**
+ * The items a select has selected: their values (export values), or for
+ * a list box that takes several (`multiple`), an array of them.
+ */
+export function selection(select) {
+  if (!select.multiple) return select.value;
+  return Array.from(select.options || []).filter((o) => o.selected).map((o) => o.value);
+}
+
+/** Select the items `value` (as `selection` gives it). */
+export function select(element, value) {
+  if (!element.multiple) {
+    element.value = value;
+    return;
+  }
+  const set = new Set(Array.isArray(value) ? value : value ? [value] : []);
+  for (const o of Array.from(element.options || [])) o.selected = set.has(o.value);
+}
+
+/** Two selections are the same. */
+export function sameSelection(x, y) {
+  if (!Array.isArray(x) || !Array.isArray(y)) return x === y;
+  return x.length === y.length && x.every((v, i) => v === y[i]);
+}
+
+/**
+ * Keystroke checks of a combo box's or list box's list (a select): a new
+ * selection is a keystroke with the item's text (change) and export value
+ * (changeEx) in place of the text selected before; when the scripts
+ * refuse it, the selection goes back. In a list box that takes several
+ * items, the texts and export values are arrays (all the items selected
+ * before, and now), as Acrobat gives them. `send` as for Keystrokes.
+ */
+export class Selections {
+  constructor(send, value) {
+    this.send = send;
+    this.accepted = value;
+    this.running = null;
+  }
+
+  changed(select) {
+    if (!this.running) this.running = this.check(select).finally(() => (this.running = null));
+    return this.running;
+  }
+
+  idle() {
+    return this.running || Promise.resolve();
+  }
+
+  async check(element) {
+    const text = (v) => Array.from(element.options || []).find((o) => o.value === v)?.text ?? v;
+    for (let round = 0; round < 100; round++) {
+      const now = selection(element);
+      if (sameSelection(now, this.accepted)) return;
+      let k;
+      if (Array.isArray(now)) {
+        const before = Array.isArray(this.accepted) ? this.accepted : this.accepted ? [this.accepted] : [];
+        k = { value: before.map(text), change: now.map(text), changeEx: now, selStart: 0, selEnd: 0 };
+      } else {
+        const before = text(this.accepted);
+        k = { value: before, change: text(now), changeEx: now, selStart: 0, selEnd: before.length };
+      }
+      let reply = null;
+      try {
+        reply = await this.send(k);
+      } catch {
+        reply = null;
+      }
+      if (reply?.rc === false) {
+        if (sameSelection(selection(element), now)) select(element, this.accepted);
+        return;
+      }
+      this.accepted = now;
     }
   }
 }
@@ -205,20 +311,20 @@ export const modalUi = {
 };
 
 /**
- * Answer the scripts' dialogs of a reply: the alerts shown before the
- * question, then the question. Resolves with the answers to send again
- * (`answers` and one for each dialog), or null when there is no question.
+ * Answer the scripts' dialogs of a reply: the alerts before the question
+ * not shown yet (the first `shown` were, in an earlier round: the run is
+ * made again from the start), then the question. Resolves with the
+ * answers to send again (`answers` and the new one) and the number of
+ * alerts shown, or null when there is no question. Alerts with only OK
+ * take no answer.
  */
-export async function answerDialogs(script, answers, ui) {
+export async function answerDialogs(script, answers, ui, shown = 0) {
   if (!script?.ask) return null;
-  const out = [...answers];
-  for (const d of script.dialogs || []) {
-    await ui.alert(d);
-    out.push(1);
-  }
+  const dialogs = script.dialogs || [];
+  for (const d of dialogs.slice(shown)) await ui.alert(d);
   const q = script.ask;
-  out.push(q.kind === 'response' ? await ui.prompt(q) : await ui.alert(q));
-  return out;
+  const answer = q.kind === 'response' ? await ui.prompt(q) : await ui.alert(q);
+  return { answers: [...answers, answer], shown: Math.max(shown, dialogs.length) };
 }
 
 function isText(e) {
@@ -281,6 +387,15 @@ export class FormEvents {
     if (actions(i).includes('O')) this.fire('PageOpen', { page: i });
   }
 
+  /** Undo or redo moved the document to another revision: the scripts'
+   *  timers follow it (those set since are cleared, those cleared since
+   *  set again). */
+  moved(info) {
+    if (info?.id && info.id !== this.docId) return;
+    this.timers.clear(info?.script?.cleared);
+    this.timers.set(info?.script?.timers);
+  }
+
   /** WillSave, DidSave, WillClose, WillPrint, DidPrint: resolves once the scripts ran. */
   docEvent(name) {
     if (!this.docId || !this.app.info?.formScripts?.actions?.includes(DOC_ACTIONS[name])) return Promise.resolve(null);
@@ -314,7 +429,13 @@ export class FormEvents {
       const text = { get: (input) => this.rawValue(input), set: (input, v) => this.setRaw(input, v) };
       const ks = new Keystrokes((k) => this.keystroke(target, k), this.rawValue(element), text);
       this.inputs.set(element, ks);
-      element.addEventListener('input', () => ks.changed(element));
+      // An editable combo box's list: an item picked from it.
+      element.addEventListener('input', (ev) => ks.changed(element, element.list ? pickedItem(element, ev) : null));
+    } else if (keys.has('K') && element.tagName === 'SELECT') {
+      // Before the change event that fills the field (it waits for idle).
+      const sel = new Selections((k) => this.keystroke(target, k), selection(element));
+      this.inputs.set(element, sel);
+      element.addEventListener('input', () => sel.changed(element));
     }
   }
 
@@ -402,14 +523,16 @@ export class FormEvents {
   /** Send an event, answering its dialogs, and do what the reply asks. */
   async run(docId, body) {
     let answers = [];
+    let shown = 0;
     try {
       for (let round = 0; round < MAX_ROUNDS; round++) {
         const reply = await this.api.event(docId, { ...body, answers });
-        const next = await answerDialogs(reply.script, answers, this.ui);
+        const next = await answerDialogs(reply.script, answers, this.ui, shown);
         if (next) {
-          answers = next;
+          ({ answers, shown } = next);
           continue;
         }
+        if (reply.script) reply.script.shown = shown;
         await this.apply(docId, reply);
         return reply;
       }
@@ -433,14 +556,15 @@ export class FormEvents {
     await this.after(reply.script);
   }
 
-  /** The scripts' requests once a fill or event is done. */
+  /** The scripts' requests once a fill or event is done (`script.shown`:
+   *  the alerts shown already, while its questions were asked). */
   async after(script) {
     if (!script) return;
     this.timers.clear(script.cleared);
     this.timers.set(script.timers);
     if (script.page != null) this.app.viewer?.scrollToPage?.(script.page);
     if (script.focus) this.app.tools?.focusField?.(script.focus);
-    for (const d of script.dialogs || []) await this.ui.alert(d);
+    for (const d of (script.dialogs || []).slice(script.shown || 0)) await this.ui.alert(d);
   }
 
   /**
@@ -449,10 +573,12 @@ export class FormEvents {
    */
   async settle(info, resend) {
     let answers = [];
+    let shown = 0;
     for (let round = 0; round < MAX_ROUNDS && info?.script?.ask; round++) {
-      answers = await answerDialogs(info.script, answers, this.ui);
+      ({ answers, shown } = await answerDialogs(info.script, answers, this.ui, shown));
       info = await resend(answers);
     }
+    if (info?.script) info.script.shown = shown;
     return info;
   }
 }

@@ -57,11 +57,31 @@ events.pdf: the events of the editor's Fill form tool, on two pages.
   next              push button: the Named action NextPage
   saved             set by the document's WillSave script; DidSave alerts
                     the file name (doc.documentFileName)
+  printed           set by the document's WillPrint and DidPrint scripts,
+                    which count the prints in a variable
+  count, counted    push button: counts its clicks with an object of the
+                    document's scripts made by a constructor (Tally) and
+                    writes the count into counted with the function label
+                    (undo takes the object back with the field)
+  shout             push button: defines label again, to shout the count
+                    (undo puts the first label back)
   The document-level script "init" alerts a welcome (once per editor
   session) and counts its runs into runs.
   Page 2: its open action counts visits and sets a timer (setTimeOut,
   2 s) that fills later; its close action fills left; file shows the
   document's file name (calculated); prev goes back.
+  size              editable combo box: its keystroke script refuses
+                    digits typed and writes an item picked from the list
+                    into picked; validate refuses "Huge"; format shows
+                    "Size: " before the value
+  color             list box (export values R, G, B): picking Green is
+                    refused with an alert; another goes into picked, with
+                    its export value (event.changeEx)
+  toppings          list box that takes several items (Ctrl/Cmd-click,
+                    Shift-click): its keystroke script refuses more than
+                    three, and writes the items into picked (event.change
+                    an array for several); validate refuses anchovies
+                    with cheese (event.value an array of export values)
 
 Usage: python3 scripts/make_acroform_js_fixtures.py [out-dir]
 """
@@ -291,11 +311,16 @@ class Pages:
         self.page_aa = [None] * n
         self.y = [700] * n
 
-    def _place(self, page, w, h, label):
+    def _place(self, page, w, h, label, down=False):
+        """The next row of `page`: a widget `h` high, its label on its
+        first line. A list box (`down`) grows down from the top of a text
+        field's row, so that it keeps the gap to the rows around it."""
         y = self.y[page]
         self.y[page] -= h + 12
         if label:
             self.labels[page].append((40, y + 5, label))
+        if down:
+            return [160, y + 18 - h, 160 + w, y + 18]
         return [160, y, 160 + w, y + h]
 
     def _add(self, page, d):
@@ -336,6 +361,22 @@ class Pages:
         d = "<< /Type /Annot /Subtype /Widget /FT /Btn /T %s /Rect [%s] /F 4 /P %d 0 R /DA (/ZaDb 0 Tf 0 g) /V /Off /AS /Off /MK << /CA (4) /BC [0.5] >> /BS << /W 1 >>" % (
             pstr(name), " ".join(str(v) for v in r), self.page_objs[page])
         return self._add(page, d + " /AP << /N << /Yes %d 0 R /Off %d 0 R >> >> >>" % (on, off))
+
+    def choice(self, page, name, label, options, combo=True, edit=False, aa=None, w=200, multi=False):
+        """A combo box (edit: one that can be typed into) or list box
+        (multi: one that takes several items); options are texts or
+        (export, text) pairs."""
+        h = 18 if combo else 14 * len(options) + 4
+        r = self._place(page, w, h, label, down=not combo)
+        ap = self.p.add(self.p.stream("0.5 0.5 0.5 RG 0.5 0.5 %g %g re s\n/Tx BMC\nEMC\n" % (w - 1, h - 1),
+                                      "/Type /XObject /Subtype /Form /BBox [0 0 %g %g] /Resources << /Font << /Helv %d 0 R >> >>" % (w, h, self.helv)))
+        opt = " ".join("[%s %s]" % (pstr(o[0]), pstr(o[1])) if isinstance(o, tuple) else pstr(o) for o in options)
+        ff = (131072 if combo else 0) | (262144 if edit else 0) | (2097152 if multi else 0)
+        d = "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff %d /T %s /Opt [%s] /Rect [%s] /F 4 /P %d 0 R /DA (/Helv 10 Tf 0 g)" % (
+            ff, pstr(name), opt, " ".join(str(v) for v in r), self.page_objs[page])
+        if aa:
+            d += " /AA << %s >>" % " ".join("/%s %s" % (k, js(v)) for k, v in aa.items())
+        return self._add(page, d + " /AP << /N %d 0 R >> >>" % ap)
 
     def write(self, path, doc_scripts=None, doc_aa=None):
         p = self.p
@@ -401,24 +442,59 @@ c.textColor = color.red;"""))
     f.text(0, "saved", "Saved", extra="/Ff 1")
     f.text(0, "runs", "Document scripts", extra="/Ff 1")
     f.button(0, "next", "Next page", "<< /S /Named /N /NextPage >>")
+    f.text(0, "printed", "Printing", extra="/Ff 1")
+    f.button(0, "count", "Count clicks", js('count = tally.up();\nthis.getField("counted").value = label(count);'))
+    f.text(0, "counted", "Clicks", extra="/Ff 1")
+    f.button(0, "shout", "Shout the count", js('label = function (n) { return "CLICKED " + n + " TIMES"; };\nthis.getField("counted").value = label(count);'))
     f.text(1, "visits", "Visits to this page", extra="/Ff 1")
     f.text(1, "later", "Two seconds later", extra="/Ff 1")
     f.text(1, "left", "Left at", extra="/Ff 1")
     f.text(1, "file", "File name", {"C": "event.value = this.documentFileName;"}, extra="/Ff 1")
     f.button(1, "prev", "Previous page", "<< /S /Named /N /PrevPage >>")
+    f.choice(1, "size", "Size (type or pick)", ["Small", "Medium", "Large"], edit=True, aa={
+        "K": """if (!event.willCommit) {
+  if (!event.changeEx && /[0-9]/.test(event.change)) event.rc = false;
+  else if (event.changeEx) this.getField("picked").value = "Size picked: " + event.change;
+}""",
+        "V": 'if (/^huge$/i.test(event.value)) { app.alert("There is no huge size.", 1, 0, "Size"); event.rc = false; }',
+        "F": 'if (event.value) event.value = "Size: " + event.value;',
+    })
+    f.choice(1, "color", "Colour", [("R", "Red"), ("G", "Green"), ("B", "Blue")], combo=False, aa={
+        "K": """if (!event.willCommit) {
+  if (event.change == "Green") { app.alert("Green is sold out.", 1, 0, "Colour"); event.rc = false; }
+  else this.getField("picked").value = "Colour picked: " + event.change + " (" + event.changeEx + ")";
+}""",
+    })
+    f.choice(1, "toppings", "Toppings (several)", [("ch", "Cheese"), ("ol", "Olives"), ("pe", "Peppers"), ("an", "Anchovies")],
+             combo=False, multi=True, aa={
+        "K": """if (!event.willCommit) {
+  var n = typeof event.changeEx == "object" ? event.changeEx.length : (event.changeEx ? 1 : 0);
+  if (n > 3) { app.alert("Three toppings at most.", 1, 0, "Toppings"); event.rc = false; }
+  else this.getField("picked").value = "Toppings: " + event.change;
+}""",
+        "V": """var v = [].concat(event.value);
+if (v.indexOf("an") >= 0 && v.indexOf("ch") >= 0) { app.alert("No anchovies with cheese.", 1, 0, "Toppings"); event.rc = false; }""",
+    })
+    f.text(1, "picked", "Picked", extra="/Ff 1")
     f.page_aa[1] = {
         "O": """this.getField("visits").value = Number(this.getField("visits").value) + 1;
 this.getField("later").value = "";
 app.setTimeOut("this.getField('later').value = 'Filled 2 seconds after page 2 opened';", 2000);""",
         "C": 'this.getField("left").value = "Page " + (this.pageNum + 1) + " was left at " + util.printd("HH:MM:ss", new Date());',
     }
-    init = """var ticks = 0, clock = null;
+    init = """var ticks = 0, clock = null, prints = 0, count = 0;
+function Tally() { this.n = 0; }
+Tally.prototype.up = function () { return ++this.n; };
+var tally = new Tally();
+function label(n) { return "clicked " + n + " time(s)"; }
 var runs = (typeof runs == "number" ? runs : 0) + 1;
 this.getField("runs").value = "ran " + runs + " time(s)";
 app.alert("This form runs its scripts in the editor.", 3, 0, "Welcome");"""
     f.write("events.pdf", doc_scripts={"init": init}, doc_aa={
         "WS": 'this.getField("saved").value = "Saved on " + util.printd("yyyy-mm-dd HH:MM", new Date());',
         "DS": 'app.alert("Saved as " + this.documentFileName + " (" + this.path + ").", 3);',
+        "WP": 'prints++;\nthis.getField("printed").value = "Print " + prints + " started";',
+        "DP": 'this.getField("printed").value = "Printed " + prints + " time(s)";',
     })
 
 
