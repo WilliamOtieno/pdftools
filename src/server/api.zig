@@ -451,6 +451,7 @@ fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, out: Outcome) !void {
     if (pdf.forms.listFields(doc, arena)) |fields| {
         try jw.objectField("fields");
         try writePlain(jw, fields, 0);
+        try writeDisplay(jw, fields, sess.scripts);
     } else |err| try sectionError(jw, "fields", err);
 
     // Annotations, including widgets with their field data (annots.zig).
@@ -460,6 +461,21 @@ fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, out: Outcome) !void {
     } else |err| try sectionError(jw, "annotations", err);
 
     try writeFormScripts(jw, doc, arena);
+    try jw.endObject();
+}
+
+/// `display`: the text the format scripts show for the fields whose value
+/// they formatted (`{name: text}`), which the editor shows in a field
+/// that does not have the focus.
+fn writeDisplay(jw: *Stringify, fields: []const pdf.forms.Field, scripts: ?*pdf.acrojs.Session) !void {
+    try jw.objectField("display");
+    try jw.beginObject();
+    if (scripts) |sc| for (fields) |f| {
+        if (sc.displayText(f.name, if (f.values.len > 0) f.values[0] else "")) |text| {
+            try jw.objectField(f.name);
+            try jw.write(text);
+        }
+    };
     try jw.endObject();
 }
 
@@ -1267,6 +1283,9 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
     if (changed) {
         try jw.objectField("info");
         try writeInfo(x, jw, sess, .{ .notes = notes.items });
+    } else if (kind == .open) {
+        // What the fields show, found out by their format scripts.
+        if (pdf.forms.listFields(doc, arena)) |fields| try writeDisplay(jw, fields, scripts) else |_| {}
     }
     try jw.endObject();
     return x.sendJson(.ok, o.bytes());

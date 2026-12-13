@@ -412,6 +412,16 @@ const Where = union(enum) {
 
 const TimerEntry = struct { id: u32, ms: u32, repeat: bool, script: []u8 };
 
+/// What format scripts showed for a field: its last few values and their
+/// text.
+const Shown = struct {
+    len: u8 = 0,
+    items: [shown_kept]struct { value: []u8, text: []u8 } = undefined,
+};
+const shown_kept = 4;
+const max_shown_fields = 4096;
+const max_shown_text = 1024;
+
 /// The JavaScript context of a document, and what outlives one request:
 /// the editor keeps one for each open document.
 pub const Session = struct {
@@ -443,6 +453,9 @@ pub const Session = struct {
     timers: std.ArrayList(TimerEntry) = .empty,
     next_timer: u32 = 1,
     fired: usize = 0,
+    /// The text format scripts show for fields (the editor shows it in a
+    /// field that does not have the focus), by field name.
+    shown: std.StringHashMapUnmanaged(Shown) = .empty,
 
     pub fn create(gpa: Allocator, o: SessionOptions) !*Session {
         const s = try gpa.create(Session);
@@ -455,6 +468,15 @@ pub const Session = struct {
         s.dropContext();
         for (s.timers.items) |t| s.gpa.free(t.script);
         s.timers.deinit(s.gpa);
+        var it = s.shown.iterator();
+        while (it.next()) |e| {
+            for (e.value_ptr.items[0..e.value_ptr.len]) |x| {
+                s.gpa.free(x.value);
+                s.gpa.free(x.text);
+            }
+            s.gpa.free(e.key_ptr.*);
+        }
+        s.shown.deinit(s.gpa);
         s.gpa.free(s.file_name);
         s.gpa.destroy(s);
     }
@@ -464,6 +486,47 @@ pub const Session = struct {
         const out = try a.alloc(Timer, s.timers.items.len);
         for (s.timers.items, out) |t, *o| o.* = .{ .id = t.id, .ms = t.ms, .repeat = t.repeat };
         return out;
+    }
+
+    /// The text field `name`'s format script shows for `value`, when it
+    /// formatted that value.
+    pub fn displayText(s: *const Session, name: []const u8, value: []const u8) ?[]const u8 {
+        const e = s.shown.getPtr(name) orelse return null;
+        for (e.items[0..e.len]) |x| if (eql(x.value, value)) return x.text;
+        return null;
+    }
+
+    fn setShown(s: *Session, name: []const u8, value: []const u8, text: []const u8) Allocator.Error!void {
+        if (value.len > max_shown_text or text.len > max_shown_text) return;
+        if (!s.shown.contains(name) and s.shown.count() >= max_shown_fields) return;
+        const gpa = s.gpa;
+        const v = try gpa.dupe(u8, value);
+        errdefer gpa.free(v);
+        const t = try gpa.dupe(u8, text);
+        errdefer gpa.free(t);
+        const gop = try s.shown.getOrPut(gpa, name);
+        if (!gop.found_existing) {
+            gop.key_ptr.* = gpa.dupe(u8, name) catch |err| {
+                _ = s.shown.remove(name);
+                return err;
+            };
+            gop.value_ptr.* = .{};
+        }
+        const e = gop.value_ptr;
+        // The newest first; a value formatted again moves to the front.
+        var at: usize = e.len;
+        for (e.items[0..e.len], 0..) |x, k| if (eql(x.value, value)) {
+            at = k;
+            break;
+        };
+        if (at == e.len and e.len == shown_kept) at = shown_kept - 1;
+        if (at < e.len) {
+            gpa.free(e.items[at].value);
+            gpa.free(e.items[at].text);
+        } else e.len += 1;
+        var k = at;
+        while (k > 0) : (k -= 1) e.items[k] = e.items[k - 1];
+        e.items[0] = .{ .value = v, .text = t };
     }
 
     fn dropContext(s: *Session) void {
@@ -544,6 +607,8 @@ pub const Runner = struct {
     goto_page: ?usize = null,
     /// The document's scripts ran in this run (the session's first).
     opened: bool = false,
+    /// Format every field's value, to know what it shows (Open).
+    format_all: bool = false,
     out: struct { rc: bool = true, value: ?[]const u8 = null, sel_start: usize = 0, sel_end: usize = 0 } = .{},
 
     pub fn deinit(r: *Runner) void {
@@ -1096,8 +1161,9 @@ pub const Runner = struct {
     /// Run the scripts of an event of the editor (then `finish`).
     pub fn dispatch(r: *Runner, e: EventIn) !void {
         switch (e.kind) {
-            // The document's scripts ran when the runner started.
-            .open => {},
+            // The document's scripts ran when the runner started; what the
+            // fields' format scripts show is found out.
+            .open => r.format_all = true,
             .keystroke => if (e.field) |i| try r.keystroke(i, e),
             .focus, .blur, .mouse_enter, .mouse_exit, .mouse_down, .mouse_up => {
                 const i = e.field orelse return;
@@ -1369,13 +1435,18 @@ pub const Runner = struct {
         if (any and (r.sess.calc_enabled or r.calc_requested)) try r.calculate();
 
         // Formats, and appearances.
+        const Formatted = struct { i: usize, raw: []const u8, text: []const u8 };
+        var formatted: std.ArrayList(Formatted) = .empty;
         for (r.fields, 0..) |*fi, i| {
             if (!(fi.given or fi.by_script or fi.restyled)) continue;
             switch (fi.kind) {
                 .text, .combo => if (fi.f) |code| {
                     const raw = try r.valueText(r.a, i);
                     if (try r.fire(i, .format, code, .{ .source = r.source, .value = .{ .string = raw }, .will_commit = true })) |ok| {
-                        if (ok) fi.shown = try r.a.dupe(u8, try r.textOf(r.a, r.ev.value, 0));
+                        if (ok) {
+                            fi.shown = try r.a.dupe(u8, try r.textOf(r.a, r.ev.value, 0));
+                            try formatted.append(r.a, .{ .i = i, .raw = raw, .text = fi.shown.? });
+                        }
                     }
                 },
                 .list, .pushbutton, .checkbox, .radio => {},
@@ -1391,6 +1462,17 @@ pub const Runner = struct {
             try r.form.redraw(i, fi.shown);
             fi.restyled = false;
         };
+        // What the other fields show, without drawing them again.
+        if (r.format_all) for (r.fields, 0..) |*fi, i| {
+            if (fi.given or fi.by_script or fi.shown != null) continue;
+            if (fi.kind != .text and fi.kind != .combo) continue;
+            const code = fi.f orelse continue;
+            const raw = try r.valueText(r.a, i);
+            if (raw.len == 0) continue;
+            if (try r.fire(i, .format, code, .{ .value = .{ .string = raw }, .will_commit = true })) |ok| {
+                if (ok) try formatted.append(r.a, .{ .i = i, .raw = raw, .text = try r.a.dupe(u8, try r.textOf(r.a, r.ev.value, 0)) });
+            }
+        };
 
         // Timers: those a dropped run set are gone, those a kept run
         // cleared too.
@@ -1405,7 +1487,10 @@ pub const Runner = struct {
             for (r.timers_set.items) |t| s.removeTimer(t.id);
             r.timers_set.clearRetainingCapacity();
             r.timers_cleared.clearRetainingCapacity();
-        } else for (r.timers_cleared.items) |id| s.removeTimer(id);
+        } else {
+            for (r.timers_cleared.items) |id| s.removeTimer(id);
+            for (formatted.items) |f| try s.setShown(r.form.name(f.i), f.raw, f.text);
+        }
 
         var changed_fields: std.ArrayList(usize) = .empty;
         var names: std.ArrayList(u8) = .empty;
@@ -3956,4 +4041,37 @@ test "timers fire in the editor, within their limits" {
     res = try ed.event(.{ .kind = .mouse_up, .field = "many" }, &.{});
     try testing.expectEqual(@as(usize, max_timers), res.timers.len);
     try testing.expectEqual(@as(usize, max_timers), ed.sess.timers.items.len);
+}
+
+test "what format scripts show is kept in the session" {
+    const gpa = testing.allocator;
+    const fields = [_]TestField{
+        .{ .name = "price", .f = "AFNumber_Format(2, 0, 0, 0, \"$\", true);", .extra = "/V (1234.5)" },
+        .{ .name = "total", .c = "event.value = this.getField(\"price\").value * 2;", .f = "AFNumber_Format(2, 0, 0, 0, \"$\", true);" },
+        .{ .name = "plain", .extra = "/V (x)" },
+    };
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, null, &.{}), .{});
+    defer ed.deinit();
+    // Open finds out what the fields show, without drawing them again.
+    const res = try ed.event(.{ .kind = .open }, &.{});
+    try testing.expect(!res.mutated);
+    try testing.expectEqualStrings("$1,234.50", ed.sess.displayText("price", "1234.5").?);
+    try testing.expect(ed.sess.displayText("price", "7") == null);
+    try testing.expect(ed.sess.displayText("plain", "x") == null);
+    try testing.expect(ed.sess.displayText("total", "") == null);
+    // A fill: what the new values show; the old ones are kept (undo).
+    const doc = try Document.open(gpa, ed.bytes, .{});
+    defer doc.deinit();
+    const values = [_]forms.FieldValue{.{ .name = "price", .value = "3" }};
+    _ = try forms.setValues(doc, gpa, &values, .{ .session = ed.sess, .interactive = true });
+    try testing.expectEqualStrings("$3.00", ed.sess.displayText("price", "3").?);
+    try testing.expectEqualStrings("$6.00", ed.sess.displayText("total", "6").?);
+    try testing.expectEqualStrings("$1,234.50", ed.sess.displayText("price", "1234.5").?);
+    // The last four values of a field.
+    for ([_][]const u8{ "1", "2", "3", "4", "5" }) |v| try ed.sess.setShown("x", v, v);
+    try testing.expect(ed.sess.displayText("x", "1") == null);
+    try ed.sess.setShown("x", "3", "three");
+    try testing.expectEqualStrings("three", ed.sess.displayText("x", "3").?);
+    try testing.expectEqualStrings("5", ed.sess.displayText("x", "5").?);
+    try testing.expectEqualStrings("2", ed.sess.displayText("x", "2").?);
 }
