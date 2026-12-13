@@ -136,9 +136,10 @@ fn source(doc: *Document) !?Source {
 /// document's template packet (with its prototypes applied, and `use`
 /// and `usehref` taken out, also those to files that could not be read),
 /// for viewers that read only the PDF, such as PDF.js's XFA layer, which
-/// fails on a usehref to another file. Done on a copy of the document
-/// meant for viewing. false when the template names no fragment files
-/// (the document is left as it was).
+/// fails on a usehref to another file. A field or draw whose prototype
+/// could not be read gets a size (xfaproto.expandForView). Done on a copy
+/// of the document meant for viewing. false when the template names no
+/// fragment files (the document is left as it was).
 pub fn inlineFragments(doc: *Document, gpa: Allocator) Error!bool {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -150,7 +151,7 @@ pub fn inlineFragments(doc: *Document, gpa: Allocator) Error!bool {
             const d = xml.parse(a, try doc.decodeStream(s)) catch |err| return mapXml(err);
             const root = d.root() orelse return false;
             const t = root.child("template") orelse return false;
-            const res = try xfaproto.expandWith(a, t, doc.xfa_fragments);
+            const res = try xfaproto.expandForView(a, t, doc.xfa_fragments);
             if (res.read == 0 and res.missing.len == 0) return false;
             const copy: *xml.Node = @constCast(res.template);
             try dropUses(copy, 0);
@@ -163,7 +164,7 @@ pub fn inlineFragments(doc: *Document, gpa: Allocator) Error!bool {
             const s = (try packetStream(doc, arr, "template")) orelse return false;
             const d = xml.parse(a, try doc.decodeStream(s)) catch |err| return mapXml(err);
             const t = d.root() orelse return false;
-            const res = try xfaproto.expandWith(a, t, doc.xfa_fragments);
+            const res = try xfaproto.expandForView(a, t, doc.xfa_fragments);
             if (res.read == 0 and res.missing.len == 0) return false;
             const copy: *xml.Node = @constCast(res.template);
             try dropUses(copy, 0);
@@ -4022,6 +4023,8 @@ test "fragments fixture: the template's parts from fragment files (tests/fixture
     const xdp2 = try exportXml(lacking, gpa, true);
     defer gpa.free(xdp2);
     try testing.expect(std.mem.indexOf(u8, xdp2, "usehref") == null);
+    // The field whose prototype is missing gets a size for the viewer.
+    try testing.expect(std.mem.indexOf(u8, xdp2, "<field name=\"Name\" w=\"50mm\" h=\"9mm\"><caption reserve=\"20mm\">") != null);
     try testing.expectEqualStrings("form1[0].Name[0]=Ann;form1[0].Extra[0].Note[0]=;", try names(a, try listFields(lacking, gpa)));
     // A form that names no fragment files is left as it was.
     const plain = try openFixture(gpa, "merge.pdf");

@@ -152,8 +152,23 @@ pub fn expand(a: Allocator, template: *const Node) Error!*const Node {
 
 /// `expand`, with fragment files from `fragments`.
 pub fn expandWith(a: Allocator, template: *const Node, fragments: ?*const Fragments) Error!Result {
+    return expandAs(a, template, fragments, false);
+}
+
+/// `expandWith`, for a viewer that reads only the template it is given
+/// and measures nothing it need not (PDF.js's XFA layer fails on a field
+/// it has to measure in a form that names no typeface): a field or draw
+/// whose prototype is in a fragment file that cannot be read (or at a
+/// URL) gets a fixed size where it has none, and its caption a reserve,
+/// so that the rest of the form is laid out. (pdftools' own layout uses
+/// `expandWith` and measures them.)
+pub fn expandForView(a: Allocator, template: *const Node, fragments: ?*const Fragments) Error!Result {
+    return expandAs(a, template, fragments, true);
+}
+
+fn expandAs(a: Allocator, template: *const Node, fragments: ?*const Fragments, for_view: bool) Error!Result {
     if (!usesAny(template, 0)) return .{ .template = template };
-    var x: Expander = .{ .a = a, .fragments = fragments };
+    var x: Expander = .{ .a = a, .fragments = fragments, .for_view = for_view };
     const copy = try x.clone(template, null, 0);
     const form = try a.create(Loaded);
     form.* = .{ .key = "", .dir = if (fragments) |f| f.base else null, .top = copy, .root = copy };
@@ -189,6 +204,8 @@ const Loaded = struct {
 const Expander = struct {
     a: Allocator,
     fragments: ?*const Fragments = null,
+    /// expandForView.
+    for_view: bool = false,
     /// Elements whose prototypes are applied (or being applied).
     done: std.AutoHashMapUnmanaged(*const Node, void) = .empty,
     active: std.AutoHashMapUnmanaged(*const Node, void) = .empty,
@@ -257,7 +274,11 @@ const Expander = struct {
         defer _ = x.active.remove(n);
         defer dropRefs(n);
         try x.done.put(x.a, n, {});
-        const proto = (try x.resolve(n, ref)) orelse return;
+        const proto = (try x.resolve(n, ref)) orelse {
+            // Sized before it is copied anywhere, so that copies are too.
+            if (x.for_view and (ref == .file or ref == .external)) try x.giveSize(n);
+            return;
+        };
         // A prototype that holds the element would hold its copies, and
         // theirs: left out.
         if (proto == n or !std.mem.eql(u8, proto.localName(), n.localName()) or holds(proto, n)) return;
@@ -285,6 +306,20 @@ const Expander = struct {
         while (i < proto.children.items.len) : (i += 1) try x.walk(proto.children.items[i], 1);
         try x.expanded.put(x.a, proto, true);
         return true;
+    }
+
+    /// For expandForView: a size where field or draw `n` has none, and
+    /// room for its caption.
+    fn giveSize(x: *Expander, n: *Node) Error!void {
+        const local = n.localName();
+        if (!std.mem.eql(u8, local, "field") and !std.mem.eql(u8, local, "draw")) return;
+        if (n.attr("w") == null) try n.setAttr(x.a, "w", "50mm");
+        if (n.attr("h") == null) try n.setAttr(x.a, "h", "9mm");
+        for (n.children.items) |c| if (c.kind == .element and std.mem.eql(u8, c.localName(), "caption") and c.attr("reserve") == null) {
+            const placement = c.attr("placement") orelse "left";
+            const across = std.mem.eql(u8, placement, "top") or std.mem.eql(u8, placement, "bottom");
+            try c.setAttr(x.a, "reserve", if (across) "5mm" else "20mm");
+        };
     }
 
     /// Give `n` what it lacks of `proto`.
@@ -1023,6 +1058,36 @@ test "fragments: ids and SOM in other files, nested files, missing files" {
     const plain = try expandWith(a, doc.root().?, null);
     try testing.expect(testChild(@constCast(plain.template).child("subform").?, "A").?.attr("w") == null);
     try testing.expectEqual(@as(usize, 6), plain.missing.len);
+}
+
+test "expandForView: a field whose prototype cannot be read gets a size" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const doc = try xml.parse(a,
+        \\<template><subform name="f">
+        \\<field name="A" usehref="lib.xdp#X"><caption><value><text>A</text></value></caption></field>
+        \\<field name="B" w="1in" usehref="lib.xdp#X"><caption placement="top"/></field>
+        \\<field name="C"><caption/></field>
+        \\<subform name="S" usehref="lib.xdp#Y"/>
+        \\</subform></template>
+    );
+    const view = (try expandForView(a, doc.root().?, null)).template;
+    const f = view.child("subform").?;
+    const fa = f.children.items[1];
+    try testing.expectEqualStrings("50mm", fa.attr("w").?);
+    try testing.expectEqualStrings("9mm", fa.attr("h").?);
+    try testing.expectEqualStrings("20mm", fa.child("caption").?.attr("reserve").?);
+    const fb = f.children.items[3];
+    try testing.expectEqualStrings("1in", fb.attr("w").?);
+    try testing.expectEqualStrings("5mm", fb.child("caption").?.attr("reserve").?);
+    // Not a field whose prototype was not missing, nor a subform.
+    try testing.expect(f.children.items[5].attr("w") == null);
+    try testing.expect(f.children.items[7].attr("w") == null);
+    // pdftools' own expansion leaves them to be measured.
+    const own = (try expandWith(a, doc.root().?, null)).template;
+    try testing.expect(own.child("subform").?.children.items[1].attr("w") == null);
 }
 
 test "fragments: cycles across files stop" {

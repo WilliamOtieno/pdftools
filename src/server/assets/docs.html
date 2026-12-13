@@ -673,7 +673,9 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           only the PDF (and cannot lay out a form whose template names another file), so the drawn form of a
           template that names fragment files comes from a copy made for viewing
           (<code>GET /api/docs/:id/pdf?xfa_view=1</code>): its template has what the fragment files hold put
-          in, and the references taken out, those to files that could not be read too. Saving and downloading
+          in, and the references taken out, those to files that could not be read too. A field whose
+          prototype is in a file that could not be read gets a size there (50mm by 9mm, its caption a
+          reserve) where it has none, so PDF.js still draws the rest of the form. Saving and downloading
           keep the template as it was.</p>
         <p>Scripts run in a sandbox: they see only the form (its fields, subforms and data, SOM names,
           <code>xfa.resolveNode</code>, instance managers, script objects, list items, presentation

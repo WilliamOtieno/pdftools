@@ -633,6 +633,19 @@ if command -v node > /dev/null; then
 else
 	echo "skip serve fragments: drawn by PDF.js (node is not installed)"
 fi
+# Without the fragment files: the fields whose prototypes are missing get
+# a size in the view copy, so PDF.js still draws the form.
+id=$(curl -sf --data-binary "@$fragments" "$url/api/docs?name=fragments.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+curl -sf "$url/api/docs/$id/pdf?xfa_view=1" -o "$out/view_lacking.pdf"
+expect "serve fragments: view copy without the files has no references" 0 "$("$bin" xfa export "$out/view_lacking.pdf" --xdp | grep -c usehref || true)"
+if command -v node > /dev/null; then
+	drawn=$(node scripts/xfahtml.mjs "$out/view_lacking.pdf" 2> /dev/null | tr -d '\r') && status_drawn=0 || status_drawn=$?
+	if [ "$status_drawn" = 2 ]; then
+		echo "skip serve fragments: drawn by PDF.js without the files (${drawn#skip })"
+	else
+		expect "serve fragments: drawn by PDF.js without the files" "Name Note" "$(sed -n 's/^field //p' <<< "$drawn" | paste -sd' ' -)"
+	fi
+fi
 echo "ok   serve XFA fragments"
 
 echo "all smoke tests passed"
