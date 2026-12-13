@@ -4,7 +4,8 @@
 # and keys (make.sh's), and leaves those alone. The certificates reuse the
 # stored keys; the weak RSA keys (1024 and 512 bits) are made in a
 # temporary directory for the occasion and not kept. Then
-# `make_pdfs.py --attacks` writes the PDFs (see there).
+# `make_pdfs.py --attacks` writes the PDFs (see there), and
+# make_policies.sh the chains with certificate policies.
 set -e
 cd "$(dirname "$0")"
 tmp=$(mktemp -d)
@@ -115,3 +116,4 @@ for bits in 1024 512; do
 done
 
 "${1:-python3}" make_pdfs.py --attacks "$tmp"
+sh make_policies.sh
