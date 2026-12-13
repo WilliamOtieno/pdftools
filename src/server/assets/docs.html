@@ -490,7 +490,10 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           <code>breakAfter</code> and <code>break</code> (to a content area, page area, or odd or even page),
           <code>keep</code> next and previous, and leaders and trailers (overflow, bookend and break, with
           their <code>occur</code> counts) are followed. Hidden and inactive objects take no space; invisible
-          ones take space and are not drawn. Pages a break leaves empty are left out.
+          ones take space and are not drawn. A page that breaks leave with nothing on it is dropped: one
+          subform's <code>breakAfter</code> and the next one's <code>breakBefore</code> would otherwise each
+          start a page, with an empty one between them that the form never asked for (PDF.js drops it too).
+          The blank pages the form does ask for, for <code>occur</code> minimums and page parity, are kept.
           Presentation properties that scripts or the saved form state changed (captions, colours, fonts,
           alignment, sizes, list items) are used. Drawn: borders and fills (a gradient as its first colour),
           captions on any side, values (text wrapped in multi-line fields, check boxes and radio buttons, list

@@ -38,7 +38,11 @@
 //!     the break is carried out, the leader after); targets by id or SOM;
 //!   - presence: hidden and inactive take no space, invisible takes space
 //!     and is not drawn.
-//! Pages a break leaves empty are left out, as PDF.js does.
+//! A page that breaks leave with nothing on it is dropped (PDF.js drops it
+//! too): one subform's breakAfter and the next one's breakBefore would
+//! otherwise each start a page, with an empty one between them that the
+//! form never asked for. Blank pages for occur minimums and page parity
+//! are kept.
 //!
 //! Text is measured with the Standard 14 font metrics (std14.zig):
 //! Times for serif typefaces, Courier for monospaced ones, Helvetica for
