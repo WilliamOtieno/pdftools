@@ -386,3 +386,40 @@ fn echoRestore(h: Io.File.Handle, saved: EchoState) void {
         std.posix.tcsetattr(h, .NOW, saved) catch {};
     }
 }
+
+/// A context for tests, with stdout and stderr kept in memory.
+pub const TestCtx = struct {
+    arena: std.heap.ArenaAllocator,
+    out: Io.Writer.Allocating,
+    err: Io.Writer.Allocating,
+    environ: std.process.Environ.Map,
+    ctx: Ctx,
+
+    pub fn init(t: *TestCtx) void {
+        const gpa = std.testing.allocator;
+        t.arena = .init(gpa);
+        t.out = .init(gpa);
+        t.err = .init(gpa);
+        t.environ = .init(gpa);
+        t.ctx = .{
+            .gpa = gpa,
+            .arena = t.arena.allocator(),
+            .io = std.testing.io,
+            .stdout = &t.out.writer,
+            .stderr = &t.err.writer,
+            .environ = &t.environ,
+        };
+    }
+
+    pub fn deinit(t: *TestCtx) void {
+        t.environ.deinit();
+        t.err.deinit();
+        t.out.deinit();
+        t.arena.deinit();
+    }
+
+    /// What was written to stderr.
+    pub fn errors(t: *TestCtx) []const u8 {
+        return t.err.written();
+    }
+};
