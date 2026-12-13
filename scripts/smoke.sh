@@ -188,7 +188,9 @@ expect "fill --click (remerge)" "<Merged>merged again with 2 row(s)</Merged>" "$
 # What scripts change in how the form looks is kept (restoreState auto)
 # and is back when the form opens again.
 "$bin" fill "$state" "$out/none.json" --click form1.Change -o "$out/state1.pdf" 2> /dev/null
-sum=$("$bin" xfa export "$out/state1.pdf" --xdp | sed -n 's/.*<form checksum="\([A-Za-z0-9+/=]*\)".*/\1/p')
+# (grep -o: the XDP's lines are long, and a pattern that starts with .*
+# takes FreeBSD's sed time quadratic in their length.)
+sum=$("$bin" xfa export "$out/state1.pdf" --xdp | grep -o '<form checksum="[A-Za-z0-9+/=]*"' | head -n 1 | cut -d'"' -f2)
 expect "fill (form state checksum)" 28 "${#sum}"
 "$bin" fill "$out/state1.pdf" "$out/actions.json" -o "$out/state2.pdf" 2> /dev/null
 expect "fill (form state restored)" "<Seen>hidden, readOnly, 3 choices, kept in the form state</Seen>" "$("$bin" xfa export "$out/state2.pdf" | grep -o '<Seen>[^<]*</Seen>')"
@@ -702,7 +704,7 @@ curl -sf -X DELETE "$url/api/docs/$id" > /dev/null
 echo "ok   serve XFA form state"
 
 # The editor runs the scripts a viewer runs when the form opens, once.
-id=$(curl -sf --data-binary "@$out/state1.pdf" "$url/api/docs?name=state1.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$out/state1.pdf" "$url/api/docs?name=state1.pdf" | json_str id)
 [ -n "$id" ] || fail "serve: state1 upload returned no id"
 resp=$(curl -sf -H "$json" -d '{"op":"xfa_open"}' "$url/api/docs/$id/ops")
 grep -q '"value":"hidden, readOnly, 3 choices, kept in the form state"' <<< "$resp" || fail "serve xfa_open: open scripts not run"
@@ -790,7 +792,7 @@ resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"
 grep -q "email: 'bob' was rejected by its validate script" <<< "$resp" || fail "serve fill: the answer No was not used"
 # A hybrid form's widget action runs only for events its XFA field has no
 # script for: Name's focus is its XFA enter script's, Other's its own.
-hid=$(curl -sf --data-binary "@$hybrid_actions" "$url/api/docs?name=hybrid-actions.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+hid=$(curl -sf --data-binary "@$hybrid_actions" "$url/api/docs?name=hybrid-actions.pdf" | json_str id)
 [ -n "$hid" ] || fail "serve: hybrid-actions upload returned no id"
 curl -sf -H "$json" -d '{"event":"Focus","field":"form1[0].Page1[0].Name[0]"}' "$url/api/docs/$hid/events" > /dev/null || fail "serve events: hybrid focus failed"
 curl -sf "$url/api/docs/$hid/pdf" -o "$out/hybrid_focus1.pdf"
@@ -800,7 +802,7 @@ curl -sf "$url/api/docs/$hid/pdf" -o "$out/hybrid_focus2.pdf"
 grep -q '^FieldValue: acro focus Other$' <<< "$("$bin" fields "$out/hybrid_focus2.pdf" | tr -d '\r')" || fail "serve events: a hybrid widget's own action did not run"
 echo "ok   serve hybrid widget actions"
 # Undo takes the scripts' variables and timers back with the document.
-id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | json_str id)
 event '{"event":"Open"}' > /dev/null
 event '{"event":"MouseUp","field":"count"}' > /dev/null
 curl -sf -H "$json" -d '{"op":"fill","values":{"name":"Ann"}}' "$url/api/docs/$id/ops" > /dev/null
@@ -822,7 +824,7 @@ event '{"event":"MouseUp","field":"count"}' > /dev/null
 grep -q '^FieldValue: clicked 3 time(s)$' <<< "$(event_fields)" || fail "serve undo: the function defined again was not put back"
 # A first event that is not Open: the document's scripts run before it, and
 # the answers are the event's.
-id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | json_str id)
 resp=$(event '{"event":"MouseUp","field":"hello","answers":["Ada",4]}')
 grep -q '"dialogs":\[{"kind":"alert","message":"This form runs its scripts in the editor.","title":"Welcome"' <<< "$resp" || fail "serve events: no welcome alert before the first event"
 grep -q '^FieldValue: Ada$' <<< "$(event_fields)" || fail "serve events: the answers of a first event were not used"
@@ -850,7 +852,7 @@ fi
 
 # XFA template fragments of an uploaded document: listed as missing, then
 # uploaded for the session.
-id=$(curl -sf --data-binary "@$fragments" "$url/api/docs?name=fragments.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$fragments" "$url/api/docs?name=fragments.pdf" | json_str id)
 grep -q '"missing_fragments":\["fragments/lib.xdp","fragments/missing.xdp"\]' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve fragments: not listed as missing"
 expect "serve fragments: URL refused" 400 "$(status --data-binary "@$fx/xfa/fragments/lib.xdp" "$url/api/docs/$id/fragments?name=http://example.com/lib.xdp")"
 expect "serve fragments: not a template" 422 "$(status --data-binary 'not a template' "$url/api/docs/$id/fragments?name=fragments/lib.xdp")"
@@ -877,7 +879,7 @@ else
 fi
 # Without the fragment files: the fields whose prototypes are missing get
 # a size in the view copy, so PDF.js still draws the form.
-id=$(curl -sf --data-binary "@$fragments" "$url/api/docs?name=fragments.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$fragments" "$url/api/docs?name=fragments.pdf" | json_str id)
 curl -sf "$url/api/docs/$id/pdf?xfa_view=1" -o "$out/view_lacking.pdf"
 expect "serve fragments: view copy without the files has no references" 0 "$("$bin" xfa export "$out/view_lacking.pdf" --xdp | grep -c usehref || true)"
 if command -v node > /dev/null; then
@@ -902,7 +904,7 @@ for _ in $(seq 1 100); do
 	sleep 0.1
 done
 [ -n "$url2" ] || fail "serve --script-memory: did not start"
-up2() { curl -sf --data-binary "@$acro_events" "$url2/api/docs?name=$1" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'; }
+up2() { curl -sf --data-binary "@$acro_events" "$url2/api/docs?name=$1" | json_str id; }
 event2() { curl -sf -H "$json" -d "$2" "$url2/api/docs/$1/events"; }
 a=$(up2 a.pdf)
 b=$(up2 b.pdf)
