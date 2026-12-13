@@ -11,13 +11,16 @@
 //! (model 2, versions 1-40, numeric, alphanumeric and byte segments),
 //! Data Matrix (ECC 200, every size, ASCII, C40, Text and Base 256) and
 //! PDF417 (text, byte and numeric compaction, truncated, macro), Aztec Code
-//! (compact and full, the shortest mix of modes), GS1 DataBar
-//! (omnidirectional, truncated, stacked, stacked omnidirectional,
-//! limited). Postal: POSTNET, USPS Intelligent Mail, Royal
-//! Mail 4-State, Australia Post (standard, reply paid, customer 2 and 3),
-//! and the Facing Identification Marks. Left out (kindFromXfa gives null):
-//! rss14Expanded, code49, maxicode and upsMaxicode (hexagonal modules),
-//! and rfid (no printed symbol).
+//! (compact and full, the shortest mix of modes) and MaxiCode (modes 2 to
+//! 5, hexagonal modules round a bullseye). Stacked: Code 49 and GS1
+//! DataBar stacked and stacked omnidirectional. GS1 DataBar also
+//! omnidirectional, truncated, limited and expanded. Postal: POSTNET, USPS
+//! Intelligent Mail, Royal Mail 4-State, Australia Post (standard, reply
+//! paid, customer 2 and 3), and the Facing Identification Marks. rfid
+//! (kindFromXfa gives null) prints no symbol.
+//!
+//! The PDF417 patterns come from pdf417gen; Code 49, MaxiCode and DataBar
+//! Expanded follow libzint. Their licences are in barcode/LICENSE.
 //!
 //! Each type computes its check characters as its specification says
 //! (`checksum` picks the optional ones), and the human-readable text goes
@@ -92,7 +95,11 @@ pub const Kind = enum {
     rss14Stacked,
     rss14StackedOmni,
     rss14Limited,
+    rss14Expanded,
     postUSIMB,
+    code49,
+    maxicode,
+    upsMaxicode,
 };
 
 /// The kind of an XFA `type` attribute (case-insensitive); null for
@@ -152,13 +159,30 @@ pub const Options = struct {
     wide_ratio: f64 = 3.0,
     /// dataLength: not used by any encoder (symbol sizes follow the data).
     data_length: ?usize = null,
+    /// upsMode of upsMaxicode (XFA's default usCarrier).
+    ups_mode: UpsMode = .us_carrier,
 };
+
+pub const UpsMode = enum { us_carrier, international_carrier, standard_symbol, secure_symbol };
+
+pub fn upsModeFromXfa(s: []const u8) UpsMode {
+    const v = std.mem.trim(u8, s, " \t\r\n");
+    if (std.ascii.eqlIgnoreCase(v, "internationalCarrier")) return .international_carrier;
+    if (std.ascii.eqlIgnoreCase(v, "standardSymbol")) return .standard_symbol;
+    if (std.ascii.eqlIgnoreCase(v, "secureSymbol")) return .secure_symbol;
+    return .us_carrier;
+}
 
 pub const Symbol = union(enum) {
     linear: Linear,
     matrix: Matrix,
+    stacked: Stacked,
     postal: Postal,
+    maxicode: *const maxicode.Modules,
 };
+
+pub const maxicode = @import("barcode/maxicode.zig");
+const code49 = @import("barcode/code49.zig");
 
 pub const Linear = struct {
     /// Element widths in narrow modules, alternating bar, space, bar, ...,
@@ -208,6 +232,25 @@ pub const Matrix = struct {
     pub fn at(m: Matrix, x: usize, y: usize) bool {
         return m.dark[y * m.width + x];
     }
+};
+
+/// Rows of bars one above another (Code 49, DataBar stacked), with
+/// separator rows between them.
+pub const Stacked = struct {
+    /// Modules across.
+    width: u32,
+    rows: []const Row,
+    /// Recommended quiet zone, in modules.
+    quiet: u32,
+
+    pub const Row = struct {
+        /// `width` modules, true for a dark one.
+        dark: []const bool,
+        /// Height in modules: the least, for a row of bars, which grows
+        /// with the field; separators keep theirs.
+        height: f32,
+        bars: bool,
+    };
 };
 
 pub const Postal = struct {
@@ -275,8 +318,31 @@ pub fn encode(a: Allocator, kind: Kind, data: []const u8, opts: Options) Error!S
         .aztec => .{ .matrix = try aztec(a, data, opts) },
         .rss14, .rss14Truncated, .rss14Stacked, .rss14StackedOmni => try dbar14(a, data, kind),
         .rss14Limited => .{ .linear = try dbarLimited(a, data) },
+        .rss14Expanded => .{ .linear = try dbarExpanded(a, data) },
         .postUSIMB => .{ .postal = try intelligentMail(a, data) },
+        .code49 => .{ .stacked = try code49Symbol(a, data) },
+        .maxicode => .{ .maxicode = try maxicode.encode(a, data, .auto) },
+        .upsMaxicode => .{ .maxicode = try maxicode.encode(a, data, switch (opts.ups_mode) {
+            .us_carrier, .international_carrier => .carrier,
+            .standard_symbol => .standard,
+            .secure_symbol => .secure,
+        }) },
     };
+}
+
+/// Code 49 rows 10 modules high (8 the least), with one-module bars
+/// above, between and below them (ANSI/AIM BC6-2000 2.1).
+fn code49Symbol(a: Allocator, data: []const u8) Error!Stacked {
+    const r = try code49.encode(data);
+    const sep = try a.alloc(bool, code49.row_modules);
+    @memset(sep, true);
+    const rows = try a.alloc(Stacked.Row, 2 * r.n + 1);
+    rows[0] = .{ .dark = sep, .height = 1, .bars = false };
+    for (0..r.n) |i| {
+        rows[2 * i + 1] = .{ .dark = try a.dupe(bool, &r.dark[i]), .height = 10, .bars = true };
+        rows[2 * i + 2] = .{ .dark = sep, .height = 1, .bars = false };
+    }
+    return .{ .width = code49.row_modules, .rows = rows, .quiet = 10 };
 }
 
 // Linear symbols
@@ -3502,13 +3568,11 @@ fn dbar14(a: Allocator, data: []const u8, kind: Kind) Error!Symbol {
         }
         @memset(seps[0][0..4], false);
     }
-    const h = top_h + sep_h + bottom_h;
-    const dark = try a.alloc(bool, 50 * h);
-    for (0..h) |y| {
-        const src: []const bool = if (y < top_h) &top else if (y < top_h + sep_h) &seps[y - top_h] else &bottom;
-        @memcpy(dark[y * 50 ..][0..50], src);
-    }
-    return .{ .matrix = .{ .width = 50, .height = @intCast(h), .dark = dark, .quiet = 1 } };
+    const rows = try a.alloc(Stacked.Row, sep_h + 2);
+    rows[0] = .{ .dark = try a.dupe(bool, &top), .height = @floatFromInt(top_h), .bars = true };
+    for (0..sep_h) |k| rows[k + 1] = .{ .dark = try a.dupe(bool, &seps[k]), .height = 1, .bars = false };
+    rows[sep_h + 1] = .{ .dark = try a.dupe(bool, &bottom), .height = @floatFromInt(bottom_h), .bars = true };
+    return .{ .stacked = .{ .width = 50, .rows = rows, .quiet = 1 } };
 }
 
 /// DataBar Limited's left and right characters (14 elements each, odd
@@ -3578,6 +3642,353 @@ fn dbarLimited(a: Allocator, data: []const u8) Error!Linear {
     var l = try dbarLinear(a, &e, g.text);
     l.quiet = 5;
     return l;
+}
+
+// GS1 DataBar Expanded (ISO/IEC 24724 7), after libzint (LICENSE)
+
+const GfMode = enum { numeric, alnum, iso };
+
+/// A character's set in the general-purpose data field: FNC1 (GS) counts
+/// as numeric; null for characters it cannot encode.
+fn gfType(c: u8) ?GfMode {
+    if (c == 0x1D or std.ascii.isDigit(c)) return .numeric;
+    if (std.ascii.isUpper(c) or std.mem.indexOfScalar(u8, "*,-./", c) != null) return .alnum;
+    if (std.ascii.isLower(c) or std.mem.indexOfScalar(u8, gf_iso_punct, c) != null) return .iso;
+    return null;
+}
+
+const gf_iso_punct = "!\"%&'()*+,-./:;<=>?_ ";
+
+fn gfDigit(c: u8) u32 {
+    return if (c == 0x1D) 10 else c - '0';
+}
+
+/// The next `n` characters are of set `t` (or `t2`).
+fn gfNext(s: []const u8, i: usize, n: usize, t: GfMode, t2: ?GfMode) bool {
+    if (i + n > s.len) return false;
+    for (s[i .. i + n]) |c| {
+        const ct = gfType(c);
+        if (ct != t and (t2 == null or ct != t2)) return false;
+    }
+    return true;
+}
+
+/// The data ends with at least `n` and at most `max` numeric characters
+/// from `i`.
+fn gfNumericToEnd(s: []const u8, i: usize, n: usize, max: usize) bool {
+    if (i + max < s.len or s.len - i < n) return false;
+    for (s[i..]) |c| if (gfType(c) != .numeric) return false;
+    return true;
+}
+
+/// None of the next `n` characters (or to the end) are ISO/IEC 646 ones.
+fn gfNoneIso(s: []const u8, i: usize, n: usize) bool {
+    for (s[i..@min(s.len, i + n)]) |c| if (gfType(c) == .iso) return false;
+    return true;
+}
+
+/// The general-purpose data field (7.2.5.5): numeric pairs, alphanumeric
+/// and ISO/IEC 646 characters, with the latches between them. Returns a
+/// last digit left over in numeric mode.
+fn gfEncode(bits: *BitBuf, s: []const u8, mode: *GfMode) Error!?u8 {
+    var i: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        const t = gfType(c) orelse return error.InvalidData;
+        switch (mode.*) {
+            .numeric => {
+                if (t != .numeric or (i + 1 < s.len and gfType(s[i + 1]) != .numeric)) {
+                    try bits.put(0, 4);
+                    mode.* = .alnum;
+                } else if (i + 1 < s.len) {
+                    try bits.put(11 * gfDigit(c) + gfDigit(s[i + 1]) + 8, 7);
+                    i += 2;
+                } else {
+                    return c;
+                }
+            },
+            .alnum => {
+                if (c == 0x1D) {
+                    try bits.put(15, 5);
+                    mode.* = .numeric;
+                    i += 1;
+                } else if (t == .iso) {
+                    try bits.put(4, 5);
+                    mode.* = .iso;
+                } else if (gfNext(s, i, 6, .numeric, null) or gfNumericToEnd(s, i, 4, 5)) {
+                    try bits.put(0, 3);
+                    mode.* = .numeric;
+                } else {
+                    if (std.ascii.isDigit(c)) {
+                        try bits.put(c - 43, 5);
+                    } else if (std.ascii.isUpper(c)) {
+                        try bits.put(c - 33, 6);
+                    } else {
+                        try bits.put(@as(u32, @intCast(std.mem.indexOfScalar(u8, "*,-./", c).?)) + 58, 6);
+                    }
+                    i += 1;
+                }
+            },
+            .iso => {
+                const none_iso = c != 0x1D and gfNoneIso(s, i, 10);
+                if (c == 0x1D) {
+                    try bits.put(15, 5);
+                    mode.* = .numeric;
+                    i += 1;
+                } else if (none_iso and gfNext(s, i, 4, .numeric, null)) {
+                    try bits.put(0, 3);
+                    mode.* = .numeric;
+                } else if (none_iso and gfNext(s, i, 5, .alnum, .numeric)) {
+                    try bits.put(4, 5);
+                    mode.* = .alnum;
+                } else {
+                    if (std.ascii.isDigit(c)) {
+                        try bits.put(c - 43, 5);
+                    } else if (std.ascii.isUpper(c)) {
+                        try bits.put(c - 1, 7);
+                    } else if (std.ascii.isLower(c)) {
+                        try bits.put(c - 7, 7);
+                    } else {
+                        try bits.put(@as(u32, @intCast(std.mem.indexOfScalar(u8, gf_iso_punct, c).?)) + 232, 8);
+                    }
+                    i += 1;
+                }
+            },
+        }
+    }
+    return null;
+}
+
+/// Weights of the check character: 3^k mod 211 (table 14).
+const dbar_exp_weights = blk: {
+    var w: [184]u16 = undefined;
+    var x: u16 = 1;
+    for (&w) |*v| {
+        v.* = x;
+        x = x * 3 % 211;
+    }
+    break :blk w;
+};
+
+/// Finder patterns A to F, each followed by its reversed form (table 15).
+const dbar_exp_finders = [12][5]u8{
+    .{ 1, 8, 4, 1, 1 }, .{ 1, 1, 4, 8, 1 }, .{ 3, 6, 4, 1, 1 }, .{ 1, 1, 4, 6, 3 },
+    .{ 3, 4, 6, 1, 1 }, .{ 1, 1, 6, 4, 3 }, .{ 3, 2, 8, 1, 1 }, .{ 1, 1, 8, 2, 3 },
+    .{ 2, 6, 5, 1, 1 }, .{ 1, 1, 5, 6, 2 }, .{ 2, 2, 9, 1, 1 }, .{ 1, 1, 9, 2, 2 },
+};
+
+/// The finder patterns of symbols of 4 to 22 characters (table 16).
+const dbar_exp_sequences = [10][11]u8{
+    .{ 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    .{ 1, 4, 3, 0, 0, 0, 0, 0, 0, 0, 0 },
+    .{ 1, 6, 3, 8, 0, 0, 0, 0, 0, 0, 0 },
+    .{ 1, 10, 3, 8, 5, 0, 0, 0, 0, 0, 0 },
+    .{ 1, 10, 3, 8, 7, 12, 0, 0, 0, 0, 0 },
+    .{ 1, 10, 3, 8, 9, 12, 11, 0, 0, 0, 0 },
+    .{ 1, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0 },
+    .{ 1, 2, 3, 4, 5, 6, 7, 10, 9, 0, 0 },
+    .{ 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 0 },
+    .{ 1, 2, 3, 4, 5, 8, 7, 10, 9, 12, 11 },
+};
+
+/// Per data character, the row of weights its elements take.
+const dbar_exp_weight_rows = [10][21]u8{
+    .{ 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    .{ 0, 5, 6, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    .{ 0, 9, 10, 3, 4, 13, 14, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    .{ 0, 17, 18, 3, 4, 13, 14, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    .{ 0, 17, 18, 3, 4, 13, 14, 11, 12, 21, 22, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    .{ 0, 17, 18, 3, 4, 13, 14, 15, 16, 21, 22, 19, 20, 0, 0, 0, 0, 0, 0, 0, 0 },
+    .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0, 0, 0, 0, 0, 0 },
+    .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 17, 18, 15, 16, 0, 0, 0, 0 },
+    .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 17, 18, 19, 20, 21, 22, 0, 0 },
+    .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 11, 12, 17, 18, 15, 16, 21, 22, 19, 20 },
+};
+
+/// The eight element widths (odd and even alternating) of a 12-bit
+/// DataBar Expanded character.
+fn dbarExpChar(v: u32) [8]u8 {
+    const g_sum = [5]u32{ 0, 348, 1388, 2948, 3988 };
+    const t_even = [5]u32{ 4, 20, 52, 104, 204 };
+    const mod_odd = [5]i64{ 12, 10, 8, 6, 4 };
+    const mod_even = [5]i64{ 5, 7, 9, 11, 13 };
+    const wide_odd = [5]i64{ 7, 5, 4, 3, 1 };
+    const wide_even = [5]i64{ 2, 4, 5, 6, 8 };
+    var g: usize = 0;
+    while (g < 4 and v >= g_sum[g + 1]) g += 1;
+    const odd = dbarWidths((v - g_sum[g]) / t_even[g], mod_odd[g], 4, wide_odd[g], false);
+    const even = dbarWidths((v - g_sum[g]) % t_even[g], mod_even[g], 4, wide_even[g], true);
+    var w: [8]u8 = undefined;
+    for (0..4) |k| {
+        w[2 * k] = odd[k];
+        w[2 * k + 1] = even[k];
+    }
+    return w;
+}
+
+/// Digits as a number; null unless all are digits.
+fn digitsValue(s: []const u8) ?u32 {
+    if (s.len == 0 or !allDigits(s)) return null;
+    return std.fmt.parseInt(u32, s, 10) catch null;
+}
+
+/// A YYMMDD date as DataBar Expanded encodes it; null if invalid.
+fn dbarDate(s: []const u8) ?u32 {
+    const yy = digitsValue(s[0..2]) orelse return null;
+    const mm = digitsValue(s[2..4]) orelse return null;
+    const dd = digitsValue(s[4..6]) orelse return null;
+    if (mm == 0 or mm > 12 or dd > 31) return null;
+    return yy * 384 + (mm - 1) * 32 + dd;
+}
+
+/// The encodation method (7.2.5.4, table 10) of element strings: 1 for
+/// (01) first, 3 to 14 for (01) of a GTIN starting with 9 followed by a
+/// weight (310x, 320x; with a date by 11, 13, 15 or 17), a price (392x)
+/// or a price and its currency (393x), else 2.
+fn dbarMethod(d: []const u8) u8 {
+    if (d.len < 16 or !std.mem.startsWith(u8, d, "01")) return 2;
+    if (d.len < 20 or d[2] != '9' or d[16] != '3') return 1;
+    const dated = d.len == 34 and d[26] == '1' and std.mem.indexOfScalar(u8, "1357", d[27]) != null and dbarDate(d[28..34]) != null;
+    if (d.len >= 26 and (d[17] == '1' or d[17] == '2') and d[18] == '0') {
+        const weight = digitsValue(d[20..26]) orelse return 1;
+        if (weight > 99999) return 1;
+        const metric = d[17] == '1';
+        if (d.len == 26) {
+            if (metric) return if (d[19] == '3' and weight <= 32767) 3 else 7;
+            return if ((d[19] == '2' and weight <= 9999) or (d[19] == '3' and weight <= 22767)) 4 else 8;
+        }
+        if (dated) return @as(u8, if (metric) 6 else 7) + (d[27] - '0');
+        return 1;
+    }
+    if (d[17] == '9' and d[19] >= '0' and d[19] <= '3') {
+        if (d[18] == '2') return 5;
+        if (d[18] == '3' and d.len >= 23 and digitsValue(d[20..23]) != null) return 6;
+    }
+    return 1;
+}
+
+/// GS1 DataBar Expanded: the element strings ("(01)98898765432106(3202)
+/// 012345", or unbracketed with GS separating them): the compressed
+/// field of their encodation method, then the general-purpose field.
+fn dbarExpanded(a: Allocator, data: []const u8) Error!Linear {
+    const g = try gs1Parse(a, data);
+    // The data after the implied FNC1, FNC1 as GS.
+    var src: std.ArrayList(u8) = .empty;
+    for (g.syms.items[1..]) |s| try src.append(a, if (s == fnc1) 0x1D else @intCast(s));
+    const d = src.items;
+    if (d.len > 77) return error.TooLong;
+    var bits: BitBuf = .{ .a = a };
+    try bits.put(0, 1); // no composite component
+    const method = dbarMethod(d);
+    if (method != 2) {
+        // The GTIN's check digit, which the reader computes.
+        const gtin = d[2..16];
+        if (!allDigits(gtin) or gs1Check(gtin[0..13]) != gtin[13] - '0') return error.InvalidData;
+    }
+    const read: usize = switch (method) {
+        1 => 16,
+        2 => 0,
+        3, 4 => 26,
+        5 => 20,
+        6 => 23,
+        else => d.len,
+    };
+    for (d[0..read]) |c| if (!std.ascii.isDigit(c)) return error.InvalidData;
+    switch (method) {
+        1 => try bits.put(4, 3),
+        2 => try bits.put(0, 4),
+        3, 4 => try bits.put(4 + @as(u32, method - 3), 4),
+        5 => try bits.put(0x30, 7),
+        6 => try bits.put(0x34, 7),
+        else => try bits.put(56 + @as(u32, method - 7), 7),
+    }
+    // The GTIN's twelve digits after its first (method 1) or after the
+    // 9 the others imply, in threes.
+    if (method == 1) try bits.put(d[2] - '0', 4);
+    if (method != 2) {
+        var i: usize = 3;
+        while (i < 15) : (i += 3) try bits.put(digitsValue(d[i .. i + 3]).?, 10);
+    }
+    switch (method) {
+        3, 4 => {
+            const weight = digitsValue(d[20..26]).?;
+            try bits.put(if (method == 4 and d[19] == '3') weight + 10000 else weight, 15);
+        },
+        5, 6 => {
+            try bits.put(d[19] - '0', 2);
+            if (method == 6) try bits.put(digitsValue(d[20..23]).?, 10);
+        },
+        7...14 => {
+            // The decimal point's position and five digits of weight.
+            try bits.put(@as(u32, d[19] - '0') * 100000 + digitsValue(d[21..26]).?, 20);
+            try bits.put(if (d.len == 34) dbarDate(d[28..34]).? else 38400, 16);
+        },
+        else => {},
+    }
+    var mode: GfMode = .numeric;
+    const last = try gfEncode(&bits, d[read..], &mode);
+    var chars = @max(4, (bits.len() + 11) / 12 + 1);
+    if (last) |c| {
+        const room = 12 * (chars - 1) - bits.len();
+        if (room >= 4 and room <= 6) {
+            try bits.put(c - '0' + 1, 4);
+        } else {
+            try bits.put(11 * (c - '0') + 10 + 8, 7);
+        }
+        chars = @max(4, (bits.len() + 11) / 12 + 1);
+    }
+    if (bits.len() > 21 * 12) return error.TooLong;
+    // Padding (7.2.5.5.4): a numeric latch, then alphanumeric latches.
+    var pad: isize = @intCast(12 * (chars - 1) - bits.len());
+    if (mode == .numeric) {
+        try bits.put(0, 4);
+        pad -= 4;
+    }
+    while (pad > 0) : (pad -= 5) try bits.put(4, 5);
+    // The variable length field (methods 1, 2, 5 and 6): the characters'
+    // parity, and more than 14.
+    const vl: ?usize = switch (method) {
+        1 => 2,
+        2 => 3,
+        5, 6 => 6,
+        else => null,
+    };
+    if (vl) |v| {
+        bits.bits.items[v] = @intCast(chars & 1);
+        bits.bits.items[v + 1] = @intFromBool(chars > 14);
+    }
+
+    const n = bits.len() / 12;
+    var widths: [21][8]u8 = undefined;
+    var sum: u32 = 0;
+    for (0..n) |i| {
+        var v: u32 = 0;
+        for (bits.bits.items[i * 12 ..][0..12]) |b| v = v << 1 | b;
+        widths[i] = dbarExpChar(v);
+        const row: usize = dbar_exp_weight_rows[(n - 2) / 2][i];
+        for (widths[i], 0..) |w, k| sum += w * dbar_exp_weights[row * 8 + k];
+    }
+    const check = dbarExpChar(@intCast(211 * (n + 1 - 4) + sum % 211));
+    const total = n + 1;
+    const blocks = (total + 1) / 2;
+    const e = try a.alloc(u8, blocks * 5 + total * 8 + 4);
+    @memset(e, 0);
+    const seq = dbar_exp_sequences[(total - 2) / 2 + (total & 1) - 1];
+    for (0..blocks) |i| @memcpy(e[21 * i + 10 ..][0..5], &dbar_exp_finders[seq[i] - 1]);
+    @memcpy(e[2..10], &check);
+    for (0..n) |i| {
+        // Characters left of a finder read right to left.
+        if (i % 2 == 1) {
+            @memcpy(e[(i - 1) / 2 * 21 + 23 ..][0..8], &widths[i]);
+        } else for (0..8) |k| {
+            e[i / 2 * 21 + 15 + k] = widths[i][7 - k];
+        }
+    }
+    e[0] = 1;
+    e[1] = 1;
+    e[e.len - 2] = 1;
+    e[e.len - 1] = 1;
+    return dbarLinear(a, e, g.text);
 }
 
 // Postal symbols
@@ -3838,6 +4249,17 @@ fn testModules(a: Allocator, l: Linear) ![]const u8 {
     return out.items;
 }
 
+/// A stacked symbol's rows, each once, with its height after a colon.
+fn testRows(a: Allocator, st: Stacked) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (st.rows, 0..) |row, i| {
+        if (i > 0) try out.append(a, '/');
+        for (row.dark) |d| try out.append(a, if (d) '1' else '0');
+        try out.print(a, ":{d}", .{row.height});
+    }
+    return out.items;
+}
+
 fn testGrid(a: Allocator, m: Matrix) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (0..m.height) |y| {
@@ -3852,6 +4274,10 @@ test "kinds and checksums by their XFA names" {
     try testing.expectEqual(Kind.QRCode, kindFromXfa(" qrcode ").?);
     try testing.expectEqual(Kind.upcAadd5, kindFromXfa("upcAadd5").?);
     try testing.expect(kindFromXfa("nope") == null);
+    try testing.expect(kindFromXfa("rfid") == null);
+    try testing.expectEqual(Kind.rss14Expanded, kindFromXfa("RSS14expanded").?);
+    try testing.expectEqual(UpsMode.secure_symbol, upsModeFromXfa("secureSymbol"));
+    try testing.expectEqual(UpsMode.us_carrier, upsModeFromXfa(""));
     try testing.expectEqual(Checksum.mod10_1_mod11_1, checksumFromXfa("1mod10_1mod11"));
     try testing.expectEqual(Checksum.mod10_2, checksumFromXfa("2MOD10"));
     try testing.expectEqual(Checksum.auto, checksumFromXfa("bogus"));
@@ -4060,18 +4486,82 @@ test "GS1 DataBar" {
     const ltd = (try encode(a, .rss14Limited, "(01)09501101530003", .{})).linear;
     try testing.expectEqualStrings("1011000011001111011010100010010101011101001010010001011011001001110011101", try testModules(a, ltd));
     try testing.expectError(error.InvalidData, encode(a, .rss14Limited, "2001234567890", .{}));
-    const stk = (try encode(a, .rss14Stacked, "0950110153000", .{})).matrix;
-    try testing.expectEqual(@as(u32, 13), stk.height);
-    const g = try testGrid(a, stk);
-    try testing.expectEqualStrings("01000001010000010100011111111001011110110101110010", g[0..50]);
-    try testing.expectEqualStrings("00001100101101101010100001010100100001001010100000", g[5 * 51 ..][0..50]);
-    try testing.expectEqualStrings("10100011011011000101111110000011001110110111001101", g[6 * 51 ..][0..50]);
-    const so = (try encode(a, .rss14StackedOmni, "0950110153000", .{})).matrix;
-    try testing.expectEqual(@as(u32, 69), so.height);
-    const h = try testGrid(a, so);
-    try testing.expectEqualStrings("00001110101111101010100000000100100001001010000000", h[33 * 51 ..][0..50]);
-    try testing.expectEqualStrings("00000101010101010101010101010101010101010101010000", h[34 * 51 ..][0..50]);
-    try testing.expectEqualStrings("00001100100100111010000001010100110001001000110000", h[35 * 51 ..][0..50]);
+    const stk = (try encode(a, .rss14Stacked, "0950110153000", .{})).stacked;
+    try testing.expectEqualStrings("01000001010000010100011111111001011110110101110010:5/" ++
+        "00001100101101101010100001010100100001001010100000:1/" ++
+        "10100011011011000101111110000011001110110111001101:7", try testRows(a, stk));
+    const so = (try encode(a, .rss14StackedOmni, "0950110153000", .{})).stacked;
+    const h = try testRows(a, so);
+    try testing.expectEqual(@as(usize, 5), so.rows.len);
+    try testing.expectEqualStrings("00001110101111101010100000000100100001001010000000:1/" ++
+        "00000101010101010101010101010101010101010101010000:1/" ++
+        "00001100100100111010000001010100110001001000110000:1", h[54 .. 54 + 3 * 53 - 1]);
+    // Expanded: method 1, and the compressed weight and date of method
+    // 12; the same modules from zint.
+    const exp = (try encode(a, .rss14Expanded, "(01)98898765432106(3202)012345(15)991231", .{})).linear;
+    try testing.expectEqualStrings("1001000011000110110111111110000101110000110010100011010000001100010101111110000111010011100000010010100111110111001100011111100001011101100000100100100011110010110001011111111001110001101111010000101", try testModules(a, exp));
+    try testing.expectEqualStrings("(01)98898765432106(3202)012345(15)991231", exp.text[0].text);
+    const gp = (try encode(a, .rss14Expanded, "(10)ABc-12(21)x", .{})).linear;
+    try testing.expectEqualStrings("10001001110000101101111111100001010100010000011000101111110011110101011111000000110111110011010111101110010111001111000111111000010100100000111101001100100110100000010111111110011100111101111101011000100001110110010001111000000101", try testModules(a, gp));
+    try testing.expectError(error.InvalidData, encode(a, .rss14Expanded, "(01)98898765432107", .{}));
+    try testing.expectError(error.InvalidData, encode(a, .rss14Expanded, "(10)A#B", .{}));
+    try testing.expectError(error.TooLong, encode(a, .rss14Expanded, "(10)" ++ @as([60]u8, @splat('A')), .{}));
+}
+
+test "Code 49" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The same rows from zint, between bars a module high.
+    const st = (try encode(a, .code49, "MULTIPLE ROWS IN CODE 49", .{})).stacked;
+    const bar = @as([70]u8, @splat('1')) ++ ":1";
+    try testing.expectEqualStrings(bar ++ "/1011111011001011101011100110000110111101011011111010111101000100001111:10/" ++
+        bar ++ "/1010100001000010001001111000101110100110001111010010001011100011001111:10/" ++
+        bar ++ "/1011001100000101101101110111000010110010110000111011101011110001101111:10/" ++
+        bar ++ "/1010011001100100001111010010001100101011101111110011010001001111101111:10/" ++
+        bar ++ "/1011001111001011101000000101001110111110111010001011010001101111101111:10/" ++ bar, try testRows(a, st));
+    const two = (try encode(a, .code49, "A", .{})).stacked;
+    try testing.expectEqual(@as(usize, 5), two.rows.len);
+    const second = try testRows(a, .{ .width = 70, .rows = two.rows[1..2], .quiet = 0 });
+    try testing.expectEqualStrings("1011100011001001001100111100101110110011110010111011101011000011101111", second[0..70]);
+    try testing.expectError(error.InvalidData, encode(a, .code49, "caf\xe9", .{}));
+    try testing.expectError(error.TooLong, encode(a, .code49, &@as([49]u8, @splat('a')), .{}));
+}
+
+test "MaxiCode" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Row = struct {
+        fn of(m: *const maxicode.Modules, r: usize) [30]u8 {
+            var out: [30]u8 = undefined;
+            for (&out, 0..) |*c, x| c.* = if (m[r * 30 + x]) '1' else '0';
+            return out;
+        }
+        fn dark(m: *const maxicode.Modules) usize {
+            var n: usize = 0;
+            for (m) |d| n += @intFromBool(d);
+            return n;
+        }
+    };
+    // Mode 4; the same modules from zint.
+    const m4 = (try encode(a, .maxicode, "MaxiCode (19 chars)", .{})).maxicode;
+    try testing.expectEqualStrings("000111011111010000001010110111", &Row.of(m4, 0));
+    try testing.expectEqualStrings("101101010001110001000000110110", &Row.of(m4, 1));
+    try testing.expectEqualStrings("000000001000000000001000000010", &Row.of(m4, 16));
+    try testing.expectEqual(@as(usize, 366), Row.dark(m4));
+    // A UPS structured carrier message, mode 2 (zint given its primary
+    // message and the header's version).
+    const ups = "[)>\x1e01\x1d96152382802\x1d840\x1d001\x1d1Z12345678\x1dUPSN\x1e\x04";
+    const m2 = (try encode(a, .upsMaxicode, ups, .{})).maxicode;
+    try testing.expectEqualStrings("110101110110111110111111101111", &Row.of(m2, 0));
+    try testing.expectEqualStrings("010101010111000011011000010010", &Row.of(m2, 1));
+    try testing.expectEqualStrings("110110110001001010100110011001", &Row.of(m2, 2));
+    try testing.expectEqual(@as(usize, 396), Row.dark(m2));
+    // The same data in standardSymbol mode is mode 4: other modules.
+    const s4 = (try encode(a, .upsMaxicode, ups, .{ .ups_mode = .standard_symbol })).maxicode;
+    try testing.expect(!std.mem.eql(bool, m2, s4));
+    try testing.expectError(error.TooLong, encode(a, .maxicode, &@as([140]u8, @splat('a')), .{}));
 }
 
 test "hostile input" {
@@ -4112,6 +4602,11 @@ test "hostile input" {
                     try testing.expect(l.guard.len == 0 or l.guard.len == (l.widths.len + 1) / 2);
                 },
                 .matrix => |m| try testing.expectEqual(@as(usize, m.width) * m.height, m.dark.len),
+                .stacked => |st| for (st.rows) |row| {
+                    try testing.expectEqual(@as(usize, st.width), row.dark.len);
+                    try testing.expect(row.height >= 1);
+                },
+                .maxicode => {},
                 .postal => |p| for (p.bars) |bar| try testing.expect(bar.top >= 0 and bar.top < bar.bottom and bar.bottom <= 1),
             }
         }
