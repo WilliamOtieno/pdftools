@@ -59,8 +59,9 @@ for t in "${targets[@]}"; do
 	dir=$stage/$name
 	mkdir -p "$dir"
 	cp LICENSE README.md "$stage/THIRD_PARTY_LICENSES" "$dir/"
+	# install, not cp: binaries from a workflow artifact have lost their mode.
 	if [[ $t == windows-* ]]; then
-		cp "$release/$t/pdftools.exe" "$dir/"
+		install -m 755 "$release/$t/pdftools.exe" "$dir/pdftools.exe"
 		(cd "$stage" && zip -qrX "../$name.zip" "$name")
 	else
 		install -m 755 "$release/$t/pdftools" "$dir/pdftools"

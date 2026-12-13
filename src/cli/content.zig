@@ -31,12 +31,13 @@ pub const usage =
     \\its own font when that can draw every new character; otherwise it
     \\switches to the closest standard font (Helvetica, Times or Courier),
     \\scaled to the line's width. The content of form XObjects is not edited.
-;
+    \\
+++ common.password_help;
 
 pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
     var output: ?[]const u8 = null;
-    var password: ?[]const u8 = null;
+    var password: common.Secret = .{ .name = "--password", .aliases = &.{"--pw"} };
     var page: usize = 1;
     var json = false;
     const Edit = enum { none, delete, move, transform, set_text };
@@ -46,6 +47,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var new_text: []const u8 = "";
     var opts: pc.SetTextOptions = .{};
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--page") or common.eql(f, "-p")) {
@@ -54,8 +56,6 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             if (page == 0) return ctx.fail("content: pages are numbered from 1", .{});
         } else if (common.eql(f, "--json")) {
             json = true;
-        } else if (common.eql(f, "--password") or common.eql(f, "--pw")) {
-            password = try a.value(ctx, f);
         } else if (common.eql(f, "--delete")) {
             edit = .delete;
             ids = try a.value(ctx, f);
@@ -89,7 +89,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     if (edit != .none and output == null) return ctx.fail("content: editing needs -o out.pdf", .{});
     if (edit == .none and output != null) return ctx.fail("content: -o is for edits (--delete, --move, --transform, --set-text)", .{});
 
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     const count = try doc.pageCount();
     if (page > count) return ctx.fail("content: page {d} out of range (document has {d} pages)", .{ page, count });

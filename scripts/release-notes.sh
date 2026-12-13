@@ -32,8 +32,8 @@ fi
 echo
 echo 'Or download an archive below. SHA256SUMS has their checksums, and SHA256SUMS.asc is its'
 echo "signature with the repositories' signing key ($site/pdftools.asc)."
-echo "This checks that a file was built by this repository's workflows:"
+echo "This checks that a file was built by this repository's release workflow:"
 echo
 echo '```sh'
-echo 'gh attestation verify FILE --repo WilliamOtieno/pdftools'
+echo 'gh attestation verify FILE --repo WilliamOtieno/pdftools --signer-workflow WilliamOtieno/pdftools/.github/workflows/release.yml'
 echo '```'
