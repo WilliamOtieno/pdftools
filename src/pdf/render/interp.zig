@@ -2,6 +2,20 @@
 //! images, shadings, patterns, form XObjects, transparency groups, soft
 //! masks, optional content and annotation appearances.
 //!
+//! Transparency (ISO 32000-2 11): the page is an isolated group, composited
+//! over the background at the end. Groups blend in their colour space
+//! (blendspace.zig): the page group's /CS when the page uses transparency
+//! (as Ghostscript decides), an isolated group's /CS, the parent's space
+//! for non-isolated groups. A group is painted offscreen only when that
+//! changes the result: when it is composited with alpha, a blend mode or a
+//! soft mask, is a knockout group or an element of one, blends in another
+//! space than its parent, or blends its contents with something other than
+//! a transparent backdrop. Non-isolated groups start from their backdrop,
+//! which is removed again when they are composited. Text objects (/TK) and
+//! paths both filled and stroked are knockout groups painted in place
+//! (against a snapshot of what was below them) when transparency is in
+//! effect.
+//!
 //! Errors in one operator (a bad image, a broken font, a malformed
 //! operand) are reported as warnings and skip that operator; only running
 //! out of memory aborts the page.
@@ -27,6 +41,8 @@ const Rgba = canvas.Rgba;
 const BlendMode = canvas.BlendMode;
 const color = @import("color.zig");
 const ColorSpace = color.ColorSpace;
+const blendspace = @import("blendspace.zig");
+const Space = blendspace.Space;
 const shading = @import("shading.zig");
 const imagedec = @import("imagedec.zig");
 const font_mod = @import("font.zig");
@@ -42,6 +58,15 @@ const max_depth = 24;
 /// page stops drawing, with a warning, once it has run `Options.max_ops`
 /// operators or interpreted this many bytes of content.
 const max_content_bytes = 256 << 20;
+/// Offscreen bitmaps of transparency groups and soft masks alive at once;
+/// beyond it groups are drawn without their offscreen, with a warning.
+const max_group_bytes = 1 << 30;
+
+const srgb_space: Space = .srgb_space;
+/// Blending spaces with conversion grids, per document (device and ICC
+/// spaces) and per page (CIE-based spaces); more blend in the parent's
+/// space, with a warning.
+const max_spaces = 32;
 
 pub const Options = struct {
     /// Device pixels per PDF unit (dpi / 72).
@@ -116,6 +141,13 @@ pub const Renderer = struct {
     decoded: std.AutoHashMapUnmanaged(usize, document.Error![]const u8) = .empty,
     /// ICC profiles, Default* spaces and the output intent (in the arena).
     cms: color.Cms = .{},
+    /// What resource dictionaries use of transparency, by address.
+    scans: std.AutoHashMapUnmanaged(usize, Scan) = .empty,
+    /// Blending spaces of device and ICC colour spaces (which live as long
+    /// as the renderer), with their conversion grids.
+    spaces: std.AutoHashMapUnmanaged(usize, *Space) = .empty,
+    /// Bytes of group and soft mask bitmaps alive (max_group_bytes).
+    group_bytes: u64 = 0,
 
     pub fn init(gpa: Allocator, doc: *Document, opts: Options) Renderer {
         return .{
@@ -178,9 +210,10 @@ pub const Renderer = struct {
         try color.loadOutputIntent(.{ .doc = doc, .arena = r.arena(), .cms = &r.cms, .keep = r.arena() }, page);
 
         const rect: IRect = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(g.width), .y1 = @intCast(g.height) };
+        // The page group is isolated: its contents composite with a
+        // transparent backdrop, and the result over the background.
         var bm = try Bitmap.init(r.gpa, rect);
         errdefer bm.deinit(r.gpa);
-        if (r.opts.background) |bg| bm.fill(.{ bg[0], bg[1], bg[2], 255 });
 
         var page_arena: std.heap.ArenaAllocator = .init(r.gpa);
         defer page_arena.deinit();
@@ -198,6 +231,40 @@ pub const Renderer = struct {
         defer it.deinit();
         const resources = (try doc.pageAttr(page, "Resources")) orelse Object.null;
         const res_dict = (try doc.resolve(resources)).asDict();
+        // A page group in another space than sRGB.
+        var group_bm: ?Bitmap = null;
+        var group_bytes: u64 = 0;
+        defer if (group_bm) |*b| {
+            it.endTextKnockout();
+            b.deinit(r.gpa);
+            r.group_bytes -= group_bytes;
+        };
+        // A page /Group applies only to pages that use transparency, as in
+        // Ghostscript. Only blend modes see the difference between the
+        // background and the page group's transparent backdrop: other
+        // pages are drawn on the background directly.
+        const scan = it.pageScan(page, res_dict) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => Scan{ .blend = true, .transparency = true },
+        };
+        const page_space = if (!scan.transparency) null else it.pageGroupSpace(page, res_dict) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+        it.page_transparent = scan.blend or page_space != null;
+        if (!it.page_transparent) if (r.opts.background) |bg| bm.fill(.{ bg[0], bg[1], bg[2], 255 });
+        if (page_space) |sp| {
+            group_bytes = Bitmap.bytesFor(rect, sp.n, 0);
+            if (r.group_bytes + group_bytes <= max_group_bytes) {
+                group_bm = try Bitmap.initSpace(r.gpa, rect, sp.n, sp.subtractive);
+                r.group_bytes += group_bytes;
+                it.target = &group_bm.?;
+                it.space = sp;
+            } else {
+                group_bytes = 0;
+                r.warn("the page group is too large to blend in its colour space; blended in sRGB", .{});
+            }
+        }
         const data = doc.pageContents(page) catch |err| blk: {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             r.warn("page {d}: cannot decode the content stream ({s})", .{ index + 1, @errorName(err) });
@@ -209,6 +276,13 @@ pub const Renderer = struct {
             error.OutOfMemory => return error.OutOfMemory,
             else => r.warn("page {d}: annotations: {s}", .{ index + 1, @errorName(err) }),
         };
+        it.endTextKnockout();
+        if (group_bm) |*pb| {
+            const sp = it.space;
+            var white: ?[4]f32 = null;
+            if (r.opts.background) |bg| white = sp.fromSrgb(.{ @as(f32, @floatFromInt(bg[0])) / 255, @as(f32, @floatFromInt(bg[1])) / 255, @as(f32, @floatFromInt(bg[2])) / 255 });
+            canvas.flatten(&bm, pb, white, .{ .ctx = sp, .func = toSrgbConv });
+        } else if (it.page_transparent) if (r.opts.background) |bg| canvas.flattenRgb(&bm, bg);
         return bm;
     }
 
@@ -249,6 +323,59 @@ pub const Renderer = struct {
     }
 };
 
+/// What a resource dictionary (with the forms, patterns and Type 3 fonts it
+/// refers to) uses of transparency.
+const Scan = struct {
+    /// Blend modes other than Normal.
+    blend: bool = false,
+    /// Anything transparent: constant alpha below 1, blend modes, soft
+    /// masks, transparency groups, images with soft masks.
+    transparency: bool = false,
+};
+
+fn toSrgbConv(ctx: *const anyopaque, in: [4]f32) [4]f32 {
+    const sp: *const Space = @ptrCast(@alignCast(ctx));
+    const rgb = sp.toSrgb(&in);
+    return .{ rgb[0], rgb[1], rgb[2], 0 };
+}
+
+/// Converts colours between two blending spaces.
+const SpaceConv = struct {
+    from: *const Space,
+    to: *const Space,
+
+    fn func(ctx: *const anyopaque, in: [4]f32) [4]f32 {
+        const c: *const SpaceConv = @ptrCast(@alignCast(ctx));
+        return c.to.fromSpace(c.from, &in);
+    }
+
+    fn convert(c: *const SpaceConv) canvas.Convert {
+        return .{ .ctx = c, .func = func };
+    }
+};
+
+fn srgbToSpace(ctx: *const anyopaque, in: [4]f32) [4]f32 {
+    const sp: *const Space = @ptrCast(@alignCast(ctx));
+    return sp.fromSrgbFast(.{ in[0], in[1], in[2] });
+}
+
+fn spaceLuminosity(ctx: *const anyopaque, comps: []const f32) f32 {
+    const sp: *const Space = @ptrCast(@alignCast(ctx));
+    return sp.luminosity(comps);
+}
+
+fn nativeImage(ctx: *const anyopaque, cs: *const ColorSpace, comps: []const f32) [4]f32 {
+    const sp: *const Space = @ptrCast(@alignCast(ctx));
+    return sp.fromColorFast(cs, comps, .relative);
+}
+
+/// The parsed /Group of a form XObject or page.
+const GroupInfo = struct {
+    isolated: bool = false,
+    knockout: bool = false,
+    cs: ?*const ColorSpace = null,
+};
+
 // Graphics state
 
 const RcMask = struct {
@@ -275,11 +402,33 @@ const Paint = struct {
     comps: [color.max_components]f32 = @splat(0),
     rgb: [3]u8 = .{ 0, 0, 0 },
     pattern: ?*Pattern = null,
+    intent: color.Intent = .relative,
+    /// The colour in the blending space `native_space` (a cache).
+    native: [4]f32 = .{ 0, 0, 0, 0 },
+    native_space: ?*const Space = null,
 
     fn update(p: *Paint, intent: color.Intent) void {
+        p.native_space = null;
+        p.intent = intent;
         if (p.cs.family == .pattern and p.cs.base == null) return;
         const rgb = p.cs.toRgbIntent(p.comps[0..@max(p.cs.n, 1)], intent);
         p.rgb = .{ toByte(rgb[0]), toByte(rgb[1]), toByte(rgb[2]) };
+    }
+
+    /// The colour in a blending space.
+    fn inSpace(p: *const Paint, sp: *const Space) [4]f32 {
+        if (p.native_space == sp) return p.native;
+        const c = sp.fromColor(p.cs, p.comps[0..@max(p.cs.n, 1)], p.intent);
+        const mp: *Paint = @constCast(p);
+        mp.native = c;
+        mp.native_space = sp;
+        return c;
+    }
+
+    /// The paint as a solid source for a bitmap blending in `sp`.
+    fn source(p: *const Paint, sp: *const Space) canvas.Source {
+        if (sp.srgb) return .{ .solid = .{ p.rgb[0], p.rgb[1], p.rgb[2], 255 } };
+        return .{ .color = .{ .c = p.inSpace(sp) } };
     }
 };
 
@@ -308,6 +457,15 @@ const GState = struct {
     blend: BlendMode = .normal,
     soft_mask: ?*RcSoftMask = null,
     intent: color.Intent = .relative,
+    /// The alpha source flag: soft mask and constant alpha are shape.
+    ais: bool = false,
+    /// The text knockout flag.
+    text_knockout: bool = true,
+
+    /// Whether painting with this state can show through or blend.
+    fn transparent(gs: *const GState) bool {
+        return gs.fill_alpha < 1 or gs.stroke_alpha < 1 or gs.blend != .normal or gs.soft_mask != null;
+    }
 };
 
 fn cellIndex(v: f64) i64 {
@@ -326,6 +484,22 @@ const Interp = struct {
     /// Page-lifetime allocations (parsed operands, colour spaces, ...).
     arena: Allocator,
     target: *Bitmap,
+    /// The blending space of `target`.
+    space: *const Space = &srgb_space,
+    /// The page is drawn on a transparent backdrop and composited over the
+    /// background at the end (it has blend modes, or a page group).
+    page_transparent: bool = false,
+    /// The target on which a text object's knockout group began (/TK),
+    /// and the nesting depth of the content that began it.
+    text_ko: ?*Bitmap = null,
+    text_ko_depth: usize = 0,
+    /// Axial and radial shading colours in blending spaces, by shading
+    /// and space.
+    shade_luts: std.AutoHashMapUnmanaged([2]usize, []const [4]f32) = .empty,
+    /// Blending spaces of CIE-based colour spaces (see `spaceFor`).
+    page_spaces: std.AutoHashMapUnmanaged(usize, *Space) = .empty,
+    /// Parsed /Group dictionaries, by address.
+    groups: std.AutoHashMapUnmanaged(usize, ?GroupInfo) = .empty,
     gs: GState,
     stack: std.ArrayList(GState) = .empty,
     path: geom.Path,
@@ -352,6 +526,7 @@ const Interp = struct {
     over_budget: bool = false,
 
     fn deinit(it: *Interp) void {
+        it.endTextKnockout();
         it.resetState();
         it.stack.deinit(it.r.gpa);
         it.path.deinit();
@@ -421,7 +596,203 @@ const Interp = struct {
             .blend = it.gs.blend,
             .clip = if (it.gs.clip_mask) |m| &m.mask else null,
             .soft_mask = if (it.gs.soft_mask) |m| &m.sm else null,
+            .ais = it.gs.ais,
         };
+    }
+
+    /// The blending space of a colour space (null if it can't be one), with
+    /// its conversion grid. Device and ICC spaces are kept for the
+    /// renderer's lifetime, others (CIE-based) for the page.
+    fn spaceFor(it: *Interp, cs: *const ColorSpace) Allocator.Error!?*const Space {
+        const r = it.r;
+        const sp = Space.init(cs) orelse return null;
+        if (sp.srgb) return &srgb_space;
+        const key: ?usize = switch (cs.family) {
+            .icc => @intFromPtr(cs.icc.?),
+            .gray => if (cs == &ColorSpace.gray) 1 else null,
+            .cmyk => if (cs == &ColorSpace.cmyk) 2 else null,
+            else => null,
+        };
+        const map = if (key != null) &r.spaces else &it.page_spaces;
+        const where = if (key != null) r.arena() else it.arena;
+        const k = key orelse @intFromPtr(cs);
+        if (map.get(k)) |c| return c;
+        if (map.count() >= max_spaces) {
+            r.warn("too many transparency group colour spaces; some groups blend in their parent's space", .{});
+            return null;
+        }
+        const out = try where.create(Space);
+        out.* = sp;
+        try out.ensureGrid(where);
+        if (cs.icc) |ic| out.table = try ic.table(&r.cms, r.arena(), .relative);
+        try map.put(where, k, out);
+        return out;
+    }
+
+    // Transparency
+
+    /// What `res` and everything it refers to uses of transparency.
+    fn scanResources(it: *Interp, res: ?*Dict) document.Error!Scan {
+        return it.scanDepth(res, 0);
+    }
+
+    fn scanDepth(it: *Interp, res_in: ?*Dict, depth: usize) document.Error!Scan {
+        const res = res_in orelse return .{};
+        if (depth > 12) return .{};
+        const r = it.r;
+        const doc = it.doc;
+        const key = @intFromPtr(res);
+        if (r.scans.get(key)) |sc| return sc;
+        // Provisional entry: cycles end here.
+        try r.scans.put(r.arena(), key, .{});
+        var sc: Scan = .{};
+        if (try doc.getDict(res, "ExtGState")) |egs| for (egs.entries.items) |e| {
+            const g = (try doc.resolve(e.value)).asDict() orelse continue;
+            if (try doc.getNumber(g, "CA")) |v| if (v < 1) {
+                sc.transparency = true;
+            };
+            if (try doc.getNumber(g, "ca")) |v| if (v < 1) {
+                sc.transparency = true;
+            };
+            if (try doc.getObj(g, "BM")) |bm| {
+                const bn: ?[]const u8 = switch (bm) {
+                    .name => |n| n,
+                    .array => |a| if (a.items.len > 0) (try doc.resolve(a.items[0])).asName() else null,
+                    else => null,
+                };
+                if (bn) |n| if ((BlendMode.fromName(n) orelse .normal) != .normal) {
+                    sc.blend = true;
+                    sc.transparency = true;
+                };
+            }
+            if (try doc.getDict(g, "SMask")) |_| sc.transparency = true;
+        };
+        if (try doc.getDict(res, "XObject")) |xd| for (xd.entries.items) |e| {
+            const xs = (try doc.resolve(e.value)).asStream() orelse continue;
+            const st = (try doc.getName(xs.dict, "Subtype")) orelse continue;
+            if (eq(st, "Image")) {
+                if (xs.dict.get("SMask") != null or xs.dict.get("SMaskInData") != null) sc.transparency = true;
+            } else if (eq(st, "Form")) {
+                if (try doc.getDict(xs.dict, "Group")) |_| sc.transparency = true;
+                const sub = try it.scanDepth(try doc.getDict(xs.dict, "Resources"), depth + 1);
+                sc.blend = sc.blend or sub.blend;
+                sc.transparency = sc.transparency or sub.transparency;
+            }
+        };
+        // Type 3 glyphs draw in the content that shows them; tiling
+        // patterns are groups of their own, so only their transparency
+        // counts.
+        if (try doc.getDict(res, "Font")) |fd| for (fd.entries.items) |e| {
+            const f = (try doc.resolve(e.value)).asDict() orelse continue;
+            const sub = try it.scanDepth(try doc.getDict(f, "Resources"), depth + 1);
+            sc.blend = sc.blend or sub.blend;
+            sc.transparency = sc.transparency or sub.transparency;
+        };
+        if (try doc.getDict(res, "Pattern")) |pd| for (pd.entries.items) |e| {
+            const pv = try doc.resolve(e.value);
+            const pdict = pv.asDict() orelse continue;
+            const sub = try it.scanDepth(try doc.getDict(pdict, "Resources"), depth + 1);
+            sc.transparency = sc.transparency or sub.transparency;
+        };
+        try r.scans.put(r.arena(), key, sc);
+        return sc;
+    }
+
+    /// The parsed /Group of a form or page; null unless it is a
+    /// transparency group.
+    fn groupInfo(it: *Interp, grp: *Dict) anyerror!?GroupInfo {
+        if (it.groups.get(@intFromPtr(grp))) |gi| return gi;
+        const gi = try it.parseGroup(grp);
+        try it.groups.put(it.arena, @intFromPtr(grp), gi);
+        return gi;
+    }
+
+    fn parseGroup(it: *Interp, grp: *Dict) anyerror!?GroupInfo {
+        const doc = it.doc;
+        const sn = (try doc.getName(grp, "S")) orelse return null;
+        if (!eq(sn, "Transparency")) return null;
+        var gi: GroupInfo = .{
+            .isolated = (try doc.getBool(grp, "I")) orelse false,
+            .knockout = (try doc.getBool(grp, "K")) orelse false,
+        };
+        if (grp.get("CS")) |cso| {
+            gi.cs = color.loadCtx(it.colorCtx(), cso, it.resources) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => null,
+            };
+        }
+        return gi;
+    }
+
+    /// The page group's blending space when it isn't sRGB. As in
+    /// Ghostscript, the page's /Group applies only when the page uses
+    /// transparency.
+    /// What the page (with its annotations) uses of transparency.
+    fn pageScan(it: *Interp, page: *Dict, res: ?*Dict) document.Error!Scan {
+        var sc = try it.scanResources(res);
+        if (!it.r.opts.annotations) return sc;
+        const annots = (try it.doc.getArray(page, "Annots")) orelse return sc;
+        for (annots.items) |ao| {
+            const a = (try it.doc.resolve(ao)).asDict() orelse continue;
+            if (try it.doc.getNumber(a, "CA")) |v| if (v < 1) {
+                sc.transparency = true;
+            };
+            const ap = (try it.doc.getDict(a, "AP")) orelse continue;
+            const n = (try it.doc.resolve(ap.get("N") orelse continue)).asStream() orelse continue;
+            if (try it.doc.getDict(n.dict, "Group")) |_| sc.transparency = true;
+            const sub = try it.scanResources(try it.doc.getDict(n.dict, "Resources"));
+            sc.transparency = sc.transparency or sub.transparency;
+            sc.blend = sc.blend or sub.blend;
+        }
+        return sc;
+    }
+
+    /// The page group's blending space when it isn't sRGB (for a page
+    /// that uses transparency).
+    fn pageGroupSpace(it: *Interp, page: *Dict, res: ?*Dict) anyerror!?*const Space {
+        const grp = (try it.doc.getDict(page, "Group")) orelse return null;
+        const saved = it.resources;
+        it.resources = res;
+        defer it.resources = saved;
+        const gi = (try it.groupInfo(grp)) orelse return null;
+        const sp = (try it.spaceFor(gi.cs orelse return null)) orelse return null;
+        return if (sp.srgb) null else sp;
+    }
+
+    /// Begin a non-isolated knockout group painted in place on the target:
+    /// until `endKnockout`, objects composite with the target as it is now
+    /// rather than with each other. False if the target already knocks
+    /// out.
+    fn beginKnockout(it: *Interp) Allocator.Error!bool {
+        if (it.target.knockout != null) return false;
+        const snap = try it.gpa().create(canvas.Snapshot);
+        errdefer it.gpa().destroy(snap);
+        snap.* = try canvas.Snapshot.init(it.gpa(), it.target);
+        it.target.knockout = .{ .snapshot = snap };
+        return true;
+    }
+
+    fn endKnockout(it: *Interp, target: *Bitmap) void {
+        const kb = target.knockout orelse return;
+        if (kb != .snapshot) return;
+        kb.snapshot.deinit();
+        it.gpa().destroy(kb.snapshot);
+        target.knockout = null;
+    }
+
+    fn endTextKnockout(it: *Interp) void {
+        if (it.text_ko) |t| it.endKnockout(t);
+        it.text_ko = null;
+    }
+
+    /// A text object is a knockout group (/TK, 9.3.8): it matters only
+    /// once glyphs are painted with transparency.
+    fn textKnockout(it: *Interp) Allocator.Error!void {
+        if (it.text_ko != null or !it.gs.text_knockout or !it.gs.transparent()) return;
+        if (try it.beginKnockout()) {
+            it.text_ko = it.target;
+            it.text_ko_depth = it.depth;
+        }
     }
 
     // Content streams
@@ -445,6 +816,9 @@ const Interp = struct {
         const base_stack = it.stack.items.len;
         const base_mc = it.mc_hidden.items.len;
         const base_hidden = it.hidden_count;
+        // A text object left open ends with its content stream.
+        const outer_ko = it.text_ko;
+        defer if (outer_ko == null and it.text_ko != null) it.endTextKnockout();
         var ops = content.Iterator.init(it.arena, data);
         defer ops.deinit();
         while (!it.over_budget) {
@@ -800,6 +1174,8 @@ const Interp = struct {
             }
         }
         if (try doc.getName(d, "RI")) |v| it.applyIntent(color.Intent.fromName(v));
+        if (try doc.getBool(d, "AIS")) |v| it.gs.ais = v;
+        if (try doc.getBool(d, "TK")) |v| it.gs.text_knockout = v;
         if (try doc.getNumber(d, "CA")) |v| it.gs.stroke_alpha = std.math.clamp(v, 0, 1);
         if (try doc.getNumber(d, "ca")) |v| it.gs.fill_alpha = std.math.clamp(v, 0, 1);
         if (try doc.getObj(d, "BM")) |bm| {
@@ -834,34 +1210,54 @@ const Interp = struct {
         if (it.depth >= max_depth) return;
         const g = (try doc.getStream(smd, "G")) orelse return;
         const s_name = (try doc.getName(smd, "S")) orelse "Luminosity";
-        const use_alpha = std.mem.eql(u8, s_name, "Alpha");
-        var bc: [3]u8 = .{ 0, 0, 0 };
-        // Backdrop colour in the group's colour space.
-        if (!use_alpha) {
-            if (try doc.getArray(smd, "BC")) |arr| {
-                var cs: *const ColorSpace = &ColorSpace.gray;
-                if (try doc.getDict(g.dict, "Group")) |grp| {
-                    if (grp.get("CS")) |cso| cs = color.loadCtx(it.colorCtx(), cso, it.resources) catch |err| switch (err) {
-                        error.OutOfMemory => return err,
-                        else => cs,
-                    };
-                }
-                var comps: [color.max_components]f32 = @splat(0);
-                for (arr.items, 0..) |o, i| if (i < comps.len) {
-                    comps[i] = @floatCast((try doc.resolve(o)).asNumber() orelse 0);
-                };
-                const rgb = cs.toRgbIntent(comps[0..@max(cs.n, 1)], it.gs.intent);
-                bc = .{ toByte(rgb[0]), toByte(rgb[1]), toByte(rgb[2]) };
-            }
-        }
+        const use_alpha = eq(s_name, "Alpha");
+        // The mask group blends in its /CS (the current space without one).
+        var gi: GroupInfo = .{};
+        if (try doc.getDict(g.dict, "Group")) |grp| gi = (try it.groupInfo(grp)) orelse .{};
+        var sp = it.space;
+        if (gi.cs) |cs| if (try it.spaceFor(cs)) |gsp| {
+            sp = gsp;
+        };
+        // Luminosity masks: the group is composited over an opaque backdrop
+        // of colour /BC (black by default) and its luminosity taken.
+        var bc = sp.black();
+        if (!use_alpha) if (try doc.getArray(smd, "BC")) |arr| if (arr.items.len >= sp.n) {
+            for (0..sp.n) |i| bc[i] = @floatCast(std.math.clamp((try doc.resolve(arr.items[i])).asNumber() orelse 0, 0, 1));
+        };
         // Render the group in the current coordinate system, over the
-        // current clip bounds.
-        const bounds = it.gs.clip_rect;
-        var bm = try Bitmap.init(it.gpa(), bounds);
-        defer bm.deinit(it.gpa());
-        try it.renderGroupInto(&bm, g, it.gs.ctm, true);
-        var mask = try canvas.luminosityMask(it.gpa(), &bm, bc, use_alpha);
+        // current clip bounds and the group's BBox (outside it the mask is
+        // `outside` below).
+        var bounds = it.gs.clip_rect;
+        if (try doc.getRect(g.dict, "BBox")) |b| {
+            const r = geom.Rect{ .x0 = b[0], .y0 = b[1], .x1 = b[2], .y1 = b[3] };
+            bounds = bounds.intersect(IRect.fromRect(r.transform((try it.formMatrix(g.dict)).mul(it.gs.ctm))));
+        }
+        const bytes = Bitmap.bytesFor(bounds, sp.n, 0);
+        if (it.r.group_bytes + bytes > max_group_bytes) {
+            it.r.warn("a soft mask needs too much memory; ignored", .{});
+            return;
+        }
+        var bm = try Bitmap.initSpace(it.gpa(), bounds, sp.n, sp.subtractive);
+        it.r.group_bytes += bytes;
+        defer {
+            bm.deinit(it.gpa());
+            it.r.group_bytes -= bytes;
+        }
+        const backdrop: canvas.Color = .{ .c = bc, .a = 1 };
+        // A non-isolated luminosity group blends with its backdrop.
+        const opaque_start = !use_alpha and !gi.isolated;
+        if (opaque_start) bm.fillColor(backdrop);
+        if (gi.knockout) bm.knockout = if (opaque_start) .{ .solid = backdrop } else .transparent;
+        {
+            const saved_space = it.space;
+            it.space = sp;
+            defer it.space = saved_space;
+            try it.renderGroupInto(&bm, g, it.gs.ctm, true);
+        }
+        var mask = try canvas.maskFromGroup(it.gpa(), &bm, bc, if (use_alpha) null else .{ .ctx = sp, .func = spaceLuminosity });
         errdefer mask.deinit(it.gpa());
+        // Outside the group: the backdrop's luminosity, or no alpha.
+        var outside: u8 = if (use_alpha) 0 else toByte(sp.luminosity(&bc));
         // Transfer function.
         if (try doc.getObj(smd, "TR")) |tro| {
             if (!tro.isName("Identity")) {
@@ -873,10 +1269,10 @@ const Interp = struct {
                         lut[i] = toByte(std.math.clamp(out[0], 0, 1));
                     }
                     for (mask.data) |*v| v.* = lut[v.*];
+                    outside = lut[outside];
                 } else |_| {}
             }
         }
-        const outside: u8 = if (use_alpha) 0 else @intCast((@as(u32, bc[0]) * 77 + @as(u32, bc[1]) * 151 + @as(u32, bc[2]) * 28 + 128) >> 8);
         const rc = try it.gpa().create(RcSoftMask);
         rc.* = .{ .refs = 1, .sm = .{ .mask = mask, .outside = outside } };
         if (it.gs.soft_mask) |m| it.releaseSoftMask(m);
@@ -891,6 +1287,11 @@ const Interp = struct {
             it.pending_clip = null;
         }
         if (!it.hidden() and !it.path.isEmpty()) {
+            // Filled and stroked with transparency: a knockout group, so
+            // the stroke doesn't show the fill through (11.7.4.4).
+            const ko = fill and do_stroke and it.gs.transparent() and try it.beginKnockout();
+            const target = it.target;
+            defer if (ko) it.endKnockout(target);
             if (fill) try it.fillPath(&it.path, it.gs.ctm, rule, &it.gs.fill, it.gs.fill_alpha);
             if (do_stroke) try it.strokePath(&it.path);
         }
@@ -904,7 +1305,7 @@ const Interp = struct {
         const r = it.r;
         // Prepare the paint first: tiling patterns render their cell with
         // the rasterizer.
-        var src: canvas.Source = .{ .solid = .{ paint.rgb[0], paint.rgb[1], paint.rgb[2], 255 } };
+        var src: canvas.Source = paint.source(it.space);
         var shader_storage: ShaderStorage = undefined;
         var tile_bm: ?Bitmap = null;
         defer if (tile_bm) |*b| b.deinit(it.gpa());
@@ -920,8 +1321,8 @@ const Interp = struct {
                         mesh = sh;
                         mesh_m = pm;
                     } else {
-                        shader_storage = .{ .shade = .{ .sh = sh, .inv = inv } };
-                        src = .{ .shader = .{ .ctx = &shader_storage.shade, .shadeFn = ShadingShader.shade } };
+                        shader_storage = .{ .shade = try it.shadingShader(sh, inv, true) };
+                        src = .{ .shader = shader_storage.shade.shader() };
                     }
                 },
                 .tiling => {
@@ -929,7 +1330,7 @@ const Interp = struct {
                     tile_bm = t.bitmap;
                     shader_storage = .{ .tile = t.shader };
                     shader_storage.tile.tile = &tile_bm.?;
-                    src = .{ .shader = .{ .ctx = &shader_storage.tile, .shadeFn = TileShader.shade } };
+                    src = .{ .shader = shader_storage.tile.shader() };
                 },
             }
         } else if (paint.cs.family == .pattern) {
@@ -1053,6 +1454,7 @@ const Interp = struct {
     }
 
     fn endText(it: *Interp) anyerror!void {
+        if (it.text_ko != null and it.text_ko_depth == it.depth) it.endTextKnockout();
         if (it.text_clip_pending) {
             it.text_clip_pending = false;
             // Clip to the union of the glyphs of the clipping text modes
@@ -1093,6 +1495,7 @@ const Interp = struct {
         const th = gs.hscale;
         const mode = gs.render_mode;
         if (mode >= 4) it.text_clip_pending = true;
+        if (!it.hidden() and mode != 3 and mode != 7) try it.textKnockout();
         var pos: usize = 0;
         var count: usize = 0;
         while (f.nextCode(bytes, &pos)) |code| {
@@ -1127,6 +1530,9 @@ const Interp = struct {
         const do_stroke = mode == 1 or mode == 2 or mode == 5 or mode == 6;
         const do_clip = mode >= 4;
         const dev = gm.mul(it.gs.ctm);
+        const ko = do_fill and do_stroke and it.gs.transparent() and try it.beginKnockout();
+        const target = it.target;
+        defer if (ko) it.endKnockout(target);
         if (do_fill) {
             // Skip glyphs entirely outside the clip box.
             const bb = path.bounds().transform(dev);
@@ -1289,11 +1695,11 @@ const Interp = struct {
         const m = try it.formMatrix(s.dict);
         const res = (try doc.getDict(s.dict, "Resources")) orelse it.resources;
         const bbox = try doc.getRect(s.dict, "BBox");
-        // Transparency groups with effects are painted through an offscreen.
         if (try doc.getDict(s.dict, "Group")) |grp| {
-            const is_tr = if (try doc.getName(grp, "S")) |sn| eq(sn, "Transparency") else false;
-            if (is_tr and (it.gs.fill_alpha < 1 or it.gs.blend != .normal or it.gs.soft_mask != null)) {
-                return it.drawGroup(s, m.mul(it.gs.ctm), bbox);
+            if (try it.groupInfo(grp)) |gi| {
+                if (try it.groupSpace(gi, res)) |sp| {
+                    if (try it.drawGroup(s, m.mul(it.gs.ctm), bbox, gi, sp, res)) return;
+                }
             }
         }
         try it.save();
@@ -1313,19 +1719,76 @@ const Interp = struct {
         try it.runContent(data, res);
     }
 
-    /// Render a transparency group offscreen and composite it with the
-    /// current alpha, blend mode and soft mask.
-    fn drawGroup(it: *Interp, s: *Stream, ctm: Matrix, bbox: ?[4]f64) anyerror!void {
+    /// The blending space of a transparency group that must be painted
+    /// offscreen, or null when painting its objects directly onto the
+    /// target gives the same result.
+    fn groupSpace(it: *Interp, gi: GroupInfo, res: ?*Dict) anyerror!?*const Space {
+        // Non-isolated groups blend in their parent's space (11.6.6).
+        var sp = it.space;
+        if (gi.isolated) if (gi.cs) |cs| if (try it.spaceFor(cs)) |gsp| {
+            sp = gsp;
+        };
+        const gs = &it.gs;
+        if (gs.fill_alpha < 1 or gs.blend != .normal or gs.soft_mask != null or gi.knockout or
+            it.target.knockout != null or !sp.same(it.space)) return sp;
+        // Blend modes inside an isolated group don't see what is below it.
+        if (gi.isolated and (try it.scanResources(res)).blend) return sp;
+        return null;
+    }
+
+    /// Render a transparency group offscreen in its blending space and
+    /// composite it with the current alpha, blend mode and soft mask
+    /// (11.4, 11.6.6). False when there isn't memory for it.
+    fn drawGroup(it: *Interp, s: *Stream, ctm: Matrix, bbox: ?[4]f64, gi: GroupInfo, sp: *const Space, res: ?*Dict) anyerror!bool {
         var area = it.gs.clip_rect.intersect(it.target.rect);
         if (bbox) |b| {
             const r = geom.Rect{ .x0 = b[0], .y0 = b[1], .x1 = b[2], .y1 = b[3] };
             area = area.intersect(IRect.fromRect(r.transform(ctm)));
         }
-        if (area.isEmpty()) return;
-        var bm = try Bitmap.init(it.gpa(), area);
-        defer bm.deinit(it.gpa());
-        try it.renderGroupInto(&bm, s, ctm, false);
-        try canvas.compositeBitmap(it.gpa(), it.target, &bm, it.paintState(it.gs.fill_alpha));
+        if (area.isEmpty()) return true;
+        const parent = it.target;
+        // A non-isolated group starts from its backdrop: the parent's
+        // pixels, or in a knockout group the parent's own initial backdrop.
+        // That only shows when its objects blend with something else than
+        // Normal; otherwise it is painted as if isolated.
+        var backdrop: ?canvas.Backdrop = null;
+        if (!gi.isolated and (try it.scanResources(res)).blend) {
+            backdrop = parent.knockout orelse .{ .bitmap = parent };
+        }
+        // An element of a knockout group knocks out by its shape, which
+        // groups inside it contribute to.
+        const track_shape = parent.knockout != null or parent.shape != null;
+        const planes = @as(usize, @intFromBool(backdrop != null)) + @intFromBool(track_shape);
+        const bytes = Bitmap.bytesFor(area, sp.n, planes);
+        if (it.r.group_bytes + bytes > max_group_bytes) {
+            it.r.warn("transparency groups need too much memory; some are drawn without their group", .{});
+            return false;
+        }
+        var bm = try Bitmap.initSpace(it.gpa(), area, sp.n, sp.subtractive);
+        it.r.group_bytes += bytes;
+        defer {
+            bm.deinit(it.gpa());
+            it.r.group_bytes -= bytes;
+        }
+        if (backdrop) |bd| {
+            try bm.addPlane(it.gpa(), .alpha_g);
+            canvas.fillBackdrop(&bm, bd);
+        }
+        if (track_shape) try bm.addPlane(it.gpa(), .shape);
+        if (gi.knockout) bm.knockout = backdrop orelse .transparent;
+        const parent_space = it.space;
+        {
+            it.space = sp;
+            defer it.space = parent_space;
+            try it.renderGroupInto(&bm, s, ctm, false);
+        }
+        bm.knockout = null;
+        const conv: SpaceConv = .{ .from = sp, .to = parent_space };
+        try canvas.compositeGroup(it.gpa(), parent, &bm, it.paintState(it.gs.fill_alpha), .{
+            .backdrop = backdrop,
+            .convert = if (sp.same(parent_space)) null else conv.convert(),
+        });
+        return true;
     }
 
     /// Run a form's content into `bm` with a fresh graphics state (no
@@ -1395,6 +1858,7 @@ const Interp = struct {
             .cms = &it.r.cms,
             .keep = it.r.arena(),
             .intent = it.gs.intent,
+            .native = if (it.space.srgb) null else .{ .ctx = it.space, .convert = nativeImage },
         };
         var img = imagedec.decode(ctx, d, raw, target) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -1423,9 +1887,11 @@ const Interp = struct {
         const sy = target[1] / @as(f64, @floatFromInt(img.height));
         const smooth = img.interpolate or (sx < 4 and sy < 4);
         var sh: ImageShader = .{ .img = &img, .inv = inv, .smooth = smooth };
+        if (!it.space.srgb) sh.space = it.space;
         if (img.stencil) {
             if (it.gs.fill.cs.family == .separation and it.gs.fill.cs.none) return;
             sh.stencil = .{ it.gs.fill.rgb[0], it.gs.fill.rgb[1], it.gs.fill.rgb[2], 255 };
+            if (sh.space) |sp| sh.stencil_native = it.gs.fill.inSpace(sp);
         }
         var p = geom.Path.init(it.gpa());
         defer p.deinit();
@@ -1433,7 +1899,11 @@ const Interp = struct {
         const r = it.r;
         r.raster.reset(it.gs.clip_rect.intersect(it.target.rect));
         try r.raster.addPath(&p, ctm, tolerance);
-        var sink: PaintSink = .{ .it = it, .src = .{ .shader = .{ .ctx = &sh, .shadeFn = ImageShader.shade } }, .st = it.paintState(it.gs.fill_alpha) };
+        // Soft mask values are opacity unless the alpha source flag says
+        // shape (11.6.4.3).
+        var shd = sh.shader();
+        shd.alpha_is_shape = !img.soft or it.gs.ais;
+        var sink: PaintSink = .{ .it = it, .src = .{ .shader = shd }, .st = it.paintState(it.gs.fill_alpha) };
         try r.raster.sweep(.nonzero, &sink);
     }
 
@@ -1441,7 +1911,8 @@ const Interp = struct {
         var p = geom.Path.init(it.gpa());
         defer p.deinit();
         try p.rect(0, 0, 1, 1);
-        const paint: Paint = .{ .rgb = .{ 192, 192, 192 } };
+        var paint: Paint = .{ .rgb = .{ 192, 192, 192 } };
+        paint.comps[0] = 192.0 / 255.0;
         try it.fillPath(&p, m, .nonzero, &paint, 1);
     }
 
@@ -1487,9 +1958,33 @@ const Interp = struct {
         const r = it.r;
         r.raster.reset(area);
         try r.raster.addPath(&p, ctm, tolerance);
-        var ss: ShadingShader = .{ .sh = sh, .inv = inv, .use_background = false };
-        var sink: PaintSink = .{ .it = it, .src = .{ .shader = .{ .ctx = &ss, .shadeFn = ShadingShader.shade } }, .st = it.paintState(it.gs.fill_alpha) };
+        const ss = try it.shadingShader(sh, inv, false);
+        var sink: PaintSink = .{ .it = it, .src = .{ .shader = ss.shader() }, .st = it.paintState(it.gs.fill_alpha) };
         try r.raster.sweep(.nonzero, &sink);
+    }
+
+    /// A shader for an axial, radial or function-based shading, producing
+    /// colours of the target's blending space.
+    fn shadingShader(it: *Interp, sh: *const shading.Shading, inv: Matrix, use_background: bool) Allocator.Error!ShadingShader {
+        var ss: ShadingShader = .{ .sh = sh, .inv = inv, .use_background = use_background };
+        if (it.space.srgb) return ss;
+        const sp = it.space;
+        ss.space = sp;
+        if (sh.kind == .axial or sh.kind == .radial) {
+            const gop = try it.shade_luts.getOrPut(it.arena, .{ @intFromPtr(sh), @intFromPtr(sp) });
+            if (!gop.found_existing) {
+                const lut = try it.arena.alloc([4]f32, shading.Shading.lut_entries);
+                for (lut, 0..) |*e, i| {
+                    var comps: [color.max_components]f32 = @splat(0);
+                    sh.components(&.{sh.lutParam(i)}, &comps);
+                    e.* = sp.fromColorFast(sh.cs, comps[0..sh.cs.n], sh.intent);
+                }
+                gop.value_ptr.* = lut;
+            }
+            ss.lut = gop.value_ptr.*;
+        }
+        if (sh.background_comps) |bc| ss.background = sp.fromColor(sh.cs, bc[0..sh.cs.n], sh.intent);
+        return ss;
     }
 
     /// Paint mesh triangles (shading space -> device via `m`), optionally
@@ -1527,9 +2022,17 @@ const Interp = struct {
             try p.close();
             r.raster.reset(area);
             try r.raster.addPath(&p, .identity, tolerance);
-            var ts: TriangleShader = .{ .sh = sh, .p = .{ d0, d1, d2 }, .c = .{ sh.vertexColor(&t.c[0]), sh.vertexColor(&t.c[1]), sh.vertexColor(&t.c[2]) }, .tri = &t };
+            var ts: TriangleShader = .{ .sh = sh, .p = .{ d0, d1, d2 }, .c = undefined, .tri = &t };
+            if (it.space.srgb) {
+                ts.c = .{ sh.vertexColor(&t.c[0]), sh.vertexColor(&t.c[1]), sh.vertexColor(&t.c[2]) };
+            } else {
+                ts.space = it.space;
+                if (sh.func == null) for (0..3) |k| {
+                    ts.nc[k] = it.space.fromColorFast(sh.cs, t.c[k][0..sh.cs.n], sh.intent);
+                };
+            }
             ts.prepare();
-            var sink: PaintSink = .{ .it = it, .src = .{ .shader = .{ .ctx = &ts, .shadeFn = TriangleShader.shade } }, .st = st, .binary = true };
+            var sink: PaintSink = .{ .it = it, .src = .{ .shader = ts.shader() }, .st = st, .binary = true };
             try r.raster.sweep(.nonzero, &sink);
         }
     }
@@ -1586,7 +2089,8 @@ const Interp = struct {
         const tile_h: i32 = @intFromFloat(th * reps_y);
         xstep *= 1;
         ystep *= 1;
-        var bm = try Bitmap.init(it.gpa(), .{ .x0 = 0, .y0 = 0, .x1 = tile_w, .y1 = tile_h });
+        // Cells are drawn in the target's blending space.
+        var bm = try Bitmap.initSpace(it.gpa(), .{ .x0 = 0, .y0 = 0, .x1 = tile_w, .y1 = tile_h }, it.space.n, it.space.subtractive);
         errdefer bm.deinit(it.gpa());
         const to_tile = Matrix{ .a = tw / xstep, .d = th / ystep };
         const data = it.r.streamContent(s) catch return null;
@@ -1641,6 +2145,7 @@ const Interp = struct {
             }
         }
         var uncolored: ?Rgba = null;
+        var uncolored_native: [4]f32 = .{ 0, 0, 0, 0 };
         if (pat.paint_type == 2) {
             var rgb = paint.rgb;
             if (paint.cs.base) |b| {
@@ -1648,6 +2153,7 @@ const Interp = struct {
                 rgb = .{ toByte(c[0]), toByte(c[1]), toByte(c[2]) };
             }
             uncolored = .{ rgb[0], rgb[1], rgb[2], 255 };
+            if (!it.space.srgb) uncolored_native = paint.inSpace(it.space);
         }
         return .{
             .bitmap = bm,
@@ -1657,6 +2163,8 @@ const Interp = struct {
                 .w = @floatFromInt(tile_w),
                 .h = @floatFromInt(tile_h),
                 .uncolored = uncolored,
+                .uncolored_native = uncolored_native,
+                .native = !it.space.srgb,
             },
         };
     }
@@ -1739,6 +2247,16 @@ const ShadingShader = struct {
     /// Device -> shading space.
     inv: Matrix,
     use_background: bool = true,
+    /// A blending space other than sRGB: colours from `lut` (axial,
+    /// radial) or converted per pixel (function-based).
+    space: ?*const Space = null,
+    lut: []const [4]f32 = &.{},
+    background: [4]f32 = .{ 0, 0, 0, 0 },
+
+    fn shader(s: *const ShadingShader) canvas.Shader {
+        if (s.space != null) return .{ .ctx = s, .colorFn = shadeColor };
+        return .{ .ctx = s, .shadeFn = shade };
+    }
 
     fn shade(ctx: *const anyopaque, y: i32, x0: i32, out: []Rgba) void {
         const s: *const ShadingShader = @ptrCast(@alignCast(ctx));
@@ -1756,6 +2274,32 @@ const ShadingShader = struct {
             }
         }
     }
+
+    fn shadeColor(ctx: *const anyopaque, y: i32, x0: i32, out: []canvas.Color) void {
+        const s: *const ShadingShader = @ptrCast(@alignCast(ctx));
+        const sh = s.sh;
+        const sp = s.space.?;
+        const fy = @as(f64, @floatFromInt(y)) + 0.5;
+        for (out, 0..) |*o, i| {
+            const fx = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i)))) + 0.5;
+            const p = s.inv.apply(fx, fy);
+            switch (sh.kind) {
+                .axial, .radial => if (sh.paramAt(p.x, p.y)) |t| {
+                    o.* = .{ .c = s.lut[shading.Shading.lutIndex(t)] };
+                    continue;
+                },
+                .function => {
+                    var comps: [color.max_components]f32 = @splat(0);
+                    if (sh.functionAt(p.x, p.y, &comps)) {
+                        o.* = .{ .c = sp.fromColorFast(sh.cs, comps[0..sh.cs.n], sh.intent) };
+                        continue;
+                    }
+                },
+                .mesh => {},
+            }
+            o.* = if (s.use_background and sh.background_comps != null) .{ .c = s.background } else .{ .a = 0 };
+        }
+    }
 };
 
 const TriangleShader = struct {
@@ -1765,37 +2309,72 @@ const TriangleShader = struct {
     tri: *const shading.Triangle,
     /// Barycentric setup.
     det: f64 = 0,
+    /// A blending space other than sRGB, and the vertex colours in it
+    /// (without a function).
+    space: ?*const Space = null,
+    nc: [3][4]f32 = undefined,
+
+    fn shader(t: *const TriangleShader) canvas.Shader {
+        if (t.space != null) return .{ .ctx = t, .colorFn = shadeColor };
+        return .{ .ctx = t, .shadeFn = shade };
+    }
 
     fn prepare(t: *TriangleShader) void {
         const p = t.p;
         t.det = (p[1].y - p[2].y) * (p[0].x - p[2].x) + (p[2].x - p[1].x) * (p[0].y - p[2].y);
     }
 
+    /// Barycentric coordinates of the centre of a pixel.
+    fn weights(t: *const TriangleShader, fx: f64, fy: f64) [3]f64 {
+        const p = t.p;
+        var l0: f64 = 1.0 / 3.0;
+        var l1: f64 = 1.0 / 3.0;
+        if (t.det != 0) {
+            l0 = ((p[1].y - p[2].y) * (fx - p[2].x) + (p[2].x - p[1].x) * (fy - p[2].y)) / t.det;
+            l1 = ((p[2].y - p[0].y) * (fx - p[2].x) + (p[0].x - p[2].x) * (fy - p[2].y)) / t.det;
+        }
+        l0 = std.math.clamp(l0, 0, 1);
+        l1 = std.math.clamp(l1, 0, 1 - l0);
+        return .{ l0, l1, 1 - l0 - l1 };
+    }
+
     fn shade(ctx: *const anyopaque, y: i32, x0: i32, out: []Rgba) void {
         const t: *const TriangleShader = @ptrCast(@alignCast(ctx));
-        const p = t.p;
         const fy = @as(f64, @floatFromInt(y)) + 0.5;
         const use_func = t.sh.func != null;
         for (out, 0..) |*o, i| {
             const fx = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i)))) + 0.5;
-            var l0: f64 = 1.0 / 3.0;
-            var l1: f64 = 1.0 / 3.0;
-            if (t.det != 0) {
-                l0 = ((p[1].y - p[2].y) * (fx - p[2].x) + (p[2].x - p[1].x) * (fy - p[2].y)) / t.det;
-                l1 = ((p[2].y - p[0].y) * (fx - p[2].x) + (p[0].x - p[2].x) * (fy - p[2].y)) / t.det;
-            }
-            l0 = std.math.clamp(l0, 0, 1);
-            l1 = std.math.clamp(l1, 0, 1 - l0);
-            const l2 = 1 - l0 - l1;
+            const l = t.weights(fx, fy);
             if (use_func) {
                 // Interpolate the parametric value, then apply the function.
-                const v: f32 = @floatCast(l0 * t.tri.c[0][0] + l1 * t.tri.c[1][0] + l2 * t.tri.c[2][0]);
+                const v: f32 = @floatCast(l[0] * t.tri.c[0][0] + l[1] * t.tri.c[1][0] + l[2] * t.tri.c[2][0]);
                 const c = t.sh.vertexColor(&.{v});
                 o.* = .{ toByte(c[0]), toByte(c[1]), toByte(c[2]), 255 };
             } else {
                 var c: [3]f64 = undefined;
-                for (0..3) |k| c[k] = l0 * t.c[0][k] + l1 * t.c[1][k] + l2 * t.c[2][k];
+                for (0..3) |k| c[k] = l[0] * t.c[0][k] + l[1] * t.c[1][k] + l[2] * t.c[2][k];
                 o.* = .{ toByte(c[0]), toByte(c[1]), toByte(c[2]), 255 };
+            }
+        }
+    }
+
+    fn shadeColor(ctx: *const anyopaque, y: i32, x0: i32, out: []canvas.Color) void {
+        const t: *const TriangleShader = @ptrCast(@alignCast(ctx));
+        const sh = t.sh;
+        const sp = t.space.?;
+        const fy = @as(f64, @floatFromInt(y)) + 0.5;
+        for (out, 0..) |*o, i| {
+            const fx = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i)))) + 0.5;
+            const l = t.weights(fx, fy);
+            if (sh.func != null) {
+                const v: f32 = @floatCast(l[0] * t.tri.c[0][0] + l[1] * t.tri.c[1][0] + l[2] * t.tri.c[2][0]);
+                var comps: [color.max_components]f32 = @splat(0);
+                sh.components(&.{v}, &comps);
+                o.* = .{ .c = sp.fromColorFast(sh.cs, comps[0..sh.cs.n], sh.intent) };
+            } else {
+                var c: [4]f32 = undefined;
+                for (0..4) |k| c[k] = @floatCast(l[0] * t.nc[0][k] + l[1] * t.nc[1][k] + l[2] * t.nc[2][k]);
+                o.* = .{ .c = c };
             }
         }
     }
@@ -1808,20 +2387,33 @@ const TileShader = struct {
     w: f64,
     h: f64,
     uncolored: ?Rgba,
+    /// The tile is in a blending space other than sRGB.
+    native: bool = false,
+    uncolored_native: [4]f32 = .{ 0, 0, 0, 0 },
+
+    fn shader(t: *const TileShader) canvas.Shader {
+        if (t.native) return .{ .ctx = t, .colorFn = shadeColor };
+        return .{ .ctx = t, .shadeFn = shade };
+    }
+
+    /// Tile pixel index for a device pixel.
+    fn at(t: *const TileShader, x: i32, fy: f64) usize {
+        const tw: usize = t.tile.width();
+        const th: usize = t.tile.height();
+        const fx = @as(f64, @floatFromInt(x)) + 0.5;
+        const p = t.inv.apply(fx, fy);
+        const u = @mod(p.x, t.w);
+        const v = @mod(p.y, t.h);
+        const ui: usize = @min(tw - 1, @as(usize, @intFromFloat(@max(0, u))));
+        const vi: usize = @min(th - 1, @as(usize, @intFromFloat(@max(0, v))));
+        return vi * tw + ui;
+    }
 
     fn shade(ctx: *const anyopaque, y: i32, x0: i32, out: []Rgba) void {
         const t: *const TileShader = @ptrCast(@alignCast(ctx));
         const fy = @as(f64, @floatFromInt(y)) + 0.5;
-        const tw: usize = t.tile.width();
-        const th: usize = t.tile.height();
         for (out, 0..) |*o, i| {
-            const fx = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i)))) + 0.5;
-            const p = t.inv.apply(fx, fy);
-            const u = @mod(p.x, t.w);
-            const v = @mod(p.y, t.h);
-            const ui: usize = @min(tw - 1, @as(usize, @intFromFloat(@max(0, u))));
-            const vi: usize = @min(th - 1, @as(usize, @intFromFloat(@max(0, v))));
-            const px = t.tile.data[(vi * tw + ui) * 4 ..][0..4];
+            const px = t.tile.data[t.at(x0 + @as(i32, @intCast(i)), fy) * 4 ..][0..4];
             if (t.uncolored) |c| {
                 o.* = .{ c[0], c[1], c[2], px[3] };
             } else if (px[3] == 0) {
@@ -1837,6 +2429,26 @@ const TileShader = struct {
             }
         }
     }
+
+    fn shadeColor(ctx: *const anyopaque, y: i32, x0: i32, out: []canvas.Color) void {
+        const t: *const TileShader = @ptrCast(@alignCast(ctx));
+        const fy = @as(f64, @floatFromInt(y)) + 0.5;
+        const nc = t.tile.nc;
+        const st = t.tile.stride();
+        for (out, 0..) |*o, i| {
+            const px = t.tile.data[t.at(x0 + @as(i32, @intCast(i)), fy) * st ..][0..st];
+            const a: f32 = @as(f32, @floatFromInt(px[nc])) / 255;
+            if (t.uncolored != null) {
+                o.* = .{ .c = t.uncolored_native, .a = a };
+            } else if (px[nc] == 0) {
+                o.* = .{ .a = 0 };
+            } else {
+                var c: [4]f32 = .{ 0, 0, 0, 0 };
+                for (0..nc) |k| c[k] = @min(1, @as(f32, @floatFromInt(px[k])) / 255 / a);
+                o.* = .{ .c = c, .a = a };
+            }
+        }
+    }
 };
 
 const ImageShader = struct {
@@ -1845,41 +2457,61 @@ const ImageShader = struct {
     inv: Matrix,
     smooth: bool,
     stencil: ?Rgba = null,
+    /// A blending space other than sRGB: colours from `img.native` (or
+    /// converted from sRGB), stencil masks in `stencil_native`.
+    space: ?*const Space = null,
+    stencil_native: [4]f32 = .{ 0, 0, 0, 0 },
+
+    fn shader(s: *const ImageShader) canvas.Shader {
+        if (s.space != null) return .{ .ctx = s, .colorFn = shadeColor };
+        return .{ .ctx = s, .shadeFn = shade };
+    }
+
+    /// Up to four source pixels and their weights for a device pixel.
+    const Taps = struct { idx: [4]usize, w: [4]f32, n: usize };
+
+    fn taps(s: *const ImageShader, x: i32, fy: f64) Taps {
+        const img = s.img;
+        const w: i64 = img.width;
+        const h: i64 = img.height;
+        const wf: f64 = @floatFromInt(w);
+        const hf: f64 = @floatFromInt(h);
+        const fx = @as(f64, @floatFromInt(x)) + 0.5;
+        const p = s.inv.apply(fx, fy);
+        if (!s.smooth) {
+            const ix: i64 = @intFromFloat(std.math.clamp(@floor(p.x), 0, wf - 1));
+            const iy: i64 = @intFromFloat(std.math.clamp(@floor(p.y), 0, hf - 1));
+            return .{ .idx = .{ @intCast(iy * w + ix), 0, 0, 0 }, .w = .{ 1, 0, 0, 0 }, .n = 1 };
+        }
+        const u = std.math.clamp(p.x - 0.5, 0, wf - 1);
+        const v = std.math.clamp(p.y - 0.5, 0, hf - 1);
+        const ix0: i64 = @intFromFloat(@floor(u));
+        const iy0: i64 = @intFromFloat(@floor(v));
+        const ix1 = @min(ix0 + 1, w - 1);
+        const iy1 = @min(iy0 + 1, h - 1);
+        const fu: f32 = @floatCast(u - @floor(u));
+        const fv: f32 = @floatCast(v - @floor(v));
+        return .{
+            .idx = .{ @intCast(iy0 * w + ix0), @intCast(iy0 * w + ix1), @intCast(iy1 * w + ix0), @intCast(iy1 * w + ix1) },
+            .w = .{ (1 - fu) * (1 - fv), fu * (1 - fv), (1 - fu) * fv, fu * fv },
+            .n = 4,
+        };
+    }
 
     fn shade(ctx: *const anyopaque, y: i32, x0: i32, out: []Rgba) void {
         const s: *const ImageShader = @ptrCast(@alignCast(ctx));
         const img = s.img;
-        const w: i64 = img.width;
-        const h: i64 = img.height;
         const fy = @as(f64, @floatFromInt(y)) + 0.5;
-        const wf: f64 = @floatFromInt(w);
-        const hf: f64 = @floatFromInt(h);
         for (out, 0..) |*o, i| {
-            const fx = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i)))) + 0.5;
-            const p = s.inv.apply(fx, fy);
+            const tp = s.taps(x0 + @as(i32, @intCast(i)), fy);
             var c: Rgba = undefined;
-            if (!s.smooth) {
-                const ix: i64 = @intFromFloat(std.math.clamp(@floor(p.x), 0, wf - 1));
-                const iy: i64 = @intFromFloat(std.math.clamp(@floor(p.y), 0, hf - 1));
-                c = img.pixels[@intCast(iy * w + ix)];
+            if (tp.n == 1) {
+                c = img.pixels[tp.idx[0]];
             } else {
-                const u = std.math.clamp(p.x - 0.5, 0, wf - 1);
-                const v = std.math.clamp(p.y - 0.5, 0, hf - 1);
-                const ix0: i64 = @intFromFloat(@floor(u));
-                const iy0: i64 = @intFromFloat(@floor(v));
-                const ix1 = @min(ix0 + 1, w - 1);
-                const iy1 = @min(iy0 + 1, h - 1);
-                const fu: f32 = @floatCast(u - @floor(u));
-                const fv: f32 = @floatCast(v - @floor(v));
-                const p00 = img.pixels[@intCast(iy0 * w + ix0)];
-                const p10 = img.pixels[@intCast(iy0 * w + ix1)];
-                const p01 = img.pixels[@intCast(iy1 * w + ix0)];
-                const p11 = img.pixels[@intCast(iy1 * w + ix1)];
                 // Interpolate premultiplied values so transparency doesn't bleed.
                 var acc: [4]f32 = .{ 0, 0, 0, 0 };
-                const ws = [4]f32{ (1 - fu) * (1 - fv), fu * (1 - fv), (1 - fu) * fv, fu * fv };
-                const ps = [4]Rgba{ p00, p10, p01, p11 };
-                for (ps, ws) |pp, wgt| {
+                for (tp.idx, tp.w) |pi, wgt| {
+                    const pp = img.pixels[pi];
                     const a: f32 = @floatFromInt(pp[3]);
                     acc[0] += wgt * @as(f32, @floatFromInt(pp[0])) * a;
                     acc[1] += wgt * @as(f32, @floatFromInt(pp[1])) * a;
@@ -1902,6 +2534,50 @@ const ImageShader = struct {
             } else {
                 o.* = c;
             }
+        }
+    }
+
+    fn shadeColor(ctx: *const anyopaque, y: i32, x0: i32, out: []canvas.Color) void {
+        const s: *const ImageShader = @ptrCast(@alignCast(ctx));
+        const img = s.img;
+        const sp = s.space.?;
+        const fy = @as(f64, @floatFromInt(y)) + 0.5;
+        var last_rgb: [3]f32 = .{ -1, -1, -1 };
+        var last: [4]f32 = undefined;
+        for (out, 0..) |*o, i| {
+            const tp = s.taps(x0 + @as(i32, @intCast(i)), fy);
+            var acc: [4]f32 = .{ 0, 0, 0, 0 };
+            var rgb: [3]f32 = .{ 0, 0, 0 };
+            var alpha: f32 = 0;
+            for (tp.idx[0..tp.n], tp.w[0..tp.n]) |pi, wgt| {
+                const pp = img.pixels[pi];
+                const a = wgt * @as(f32, @floatFromInt(pp[3])) / 255;
+                alpha += a;
+                if (img.native) |nat| {
+                    for (0..4) |k| acc[k] += a * @as(f32, @floatFromInt(nat[pi][k])) / 255;
+                } else {
+                    for (0..3) |k| rgb[k] += a * @as(f32, @floatFromInt(pp[k])) / 255;
+                }
+            }
+            if (s.stencil != null) {
+                o.* = .{ .c = s.stencil_native, .a = alpha };
+                continue;
+            }
+            if (alpha <= 0) {
+                o.* = .{ .a = 0 };
+                continue;
+            }
+            if (img.native != null) {
+                for (&acc) |*v| v.* /= alpha;
+                o.* = .{ .c = acc, .a = alpha };
+                continue;
+            }
+            for (&rgb) |*v| v.* /= alpha;
+            if (!std.mem.eql(f32, &rgb, &last_rgb)) {
+                last_rgb = rgb;
+                last = sp.fromSrgbFast(rgb);
+            }
+            o.* = .{ .c = last, .a = alpha };
         }
     }
 };

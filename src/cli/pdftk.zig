@@ -7,6 +7,7 @@
 const std = @import("std");
 const pdf = @import("pdf");
 const common = @import("common.zig");
+const forms_cli = @import("forms.zig");
 const Ctx = common.Ctx;
 const Document = pdf.Document;
 
@@ -280,7 +281,11 @@ fn finish(ctx: *Ctx, cmd: *const Command, doc: *Document, output_override: ?[]co
             try af.put(doc.allocator(), "NeedAppearances", .{ .boolean = true });
         };
     }
-    if (cmd.flatten) pdf.forms.flatten(doc, gpa) catch |err| return ctx.fail("flatten failed: {s}", .{@errorName(err)});
+    if (cmd.flatten) {
+        // An XFA-only form's pages are drawn from its template first.
+        _ = forms_cli.drawXfaPages(ctx, doc, true) catch |err| return ctx.fail("flatten failed: {s}", .{pdf.xfa.describe(err)});
+        pdf.forms.flatten(doc, gpa) catch |err| return ctx.fail("flatten failed: {s}", .{@errorName(err)});
+    }
     if (cmd.drop_xfa) pdf.forms.dropXfa(doc) catch |err| return ctx.fail("drop_xfa failed: {s}", .{@errorName(err)});
     if (cmd.drop_xmp) {
         const cat = try doc.catalog();

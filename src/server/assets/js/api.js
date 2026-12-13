@@ -53,6 +53,15 @@ export const api = {
   redo: (id) => json('POST', `/api/docs/${id}/redo`),
   text: (id, page) => json('GET', `/api/docs/${id}/text${page == null ? '' : `?page=${page}`}`),
   content: (id, page) => json('GET', `/api/docs/${id}/content?page=${page}`),
+  /** The PDF to print (an XFA-only form drawn as pages). */
+  async printBytes(id, version) {
+    const res = await check(await fetch(`/api/docs/${id}/pdf?v=${version}&print=1`, { cache: 'no-store' }));
+    return new Uint8Array(await res.arrayBuffer());
+  },
+  async xfaData(id, xdp) {
+    const res = await check(await fetch(`/api/docs/${id}/xfa${xdp ? '?xdp=1' : ''}`, { cache: 'no-store' }));
+    return res.blob();
+  },
   async download(id, options) {
     const res = await check(
       await fetch(`/api/docs/${id}/download`, {
@@ -63,6 +72,11 @@ export const api = {
     );
     return res.blob();
   },
+  signatures: (id, { online = false, password = null } = {}) =>
+    password != null
+      ? json('POST', `/api/docs/${id}/signatures?online=1`, { password })
+      : json('GET', `/api/docs/${id}/signatures${online ? '?online=1' : ''}`),
+  sign: (id, body) => json('POST', `/api/docs/${id}/sign`, body),
   attachmentUrl: (id, index) => `/api/docs/${id}/attachments/${index}`,
   async blob(file, name) {
     const res = await check(
