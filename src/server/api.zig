@@ -956,6 +956,13 @@ fn signDoc(x: *Exchange, sess: *Session) !void {
         }
     }
 
+    // A lock or certification that the new signature itself breaks.
+    var warnings: std.ArrayList([]const u8) = .empty;
+    permissionWarnings(z, x.arena, bytes, out, &warnings) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {},
+    };
+
     const final = try gpa.dupe(u8, out);
     {
         sess.mutex.lockUncancelable(io);
@@ -970,7 +977,7 @@ fn signDoc(x: *Exchange, sess: *Session) !void {
         };
     }
     server.logLine("signed field '{s}' of {s}", .{ server.logSafe(x.arena, field), sess.idSlice() });
-    return sendInfo(x, sess, .ok, .{ .notes = notes.items, .signed_field = field });
+    return sendInfo(x, sess, .ok, .{ .notes = notes.items, .warnings = warnings.items, .signed_field = field });
 }
 
 fn signError(x: *Exchange, doc: *pdf.Document, err: anyerror, tsa_problem: []const u8) !void {
@@ -1437,19 +1444,73 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
         var warnings: std.ArrayList([]const u8) = .empty;
         const out = saveEdited(doc, gpa, signed, &c.notes, &warnings, arena) catch |err|
             return x.sendError(.internal_server_error, @errorName(err), "cannot serialize the edited document");
+        const rewrote = warnings.items.len > 0;
+        if (signed and !rewrote) permissionWarnings(gpa, arena, sess.bytes, out, &warnings) catch |err| switch (err) {
+            error.OutOfMemory => {
+                gpa.free(out);
+                return error.OutOfMemory;
+            },
+            else => {},
+        };
         const label = if (ops.items.len == 1) opLabel(ops.items[0].op) else blk: {
             const first = opLabel(ops.items[0].op);
             var same = true;
             for (ops.items) |op| same = same and eql(op.op, ops.items[0].op);
             break :blk if (same) first else "Multiple edits";
         };
-        sess.commitEdit(gpa, out, label, warnings.items.len > 0) catch |err| {
+        sess.commitEdit(gpa, out, label, rewrote) catch |err| {
             gpa.free(out);
             return err;
         };
         outcome = .{ .notes = c.notes.items, .warnings = warnings.items, .select = c.select };
     }
     return sendInfo(x, sess, .ok, outcome);
+}
+
+/// A warning for each signature that the edit from `before` to `after`
+/// invalidates: a change its certification (DocMDP) or field lock
+/// (FieldMDP) does not permit. The edit is made all the same.
+fn permissionWarnings(gpa: Allocator, a: Allocator, before: []const u8, after: []const u8, warnings: *std.ArrayList([]const u8)) !void {
+    const new_doc = try pdf.Document.open(gpa, after, .{ .borrow = true });
+    defer new_doc.deinit();
+    const old_doc = try pdf.Document.open(gpa, before, .{ .borrow = true });
+    defer old_doc.deinit();
+    // Signed fields the edit took out of the form (flattening it, say).
+    var gone: std.ArrayList([]const u8) = .empty;
+    const kept = try pdf.signature.collectFields(new_doc, a);
+    for (try pdf.signature.collectFields(old_doc, a)) |f| {
+        if (!f.dict.contains("V")) continue;
+        const still = for (kept) |k| {
+            if (eql(k.name, f.name) and k.dict.contains("V")) break true;
+        } else false;
+        if (!still) try gone.append(a, f.name);
+    }
+    if (gone.items.len > 0) try warnings.append(a, try std.fmt.allocPrint(a, "This edit removed the signed field(s) {s} from the form, so viewers no longer show those signatures. Undo restores them.", .{try std.mem.join(a, ", ", gone.items)}));
+    const now = try pdf.signature.violations(new_doc, a, after);
+    if (now.len == 0) return;
+    const earlier = try pdf.signature.violations(old_doc, a, before);
+    for (now) |v| {
+        const prev: ?pdf.signature.Violation = for (earlier) |e| {
+            if (eql(e.field, v.field)) break e;
+        } else null;
+        var fresh: std.ArrayList([]const u8) = .empty;
+        for (v.not_permitted) |item| if (prev == null or !containsStr(prev.?.not_permitted, item)) try fresh.append(a, item);
+        var locked: std.ArrayList([]const u8) = .empty;
+        for (v.locked_fields) |item| if (prev == null or !containsStr(prev.?.locked_fields, item)) try locked.append(a, item);
+        if (fresh.items.len == 0 and locked.items.len == 0) continue;
+        const what = if (v.certification) |p|
+            try std.fmt.allocPrint(a, "the certification '{s}' allows only {s}", .{ v.field, pdf.mdp.Level.permittedBy(p).text() })
+        else
+            try std.fmt.allocPrint(a, "the signature '{s}' does not permit it", .{v.field});
+        const items = try std.mem.join(a, "; ", if (fresh.items.len > 0) fresh.items else locked.items);
+        const changed = if (fresh.items.len > 0) items else try std.fmt.allocPrint(a, "it locks {s}", .{items});
+        try warnings.append(a, try std.fmt.allocPrint(a, "This edit invalidates a signature: {s} ({s}). The edit was made; undo restores the signature.", .{ what, changed }));
+    }
+}
+
+fn containsStr(list: []const []const u8, s: []const u8) bool {
+    for (list) |item| if (eql(item, s)) return true;
+    return false;
 }
 
 /// The edited document's bytes (owned by `gpa`): an incremental update
@@ -1923,6 +1984,35 @@ test readCredentials {
         const r = (try readCredentials(a, a, c.req, &creds)) orelse return error.TestUnexpectedResult;
         try t.expectEqualStrings(c.code, r.code);
         try t.expect(r.msg.len > 0);
+    }
+}
+
+test "edits a certification does not permit are flagged" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Certified with form filling allowed (P=2), then filled in.
+    const before = pdf.keys.readFixture(a, "mdp-p2-fill.pdf") orelse return error.SkipZigTest;
+    for ([_]bool{ false, true }) |rotate| {
+        const doc = try pdf.Document.open(t.allocator, before, .{ .borrow = true });
+        defer doc.deinit();
+        if (rotate) try pdf.ops.rotatePages(doc, &.{0}, .right) else try pdf.meta.setInfo(doc, "Title", "Edited");
+        var notes: std.ArrayList([]const u8) = .empty;
+        var warnings: std.ArrayList([]const u8) = .empty;
+        const out = try saveEdited(doc, t.allocator, true, &notes, &warnings, a);
+        defer t.allocator.free(out);
+        try permissionWarnings(t.allocator, a, before, out, &warnings);
+        if (!rotate) {
+            try t.expectEqual(@as(usize, 0), warnings.items.len);
+            continue;
+        }
+        try t.expectEqual(@as(usize, 1), warnings.items.len);
+        try t.expect(std.mem.indexOf(u8, warnings.items[0], "the certification 'Approval' allows only form filling and signing (page 1 rotated)") != null);
+        // The same change again is not news.
+        warnings.clearRetainingCapacity();
+        try permissionWarnings(t.allocator, a, out, out, &warnings);
+        try t.expectEqual(@as(usize, 0), warnings.items.len);
     }
 }
 

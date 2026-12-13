@@ -467,7 +467,9 @@ class App {
     this.togglePanel(true);
     this.panels.show('signatures');
     this.status(info.notes?.length ? info.notes.join('; ') : `Signed ${info.signedField}`);
-    toast(`Signed ${info.signedField}`, 'ok', 2500);
+    // E.g. a signature in a field that another signature locks.
+    if (info.warnings?.length) toast(info.warnings.join('; '), 'error', 9000);
+    else toast(`Signed ${info.signedField}`, 'ok', 2500);
   }
 
   async showText() {
