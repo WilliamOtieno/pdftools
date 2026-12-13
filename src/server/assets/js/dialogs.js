@@ -110,7 +110,7 @@ export async function confirmDialog(title, text, okLabel = 'OK', danger = false)
 
 // Signature
 
-function trimCanvas(src) {
+function trimCanvas(src, margin = 6) {
   const ctx = src.getContext('2d');
   const { width, height } = src;
   const data = ctx.getImageData(0, 0, width, height).data;
@@ -129,11 +129,10 @@ function trimCanvas(src) {
     }
   }
   if (x1 < 0) return null;
-  const pad = 6;
-  x0 = Math.max(0, x0 - pad);
-  y0 = Math.max(0, y0 - pad);
-  x1 = Math.min(width - 1, x1 + pad);
-  y1 = Math.min(height - 1, y1 + pad);
+  x0 = Math.max(0, x0 - margin);
+  y0 = Math.max(0, y0 - margin);
+  x1 = Math.min(width - 1, x1 + margin);
+  y1 = Math.min(height - 1, y1 + margin);
   const out = document.createElement('canvas');
   out.width = x1 - x0 + 1;
   out.height = y1 - y0 + 1;
@@ -154,7 +153,9 @@ function imageSize(dataUrl) {
 export async function signatureDialog(color = '#1a237e') {
   const W = 560;
   const H = 200;
-  const dpr = 2;
+  // Pixels per CSS pixel of the saved image: enough for the page at high
+  // zoom and in print, as a signature is placed about 180 pt wide.
+  const dpr = 3;
   const pad = el('canvas', { class: 'sig-pad', width: W * dpr, height: H * dpr, style: { width: `${W}px`, height: `${H}px` } });
   const ctx = pad.getContext('2d');
   ctx.scale(dpr, dpr);
@@ -256,25 +257,25 @@ export async function signatureDialog(color = '#1a237e') {
     onSubmit: async () => {
       if (mode === 'Draw') {
         if (!dirty) return false;
-        const t = trimCanvas(pad);
+        const t = trimCanvas(pad, 6 * dpr);
         if (!t) return false;
         result = t.toDataURL('image/png');
       } else if (mode === 'Type') {
         const text = typed.value.trim();
         if (!text) return false;
         const c = document.createElement('canvas');
-        const fs = 96;
+        const fs = 96 * dpr;
         const g = c.getContext('2d');
         g.font = `${fs}px ${fontSel.value}`;
-        const w = Math.ceil(g.measureText(text).width) + 40;
+        const w = Math.ceil(g.measureText(text).width) + 40 * dpr;
         c.width = w;
         c.height = fs * 1.6;
         const g2 = c.getContext('2d');
         g2.font = `${fs}px ${fontSel.value}`;
         g2.fillStyle = colorInput.value;
         g2.textBaseline = 'middle';
-        g2.fillText(text, 20, c.height / 2);
-        result = (trimCanvas(c) || c).toDataURL('image/png');
+        g2.fillText(text, 20 * dpr, c.height / 2);
+        result = (trimCanvas(c, 6 * dpr) || c).toDataURL('image/png');
       } else {
         if (!uploaded) return false;
         result = uploaded;
