@@ -358,7 +358,9 @@ test "request bodies in memory have a total" {
     const a = try h.connect();
     defer a.close();
     try a.write("POST /api/docs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 800000\r\n\r\n%PDF-");
-    while (h.srv.bodies.load(.monotonic) == 0) try Io.sleep(h.io(), .fromMilliseconds(5), .awake);
+    // Its own reservation: the document's above is given back only after
+    // its reply, which the client may already have.
+    while (h.srv.bodies.load(.monotonic) < 800000) try Io.sleep(h.io(), .fromMilliseconds(5), .awake);
     var r = try h.ask("POST /api/docs HTTP/1.1\r\nHost: localhost\r\nContent-Length: 800000\r\n\r\n");
     defer r.deinit();
     try std.testing.expectEqual(@as(u16, 503), r.status);
