@@ -9,7 +9,10 @@ content (content --delete, --move, --transform, --set-text).
 --kind image mutates the PNG and JPEG fixtures for convert and stamp,
 --kind data FDF and XFDF exported from the form fixtures (and a JSON
 sample) for fill, --kind pem the DER inside the signing fixtures'
-certificates and keys for sign and signatures --trust, --kind
+certificates and keys for sign and signatures --trust, --kind keyfile
+the PKCS #12 files and password-protected keys (the DER of encrypted
+PEM, keeping its Proc-Type and DEK-Info headers) for sign with the key's
+password from the environment, a file, or none, --kind
 revocation the DER of the fixture CRLs, OCSP responses and
 certificates, put in a DSS added to signed fixtures, for signatures
 (offline: --online is never used), --kind script the FormCalc and
@@ -107,6 +110,11 @@ KINDS = {
         ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf"],
         ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf"],
         ["fields", "{in}"],
+    ]),
+    "keyfile": (".key", [
+        ["sign", "{plain}", "--key", "{in}", "--key-password-env", "PDFTOOLS_FUZZ_KEY_PW", "-o", "{out}/s.pdf"],
+        ["sign", "{plain}", "--key", "{in}", "--cert", "{cert}", "--key-password-file", "{pwfile}", "-o", "{out}/s.pdf"],
+        ["sign", "{plain}", "--key", "{in}", "-o", "{out}/s.pdf"],
     ]),
     "pem": (".pem", [
         ["sign", "{plain}", "--cert", "{in}", "--key", "{key}", "-o", "{out}/s.pdf"],
@@ -357,9 +365,28 @@ def wrap_xdp(xdp):
 
 
 def pem_parts(text):
-    """(label, DER) of each PEM block."""
-    return [(m.group(1), base64.b64decode(re.sub(rb"\s", b"", m.group(2))))
+    """(label, DER) of each PEM block, without its headers (Proc-Type...)."""
+    return [(m.group(1), base64.b64decode(re.sub(rb"\s", b"", re.sub(rb"(?m)^[A-Za-z-]+: .*$", b"", m.group(2)))))
             for m in re.finditer(rb"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END ", text, re.S)]
+
+
+# The password of the protected fixture keys (tests/fixtures/sign/make_protected.sh).
+KEY_PASSWORD = b"secret"
+
+
+def relabel(text):
+    """The fixtures' test keys are "TESTING KEY" blocks (so that secret
+    scanners skip them); pdftools reads "PRIVATE KEY"."""
+    return text.replace(b"TESTING KEY-----", b"PRIVATE KEY-----")
+
+
+def protected_parts(text):
+    """(PEM head with its headers, DER) of each password-protected key."""
+    out = []
+    for m in re.finditer(rb"(-----BEGIN ([A-Z0-9 ]+)-----\r?\n((?:[A-Za-z-]+: [^\n]*\n)*\r?\n?))(.*?)-----END ", text, re.S):
+        if b"ENCRYPTED" in m.group(2) or b"ENCRYPTED" in m.group(3):
+            out.append((relabel(m.group(1)), base64.b64decode(re.sub(rb"\s", b"", m.group(4)))))
+    return out
 
 
 def to_pem(label, der):
@@ -456,7 +483,8 @@ def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem,
     and (globals, (width, height)) for --kind jbig2."""
     exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
-            "script": (".pdf",), "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
+            "script": (".pdf",), "pem": (".pem", ".key"), "keyfile": (".p12", ".pfx", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",),
+            "revocation": (".crl", ".der", ".pem")}[kind]
     files = []
     for s in dirs:
         for root, _, names in os.walk(s):
@@ -479,7 +507,10 @@ def load_seeds(kind, binary, dirs, work):
         with open(f, "rb") as fh:
             data = fh.read()
         if kind == "pem":
-            seeds += pem_parts(data)
+            seeds += [(relabel(label + b"-----")[:-5], d) for label, d in pem_parts(data)]
+        elif kind == "keyfile":
+            # Raw PKCS #12; the DER of encrypted PEM, re-wrapped after it.
+            seeds += [(b"", data)] if not f.endswith(".key") else protected_parts(data)
         elif kind == "script":
             # The XDP of the XFA fixtures that have scripts.
             xdp = xdp_of(data)
@@ -578,7 +609,10 @@ def main():
 
     ext, commands = KINDS[args.kind]
     fixed = {k: os.path.abspath(os.path.join(args.fixtures, v)) for k, v in FIXED.items()}
-    for name, body in (("xfajson", XFA_JSON), ("xfaxml", XFA_XML)):
+    os.environ["PDFTOOLS_FUZZ_KEY_PW"] = KEY_PASSWORD.decode()
+    with open(fixed["key"], "rb") as fh:
+        key = relabel(fh.read())
+    for name, body in (("xfajson", XFA_JSON), ("xfaxml", XFA_XML), ("key", key), ("pwfile", KEY_PASSWORD + b"\n")):
         fixed[name] = os.path.join(work, name.replace("xfa", "xfa.", 1))
         with open(fixed[name], "wb") as fh:
             fh.write(body)
@@ -586,7 +620,7 @@ def main():
     if not seeds:
         sys.exit("no seeds found")
     tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS,
-              "script": SCRIPT_TOKENS, "pem": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
+              "script": SCRIPT_TOKENS, "pem": DER_TOKENS, "keyfile": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
     bases = dss_bases(args.fixtures) if args.kind == "revocation" else []
     raw = [d for _, d in seeds]
     print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
@@ -607,6 +641,10 @@ def main():
                     data = mutate(rng, data, raw, tokens)
                 if args.kind == "pem":
                     data = to_pem(label, data)
+                elif args.kind == "keyfile" and label:
+                    b64 = base64.b64encode(data)
+                    end = b"-----END " + label.split(b"-----BEGIN ", 1)[1].split(b"-----", 1)[0] + b"-----\n"
+                    data = label + b"\n".join(b64[i:i + 64] for i in range(0, len(b64), 64)) + b"\n" + end
                 elif args.kind == "jpx":
                     data = jpx_pdf(data, rng.choice(JPX_DICTS))
                 elif args.kind == "jbig2":

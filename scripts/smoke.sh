@@ -162,6 +162,42 @@ expect "sign integrity" 2 "$(grep -c '^  Integrity: *ok' "$out/signed.txt")"
 expect "sign earlier signature" 1 "$(grep -c '^  Coverage: *warning.*1 incremental update' "$out/signed.txt")"
 expect "sign the empty field" "Signature field: Approval (page 1)" "$(head -n 1 "$out/signed.txt")"
 
+# Password-protected keys: PKCS #12 (OpenSSL 3 and legacy) and encrypted
+# PEM, the password from the environment or a file, never the command line.
+PDFTOOLS_SMOKE_PW=secret "$bin" sign "$sign/unsigned.pdf" --key "$sign/signer-ec.p12" --key-password-env PDFTOOLS_SMOKE_PW -o "$out/p12.pdf"
+expect "sign PKCS#12" 1 "$("$bin" signatures "$out/p12.pdf" --trust "$sign/ca.pem" | tr -d '\r' | grep -c "^  Trust: *ok - chain to trusted root 'pdftools Test CA'")"
+printf 'secret\n' > "$out/key-pw.txt"
+"$bin" sign "$sign/unsigned.pdf" --key "$sign/signer-legacy.p12" --key-password-file "$out/key-pw.txt" -o "$out/p12-legacy.pdf"
+"$bin" sign "$sign/unsigned.pdf" --key "$(testkey encrypted-rsa-aes128.key)" --cert "$sign/signer-rsa.pem" --key-password-file "$out/key-pw.txt" -o "$out/enc-key.pdf"
+for f in p12-legacy enc-key; do
+	expect "sign $f" "1 signature field(s), 1 signed, 0 broken" "$("$bin" signatures "$out/$f.pdf" --trust "$sign/ca.pem" | tr -d '\r' | tail -n 1)"
+done
+printf 'Secret\n' > "$out/key-bad.txt"
+if "$bin" sign "$sign/unsigned.pdf" --key "$sign/signer-ec.p12" --key-password-file "$out/key-bad.txt" -o "$out/no.pdf" < /dev/null 2> "$out/key-bad.log"; then fail "sign: a wrong key password passed"; fi
+grep -q 'wrong password' "$out/key-bad.log" || fail "sign: wrong password not reported"
+if "$bin" sign "$sign/unsigned.pdf" --key "$sign/signer-ec.p12" -o "$out/no.pdf" < /dev/null 2> "$out/key-none.log"; then fail "sign: a PKCS#12 file without a password passed"; fi
+echo "ok   sign with protected keys"
+
+# Changes after a certification (DocMDP) or a field lock (FieldMDP).
+mdp_check() { # name fixture exit-status pattern
+	local rc=0
+	"$bin" signatures "$sign/$2" --trust "$sign/ca.pem" > "$out/mdp.txt" 2>&1 || rc=$?
+	expect "$1 exit status" "$3" "$rc"
+	grep -q "$4" <<< "$(tr -d '\r' < "$out/mdp.txt")" || fail "$1: '$4' not reported"
+}
+mdp_check "certified P=2, filled in" mdp-p2-fill.pdf 0 '^  Changes: *ok - changed since signing in ways the certification permits'
+mdp_check "certified P=2, rotated" mdp-p2-rotate.pdf 1 '^  Changes: *failed - the document was modified in a way the certification does not permit (it allows form filling and signing): page 1 rotated'
+mdp_check "certified P=2, commented" mdp-p2-annot.pdf 1 'page 1: a comment added'
+mdp_check "certified P=3, commented" mdp-p3-annot.pdf 0 '^  Changes: *ok'
+mdp_check "certified P=1, time stamped" mdp-p1-timestamp.pdf 0 '^  Changes: *ok - since signing, only validation data'
+mdp_check "field lock" mdp-lock.pdf 1 '^  Changes: *failed - a field locked by this signature changed: Name'
+mdp_check "field lock, other field" mdp-lock-other.pdf 0 '^  Locks: *the fields Name'
+json=$("$bin" signatures "$sign/mdp-p2-rotate.pdf" --trust "$sign/ca.pem" --json 2> /dev/null || true)
+for field in '"modifications": {' '"level": "other"' '"permitted": "formFilling"' '"notPermitted": [' '"page 1 rotated"'; do
+	grep -qF "$field" <<< "$json" || fail "modifications JSON: $field missing"
+done
+echo "ok   signatures changes after signing"
+
 # Page content: list, retype, delete and move what a page draws.
 listing=$("$bin" content "$content" | tr -d '\r')
 grep -q '^  l3 LiberationSans-Bold 18.0pt: Example Health Plan$' <<< "$listing" || fail "content: title line not listed"
@@ -258,7 +294,7 @@ id=$(curl -sf --data-binary "@$sign/pyhanko-rsa.pdf" "$url/api/docs?name=signed.
 sigjson=$(curl -sf "$url/api/docs/$id/signatures")
 grep -q '"integrity":{"status":"ok"' <<< "$sigjson" || fail "serve: signatures"
 grep -q '"revocation":{"status":"unknown","message":"not checked (no revocation data; use --online)"' <<< "$sigjson" || fail "serve: signatures revocation"
-grep -q '^{"version":1,"edited":false,"rewritten":false,"decrypted":false,"online":false,"signatures":\[' <<< "$sigjson" || fail "serve: signatures state"
+grep -q '^{"version":1,"edited":false,"rewritten":false,"decrypted":false,"needs_password":false,"online":false,"signatures":\[' <<< "$sigjson" || fail "serve: signatures state"
 grep -q '"ltv":{"dss":false,"vri":false}' <<< "$sigjson" || fail "serve: signatures LTV"
 # Online: the test certificates name no OCSP responder or CRL, so nothing is fetched.
 sigjson=$(curl -sf "$url/api/docs/$id/signatures?online=1")
@@ -279,17 +315,17 @@ rsa_key=$(testkey signer-rsa.key)
 sid=$(curl -sf --data-binary "@$sign/unsigned.pdf" "$url/api/docs?name=unsigned.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
 [ -n "$sid" ] || fail "serve sign: upload returned no id"
 grep -q '"signatures":{"fields":1,"signed":0,"timestamps":0}' <<< "$(curl -sf "$url/api/docs/$sid")" || fail "serve sign: signature counts"
-expect "serve unsigned report" '{"version":1,"edited":false,"rewritten":false,"decrypted":false,"online":false,"signatures":[{"field":"Approval","page":0,"visible":true,"signed":false}]}' \
+expect "serve unsigned report" '{"version":1,"edited":false,"rewritten":false,"decrypted":false,"needs_password":false,"online":false,"signatures":[{"field":"Approval","page":0,"visible":true,"signed":false}]}' \
 	"$(curl -sf "$url/api/docs/$sid/signatures")"
 # Refusals, each with its code; the document stays as it was.
 printf '{"cert":"%s"}' "$(b64 "$sign/signer-rsa.pem")" > "$out/sign-nokey.json"
 expect "serve sign without a key" "400 MissingKey" "$(sign_req "$sid" "$out/sign-nokey.json") $(reply_code)"
 sign_body "$out/sign-mismatch.json" "$(testkey signer-ec.key)" "$sign/signer-rsa.pem"
 expect "serve sign with another key" "422 KeyDoesNotMatchCertificate" "$(sign_req "$sid" "$out/sign-mismatch.json") $(reply_code)"
-sign_body "$out/sign-encrypted.json" "$(testkey encrypted.key)" "$sign/signer-rsa.pem"
-expect "serve sign encrypted key" "422 EncryptedKey" "$(sign_req "$sid" "$out/sign-encrypted.json") $(reply_code)"
-sign_body "$out/sign-p12.json" "$sign/signer.p12" "$sign/signer-rsa.pem"
-expect "serve sign PKCS#12" "422 Pkcs12NotSupported" "$(sign_req "$sid" "$out/sign-p12.json") $(reply_code)"
+sign_body "$out/sign-encrypted.json" "$(testkey encrypted.key)" "$sign/signer-ec.pem"
+expect "serve sign encrypted key" "422 KeyPasswordRequired" "$(sign_req "$sid" "$out/sign-encrypted.json") $(reply_code)"
+printf '{"key":"%s","key_password":"wrong-key-pw"}' "$(b64 "$sign/signer.p12")" > "$out/sign-p12-bad.json"
+expect "serve sign PKCS#12 wrong password" "422 WrongKeyPassword" "$(sign_req "$sid" "$out/sign-p12-bad.json") $(reply_code)"
 sign_body "$out/sign-old.json" "$rsa_key" "$sign/signer-rsa.pem" ',"version":99'
 expect "serve sign version conflict" "409 VersionConflict" "$(sign_req "$sid" "$out/sign-old.json") $(reply_code)"
 sign_body "$out/sign-ftp.json" "$rsa_key" "$sign/signer-rsa.pem" ',"tsa":"ftp://127.0.0.1/"'
@@ -331,6 +367,24 @@ sign_body "$out/sign-new.json" "$(testkey signer-ec.key)" "$sign/signer-ec.pem" 
 expect "serve sign new field" 200 "$(sign_req "$lid" "$out/sign-new.json")"
 grep -q '"signedField":"Signature1"' "$out/sign-reply.json" || fail "serve sign: new field name"
 grep -q '"chain":\["O=pdftools tests, CN=Grace Hopper","O=pdftools tests, CN=pdftools Test Intermediate"' <<< "$(curl -sf "$url/api/docs/$lid/signatures")" || fail "serve sign: chain"
+# A visible signature with an image, from a legacy PKCS#12 file and its
+# password (the certificates come from the file); an encrypted PEM key.
+printf '{"key":"%s","key_password":"secret","page":0,"rect":[300,100,480,160],"field":"Visible","image":"%s"}' \
+	"$(b64 "$sign/signer-legacy.p12")" "$(b64 "$fx/images/go/go_opaque.png")" > "$out/sign-visible.json"
+expect "serve sign visible PKCS#12" 200 "$(sign_req "$lid" "$out/sign-visible.json")"
+grep -q '"signedField":"Visible"' "$out/sign-reply.json" || fail "serve sign: visible field"
+sign_body "$out/sign-enc-ok.json" "$(testkey encrypted-p384-aes256.key)" "$sign/signer-p384.pem" ',"key_password":"secret","page":0'
+expect "serve sign encrypted PEM" 200 "$(sign_req "$lid" "$out/sign-enc-ok.json")"
+report=$(curl -sf "$url/api/docs/$lid/signatures")
+expect "serve sign visible report" 3 "$(grep -o '"integrity":{"status":"ok"' <<< "$report" | wc -l | tr -d ' ')"
+grep -q '"field":"Visible","page":0,"visible":true,"signed":true' <<< "$report" || fail "serve sign: visible field not visible"
+# An edit a certification does not permit is made, with a warning.
+cert_id=$(curl -sf --data-binary "@$sign/mdp-p2-fill.pdf" "$url/api/docs?name=certified.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+resp=$(curl -sf -H 'Content-Type: application/json' -d '{"op":"rotate","pages":[0],"angle":90}' "$url/api/docs/$cert_id/ops")
+grep -q "\"warnings\":\[\"This edit invalidates a signature: the certification 'Approval' allows only form filling and signing (page 1 rotated)" <<< "$resp" || fail "serve: no certification warning"
+grep -q '"modifications":{"status":"failed"' <<< "$(curl -sf "$url/api/docs/$cert_id/signatures")" || fail "serve: certification not failed"
+curl -sf -X POST "$url/api/docs/$cert_id/undo" > /dev/null
+grep -q '"modifications":{"status":"ok"' <<< "$(curl -sf "$url/api/docs/$cert_id/signatures")" || fail "serve: undo did not restore the certification"
 # A damaged signed file can only be rewritten: the edit warns, undo restores.
 { cat "$sign/pyhanko-rsa.pdf"; printf 'startxref\n999999999\n%%%%EOF\n'; } > "$out/damaged-signed.pdf"
 did=$(curl -sf --data-binary "@$out/damaged-signed.pdf" "$url/api/docs?name=damaged.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -339,12 +393,17 @@ grep -q '"warnings":\["the document.s cross-reference data is damaged' <<< "$res
 grep -q '"rewritten":true' <<< "$(curl -sf "$url/api/docs/$did/signatures")" || fail "serve sign: rewritten not reported"
 curl -sf -X POST "$url/api/docs/$did/undo" > /dev/null
 grep -q '"rewritten":false.*"broken":false' <<< "$(curl -sf "$url/api/docs/$did/signatures")" || fail "serve sign: undo did not restore"
-# An encrypted signed file is reported as opened, so not checked online.
+# An encrypted signed file is reported as opened; checking it online
+# needs its password again.
 eid=$(curl -sf --data-binary "@$sign/pyhanko-encrypted.pdf" "$url/api/docs?name=enc.pdf&password=secret" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
-grep -q '"decrypted":true' <<< "$(curl -sf "$url/api/docs/$eid/signatures")" || fail "serve sign: decrypted not reported"
-expect "serve online on encrypted" 409 "$(status "$url/api/docs/$eid/signatures?online=1")"
-# Nothing of the keys or the TSA password reaches the log.
-for secret in 'PRIVATE KEY' 'LS0tLS1CRUdJTi' 'tsa-secret-pw' "$(b64 "$rsa_key" | cut -c 40-80)"; do
+grep -q '"decrypted":true,"needs_password":true' <<< "$(curl -sf "$url/api/docs/$eid/signatures")" || fail "serve sign: decrypted not reported"
+expect "serve online on encrypted" 422 "$(status "$url/api/docs/$eid/signatures?online=1")"
+expect "serve online, wrong password" 422 "$(status -H 'Content-Type: application/json' -d '{"password":"wrong-doc-pw"}' "$url/api/docs/$eid/signatures?online=1")"
+online=$(curl -sf -H 'Content-Type: application/json' -d '{"password":"secret"}' "$url/api/docs/$eid/signatures?online=1")
+grep -q '"online":true,"note":"checked on the encrypted file as opened' <<< "$online" || fail "serve: encrypted file not checked online"
+grep -q '"integrity":{"status":"ok"' <<< "$online" || fail "serve: encrypted file online integrity"
+# Nothing of the keys or the passwords reaches the log.
+for secret in 'PRIVATE KEY' 'LS0tLS1CRUdJTi' 'tsa-secret-pw' 'wrong-key-pw' 'wrong-doc-pw' 'secret"' "$(b64 "$rsa_key" | cut -c 40-80)" "$(b64 "$sign/signer-legacy.p12" | cut -c 40-80)"; do
 	if grep -q -- "$secret" "$out/serve.log"; then fail "serve sign: '$secret' in the log"; fi
 done
 echo "ok   serve sign"
