@@ -79,7 +79,15 @@ class App {
       const bytes = await api.pdfBytes(id, inf.version);
       // PDF.js takes the bytes it is given (to its worker): a copy for the
       // XFA layout.
-      const xfaBytes = this.xfaView.wants(inf) ? bytes.slice(0) : null;
+      // A template that names fragment files is drawn from a copy with
+      // what they hold put in: PDF.js reads only the PDF, and fails on a
+      // reference to another file.
+      const fragments = inf.xfa?.fragments_read > 0 || inf.xfa?.missing_fragments?.length > 0;
+      const xfaBytes = !this.xfaView.wants(inf)
+        ? null
+        : fragments
+          ? await api.pdfBytes(id, inf.version, { xfaView: true })
+          : bytes.slice(0);
       const pdf = await loadPdf(bytes);
       // The viewer draws an XFA-only form's own pages; the thumbnails and
       // page tools keep the PDF's pages.
@@ -111,6 +119,8 @@ class App {
       // A document new to the editor opens: its form scripts and the open
       // action of the page shown run.
       this.formEvents.loaded(inf, same, this.viewer.current);
+      // (Not awaited: what handlers do is queued after this load.)
+      if (!same) viewerEvent('didOpen', { id });
     } finally {
       this.busy(false);
     }

@@ -22,6 +22,12 @@ pub const Ctx = struct {
     /// Made by systemFonts; freed when main returns.
     system_fonts: ?*pdf.sysfonts.Cache = null,
 
+    /// `--fragments DIR`: where the template fragments of XFA forms are
+    /// read (else under the directory of the input PDF).
+    fragments: ?[]const u8 = null,
+    /// Fragment files warned about, by name.
+    missing_fragments: std.StringHashMapUnmanaged(void) = .empty,
+
     /// The system's fonts, which XFA text may draw characters no other
     /// font has from (their folders indexed once for the process); none
     /// with --no-system-fonts or PDFTOOLS_NO_SYSTEM_FONTS.
@@ -81,7 +87,29 @@ pub const Ctx = struct {
 
     pub fn openPdf(ctx: *Ctx, path: []const u8, password: ?[]const u8) !*pdf.Document {
         const bytes = try ctx.readInput(path);
-        return ctx.openPdfBytes(bytes, path, password);
+        const doc = try ctx.openPdfBytes(bytes, path, password);
+        ctx.useFragments(doc, path);
+        return doc;
+    }
+
+    /// `--fragments DIR`, checked.
+    pub fn setFragments(ctx: *Ctx, dir: []const u8) !void {
+        var d = Io.Dir.cwd().openDir(ctx.io, dir, .{}) catch |err|
+            return ctx.fail("--fragments: cannot open the directory '{s}': {s}", .{ dir, @errorName(err) });
+        d.close(ctx.io);
+        ctx.fragments = dir;
+    }
+
+    /// Let the XFA form of `doc`, read from `path` ("-": stdin), take the
+    /// template fragments it names (`usehref="lib.xdp#..."`) from local
+    /// files: under --fragments DIR, else under the PDF's directory. Each
+    /// file that cannot be read is warned about once.
+    pub fn useFragments(ctx: *Ctx, doc: *pdf.Document, path: []const u8) void {
+        const src = ctx.arena.create(FragmentFiles) catch return;
+        const place = fragmentPlace(ctx.io, ctx.arena, ctx.environ, ctx.fragments, if (eql(path, "-")) null else path);
+        src.* = .{ .ctx = ctx, .root = place.root };
+        src.iface = .{ .ctx = src, .base = place.base, .readFn = FragmentFiles.read, .missingFn = FragmentFiles.missing };
+        doc.xfa_fragments = &src.iface;
     }
 
     pub fn openPdfBytes(ctx: *Ctx, bytes: []const u8, label: []const u8, password: ?[]const u8) !*pdf.Document {
@@ -119,6 +147,75 @@ pub const Ctx = struct {
         return ctx.environ.get(name);
     }
 };
+
+/// Where the template fragments of a PDF read from `pdf_path` (null:
+/// stdin or an upload) come from: the fragment root (`--fragments DIR`,
+/// else the PDF's directory; null: none), and the PDF's directory under
+/// it ("" when it is the root or not under it; null without a root).
+pub const FragmentPlace = struct { root: ?[]const u8, base: ?[]const u8 };
+
+pub fn fragmentPlace(io: Io, a: Allocator, environ: ?*const std.process.Environ.Map, dir: ?[]const u8, pdf_path: ?[]const u8) FragmentPlace {
+    const path = pdf_path orelse return .{ .root = dir, .base = if (dir != null) "" else null };
+    const pdf_dir = std.fs.path.dirname(path) orelse ".";
+    const root = dir orelse return .{ .root = pdf_dir, .base = "" };
+    // The PDF's directory under the root, when it is under it.
+    const cwd = std.process.currentPathAlloc(io, a) catch return .{ .root = root, .base = "" };
+    const rel = std.fs.path.relativeAlloc(a, cwd, environ, root, pdf_dir) catch return .{ .root = root, .base = "" };
+    for (rel) |*c| if (c.* == '\\') {
+        c.* = '/';
+    };
+    if (rel.len == 0 or std.fs.path.isAbsolute(rel) or eql(rel, "..") or std.mem.startsWith(u8, rel, "../") or std.mem.indexOfScalar(u8, rel, ':') != null)
+        return .{ .root = root, .base = "" };
+    return .{ .root = root, .base = rel };
+}
+
+/// Fragment files for the CLI: under a directory, with a warning for
+/// each one that cannot be read.
+const FragmentFiles = struct {
+    ctx: *Ctx,
+    root: ?[]const u8,
+    iface: pdf.xfaproto.Fragments = undefined,
+
+    fn read(p: *anyopaque, a: Allocator, file: pdf.xfaproto.File) pdf.xfaproto.ReadError![]const u8 {
+        const src: *FragmentFiles = @ptrCast(@alignCast(p));
+        const root = src.root orelse return error.NotFound;
+        return pdf.xfaproto.readFile(src.ctx.io, root, file.path orelse return error.NotFound, a, file.limit);
+    }
+
+    fn missing(p: *anyopaque, written: []const u8, why: pdf.xfaproto.Why) void {
+        const src: *FragmentFiles = @ptrCast(@alignCast(p));
+        const ctx = src.ctx;
+        if (ctx.missing_fragments.contains(written)) return;
+        const name = ctx.arena.dupe(u8, written) catch return;
+        ctx.missing_fragments.put(ctx.arena, name, {}) catch return;
+        const shown = printable(ctx.arena, name);
+        const where = src.root orelse "";
+        switch (why) {
+            .refused => ctx.warn("XFA fragment '{s}' is not a relative path to a local file: only local files are read, so the part of the form it holds is left out", .{shown}),
+            .not_found => if (src.root == null)
+                ctx.warn("XFA fragment '{s}' cannot be read: the PDF has no directory (use --fragments DIR), so the part of the form it holds is left out", .{shown})
+            else
+                ctx.warn("XFA fragment '{s}' was not found under '{s}' (see --fragments DIR), so the part of the form it holds is left out", .{ shown, where }),
+            .outside => ctx.warn("XFA fragment '{s}' is outside '{s}' (use --fragments DIR with a directory that holds it), so the part of the form it holds is left out", .{ shown, where }),
+            .too_large => ctx.warn("XFA fragment '{s}' is too large (fragment files may have 8 MiB each, 32 MiB in all), so the part of the form it holds is left out", .{shown}),
+            .invalid => ctx.warn("XFA fragment '{s}' is not an XFA template (an XDP with a template, or a template), so the part of the form it holds is left out", .{shown}),
+            .too_many => ctx.warn("XFA fragment '{s}' was not read: the form uses more than {d} fragment files, so the part of the form it holds is left out", .{ shown, pdf.xfaproto.max_files }),
+            .link_outside => ctx.warn("XFA fragment '{s}' is a link under '{s}' to a file outside it: links may not leave the fragment root, so the part of the form it holds is left out", .{ shown, where }),
+        }
+    }
+};
+
+/// `s` with control characters shown as '?', for messages.
+fn printable(a: Allocator, s: []const u8) []const u8 {
+    for (s) |c| {
+        if (c < 0x20 or c == 0x7f) break;
+    } else return s;
+    const out = a.dupe(u8, s) catch return "?";
+    for (out) |*c| if (c.* < 0x20 or c.* == 0x7f) {
+        c.* = '?';
+    };
+    return out;
+}
 
 /// Simple flag parser over an argument slice. Supports `--flag value`,
 /// `--flag=value`, short flags, and positional arguments.

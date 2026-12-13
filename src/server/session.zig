@@ -27,6 +27,120 @@ pub const max_blobs = 32;
 pub const max_blob_bytes: usize = 512 * 1024 * 1024;
 /// Memory of a document's script context (made again when it fills up).
 pub const script_memory: usize = 32 * 1024 * 1024;
+/// Fragment files uploaded for a document's XFA form: as many as one form
+/// reads, and as large.
+pub const max_fragment_files = pdf.xfaproto.max_files;
+pub const max_fragment_bytes = pdf.xfaproto.max_file_bytes;
+pub const max_fragments_total = pdf.xfaproto.max_total_bytes;
+
+/// The template fragments of a session's XFA form (`usehref="lib.xdp#..."`):
+/// files under a directory (the document's own, or serve --fragments), and
+/// files uploaded for it, which come first. An uploaded file is named as
+/// a usehref of the form writes it, and also answers for the path that
+/// name has from the document's directory: a document opened without one
+/// has a root with no files, so that the relative paths of uploaded
+/// fragments to each other work. The document's bytes stay as they are.
+pub const Fragments = struct {
+    io: Io = undefined,
+    /// The fragment root (null: none, only uploaded files), and the
+    /// document's directory under it (null: the root).
+    root: ?[]u8 = null,
+    base: ?[]u8 = null,
+    /// Guards `uploads` (read while documents are rendered unlocked).
+    mutex: Io.Mutex = .init,
+    uploads: std.ArrayList(Upload) = .empty,
+    /// What pdf.Document.xfa_fragments points to.
+    iface: pdf.xfaproto.Fragments = undefined,
+
+    pub const Upload = struct {
+        name: []u8,
+        /// The path `name` has from the document's directory (null when
+        /// it leaves the root).
+        path: ?[]const u8,
+        bytes: []u8,
+    };
+    pub const PutError = error{ TooMany, TooLarge, OutOfMemory };
+
+    /// Where files are read (before the session is shared and has
+    /// uploads).
+    pub fn setPlace(f: *Fragments, gpa: Allocator, io: Io, root: ?[]const u8, base: []const u8) Allocator.Error!void {
+        const new_root = if (root) |r| try gpa.dupe(u8, r) else null;
+        errdefer if (new_root) |r| gpa.free(r);
+        const new_base = try gpa.dupe(u8, base);
+        if (f.root) |r| gpa.free(r);
+        if (f.base) |b| gpa.free(b);
+        f.io = io;
+        f.root = new_root;
+        f.base = new_base;
+        f.iface = .{ .ctx = f, .base = new_base, .readFn = read };
+    }
+
+    /// Keep `bytes` (owned by gpa, also on error) as fragment file `name`,
+    /// in place of one of that name.
+    pub fn put(f: *Fragments, gpa: Allocator, name: []const u8, bytes: []u8) PutError!void {
+        errdefer gpa.free(bytes);
+        f.mutex.lockUncancelable(f.io);
+        defer f.mutex.unlock(f.io);
+        var total = bytes.len;
+        var same: ?usize = null;
+        for (f.uploads.items, 0..) |u, i| {
+            if (std.mem.eql(u8, u.name, name)) same = i else total += u.bytes.len;
+        }
+        if (bytes.len > max_fragment_bytes or total > max_fragments_total) return error.TooLarge;
+        if (same) |i| {
+            gpa.free(f.uploads.items[i].bytes);
+            f.uploads.items[i].bytes = bytes;
+            return;
+        }
+        if (f.uploads.items.len >= max_fragment_files) return error.TooMany;
+        const owned = try gpa.dupe(u8, name);
+        errdefer gpa.free(owned);
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const where = pdf.xfaproto.resolvePath(arena.allocator(), f.base orelse "", name) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Refused => null,
+        };
+        const path = if (where) |w| try gpa.dupe(u8, w) else null;
+        errdefer if (path) |w| gpa.free(w);
+        try f.uploads.append(gpa, .{ .name = owned, .path = path, .bytes = bytes });
+    }
+
+    fn read(ctx: *anyopaque, a: Allocator, file: pdf.xfaproto.File) pdf.xfaproto.ReadError![]const u8 {
+        const f: *Fragments = @ptrCast(@alignCast(ctx));
+        {
+            f.mutex.lockUncancelable(f.io);
+            defer f.mutex.unlock(f.io);
+            // By path, then by name.
+            var found: ?Upload = null;
+            if (file.path) |p| for (f.uploads.items) |u| if (u.path) |up| if (std.mem.eql(u8, up, p)) {
+                found = u;
+                break;
+            };
+            if (found == null) for (f.uploads.items) |u| if (std.mem.eql(u8, u.name, file.written)) {
+                found = u;
+                break;
+            };
+            if (found) |u| {
+                if (u.bytes.len > file.limit) return error.TooLarge;
+                return try a.dupe(u8, u.bytes);
+            }
+        }
+        const root = f.root orelse return error.NotFound;
+        return pdf.xfaproto.readFile(f.io, root, file.path orelse return error.NotFound, a, file.limit);
+    }
+
+    fn deinit(f: *Fragments, gpa: Allocator) void {
+        for (f.uploads.items) |u| {
+            gpa.free(u.name);
+            if (u.path) |p| gpa.free(p);
+            gpa.free(u.bytes);
+        }
+        f.uploads.deinit(gpa);
+        if (f.root) |r| gpa.free(r);
+        if (f.base) |b| gpa.free(b);
+    }
+};
 
 pub const Snapshot = struct {
     bytes: []u8,
@@ -75,6 +189,10 @@ pub const Session = struct {
     /// The last change was made by the form's scripts (an event), and the
     /// next one they make joins its undo step.
     scripted: bool = false,
+    /// The XFA form's open scripts ran (op xfa_open): once a session.
+    xfa_opened: bool = false,
+    /// Where the XFA form's template fragments come from.
+    fragments: Fragments = .{},
     // Guarded by the store mutex:
     refs: u32 = 1,
     removed: bool = false,
@@ -86,8 +204,16 @@ pub const Session = struct {
     /// The parsed current document (read-only use; caller holds `mutex`).
     pub fn doc(s: *Session, gpa: Allocator) !*pdf.Document {
         if (s.cached) |d| return d;
-        const d = try pdf.Document.open(gpa, s.bytes, .{ .borrow = true });
+        const d = try s.openDoc(gpa, s.bytes);
         s.cached = d;
+        return d;
+    }
+
+    /// Parse `bytes` (borrowed) as a document of this session: its XFA
+    /// form reads the session's fragment files.
+    pub fn openDoc(s: *Session, gpa: Allocator, bytes: []const u8) !*pdf.Document {
+        const d = try pdf.Document.open(gpa, bytes, .{ .borrow = true });
+        d.xfa_fragments = &s.fragments.iface;
         return d;
     }
 
@@ -211,6 +337,7 @@ pub const Session = struct {
             gpa.free(o);
         }
         if (s.scripts) |x| x.destroy();
+        s.fragments.deinit(gpa);
         gpa.free(s.name);
         gpa.destroy(s);
     }
@@ -231,6 +358,9 @@ pub const Store = struct {
     blobs: std.ArrayList(*Blob) = .empty,
     /// Trusted roots for signature reports, loaded on first use.
     roots: ?pdf.signature.Roots = null,
+    /// serve --fragments DIR: where the XFA forms of uploaded documents
+    /// read their template fragments.
+    fragments_root: ?[]const u8 = null,
     roots_mutex: Io.Mutex = .init,
 
     pub fn init(gpa: Allocator, io: Io) Store {
@@ -342,6 +472,8 @@ pub const Store = struct {
             .opened_original = original,
             .opened_needs_password = needs_password,
         };
+        errdefer s.fragments.deinit(gpa);
+        try s.fragments.setPlace(gpa, st.io, st.fragments_root, "");
 
         st.mutex.lockUncancelable(st.io);
         defer st.mutex.unlock(st.io);
@@ -564,4 +696,32 @@ test "open documents are limited" {
     const id = st.sessions.items[0].id;
     try std.testing.expect(st.remove(&id));
     st.release(try st.open("t.pdf", try pdf.document.buildTestPdf(gpa, 1), ""));
+}
+
+test "uploaded fragment files: by path from the document, then by name; bounded" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var st: Store = .init(gpa, threaded.io());
+    defer st.deinit();
+    const s = try st.open("t.pdf", try pdf.document.buildTestPdf(gpa, 1), "");
+    defer st.release(s);
+    const f = &s.fragments;
+    try f.put(gpa, "fragments/lib.xdp", try gpa.dupe(u8, "lib"));
+    try f.put(gpa, "../up.xdp", try gpa.dupe(u8, "up"));
+    try f.put(gpa, "fragments/lib.xdp", try gpa.dupe(u8, "lib2"));
+    try std.testing.expectEqual(@as(usize, 2), f.uploads.items.len);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const read = f.iface.readFn;
+    // A nested reference (from fragments/parts/x.xdp) by its path, one
+    // that leaves the root by name.
+    try std.testing.expectEqualStrings("lib2", try read(f, a, .{ .path = "fragments/lib.xdp", .written = "../lib.xdp", .limit = 100 }));
+    try std.testing.expectEqualStrings("up", try read(f, a, .{ .path = null, .written = "../up.xdp", .limit = 100 }));
+    try std.testing.expectError(error.TooLarge, read(f, a, .{ .path = null, .written = "../up.xdp", .limit = 1 }));
+    try std.testing.expectError(error.NotFound, read(f, a, .{ .path = "other.xdp", .written = "other.xdp", .limit = 100 }));
+    try std.testing.expectError(error.TooLarge, f.put(gpa, "big.xdp", try gpa.alloc(u8, max_fragment_bytes + 1)));
+    for (2..max_fragment_files) |i| try f.put(gpa, try std.fmt.allocPrint(a, "f{d}.xdp", .{i}), try gpa.dupe(u8, "x"));
+    try std.testing.expectError(error.TooMany, f.put(gpa, "one-more.xdp", try gpa.dupe(u8, "x")));
 }

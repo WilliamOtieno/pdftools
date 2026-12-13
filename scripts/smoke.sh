@@ -21,9 +21,11 @@ scripted=$fx/xfa/scripted.pdf
 scripted_hybrid=$fx/xfa/scripted-hybrid.pdf
 events=$fx/xfa/events.pdf
 events_hybrid=$fx/xfa/events-hybrid.pdf
+hybrid_actions=$fx/xfa/hybrid-actions.pdf
 actions=$fx/xfa/actions.pdf
 state=$fx/xfa/state.pdf
 prototypes=$fx/xfa/prototypes.pdf
+fragments=$fx/xfa/fragments.pdf
 invoice=$fx/acroform/invoice.pdf
 formats=$fx/acroform/formats.pdf
 calc_order=$fx/acroform/order.pdf
@@ -155,6 +157,18 @@ printf '{"form1[0].Page1[0].Name[0]": "bob"}' > "$out/events_hybrid.json"
 "$bin" fill "$events_hybrid" "$out/events_hybrid.json" --click form1.Page1.CopyName -o "$out/events_hybrid.pdf" 2> /dev/null
 expect "fill --click (hybrid)" "FieldValue: BOB FieldValue: bob" "$("$bin" fields "$out/events_hybrid.pdf" | tr -d '\r' | awk '/^FieldName: form1\[0\].Page1\[0\].(Shout|Copy)\[0\]$/ { f = 1; next } f && /^FieldValue:/ { printf "%s%s", sep, $0; sep = " "; f = 0 }')"
 "$bin" fill "$events_hybrid" "$out/none.json" --click form1.Page1.AddRow -o "$out/events_static.pdf" 2> "$out/events_static.err"
+# A hybrid form runs its AcroForm document scripts as well as its XFA's.
+"$bin" fill "$hybrid_actions" "$out/none.json" -o "$out/hybrid_actions.pdf" 2> /dev/null
+expect "fill (hybrid document script)" "FieldValue: doc js" "$("$bin" fields "$out/hybrid_actions.pdf" | tr -d '\r' | awk '/^FieldName: form1\[0\].Page1\[0\].Doc\[0\]$/ { f = 1; next } f && /^FieldValue:/ { print; f = 0 }')"
+# Merge modes, data descriptions and the data DOM (XFA 3.3).
+printf '{"root.#subform[1].Name": "Bea"}' > "$out/merge.json"
+"$bin" fill "$fx/xfa/merge.pdf" "$out/merge.json" -o "$out/merge.pdf" 2> /dev/null
+expect "fill (matchTemplate)" "item1 item2 item1 item2 Bea Bea" "$("$bin" fields "$out/merge.pdf" | tr -d '\r' | sed -n 's/^FieldValue: //p' | tr '\n' ' ' | sed 's/ $//')"
+printf '{"order.orderid": "A1", "order.customer.phone": "555", "order.customer.email": "w@e", "order.note": "", "order.memo": ""}' > "$out/datadesc.json"
+"$bin" fill "$fx/xfa/datadesc.pdf" "$out/datadesc.json" -o "$out/datadesc.pdf" 2> /dev/null
+expect "fill (data description)" '<order><orderid>A1</orderid><phone>555</phone><customer custid=""><lastname>Coyote</lastname><email xmlns="urn:mail">w@e</email></customer><note xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true"/></order>' "$("$bin" xfa export "$out/datadesc.pdf" | tr -d '\r' | grep -o '<order>.*</order>')"
+"$bin" fill "$fx/xfa/datadom.pdf" "$out/none.json" --click form1.Build -o "$out/datadom.pdf" 2> /dev/null
+expect "fill --click (data DOM)" '<Extra><Note>made</Note></Extra><Batch><X>x1</X><X>x2</X></Batch><Copy id="7"><Note>made</Note></Copy></form1>' "$("$bin" xfa export "$out/datadom.pdf" | tr -d '\r' | grep -o '<Extra>.*</form1>')"
 grep -q 'cannot be added, removed or moved in a static form' "$out/events_static.err" || fail "fill --click: static form's rows changed"
 echo "ok   fill --click (static form)"
 
@@ -176,14 +190,54 @@ expect "fill --click (remerge)" "<Merged>merged again with 2 row(s)</Merged>" "$
 # What scripts change in how the form looks is kept (restoreState auto)
 # and is back when the form opens again.
 "$bin" fill "$state" "$out/none.json" --click form1.Change -o "$out/state1.pdf" 2> /dev/null
+sum=$("$bin" xfa export "$out/state1.pdf" --xdp | sed -n 's/.*<form checksum="\([A-Za-z0-9+/=]*\)".*/\1/p')
+expect "fill (form state checksum)" 28 "${#sum}"
 "$bin" fill "$out/state1.pdf" "$out/actions.json" -o "$out/state2.pdf" 2> /dev/null
 expect "fill (form state restored)" "<Seen>hidden, readOnly, 3 choices, kept in the form state</Seen>" "$("$bin" xfa export "$out/state2.pdf" | grep -o '<Seen>[^<]*</Seen>')"
+# New data without scripts gets a new checksum: the state is still restored.
+printf '{"form1.Name": "bob"}' > "$out/state.json"
+"$bin" fill "$out/state2.pdf" "$out/state.json" --no-scripts -o "$out/state3.pdf" 2> /dev/null
+"$bin" fill "$out/state3.pdf" "$out/none.json" -o "$out/state4.pdf" 2> /dev/null
+expect "fill (form state after new data)" "<Seen>hidden, readOnly, 3 choices, kept in the form state</Seen>" "$("$bin" xfa export "$out/state4.pdf" | grep -o '<Seen>[^<]*</Seen>')"
 
 # Prototypes (use, usehref) and data in XML attributes.
 expect "fields (XFA prototypes)" "form1[0].Name[0] form1[0].Email[0] form1[0].Home[0].Street[0] form1[0].Home[0].City[0] form1[0].Work[0].Street[0] form1[0].Work[0].City[0] form1[0].Total[0] form1[0].Customer[0].Id[0] form1[0].Customer[0].Level[0]" "$("$bin" fields "$prototypes" | tr -d '\r' | sed -n 's/^FieldName: //p' | tr '\n' ' ' | sed 's/ $//')"
 printf '{"form1.Customer.Id": "C-7"}' > "$out/prototypes.json"
 "$bin" fill "$prototypes" "$out/prototypes.json" -o "$out/prototypes.pdf" 2> /dev/null
 expect "fill (data attributes)" '<Customer id="C-7" Level="gold"/>' "$("$bin" xfa export "$out/prototypes.pdf" | grep -o '<Customer [^>]*>')"
+
+# Template fragments in other files: read under the PDF's directory or
+# --fragments DIR; each file that cannot be read is warned about once.
+field_names() { tr -d '\r' | sed -n 's/^FieldName: //p' | tr '\n' ' ' | sed 's/ $//'; }
+fragment_fields="form1[0].Name[0] form1[0].Home[0].Street[0] form1[0].Home[0].City[0] form1[0].Home[0].Contact[0].Phone[0] form1[0].Home[0].Contact[0].Email[0] form1[0].Extra[0].Note[0]"
+expect "fields (XFA fragments)" "$fragment_fields" "$("$bin" fields "$fragments" 2> "$out/fragments.err" | field_names)"
+expect "fields (missing fragment warned once)" "fragments/missing.xdp" "$(tr -d '\r' < "$out/fragments.err" | sed -n "s/.*XFA fragment '\([^']*\)'.*/\1/p" | paste -sd' ' -)"
+mkdir -p "$out/elsewhere"
+cp "$fragments" "$out/elsewhere/form.pdf"
+expect "fields (fragments not found)" "form1[0].Name[0] form1[0].Extra[0].Note[0]" "$("$bin" fields "$out/elsewhere/form.pdf" 2> "$out/fragments.err" | field_names)"
+expect "fields (fragments not found warned)" "fragments/lib.xdp fragments/missing.xdp" "$(tr -d '\r' < "$out/fragments.err" | sed -n "s/.*XFA fragment '\([^']*\)'.*/\1/p" | paste -sd' ' -)"
+expect "fields --fragments DIR" "$fragment_fields" "$("$bin" fields "$out/elsewhere/form.pdf" --fragments "$fx/xfa" 2> /dev/null | field_names)"
+expect "fields - --fragments DIR" "$fragment_fields" "$("$bin" fields - --fragments "$fx/xfa" < "$fragments" 2> /dev/null | field_names)"
+grep -q '"path":"form1.Home.Contact.Phone"' <<< "$("$bin" xfa layout "$out/elsewhere/form.pdf" --fragments "$fx/xfa" 2> /dev/null)" || fail "xfa layout --fragments DIR: no fragment field"
+# A link inside the fragment root that points outside it is not followed
+# (checked on real paths); where ln -s makes no links, this is skipped.
+mkdir -p "$out/linked/fragments" "$out/linkout"
+cp "$fragments" "$out/linked/form.pdf"
+cp "$fx/xfa/fragments/lib.xdp" "$out/linkout/lib.xdp"
+mkdir -p "$out/linkout/parts" && cp "$fx/xfa/fragments/parts/contact.xdp" "$out/linkout/parts/contact.xdp"
+if ln -s "../../linkout/lib.xdp" "$out/linked/fragments/lib.xdp" 2> /dev/null && [ -L "$out/linked/fragments/lib.xdp" ] &&
+	ln -s "../../linkout/parts" "$out/linked/fragments/parts" 2> /dev/null; then
+	expect "fields (link out of the fragment root)" "form1[0].Name[0] form1[0].Extra[0].Note[0]" "$("$bin" fields "$out/linked/form.pdf" 2> "$out/linked.err" | field_names)"
+	grep -q "XFA fragment 'fragments/lib.xdp' is a link under .* to a file outside it" "$out/linked.err" || fail "fields: no note for a link out of the fragment root"
+	expect "fields --fragments (link inside the root)" "$fragment_fields" "$("$bin" fields "$out/linked/form.pdf" --fragments "$out" 2> /dev/null | field_names)"
+else
+	echo "skip fields (link out of the fragment root): no symbolic links here"
+fi
+# The pdftk syntax: fragments DIR.
+printf '{"form1.Home.Street": "2 High St"}' > "$out/street.json"
+"$bin" pdftk "$out/elsewhere/form.pdf" fill_form "$out/street.json" output "$out/pk_frag.pdf" fragments "$fx/xfa" 2> /dev/null
+grep -q '<Street>2 High St</Street>' <<< "$("$bin" xfa export "$out/pk_frag.pdf")" || fail "pdftk fill_form fragments DIR: the fragment's field was not filled"
+echo "ok   pdftk fragments DIR"
 
 # XFA-only forms are laid out from their template: render and flatten
 # draw the form's pages instead of its "Please wait..." page.
@@ -663,6 +717,16 @@ curl -sf "$url/api/docs/$id/pdf?print=1" -o "$out/state-print.pdf" || fail "serv
 grep -q 'Full name' <<< "$("$bin" text "$out/state-print.pdf")" || fail "serve pdf?print=1: XFA pages not drawn"
 curl -sf -X DELETE "$url/api/docs/$id" > /dev/null
 echo "ok   serve XFA form state"
+
+# The editor runs the scripts a viewer runs when the form opens, once.
+id=$(curl -sf --data-binary "@$out/state1.pdf" "$url/api/docs?name=state1.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: state1 upload returned no id"
+resp=$(curl -sf -H "$json" -d '{"op":"xfa_open"}' "$url/api/docs/$id/ops")
+grep -q '"value":"hidden, readOnly, 3 choices, kept in the form state"' <<< "$resp" || fail "serve xfa_open: open scripts not run"
+grep -q '"version":2' <<< "$resp" || fail "serve xfa_open: no revision"
+grep -q '"version":2' <<< "$(curl -sf -H "$json" -d '{"op":"xfa_open"}' "$url/api/docs/$id/ops")" || fail "serve xfa_open: ran twice"
+curl -sf -X DELETE "$url/api/docs/$id" > /dev/null
+echo "ok   serve xfa_open"
 # The editor's fill op runs AcroForm JavaScript: a rejected value, then a
 # value that is calculated on, and the same without scripts.
 id=$(curl -sf --data-binary "@$invoice" "$url/api/docs?name=invoice.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -711,6 +775,17 @@ resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"
 grep -q '"ask":{"kind":"alert","message":"'"'"'bob'"'"' has no @. Keep it?"' <<< "$resp" || fail "serve fill: no question"
 resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"interactive":true,"answers":[3]}' "$url/api/docs/$id/ops")
 grep -q "email: 'bob' was rejected by its validate script" <<< "$resp" || fail "serve fill: the answer No was not used"
+# A hybrid form's widget action runs only for events its XFA field has no
+# script for: Name's focus is its XFA enter script's, Other's its own.
+hid=$(curl -sf --data-binary "@$hybrid_actions" "$url/api/docs?name=hybrid-actions.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$hid" ] || fail "serve: hybrid-actions upload returned no id"
+curl -sf -H "$json" -d '{"event":"Focus","field":"form1[0].Page1[0].Name[0]"}' "$url/api/docs/$hid/events" > /dev/null || fail "serve events: hybrid focus failed"
+curl -sf "$url/api/docs/$hid/pdf" -o "$out/hybrid_focus1.pdf"
+if grep -q 'acro focus' <<< "$("$bin" fields "$out/hybrid_focus1.pdf" | tr -d '\r')"; then fail "serve events: a widget action ran for an XFA enter script"; fi
+curl -sf -H "$json" -d '{"event":"Focus","field":"form1[0].Page1[0].Other[0]"}' "$url/api/docs/$hid/events" > /dev/null || fail "serve events: hybrid focus failed"
+curl -sf "$url/api/docs/$hid/pdf" -o "$out/hybrid_focus2.pdf"
+grep -q '^FieldValue: acro focus Other$' <<< "$("$bin" fields "$out/hybrid_focus2.pdf" | tr -d '\r')" || fail "serve events: a hybrid widget's own action did not run"
+echo "ok   serve hybrid widget actions"
 printf '{"price": "1234.5"}' > "$out/price.json"
 "$bin" fill "$acro_events" "$out/price.json" -o "$out/events_price.pdf" 2> /dev/null
 id=$(curl -sf --data-binary "@$out/events_price.pdf" "$url/api/docs?name=price.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -732,5 +807,47 @@ if command -v node > /dev/null; then
 	node --test tests/js/sigreport.test.mjs > "$out/node-tests.txt" 2>&1 || { cat "$out/node-tests.txt"; fail "node tests"; }
 	echo "ok   node tests ($(tr -d '\r' < "$out/node-tests.txt" | sed -n 's/^[^ ]* pass \([0-9][0-9]*\)$/\1/p') passed)"
 fi
+
+# XFA template fragments of an uploaded document: listed as missing, then
+# uploaded for the session.
+id=$(curl -sf --data-binary "@$fragments" "$url/api/docs?name=fragments.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+grep -q '"missing_fragments":\["fragments/lib.xdp","fragments/missing.xdp"\]' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve fragments: not listed as missing"
+expect "serve fragments: URL refused" 400 "$(status --data-binary "@$fx/xfa/fragments/lib.xdp" "$url/api/docs/$id/fragments?name=http://example.com/lib.xdp")"
+expect "serve fragments: not a template" 422 "$(status --data-binary 'not a template' "$url/api/docs/$id/fragments?name=fragments/lib.xdp")"
+curl -sf --data-binary "@$fx/xfa/fragments/lib.xdp" "$url/api/docs/$id/fragments?name=fragments/lib.xdp" > /dev/null
+resp=$(curl -sf --data-binary "@$fx/xfa/fragments/parts/contact.xdp" "$url/api/docs/$id/fragments?name=parts/contact.xdp")
+grep -q '"missing_fragments":\["fragments/missing.xdp"\]' <<< "$resp" || fail "serve fragments: still listed as missing"
+grep -q '"name":"form1\[0\].Home\[0\].Contact\[0\].Phone\[0\]"' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve fragments: no fragment field"
+curl -sf "$url/api/docs/$id/pdf" -o "$out/served_fragments.pdf"
+expect "serve fragments: the PDF unchanged" "$(wc -c < "$fragments")" "$(wc -c < "$out/served_fragments.pdf")"
+# The copy for PDF.js's XFA layer: the fragments' parts put in, and no
+# references to files left (PDF.js fails on those).
+curl -sf "$url/api/docs/$id/pdf?xfa_view=1" -o "$out/view_fragments.pdf"
+expect "serve fragments: view copy has no references" 0 "$("$bin" xfa export "$out/view_fragments.pdf" --xdp | grep -c usehref || true)"
+expect "serve fragments: view copy needs no files" "$fragment_fields" "$("$bin" fields "$out/view_fragments.pdf" 2> /dev/null | field_names)"
+if command -v node > /dev/null; then
+	drawn=$(node scripts/xfahtml.mjs "$out/view_fragments.pdf" 2> /dev/null | tr -d '\r') && status_drawn=0 || status_drawn=$?
+	if [ "$status_drawn" = 2 ]; then
+		echo "skip serve fragments: drawn by PDF.js (${drawn#skip })"
+	else
+		expect "serve fragments: drawn by PDF.js" "Name Street City Phone Email Note" "$(sed -n 's/^field //p' <<< "$drawn" | paste -sd' ' -)"
+	fi
+else
+	echo "skip serve fragments: drawn by PDF.js (node is not installed)"
+fi
+# Without the fragment files: the fields whose prototypes are missing get
+# a size in the view copy, so PDF.js still draws the form.
+id=$(curl -sf --data-binary "@$fragments" "$url/api/docs?name=fragments.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+curl -sf "$url/api/docs/$id/pdf?xfa_view=1" -o "$out/view_lacking.pdf"
+expect "serve fragments: view copy without the files has no references" 0 "$("$bin" xfa export "$out/view_lacking.pdf" --xdp | grep -c usehref || true)"
+if command -v node > /dev/null; then
+	drawn=$(node scripts/xfahtml.mjs "$out/view_lacking.pdf" 2> /dev/null | tr -d '\r') && status_drawn=0 || status_drawn=$?
+	if [ "$status_drawn" = 2 ]; then
+		echo "skip serve fragments: drawn by PDF.js without the files (${drawn#skip })"
+	else
+		expect "serve fragments: drawn by PDF.js without the files" "Name Note" "$(sed -n 's/^field //p' <<< "$drawn" | paste -sd' ' -)"
+	fi
+fi
+echo "ok   serve XFA fragments"
 
 echo "all smoke tests passed"

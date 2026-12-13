@@ -482,7 +482,8 @@ fn utf16ToUtf8(a: Allocator, bytes: []const u8, big_endian: bool) Error![]const 
     return out.toOwnedSlice(a);
 }
 
-fn utf8ToUtf16(a: Allocator, utf8: []const u8, big_endian: bool) ![]u8 {
+/// `utf8` as UTF-16 with a byte order mark.
+pub fn utf8ToUtf16(a: Allocator, utf8: []const u8, big_endian: bool) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     try out.ensureTotalCapacity(a, utf8.len * 2 + 2);
     const put = struct {

@@ -42,8 +42,9 @@ export const api = {
     const res = await check(await fetch(url, { method: 'POST', body: file, headers: { 'content-type': 'application/pdf' } }));
     return res.json();
   },
-  async pdfBytes(id, version) {
-    const res = await check(await fetch(`/api/docs/${id}/pdf?v=${version}`, { cache: 'no-store' }));
+  /** The PDF; `xfaView`: for PDF.js's XFA layer, with the template's fragment files put in. */
+  async pdfBytes(id, version, { xfaView = false } = {}) {
+    const res = await check(await fetch(`/api/docs/${id}/pdf?v=${version}${xfaView ? '&xfa_view=1' : ''}`, { cache: 'no-store' }));
     return new Uint8Array(await res.arrayBuffer());
   },
   ops: (id, ops, version, extra) => json('POST', `/api/docs/${id}/ops`, { ops, version, ...extra }),
@@ -83,6 +84,11 @@ export const api = {
     return res.json();
   },
   attachmentUrl: (id, index) => `/api/docs/${id}/attachments/${index}`,
+  /** A fragment file of the XFA template, for usehref references to `name`; returns the document info. */
+  async fragment(id, name, file) {
+    const res = await check(await fetch(`/api/docs/${id}/fragments?name=${enc(name)}`, { method: 'POST', body: file }));
+    return res.json();
+  },
   async blob(file, name) {
     const res = await check(
       await fetch(`/api/blobs?name=${enc(name || file.name || 'upload')}`, { method: 'POST', body: file }),

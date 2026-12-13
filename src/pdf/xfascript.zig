@@ -8,7 +8,11 @@
 //! XFA 3.3 (unqualified names are looked up from the script's container
 //! outwards; an omitted index is inferred from the container's own
 //! instance), `xfa.resolveNode(s)`, `$record`/`$data` data nodes, instance
-//! managers (`_Item.count`) and a recorded `xfa.host.messageBox`.
+//! managers (`_Item.count`) and a recorded `xfa.host.messageBox`. The
+//! data DOM is Acrobat's: `xfa.datasets.createNode`, `loadXML`, `saveXML`
+//! and `resolveNode(s)`, and on data nodes `nodes` (append, insert,
+//! remove, item, namedItem), `resolveNode(s)`, `loadXML`, `saveXML`,
+//! `clone`, `getAttribute` and `setAttribute` (xfa.zig makes the changes).
 //!
 //! Order of a fill: the given values are written into the data, then
 //! the initialize scripts and form:ready scripts run in document order;
@@ -30,6 +34,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const xml = @import("xml.zig");
+const xfadd = @import("xfadd.zig");
 const xfa = @import("xfa.zig");
 const sandbox = @import("sandbox.zig");
 const formcalc = @import("formcalc.zig");
@@ -573,6 +578,11 @@ pub const Options = struct {
     /// Only open the form (initialize, calculations, ready, docReady),
     /// as a viewer does to show it.
     open_only: bool = false,
+    /// Open the form as a viewer does when the document is opened, and
+    /// report what the scripts changed so that it is saved (the values,
+    /// added instances, the form state); no validations, preSave or
+    /// postSave.
+    opening: bool = false,
     /// An event of the form as a whole to run after the click (prePrint,
     /// postPrint, preSign, postSign, docClose), as a viewer does around
     /// printing, signing and closing. After docClose nothing is saved.
@@ -590,6 +600,9 @@ pub const Request = struct {
 };
 
 const max_requests = 4;
+/// loadXML without its second argument ignores the XML's root element,
+/// adding its children (Adobe's default).
+const load_ignore_root = true;
 /// Most xfa.form.remerge calls in one run.
 const max_remerges = 16;
 
@@ -634,6 +647,9 @@ const ref_manager: u8 = 3;
 const ref_occur: u8 = 4;
 /// A presentation property of a node (border, font, caption ...).
 const ref_prop: u8 = 5;
+/// The children of a data node (`nodes`): a list with append, insert,
+/// remove, item and namedItem.
+const ref_datalist: u8 = 6;
 
 const NameIndex = std.StringHashMapUnmanaged(std.ArrayList(*FNode));
 
@@ -708,8 +724,9 @@ const Runner = struct {
     calculating: bool = false,
     /// After the save (postSave): changes are not kept.
     saved: bool = false,
-    /// Only open the form (Options.open_only).
+    /// Only open the form (Options.open_only, Options.opening).
     open_only: bool = false,
+    opening: bool = false,
     /// Options.event.
     app_event: ?Activity = null,
     value_bytes: usize = 0,
@@ -1331,36 +1348,37 @@ const Runner = struct {
             res.notes = r.notes.items;
             return res;
         }
+        if (r.opening) try r.ensureCalculated() else {
+            // The values given are entered, field by field in document order.
+            try r.refreshOrder();
+            for (r.order) |n| if (n.user) |u| if (!n.detached and !r.stopped) try r.enterValue(n, u);
 
-        // The values given are entered, field by field in document order.
-        try r.refreshOrder();
-        for (r.order) |n| if (n.user) |u| if (!n.detached and !r.stopped) try r.enterValue(n, u);
+            // A click.
+            if (click) |som| if (try r.findSom(som)) |n| {
+                res.clicked = true;
+                try r.clickField(n);
+            };
 
-        // A click.
-        if (click) |som| if (try r.findSom(som)) |n| {
-            res.clicked = true;
-            try r.clickField(n);
-        };
-
-        // An event of the form as a whole: printing, signing, closing.
-        if (r.app_event) |act| {
-            try r.ensureCalculated();
-            res.cancelled = try r.formEvent(act, null);
-            if (act == .doc_close) {
-                // The form is closed: nothing is validated or saved.
-                res.notes = r.notes.items;
-                res.requests = r.requests.items;
-                return res;
+            // An event of the form as a whole: printing, signing, closing.
+            if (r.app_event) |act| {
+                try r.ensureCalculated();
+                res.cancelled = try r.formEvent(act, null);
+                if (act == .doc_close) {
+                    // The form is closed: nothing is validated or saved.
+                    res.notes = r.notes.items;
+                    res.requests = r.requests.items;
+                    return res;
+                }
             }
+
+            // Calculations, until the values settle; then validations.
+            try r.ensureCalculated();
+            try r.validateAll();
+
+            // Saving: preSave may still change values.
+            try r.fireAll(.pre_save);
+            try r.ensureCalculated();
         }
-
-        // Calculations, until the values settle; then validations.
-        try r.ensureCalculated();
-        try r.validateAll();
-
-        // Saving: preSave may still change values.
-        try r.fireAll(.pre_save);
-        try r.ensureCalculated();
 
         // What changed (before a remerge too).
         var changed: std.ArrayList(*FNode) = .empty;
@@ -1384,9 +1402,11 @@ const Runner = struct {
         var kept: std.ArrayList([]const u8) = .empty;
         for (r.order) |n| try kept.append(r.a, n.value);
         const order = r.order;
-        r.saved = true;
-        try r.fireAll(.post_save);
-        for (order, kept.items) |n, v| n.value = v;
+        if (!r.opening) {
+            r.saved = true;
+            try r.fireAll(.post_save);
+            for (order, kept.items) |n, v| n.value = v;
+        }
 
         if (changed.items.len > 0) {
             var names: std.ArrayList(u8) = .empty;
@@ -1759,6 +1779,29 @@ const Runner = struct {
                 else => &.{},
             };
         }
+        return r.walkSom(s, i, cur);
+    }
+
+    /// Resolve a SOM expression string from a node of the data DOM (or
+    /// the datasets): its names are that node's children; `$...`, `!` and
+    /// `xfa` start from the top.
+    fn resolveSomAt(r: *Runner, base: Ref, som: []const u8) sandbox.Error![]const Ref {
+        if (asForm(base)) |n| return r.resolveSom(n, som);
+        const s = std.mem.trim(u8, som, " \t\r\n");
+        if (s.len == 0 or s.len > 4096) return &.{};
+        if (s[0] == '!' or s[0] == '$') return r.resolveSom(r.this, s);
+        var i: usize = 0;
+        const st = parseStep(s, &i, .name) catch return r.badSom(s);
+        if (st.kind != .name) return r.fail("the SOM expression must start with a name");
+        if (eql(st.name, "xfa")) return r.resolveSom(r.this, s);
+        return r.walkSom(s, i, try r.step(base, st));
+    }
+
+    /// The steps of SOM expression `s` after position `i`, from `cur`.
+    fn walkSom(r: *Runner, s: []const u8, start: usize, cur0: []const Ref) sandbox.Error![]const Ref {
+        var i = start;
+        var cur = cur0;
+        if (cur.len == 0) return cur;
         while (i < s.len) {
             if (s[i] != '.') return r.badSom(s);
             i += 1;
@@ -1807,6 +1850,7 @@ const Runner = struct {
         if (asForm(obj)) |n| return r.getForm(n, name);
         if (asData(obj)) |d| return r.getData(d, name);
         switch (obj.kind) {
+            ref_datalist => return r.getDataList(@ptrCast(@alignCast(obj.ptr)), name),
             ref_manager => return r.getManager(asManager(obj), name),
             ref_occur => {
                 const m = asManager(obj);
@@ -2053,20 +2097,64 @@ const Runner = struct {
         try r.setText(n, out.items);
     }
 
+    const data_methods = [_][]const u8{ "resolveNode", "resolveNodes", "loadXML", "saveXML", "clone", "getAttribute", "setAttribute", "isPropertySpecified", "applyXSL" };
+
     fn getData(r: *Runner, d: *xfa.DNode, name: []const u8) sandbox.Error!?HValue {
         if (eql(name, "value")) return .{ .string = try r.dataValue(d) };
         if (eql(name, "isNull")) return .{ .boolean = (try r.dataValue(d)).len == 0 };
         if (eql(name, "name")) return .{ .string = d.name };
         if (eql(name, "className")) return .{ .string = if (isGroup(d)) "dataGroup" else "dataValue" };
-        if (eql(name, "parent")) return if (d.parent) |p| .{ .ref = dataRef(p) } else .{ .ref = r.pseudoRef(.datasets) };
-        try r.budget.step(d.children.items.len);
-        if (eql(name, "nodes")) {
-            var out: std.ArrayList(Ref) = .empty;
-            for (d.children.items) |c| try out.append(r.tmp, dataRef(c));
-            return .{ .list = out.items };
+        if (eql(name, "parent")) {
+            if (d.parent) |p| return .{ .ref = dataRef(p) };
+            return if (d.is_data) .{ .ref = r.pseudoRef(.datasets) } else .null;
         }
+        if (eql(name, "nodes")) return .{ .ref = .{ .ptr = d, .kind = ref_datalist } };
+        if (eql(name, "isRecord")) return .{ .boolean = d.parent != null and d.parent.?.is_data and isGroup(d) };
+        if (eql(name, "contains")) return .{ .string = if (d.attr_owner != null) "metaData" else "data" };
+        if (eql(name, "contentType")) return .{ .string = if (d.el) |el| el.attrLocal("contentType") orelse "" else "" };
+        if (eql(name, "namespaceURI")) return .{ .string = if (d.el) |el| el.ns else "" };
+        if (eql(name, "id") or eql(name, "ns")) return .{ .string = "" };
+        if (eql(name, "isContainer")) return .{ .boolean = isGroup(d) };
+        if (eql(name, "index") or eql(name, "classIndex") or eql(name, "all") or eql(name, "classAll")) {
+            const class = eql(name, "classIndex") or eql(name, "classAll");
+            const sibs = try r.dataSiblings(d, class);
+            if (eql(name, "all") or eql(name, "classAll")) {
+                const out = try r.tmp.alloc(Ref, sibs.len);
+                for (sibs, out) |x, *o| o.* = dataRef(x);
+                return .{ .list = out };
+            }
+            for (sibs, 0..) |x, k| if (x == d) return .{ .number = @floatFromInt(k) };
+            return .{ .number = 0 };
+        }
+        for (data_methods) |m| if (eql(name, m)) return .{ .method = .{ .obj = dataRef(d), .name = m } };
+        try r.budget.step(d.children.items.len);
         for (d.children.items) |c| if (eql(c.name, name)) return .{ .ref = dataRef(c) };
         return null;
+    }
+
+    /// `d` and the children of its parent with its name (or of its class).
+    fn dataSiblings(r: *Runner, d: *xfa.DNode, class: bool) sandbox.Error![]const *xfa.DNode {
+        const p = d.parent orelse return r.tmp.dupe(*xfa.DNode, &.{d});
+        try r.budget.step(p.children.items.len);
+        var out: std.ArrayList(*xfa.DNode) = .empty;
+        const group = isGroup(d);
+        for (p.children.items) |c| {
+            const same = if (class) isGroup(c) == group and (c.attr_owner == null) == (d.attr_owner == null) else eql(c.name, d.name);
+            if (same) try out.append(r.tmp, c);
+        }
+        return out.items;
+    }
+
+    fn getDataList(r: *Runner, d: *xfa.DNode, name: []const u8) sandbox.Error!?HValue {
+        try r.budget.step(1);
+        if (eql(name, "length")) return .{ .number = @floatFromInt(d.children.items.len) };
+        if (eql(name, "className")) return .{ .string = "nodeList" };
+        for ([_][]const u8{ "item", "namedItem", "append", "insert", "remove" }) |m| {
+            if (eql(name, m)) return .{ .method = .{ .obj = .{ .ptr = d, .kind = ref_datalist }, .name = m } };
+        }
+        // nodes[2]
+        const k = std.fmt.parseInt(usize, name, 10) catch return null;
+        return if (k < d.children.items.len) .{ .ref = dataRef(d.children.items[k]) } else null;
     }
 
     fn getPseudo(r: *Runner, p: Pseudo, name: []const u8) sandbox.Error!?HValue {
@@ -2127,6 +2215,13 @@ const Runner = struct {
             },
             .datasets => {
                 if (eql(name, "data")) return .{ .ref = dataRef(r.f.data) };
+                if (eql(name, "className")) return .{ .string = "dataModel" };
+                if (eql(name, "name")) return .{ .string = "datasets" };
+                if (eql(name, "parent")) return .{ .ref = r.pseudoRef(.xfa) };
+                if (eql(name, "nodes")) return .{ .list = try r.tmp.dupe(Ref, &.{dataRef(r.f.data)}) };
+                for ([_][]const u8{ "createNode", "loadXML", "saveXML", "resolveNode", "resolveNodes", "isPropertySpecified", "normalizeNamespaces" }) |m| {
+                    if (eql(name, m)) return .{ .method = .{ .obj = self, .name = m } };
+                }
             },
             .template => {},
         }
@@ -2190,6 +2285,17 @@ const Runner = struct {
             return false;
         }
         if (asData(obj)) |d| {
+            if (eql(name, "name")) {
+                const nm = try argText(a, &.{v}, 0);
+                if (r.saved) return true;
+                r.f.renameData(d, nm) catch |e| return r.dataError(e, "the data node cannot have that name");
+                return true;
+            }
+            // Null clears the value; a value makes it non-null.
+            if (eql(name, "isNull")) {
+                if (argBool(&.{v}, 0, false)) try r.writeData(d, "");
+                return true;
+            }
             if (!eql(name, "value")) return false;
             const text = switch (v) {
                 .string => |s| s,
@@ -2342,6 +2448,9 @@ const Runner = struct {
 
     fn call(r: *Runner, a: Allocator, obj: Ref, name: []const u8, args: []const HValue) sandbox.Error!?HValue {
         try r.budget.step(1);
+        if (asData(obj)) |d| return r.callData(a, d, name, args);
+        if (obj.kind == ref_datalist) return r.callDataList(a, @ptrCast(@alignCast(obj.ptr)), name, args);
+        if (r.asPseudo(obj) == .datasets) return r.callDatasets(a, name, args);
         if (eql(name, "resolveNode") or eql(name, "resolveNodes")) {
             const base: *FNode = if (asForm(obj)) |n| n else if (r.asPseudo(obj)) |p| (if (p == .form) r.root else r.this) else r.this;
             const som = try argText(a, args, 0);
@@ -2393,6 +2502,131 @@ const Runner = struct {
             },
             else => return null,
         };
+        return null;
+    }
+
+    /// A failure of a change to the data DOM, as a script error.
+    fn dataError(r: *Runner, e: xfa.Error, what: []const u8) sandbox.Error {
+        return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.TooComplex => error.StepLimit,
+            else => r.fail(what),
+        };
+    }
+
+    fn argData(args: []const HValue, i: usize) ?*xfa.DNode {
+        if (i >= args.len) return null;
+        return switch (args[i]) {
+            .ref => |x| asData(x),
+            else => null,
+        };
+    }
+
+    fn callData(r: *Runner, a: Allocator, d: *xfa.DNode, name: []const u8, args: []const HValue) sandbox.Error!?HValue {
+        if (eql(name, "resolveNode") or eql(name, "resolveNodes")) {
+            const refs = try r.resolveSomAt(dataRef(d), try argText(a, args, 0));
+            if (eql(name, "resolveNodes")) return .{ .list = refs };
+            return if (refs.len > 0) .{ .ref = refs[0] } else .null;
+        }
+        if (eql(name, "loadXML")) {
+            const text = try argText(a, args, 0);
+            try r.account(text.len + 256);
+            if (r.saved) return .undefined;
+            _ = r.f.loadXml(d, text, argBool(args, 1, load_ignore_root), argBool(args, 2, false)) catch |e| return r.dataError(e, "loadXML: the text is not XML, or this node cannot take it");
+            return .undefined;
+        }
+        if (eql(name, "saveXML")) {
+            const pretty = eql(try argText(a, args, 0), "pretty");
+            const out = r.f.saveXml(r.tmp, d, pretty) catch |e| return r.dataError(e, "saveXML failed");
+            try r.account(out.len);
+            return .{ .string = out };
+        }
+        if (eql(name, "clone")) {
+            if (d.is_data or d.attr_owner != null) return r.fail("this data node cannot be cloned");
+            const c = r.f.cloneData(d, argBool(args, 0, true)) catch |e| return r.dataError(e, "the data node could not be cloned");
+            return .{ .ref = dataRef(c) };
+        }
+        if (eql(name, "getAttribute")) {
+            const el = d.el orelse return .{ .string = "" };
+            return .{ .string = el.attr(try argText(a, args, 0)) orelse "" };
+        }
+        if (eql(name, "setAttribute")) {
+            // setAttribute(value, name)
+            const v = try argText(a, args, 0);
+            try r.account(v.len + 64);
+            if (r.saved) return .undefined;
+            r.f.setDataAttr(d, try argText(a, args, 1), v) catch |e| return r.dataError(e, "setAttribute: invalid attribute name");
+            return .undefined;
+        }
+        if (eql(name, "isPropertySpecified")) return .{ .boolean = false };
+        if (eql(name, "applyXSL")) return r.fail("applyXSL is not supported: pdftools runs no XSL transforms");
+        return null;
+    }
+
+    fn callDataList(r: *Runner, a: Allocator, d: *xfa.DNode, name: []const u8, args: []const HValue) sandbox.Error!?HValue {
+        try r.budget.step(d.children.items.len + 1);
+        if (eql(name, "item")) {
+            const x = argNumber(args, 0) orelse return .null;
+            const k = indexIn(x, d.children.items.len) orelse return .null;
+            return .{ .ref = dataRef(d.children.items[k]) };
+        }
+        if (eql(name, "namedItem")) {
+            const n = try argText(a, args, 0);
+            for (d.children.items) |c| if (eql(c.name, n)) return .{ .ref = dataRef(c) };
+            return .null;
+        }
+        if (eql(name, "append") or eql(name, "insert")) {
+            const c = argData(args, 0) orelse return r.fail("the node to add must be a data node (xfa.datasets.createNode)");
+            const before: ?*xfa.DNode = if (eql(name, "insert")) (argData(args, 1) orelse return r.fail("insert: the second argument must be a child of this node")) else null;
+            if (r.saved) return .undefined;
+            r.f.moveData(c, d, before) catch |e| return r.dataError(e, "the data node cannot go there");
+            return .undefined;
+        }
+        if (eql(name, "remove")) {
+            const c = argData(args, 0) orelse return r.fail("remove: the argument must be a data node");
+            if (c.parent != d) return r.fail("remove: the node is not a child of this node");
+            if (r.saved) return .undefined;
+            r.f.detachData(c) catch |e| return r.dataError(e, "the data node cannot be removed");
+            return .undefined;
+        }
+        return null;
+    }
+
+    fn callDatasets(r: *Runner, a: Allocator, name: []const u8, args: []const HValue) sandbox.Error!?HValue {
+        if (eql(name, "createNode")) {
+            const class = try argText(a, args, 0);
+            const group = eql(class, "dataGroup");
+            if (!group and !eql(class, "dataValue")) return r.fail("createNode: the data DOM has dataGroup and dataValue nodes");
+            var nm = try argText(a, args, 1);
+            if (nm.len == 0) nm = class;
+            try r.account(nm.len + 128);
+            const d = r.f.createData(group, nm, try argText(a, args, 2)) catch |e| return r.dataError(e, "createNode: invalid node name");
+            return .{ .ref = dataRef(d) };
+        }
+        if (eql(name, "resolveNode") or eql(name, "resolveNodes")) {
+            const refs = try r.resolveSomAt(r.pseudoRef(.datasets), try argText(a, args, 0));
+            if (eql(name, "resolveNodes")) return .{ .list = refs };
+            return if (refs.len > 0) .{ .ref = refs[0] } else .null;
+        }
+        if (eql(name, "loadXML")) {
+            // Into the data: an <xfa:data> root gives its children.
+            const text = try argText(a, args, 0);
+            try r.account(text.len + 256);
+            if (r.saved) return .undefined;
+            const doc = xml.parse(r.tmp, text) catch return r.fail("loadXML: the text is not XML");
+            const root = doc.root() orelse return r.fail("loadXML: the text is not XML");
+            const ignore = argBool(args, 1, load_ignore_root) or eql(root.localName(), "data") or eql(root.localName(), "datasets");
+            _ = r.f.loadXml(r.f.data, text, ignore, argBool(args, 2, false)) catch |e| return r.dataError(e, "loadXML: the text is not XML");
+            return .undefined;
+        }
+        if (eql(name, "saveXML")) {
+            const pretty = eql(try argText(a, args, 0), "pretty");
+            const out = r.f.saveXml(r.tmp, r.f.data, pretty) catch |e| return r.dataError(e, "saveXML failed");
+            try r.account(out.len);
+            return .{ .string = out };
+        }
+        if (eql(name, "isPropertySpecified")) return .{ .boolean = false };
+        if (eql(name, "normalizeNamespaces")) return .undefined;
         return null;
     }
 
@@ -3066,6 +3300,7 @@ fn isGroup(d: *const xfa.DNode) bool {
 fn dataText(a: Allocator, d: *const xfa.DNode) ![]const u8 {
     if (d.attr_owner) |owner| return owner.attr(d.attr_name) orelse "";
     const el = d.el orelse return "";
+    if (xfadd.isNil(el)) return "";
     return el.textContent(a);
 }
 
@@ -3135,6 +3370,7 @@ pub fn run(f: *xfa.Form, gpa: Allocator, a: Allocator, root: *FNode, opts: Optio
         .this = root,
         .tmp = a,
         .open_only = opts.open_only,
+        .opening = opts.opening,
         .app_event = opts.event,
     };
     for (r.order) |n| {
@@ -3927,7 +4163,9 @@ test "the form state is saved with restoreState auto and restored on open" {
     const data = try xfa.exportXml(doc, gpa, true);
     defer gpa.free(data);
     try testing.expect(std.mem.indexOf(u8, data, "<Seen>hidden/unbound/Changed/0,0,255/2</Seen>") != null);
-    try testing.expect(std.mem.indexOf(u8, data, "<form xmlns=\"http://www.xfa.org/schema/xfa-form/2.8/\">") != null);
+    // The form packet, in the template's version, with its checksum.
+    const form = std.mem.indexOf(u8, data, "<form checksum=\"").?;
+    try testing.expect(std.mem.startsWith(u8, data[form + 44 ..], "\" xmlns=\"http://www.xfa.org/schema/xfa-form/3.3/\">"));
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const info = (try xfa.formInfo(doc, arena.allocator())).?;
@@ -3945,5 +4183,102 @@ test "the form state is saved with restoreState auto and restored on open" {
     _ = try xfa.fill(plain, gpa, &.{}, .{ .click = "form1.Go" });
     const xdp = try xfa.exportXml(plain, gpa, true);
     defer gpa.free(xdp);
-    try testing.expect(std.mem.indexOf(u8, xdp, "xfa-form/2.8") == null);
+    try testing.expect(std.mem.indexOf(u8, xdp, "xfa-form/") == null);
+}
+
+test "the data DOM: createNode, nodes, resolveNode, loadXML, saveXML" {
+    var t = try fillTest(
+        \\<subform name="form1">
+        \\ <field name="A"/>
+        \\ <field name="Go"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">
+        \\  var root = xfa.datasets.data.form1;
+        \\  var drop = xfa.datasets.createNode("dataValue", "Drop");
+        \\  root.nodes.append(drop);
+        \\  var g = xfa.datasets.createNode("dataGroup", "Extra");
+        \\  var v = xfa.datasets.createNode("dataValue", "Note");
+        \\  v.value = "made";
+        \\  g.nodes.append(v);
+        \\  root.nodes.append(g);
+        \\  var first = xfa.datasets.createNode("dataValue", "First");
+        \\  first.value = "1";
+        \\  root.nodes.insert(first, root.nodes.item(0));
+        \\  var r = root.resolveNode("Extra.Note");
+        \\  Found.rawValue = r.value + "," + root.nodes.item(0).name + "," + root.nodes.item(1).name + "," + g.className + "," + v.className + "," + g.parent.name;
+        \\  root.loadXML("&lt;Batch&gt;&lt;X&gt;x1&lt;/X&gt;&lt;X&gt;x2&lt;/X&gt;&lt;/Batch&gt;", false, false);
+        \\  Loaded.rawValue = root.resolveNodes("Batch.X[*]").length + ":" + root.Batch.nodes.namedItem("X").value + ":" + root.Batch.X.index;
+        \\  var gone = root.resolveNode("Drop");
+        \\  root.nodes.remove(gone);
+        \\  Saved.rawValue = g.saveXML();
+        \\  var c = g.clone(true);
+        \\  c.name = "Copy";
+        \\  root.nodes.append(c);
+        \\  c.setAttribute("7", "id");
+        \\  Attr.rawValue = c.getAttribute("id") + "," + c.nodes.item(0).contains + "," + c.isRecord + "," + root.isRecord;
+        \\ </script></event></field>
+        \\ <field name="Found"/><field name="Loaded"/><field name="Saved"/><field name="Attr"/>
+        \\</subform>
+    , &.{.{ "form1.A", "a" }}, .{ .click = "form1.Go" });
+    defer t.deinit();
+    // First was put before A, which came from the data.
+    try expectValue(&t, "Found", "made,First,A,dataGroup,dataValue,form1");
+    try expectValue(&t, "Loaded", "2:x1:0");
+    try testing.expect(std.mem.indexOf(u8, t.data, "<First>1</First>") != null);
+    try testing.expect(std.mem.indexOf(u8, t.data, "<Extra><Note>made</Note></Extra>") != null);
+    try testing.expect(std.mem.indexOf(u8, t.data, "<Batch><X>x1</X><X>x2</X></Batch>") != null);
+    if (std.mem.indexOf(u8, t.data, "<Copy id=\"7\"><Note>made</Note></Copy>") == null) {
+        std.debug.print("{s}\n", .{t.data});
+        t.dumpNotes();
+        return error.TestUnexpectedResult;
+    }
+    try testing.expect(std.mem.indexOf(u8, t.data, "Drop") == null);
+    try testing.expect(std.mem.indexOf(u8, t.data, "&lt;Extra&gt;&lt;Note&gt;made&lt;/Note&gt;&lt;/Extra&gt;") != null);
+    try expectValue(&t, "Attr", "7,metaData,false,true");
+}
+
+test "the data DOM keeps what scripts made at run time" {
+    // Text built by the script, and code made by eval and Function, live
+    // in the run's memory: what the data keeps of them is copied.
+    var t = try fillTest(
+        \\<subform name="form1">
+        \\ <field name="A"/>
+        \\ <field name="Go"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">
+        \\  var lt = String.fromCharCode(60), gt = String.fromCharCode(62);
+        \\  new Function("root", "lt", "gt",
+        \\   "root.loadXML(lt + 'Batch' + gt + lt + 'X a=\\'1\\'' + gt + 'x' + 1 + lt + '/X' + gt + lt + '/Batch' + gt, false, false);" +
+        \\   "var g = xfa.datasets.createNode('dataGroup', 'Ex' + 'tra'); g.setAttribute('v' + 7, 'i' + 'd');" +
+        \\   "var v = xfa.datasets.createNode('dataValue', 'No' + 'te'); v.value = 'ma' + 'de'; g.nodes.append(v);" +
+        \\   "root.nodes.append(g); g.name = 'Re' + 'named';")(xfa.datasets.data.form1, lt, gt);
+        \\  eval("xfa.datasets.loadXML(lt + 'Ev' + gt + 'e' + lt + '/Ev' + gt, false, false)");
+        \\ </script></event></field>
+        \\</subform>
+    , &.{.{ "form1.A", "a" }}, .{ .click = "form1.Go" });
+    defer t.deinit();
+    for ([_][]const u8{ "<Batch><X a='1'>x1</X></Batch>", "<Renamed id=\"v7\"><Note>made</Note></Renamed>", "<Ev>e</Ev>" }) |want| {
+        if (std.mem.indexOf(u8, t.data, want) == null) {
+            std.debug.print("{s}\n", .{t.data});
+            t.dumpNotes();
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "the data DOM refuses what cannot be" {
+    var t = try fillTest(
+        \\<subform name="form1">
+        \\ <field name="Go"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">
+        \\  var out = [];
+        \\  var root = xfa.datasets.data.form1;
+        \\  try { root.nodes.append(root); } catch (e) { out.push("self"); }
+        \\  try { xfa.datasets.createNode("field", "x"); } catch (e) { out.push("class"); }
+        \\  try { xfa.datasets.createNode("dataValue", "a b"); } catch (e) { out.push("name"); }
+        \\  try { root.loadXML("&lt;a&gt;&lt;b&gt;&lt;/a&gt;"); } catch (e) { out.push("xml"); }
+        \\  try { root.nodes.remove(xfa.datasets.createNode("dataValue", "z")); } catch (e) { out.push("child"); }
+        \\  try { xfa.datasets.data.nodes.append(root.parent); } catch (e) { out.push("data"); }
+        \\  R.rawValue = out.join(",");
+        \\ </script></event></field>
+        \\ <field name="R"/>
+        \\</subform>
+    , &.{}, .{ .click = "form1.Go" });
+    defer t.deinit();
+    try expectValue(&t, "R", "self,class,name,xml,child,data");
 }

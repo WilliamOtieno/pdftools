@@ -21,7 +21,8 @@ JavaScript in the XFA fixtures' scripts and the activities of their
 events (rewrapped in a valid PDF; the JavaScript also run through eval,
 the Function constructor, with and strict code, and given ES2015 syntax,
 deep nesting and awkward numbers), for fill (also clicking buttons that
-add and remove subform instances) and xfa import, --kind acrojs the
+add and remove subform instances), xfa import and the editor's copy for
+PDF.js's XFA layer (/pdf?xfa_view=1, fragments put in), --kind acrojs the
 JavaScript of the AcroForm fixtures' field, page and document actions
 (tests/fixtures/acroform), for fill (with and without --answers), pdftk
 fill_form, and the editor's form events (a server is started for each
@@ -69,10 +70,12 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 
 # Each entry: arguments after the binary; {in} is the input, {out} a temp dir.
+# Commands that read XFA forms read template fragments under the fixtures
+# (--fragments), not beside the mutants.
 COMMANDS = [
     ["info", "{in}"],
     ["pdftk", "{in}", "dump_data"],
-    ["fields", "{in}"],
+    ["fields", "{in}", "--fragments", "{fragments}"],
     ["text", "{in}"],
     ["content", "{in}"],
     ["unpack", "{in}", "--list"],
@@ -82,11 +85,11 @@ COMMANDS = [
     ["merge", "-o", "{out}/m.pdf", "{in}", "{in}"],
     ["split", "{in}", "-o", "{out}/p_%d.pdf"],
     ["rotate", "{in}", "90", "-o", "{out}/r.pdf"],
-    ["flatten", "{in}", "-o", "{out}/fl.pdf"],
+    ["flatten", "{in}", "-o", "{out}/fl.pdf", "--fragments", "{fragments}"],
     ["unpack", "{in}", "-d", "{out}/u"],
-    ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "20"],
-    ["xfa", "export", "{in}", "--xdp"],
-    ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf"],
+    ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "20", "--fragments", "{fragments}"],
+    ["xfa", "export", "{in}", "--xdp", "--fragments", "{fragments}"],
+    ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf", "--fragments", "{fragments}"],
 ]
 
 # Fixed inputs ({form}, {plain}, ...) are paths under the fixtures directory.
@@ -97,6 +100,7 @@ FIXED = {
     "cert": "sign/signer-ec.pem",
     "key": "sign/signer-ec.key",
     "ca": "sign/ca.pem",
+    "fragments": "xfa",
 }
 
 # Each kind: file extension of the mutants and the commands run on them.
@@ -123,22 +127,26 @@ KINDS = {
         ["fill", "{form}", "{in}", "--flatten", "-o", "{out}/f.pdf"],
     ]),
     "script": (".pdf", [
-        ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf"],
-        ["fill", "{in}", "{xfajson}", "--click", "form1.AddRow", "-o", "{out}/c.pdf"],
-        ["fill", "{in}", "{xfajson}", "--click", "form1.Items.Item[1].Remove", "-o", "{out}/r.pdf"],
-        ["fill", "{in}", "{xfajson}", "--click", "form1.Remerge", "-o", "{out}/m.pdf"],
-        ["fill", "{in}", "{xfajson}", "--click", "form1.Send", "-o", "{out}/s.pdf"],
-        ["fill", "{in}", "{xfajson}", "--click", "form1.Change", "-o", "{out}/t.pdf"],
-        ["fill", "{in}", "{xfajson}", "--click", "form1.Import", "--import-data", "{xfaxml}", "-o", "{out}/d.pdf"],
-        ["fill", "{in}", "{xfajson}", "--click", "form1.Export", "--export-data", "{out}/e.xml", "-o", "{out}/e.pdf"],
-        ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf"],
-        ["fields", "{in}"],
+        ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.AddRow", "-o", "{out}/c.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Items.Item[1].Remove", "-o", "{out}/r.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Remerge", "-o", "{out}/m.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Send", "-o", "{out}/s.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Change", "-o", "{out}/t.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Build", "-o", "{out}/b.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Import", "--import-data", "{xfaxml}", "-o", "{out}/d.pdf", "--fragments", "{fragments}"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Export", "--export-data", "{out}/e.xml", "-o", "{out}/e.pdf", "--fragments", "{fragments}"],
+        ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf", "--fragments", "{fragments}"],
+        ["fields", "{in}", "--fragments", "{fragments}"],
+        ["pdftk", "{in}", "fill_form", "{xfajson}", "output", "{out}/k.pdf", "fragments", "{fragments}"],
+        # The editor's copy for PDF.js's XFA layer, with the fragments put in.
+        ["@view", "{in}", "{fragments}"],
     ]),
     "xfa": (".pdf", [
-        ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "5"],
-        ["render", "{in}", "-o", "{out}/n.png", "--dpi", "5", "--pages", "1", "--no-scripts"],
-        ["flatten", "{in}", "-o", "{out}/f.pdf"],
-        ["xfa", "layout", "{in}"],
+        ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "5", "--fragments", "{fragments}"],
+        ["render", "{in}", "-o", "{out}/n.png", "--dpi", "5", "--pages", "1", "--no-scripts", "--fragments", "{fragments}"],
+        ["flatten", "{in}", "-o", "{out}/f.pdf", "--fragments", "{fragments}"],
+        ["xfa", "layout", "{in}", "--fragments", "{fragments}"],
     ]),
     "keyfile": (".key", [
         ["sign", "{plain}", "--key", "{in}", "--key-password-env", "PDFTOOLS_FUZZ_KEY_PW", "-o", "{out}/s.pdf"],
@@ -298,6 +306,7 @@ SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { ret
                  b"_Item.addInstance(1);", b"_Item.removeInstance(0);", b"_Item.setInstances(9999);",
                  b"_Item.moveInstance(0, 5);", b"_Item.insertInstance(0, 0);", b"_Item.count = -1;",
                  b"_Item.occur.max = 0;", b"_Item.occur.min = 99;", b"while (1) _Item.addInstance();",
+                 b'<occur min="36000" max="-1"/>',
                  b"this.parent.instanceManager.removeInstance(this.parent.index);", b"Items._Item.addInstance(true)",
                  b"xfa.event.change = ", b"xfa.event.selStart = -5;", b"xfa.event.selEnd = 1e9;",
                  b"xfa.event.newText", b"xfa.event.prevText", b"xfa.event.cancelAction = true;",
@@ -307,18 +316,45 @@ SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { ret
                  b"this.border.fill.color.value = ", b"this.caption.value.text.value = ", b"this.presence = \"hidden\";",
                  b"Eval(\"Eval(\\\"1\\\")\")", b"Eval(", b"$event.change", b"xfa.form.remerge();",
                  b"while (1) xfa.form.remerge();", b"xfa.host.importData();", b"xfa.host.exportData(\"x\", 0);",
-                 b"xfa.host.print(1, \"0\", \"0\", 0, 1, 0, 0, 0);", b"xfa.host.gotoURL(\"http://x\");"]
+                 b"xfa.host.print(1, \"0\", \"0\", 0, 1, 0, 0, 0);", b"xfa.host.gotoURL(\"http://x\");",
+                 # The data DOM.
+                 b"xfa.datasets.data.nodes.item(0).nodes.append(xfa.datasets.createNode(\"dataGroup\", \"g\"));",
+                 b"var r = xfa.datasets.data.nodes.item(0); r.nodes.append(r);", b"xfa.datasets.createNode(\"dataValue\", \"a b\")",
+                 b"var r = xfa.datasets.data.nodes.item(0); r.nodes.insert(xfa.datasets.createNode(\"dataValue\", \"v\"), r.nodes.item(0));",
+                 b"xfa.datasets.data.nodes.item(0).loadXML(\"&lt;a x=\\\"1\\\"&gt;&lt;b/&gt;&lt;/a&gt;\", false, true);",
+                 b"while (1) xfa.datasets.data.nodes.item(0).loadXML(\"&lt;a&gt;&lt;b&gt;1&lt;/b&gt;&lt;/a&gt;\");",
+                 b"xfa.datasets.loadXML(\"&lt;xfa:data&gt;&lt;form1/&gt;&lt;/xfa:data&gt;\", true, true);",
+                 b"xfa.datasets.saveXML(\"pretty\")", b"xfa.datasets.data.nodes.item(0).clone(true)",
+                 b"var r = xfa.datasets.data.nodes.item(0); r.nodes.remove(r.nodes.item(0));",
+                 b"xfa.datasets.resolveNodes(\"data..*\").length", b"xfa.datasets.data.nodes.item(0).setAttribute(\"1\", \"a\");",
+                 b"xfa.datasets.data.nodes.item(0).isNull = 1;", b"xfa.datasets.data.nodes.item(0).name = \"n\";",
+                 b"while (1) { var c = xfa.datasets.data.nodes.item(0).clone(true); xfa.datasets.data.nodes.item(0).nodes.append(c); }"]
 
-# Template and form packet pieces, for --kind script: prototypes, the
-# saved form state, data attributes.
+# Template and form packet pieces, for --kind script: prototypes (also in
+# fragment files, under the fixtures or refused), the saved form state,
+# data attributes.
 XDP_TOKENS = [b' use="#TextBase"', b' usehref="#TextBase"', b' usehref=".#som($template.form1.#proto.Address)"',
               b' use="$template.form1.#proto.Address"', b' use="#Big"', b' usehref="lib.xdp#x"', b' id="TextBase"',
+              b' usehref="fragments/lib.xdp#TextBase"', b' usehref="fragments/lib.xdp#som($template.#subform.Address)"',
+              b' usehref="fragments/parts/contact.xdp#ContactId"', b' usehref="fragments/../fragments/lib.xdp#Address"',
+              b' usehref="fragments/missing.xdp#x"', b' usehref="fragments.pdf#x"', b' usehref="../x.xdp#a"',
+              b' usehref="%2e%2e/x.xdp#a"', b' usehref="http://127.0.0.1/x.xdp#a"', b' usehref="/etc/hosts#x"',
+              b' usehref="C:\\x.xdp#y"', b' usehref="\\\\host\\share\\x.xdp#y"', b' usehref="fragments/lib.xdp"',
               b'<proto><field id="L1" use="#L2"/><field id="L2" use="#L1"/><subform id="S" use="#S"><field/></subform></proto>',
               b' restoreState="auto"', b' presence="hidden"', b' access="readOnly"',
               b'<form xmlns="http://www.xfa.org/schema/xfa-form/2.8/"><subform name="form1"><field name="Note" presence="invisible">'
               b'<value><text>x</text></value><items><text>a</text></items><caption><value><text>C</text></value></caption></field>'
               b'<subform name="Rows"><instanceManager name="_Row"/><subform name="Row" w="1in"/></subform></subform></form>',
-              b'<bind match="dataRef" ref="$.id"/>', b'<bind match="global"/>', b' id="a1" Level="x"']
+              b'<form checksum="AAAAAAAAAAAAAAAAAAAAAAAAAAA=" xmlns="http://www.xfa.org/schema/xfa-form/3.3/">'
+              b'<subform name="form1"><field name="Note" presence="hidden"/></subform></form>',
+              b'<![CDATA[it\'s <x> & "y"]]>',
+              b'<bind match="dataRef" ref="$.id"/>', b'<bind match="global"/>', b' id="a1" Level="x"',
+              # Merge modes, data descriptions and null data.
+              b' mergeMode="matchTemplate"', b' mergeMode="consumeData"', b'<bind match="dataRef" ref="$.section[*]"/>',
+              b'<dd:dataDescription xmlns:dd="http://ns.adobe.com/data-description/" name="form1"><form1 dd:nullType="xsi">'
+              b'<a dd:reqAttrs="x y:z" dd:nullType="exclude"/><dd:group dd:model="choice"><b/><dd:group><c/></dd:group></dd:group>'
+              b'<d xmlns="urn:x" dd:model="unordered"><e/></d></form1></dd:dataDescription>',
+              b' xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:nil="true"', b' dd:nullType="exclude"']
 
 # Event activities, for --kind script.
 ACTIVITIES = [b"click", b"change", b"enter", b"exit", b"full", b"initialize", b"indexChange", b"preSave",
@@ -466,10 +502,12 @@ LAYOUT_VALUES = [b"0", b"-1", b"1", b"2", b"1in", b"-5in", b"1e9in", b"99999in",
                  b"font-size:9999pt;letter-spacing:-9in;margin-left:9in;text-indent:-9in;line-height:-1pt;tab-stops:right 1in",
                  b"vertical-align:-99pt;text-decoration:underline line-through;color:#zzz",
                  b"90", b"-90", b"270", b"45", b"3600", b"#OrdersHead", b"#Head #Foot nothing", b"Head", b"Table.Head[0]",
-                 b"$template.form1.#subform[0]", b"#form1", b"pageEven", b"first", b"last", b"only", b"blank", b"notBlank", b"open"]
+                 b"$template.form1.#subform[0]", b"#form1", b"pageEven", b"first", b"last", b"only", b"blank", b"notBlank", b"open",
+                 b"36000"]
 LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakAfter targetType="contentArea" startNew="1"/>',
                  b'<break before="pageArea" beforeTarget="#Page1" overflowTarget="Page1"/>', b'<overflow target="x"/>',
-                 b'<occur min="200" max="-1" initial="200"/>', b'<occur max="0"/>', b'<keep intact="contentArea" next="pageArea"/>',
+                 b'<occur min="200" max="-1" initial="200"/>', b'<occur max="0"/>', b'<occur min="36000" max="-1"/>',
+                 b'<occur min="1" max="-1" initial="36000"/>', b'<keep intact="contentArea" next="pageArea"/>',
                  b' layout="table" columnWidths="-1 1in -1"', b' layout="row"', b' colSpan="-1"', b'<contentArea w="0" h="0"/>',
                  b'<contentArea x="-1in" y="9in" w="1in" h="1in"/>', b'<pageArea name="Z"><contentArea w="1in" h="0.1in"/></pageArea>',
                  b'<draw w="1in"><value><text>' + b"word " * 50 + b'</text></value></draw>', b'<draw><value><arc sweepAngle="1e9"/></value></draw>',
@@ -936,6 +974,10 @@ def load_seeds(kind, binary, dirs, work):
             xdp = xdp_of(data)
             if xdp and SCRIPT_RE.search(xdp):
                 seeds.append((b"", xdp))
+                # A form that keeps its state, in UTF-16 too (the form
+                # packet's checksum is computed differently for it).
+                if b'restoreState="auto"' in xdp:
+                    seeds.append((b"", b"\xff\xfe" + xdp.decode("utf-8", "replace").encode("utf-16-le")))
         elif kind == "xfa":
             # The XDP of every XFA fixture.
             xdp = xdp_of(data)
@@ -971,14 +1013,17 @@ def load_seeds(kind, binary, dirs, work):
     return seeds
 
 
-def serve_events(binary, case_path, timeout, max_rss):
+def serve_events(binary, case_path, timeout, max_rss, fragments=None):
     """Start the editor's server, open the case and send it the form events
-    of its fields, pages and document. A finding when the server dies, does
-    not answer in time, or grows above max_rss."""
+    of its fields, pages and document. With `fragments` (a directory, for
+    serve --fragments), fetch the copy of the case for PDF.js's XFA layer
+    instead. A finding when the server dies, does not answer in time, or
+    grows above max_rss."""
     errs = tempfile.TemporaryFile()
-    p = subprocess.Popen([binary, "serve", "--port", "0", "--quiet"], stdin=subprocess.DEVNULL,
+    extra = ["--fragments", fragments] if fragments else []
+    p = subprocess.Popen([binary, "serve", "--port", "0", "--quiet"] + extra, stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=errs)
-    argv = [binary, "@events", case_path]
+    argv = [binary, "@view" if fragments else "@events", case_path] + extra
     start = time.monotonic()
     rng = random.Random(case_path)
 
@@ -991,7 +1036,7 @@ def serve_events(binary, case_path, timeout, max_rss):
 
     conn = None
 
-    def call(method, path, body=None, raw=None):
+    def call(method, path, body=None, raw=None, parse=True):
         left = timeout - (time.monotonic() - start)
         if left <= 0:
             raise TimeoutError
@@ -1006,6 +1051,8 @@ def serve_events(binary, case_path, timeout, max_rss):
         text = r.read()
         if rss_of(p.pid) > max_rss:
             raise MemoryError
+        if not parse:
+            return text if r.status < 300 else None
         return json.loads(text or b"null") if r.status < 300 else None
 
     try:
@@ -1019,6 +1066,12 @@ def serve_events(binary, case_path, timeout, max_rss):
         if not info:
             return None
         doc = f"/api/docs/{info['id']}"
+        if fragments:
+            call("GET", doc + "/pdf?xfa_view=1", parse=False)
+            call("DELETE", doc)
+            if p.poll() is not None:
+                return finding("crash", f"\nexit {p.returncode}")
+            return None
         timers = set()
 
         def event(body):
@@ -1070,6 +1123,8 @@ def run_one(args):
     binary, case_path, cmd, timeout, max_rss, fixed = args
     if cmd[0] == "@events":
         return serve_events(binary, case_path, timeout, max_rss)
+    if cmd[0] == "@view":
+        return serve_events(binary, case_path, timeout, max_rss, fixed["fragments"])
     out = tempfile.mkdtemp(prefix="fz")
     argv = [binary]
     for a in cmd:

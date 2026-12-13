@@ -14,13 +14,16 @@
 //! `restore` applies a form packet to a form DOM just merged, before any
 //! script runs (as a viewer restores the state before calculations);
 //! nodes are matched by class, name and position among their siblings of
-//! that class and name. `write` makes the packet from a form DOM.
+//! that class and name. `write` makes the packet from a form DOM, in the
+//! form schema of the template's XFA version.
 //!
-//! Acrobat also writes a `checksum` it computes in an undocumented way and
-//! restores the state only when it matches. The packets written here have
-//! none: Acrobat runs the form's scripts again instead, while pdftools and
-//! its editor read the state back. A packet from Acrobat is read without
-//! checking its checksum.
+//! The `<form>` element carries a `checksum` of the template and datasets
+//! packets (xfachecksum.zig), which xfa.zig sets each time it saves either
+//! (`setChecksum`): a viewer restores the state only while the checksum
+//! matches, so state saved for other data is not applied. A form packet
+//! whose checksum does not match is ignored; one without a checksum, as
+//! pdftools wrote them before, is read back. (`dropChecksum` takes it out
+//! when, in a UTF-16 form, it would cover itself.)
 
 const std = @import("std");
 const xml = @import("xml.zig");
@@ -31,6 +34,7 @@ const Allocator = std.mem.Allocator;
 const FNode = xfascript.FNode;
 const TNode = xfa.TNode;
 
+/// The form schema when the template's namespace gives no version.
 pub const ns_form = "http://www.xfa.org/schema/xfa-form/2.8/";
 
 /// Bounds on what a form packet may restore.
@@ -173,14 +177,46 @@ fn unboundValue(n: *const FNode) ?[]const u8 {
 }
 
 /// The form packet for the form DOM under `root`, as a standalone XML
-/// document (allocated from `a`).
+/// document (allocated from `a`), still without its checksum.
 pub fn write(a: Allocator, root: *const FNode) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(a);
     const w = &aw.writer;
-    w.writeAll("<form xmlns=\"" ++ ns_form ++ "\">") catch return error.OutOfMemory;
+    w.print("<form xmlns=\"{s}\">", .{try namespace(a, root)}) catch return error.OutOfMemory;
     writeNode(a, w, root, 0) catch return error.OutOfMemory;
     w.writeAll("</form>\n") catch return error.OutOfMemory;
     return aw.toOwnedSlice() catch error.OutOfMemory;
+}
+
+/// Give form packet `el` checksum `sum` (copied): its first attribute, as
+/// Acrobat and PDFium write it.
+pub fn setChecksum(a: Allocator, el: *xml.Node, sum: []const u8) !void {
+    const v = try a.dupe(u8, sum);
+    if (el.attr("checksum") != null) return el.setAttr(a, "checksum", v);
+    el.raw = null;
+    try el.attrs.insert(a, 0, .{ .name = "checksum", .value = v });
+}
+
+/// Take the checksum out of form packet `el`.
+pub fn dropChecksum(el: *xml.Node) void {
+    for (el.attrs.items, 0..) |at, i| if (std.mem.eql(u8, at.name, "checksum")) {
+        _ = el.attrs.orderedRemove(i);
+        el.raw = null;
+        return;
+    };
+}
+
+/// The form packet's namespace: the form schema of the XFA version in the
+/// template's namespace (`.../xfa-template/3.3/` makes `.../xfa-form/3.3/`).
+fn namespace(a: Allocator, root: *const FNode) ![]const u8 {
+    const prefix = "http://www.xfa.org/schema/xfa-template/";
+    const template = if (root.t.el) |el| el.parent else null;
+    const ns = if (template) |t| t.ns else "";
+    if (!std.mem.startsWith(u8, ns, prefix)) return ns_form;
+    const v = std.mem.trimEnd(u8, ns[prefix.len..], "/");
+    const dot = std.mem.indexOfScalar(u8, v, '.') orelse return ns_form;
+    if (dot == 0 or dot + 1 == v.len or v.len > 8) return ns_form;
+    for (v, 0..) |c, i| if (i != dot and !std.ascii.isDigit(c)) return ns_form;
+    return std.fmt.allocPrint(a, "http://www.xfa.org/schema/xfa-form/{s}/", .{v});
 }
 
 const WriteError = std.Io.Writer.Error || Allocator.Error;
@@ -343,7 +379,6 @@ fn isContent(local: []const u8) bool {
 }
 
 test "a form packet round trip" {
-    const testing = std.testing;
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -393,4 +428,203 @@ test "a form packet round trip" {
     const out2 = try write(a, &root);
     try testing.expect(std.mem.indexOf(u8, out2, "a<b") == null and std.mem.indexOf(u8, out2, "bad>") == null and std.mem.indexOf(u8, out2, "x y") == null);
     _ = try xml.parse(a, out2);
+}
+
+// The checksum, as xfa.zig keeps it.
+
+const testing = std.testing;
+const xfachecksum = @import("xfachecksum.zig");
+const Document = @import("document.zig").Document;
+const obj = @import("object.zig");
+
+fn openFixture(gpa: Allocator, name: []const u8) !*Document {
+    const io = testing.io;
+    var dir = std.Io.Dir.cwd().openDir(io, "tests/fixtures/xfa", .{}) catch return error.SkipZigTest;
+    defer dir.close(io);
+    const bytes = dir.readFileAlloc(io, name, gpa, .unlimited) catch return error.SkipZigTest;
+    defer gpa.free(bytes);
+    return Document.open(gpa, bytes, .{});
+}
+
+/// A one-page document whose /XFA is these (name, stream) packets.
+fn packetDoc(gpa: Allocator, packets: []const [2][]const u8) !*Document {
+    const doc = try Document.create(gpa);
+    errdefer doc.deinit();
+    const a = doc.allocator();
+    const page = try obj.Object.newDict(a);
+    try page.dict.put(a, "MediaBox", try obj.Object.rect(a, .{ 0, 0, 200, 200 }));
+    try doc.setPages(&.{try doc.add(page)});
+    const af = try obj.Dict.create(a);
+    try af.put(a, "Fields", try obj.Object.newArray(a, &.{}));
+    var arr: std.ArrayList(obj.Object) = .empty;
+    for (packets) |p| {
+        try arr.append(a, obj.Object.str(p[0]));
+        try arr.append(a, .{ .ref = try doc.addStream(null, p[1]) });
+    }
+    try af.put(a, "XFA", try obj.Object.newArray(a, arr.items));
+    try (try doc.catalog()).put(a, "AcroForm", .{ .dict = af });
+    return doc;
+}
+
+/// The stream of packet `name` of the /XFA array, or the one XDP stream
+/// when `name` is null.
+fn xfaStream(doc: *Document, name: ?[]const u8) !*obj.Stream {
+    const af = (try doc.getDict(try doc.catalog(), "AcroForm")).?;
+    switch ((try doc.getObj(af, "XFA")).?) {
+        .stream => |s| return s,
+        .array => |arr| {
+            var i: usize = 0;
+            while (i + 1 < arr.items.len) : (i += 2) {
+                const n = switch (try doc.resolve(arr.items[i])) {
+                    .string => |s| s.bytes,
+                    else => continue,
+                };
+                if (eql(n, name.?)) return (try doc.resolve(arr.items[i + 1])).asStream().?;
+            }
+        },
+        else => {},
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn setStream(doc: *Document, name: ?[]const u8, bytes: []const u8) !void {
+    const s = try xfaStream(doc, name);
+    try s.setDecoded(doc.allocator(), try doc.allocator().dupe(u8, bytes));
+}
+
+/// Whether field `name` is hidden as the form opens.
+fn isHidden(doc: *Document, name: []const u8) !bool {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const info = (try xfa.formInfo(doc, arena.allocator())).?;
+    for (info.fields) |f| if (eql(f.name, name)) return f.hidden;
+    return error.TestUnexpectedResult;
+}
+
+/// The checksum of the form packet in `xdp`, checked against the rest.
+fn checksumOf(xdp: []const u8) ![]const u8 {
+    const at = (std.mem.indexOf(u8, xdp, "<form checksum=\"") orelse return error.TestUnexpectedResult) + 16;
+    if (at + xfachecksum.len >= xdp.len or xdp[at + xfachecksum.len] != '"') return error.TestUnexpectedResult;
+    const sum = xdp[at..][0..xfachecksum.len];
+    try testing.expect(try xfachecksum.matches(testing.allocator, sum, xdp));
+    return sum;
+}
+
+test "the form packet's checksum: written, checked, and kept with the data" {
+    const gpa = testing.allocator;
+    const doc = try openFixture(gpa, "state.pdf");
+    defer doc.deinit();
+    _ = try xfa.fill(doc, gpa, &.{.{ .value = .{ .name = "form1[0].Name[0]", .value = "Ann" } }}, .{ .click = "form1.Change" });
+    const bytes = try @import("writer.zig").saveToBytes(doc, gpa, .{});
+    defer gpa.free(bytes);
+    const saved = try Document.open(gpa, bytes, .{});
+    defer saved.deinit();
+    const xdp = try xfa.exportXml(saved, gpa, true);
+    defer gpa.free(xdp);
+    const sum = try checksumOf(xdp);
+    try testing.expect(try isHidden(saved, "form1[0].Extra[0]"));
+
+    // Filled again without scripts: the checksum follows the data, and the
+    // state stays.
+    _ = try xfa.fill(saved, gpa, &.{.{ .value = .{ .name = "form1[0].Name[0]", .value = "Bea" } }}, .{ .scripts = false });
+    const xdp2 = try xfa.exportXml(saved, gpa, true);
+    defer gpa.free(xdp2);
+    try testing.expect(!eql(sum, try checksumOf(xdp2)));
+    try testing.expect(try isHidden(saved, "form1[0].Extra[0]"));
+
+    // The data changed by a program that leaves the form packet alone: the
+    // state is not restored.
+    const tampered = try std.mem.replaceOwned(u8, gpa, xdp2, "<Name>Bea</Name>", "<Name>Cid</Name>");
+    defer gpa.free(tampered);
+    try testing.expect(!eql(tampered, xdp2));
+    try setStream(saved, null, tampered);
+    try testing.expect(!try isHidden(saved, "form1[0].Extra[0]"));
+
+    // A form packet without a checksum, as pdftools wrote them before, is
+    // restored.
+    const at = std.mem.indexOf(u8, tampered, " checksum=\"").?;
+    const legacy = try std.mem.concat(gpa, u8, &.{ tampered[0..at], tampered[at + 12 + xfachecksum.len ..] });
+    defer gpa.free(legacy);
+    try setStream(saved, null, legacy);
+    try testing.expect(try isHidden(saved, "form1[0].Extra[0]"));
+}
+
+test "the form packet's checksum in UTF-16" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // One XDP stream in UTF-16: saved so, with a checksum PDFium's way
+    // (xfachecksum.zig) that holds when the form is opened again.
+    const doc = try openFixture(gpa, "state.pdf");
+    defer doc.deinit();
+    const utf8 = try xfa.exportXml(doc, gpa, true);
+    defer gpa.free(utf8);
+    try setStream(doc, null, try xml.utf8ToUtf16(a, utf8, false));
+    _ = try xfa.fill(doc, gpa, &.{.{ .value = .{ .name = "form1[0].Name[0]", .value = "Ann" } }}, .{ .click = "form1.Change" });
+    const bytes = try @import("writer.zig").saveToBytes(doc, gpa, .{});
+    defer gpa.free(bytes);
+    const saved = try Document.open(gpa, bytes, .{});
+    defer saved.deinit();
+    const xdp = try xfa.exportXml(saved, gpa, true);
+    defer gpa.free(xdp);
+    try testing.expect(xfachecksum.isUtf16(xdp));
+    const form = (try xml.parse(a, xdp)).root().?.child("form").?;
+    const sum = form.attr("checksum") orelse return error.TestUnexpectedResult;
+    try testing.expect(try xfachecksum.matches(gpa, sum, xdp));
+    try testing.expect(try isHidden(saved, "form1[0].Extra[0]"));
+
+    // An /XFA array of UTF-16 packets: the form and datasets packets
+    // added are UTF-16 too.
+    const pdoc = try packetDoc(gpa, &.{
+        .{ "preamble", try xml.utf8ToUtf16(a, "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\">", false) },
+        .{
+            "template",
+            try xml.utf8ToUtf16(a,
+                \\<template xmlns="http://www.xfa.org/schema/xfa-template/3.1/"><subform name="form1" restoreState="auto">
+                \\ <field name="A"/><field name="B"><bind match="none"/></field>
+                \\ <field name="Go"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">B.presence = "hidden";</script></event></field>
+                \\</subform></template>
+            , false),
+        },
+        .{ "postamble", try xml.utf8ToUtf16(a, "</xdp:xdp>", false) },
+    });
+    defer pdoc.deinit();
+    _ = try xfa.click(pdoc, gpa, "form1.Go", .{});
+    try testing.expect(std.mem.startsWith(u8, (try xfaStream(pdoc, "form")).data, "\xFF\xFE"));
+    try testing.expect(std.mem.startsWith(u8, (try xfaStream(pdoc, "datasets")).data, "\xFF\xFE"));
+    const pxdp = try xfa.exportXml(pdoc, gpa, true);
+    defer gpa.free(pxdp);
+    const pform = (try xml.parse(a, (try xfaStream(pdoc, "form")).data)).root().?;
+    try testing.expect(try xfachecksum.matches(gpa, pform.attr("checksum") orelse return error.TestUnexpectedResult, pxdp));
+    try testing.expect(try isHidden(pdoc, "form1[0].B[0]"));
+}
+
+test "the form packet's checksum in an /XFA array" {
+    const gpa = testing.allocator;
+    const doc = try packetDoc(gpa, &.{
+        .{ "preamble", "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\">" },
+        .{
+            "template",
+            \\<template xmlns="http://www.xfa.org/schema/xfa-template/3.1/"><subform name="form1" restoreState="auto">
+            \\ <field name="A"/><field name="B"><bind match="none"/></field>
+            \\ <field name="Go"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">B.presence = "hidden";</script></event></field>
+            \\</subform></template>
+        },
+        .{ "postamble", "</xdp:xdp>" },
+    });
+    defer doc.deinit();
+    // No data: a datasets packet is added for the checksum to cover.
+    _ = try xfa.click(doc, gpa, "form1.Go", .{});
+    const form = (try xfaStream(doc, "form")).data;
+    try testing.expect(std.mem.startsWith(u8, form, "<form checksum=\""));
+    try testing.expect(std.mem.indexOf(u8, form, " xmlns=\"http://www.xfa.org/schema/xfa-form/3.1/\">") != null);
+    const xdp = try xfa.exportXml(doc, gpa, true);
+    defer gpa.free(xdp);
+    _ = try checksumOf(xdp);
+    try testing.expect(try isHidden(doc, "form1[0].B[0]"));
+
+    // Other data in the datasets packet: the state is not restored.
+    try setStream(doc, "datasets", "<xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data><form1><A>x</A></form1></xfa:data></xfa:datasets>");
+    try testing.expect(!try isHidden(doc, "form1[0].B[0]"));
 }
