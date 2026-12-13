@@ -576,6 +576,9 @@ select.form-input option { background: var(--paper); color: var(--page-ink); }
 .formLayer textarea.form-input { resize: none; padding: 2px 3px; line-height: 1.15; }
 .formLayer input[type='checkbox'].form-input, .formLayer input[type='radio'].form-input { accent-color: var(--sel); background: none; border: none; }
 .formLayer .sig-field { font-size: 12px; color: var(--sel); cursor: pointer; border-style: dashed; }
+/* A signed field: the placed signature shows through. */
+.formLayer .sig-field.signed { background: transparent; border-color: transparent; }
+.formLayer .sig-field.signed:hover { border-color: var(--sel-line); }
 /* An XFA button: its own appearance shows through. */
 .formLayer .xfa-button { background: transparent; border-color: transparent; cursor: pointer; }
 .formLayer .xfa-button:hover { border-color: var(--sel-line); background: var(--accent-soft); }
@@ -934,6 +937,9 @@ body.picking-box .overlay { pointer-events: auto; cursor: crosshair; touch-actio
 .drag-preview.pick { border-style: solid; }
 .form-error { color: var(--bad-text); background: var(--bad-bg); border: 1px solid var(--bad-border); border-radius: 6px; padding: 8px 10px; overflow-wrap: anywhere; }
 .form-progress { color: var(--muted); padding: 4px 2px; }
+/* The signing form is taller than its dialog: its message stays in view at the bottom. */
+.sign-form > .form-error, .sign-form > .form-progress { position: sticky; bottom: 0; z-index: 1; }
+.sign-form > .form-progress { background: var(--surface); }
 .sig-pad { display: block; border: 1px solid var(--border); border-radius: 8px; background: var(--paper); touch-action: none; cursor: crosshair; margin: 10px 0 8px; max-width: 100%; }
 .sig-pane { min-height: 260px; padding-top: 6px; }
 .sig-tools { display: flex; align-items: center; gap: 12px; margin: 8px 0; }
