@@ -1,0 +1,185 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 25 0 R /Names << /JavaScript << /Names [(init) 26 0 R] >> >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Helv 4 0 R >> >> /Contents 24 0 R /Annots [7 0 R 9 0 R 11 0 R 13 0 R 15 0 R 17 0 R 19 0 R 21 0 R 23 0 R] >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /Helv >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats /Name /ZaDb >>
+endobj
+6 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 160 18] /Resources << /Font << /Helv 4 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 159 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+7 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (total) /Rect [160 700 320 718] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /C << /S /JavaScript /JS (event.value = sumOf\(["subtotal", "tax"]\);) >> /F << /S /JavaScript /JS (AFNumber_Format\(2, 0, 3, 0, "$", true\);) >> >>  /AP << /N 6 0 R >> >>
+endobj
+8 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 160 18] /Resources << /Font << /Helv 4 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 159 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+9 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (qty1) /Rect [160 674 320 692] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /K << /S /JavaScript /JS (AFNumber_Keystroke\(0, 0, 0, 0, "", true\);) >> /F << /S /JavaScript /JS (AFNumber_Format\(0, 0, 0, 0, "", true\);) >> >>  /AP << /N 8 0 R >> >>
+endobj
+10 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 160 18] /Resources << /Font << /Helv 4 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 159 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+11 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (price1) /Rect [160 648 320 666] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /K << /S /JavaScript /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) >> /F << /S /JavaScript /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) >> >>  /AP << /N 10 0 R >> >>
+endobj
+12 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 160 18] /Resources << /Font << /Helv 4 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 159 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+13 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (amount1) /Rect [160 622 320 640] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /C << /S /JavaScript /JS (var q = this.getField\("qty1"\).value;\nvar p = this.getField\("price1"\).value;\nevent.value = q * p;) >> /F << /S /JavaScript /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) >> >> /Ff 1 /AP << /N 12 0 R >> >>
+endobj
+14 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 160 18] /Resources << /Font << /Helv 4 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 159 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+15 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (qty2) /Rect [160 596 320 614] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /K << /S /JavaScript /JS (AFNumber_Keystroke\(0, 0, 0, 0, "", true\);) >> /F << /S /JavaScript /JS (AFNumber_Format\(0, 0, 0, 0, "", true\);) >> >>  /AP << /N 14 0 R >> >>
+endobj
+16 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 160 18] /Resources << /Font << /Helv 4 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 159 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+17 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (price2) /Rect [160 570 320 588] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /K << /S /JavaScript /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) >> /F << /S /JavaScript /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) >> >>  /AP << /N 16 0 R >> >>
+endobj
+18 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 160 18] /Resources << /Font << /Helv 4 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 159 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+19 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (amount2) /Rect [160 544 320 562] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /C << /S /JavaScript /JS (var q = this.getField\("qty2"\).value;\nvar p = this.getField\("price2"\).value;\nevent.value = q * p;) >> /F << /S /JavaScript /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) >> >> /Ff 1 /AP << /N 18 0 R >> >>
+endobj
+20 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 160 18] /Resources << /Font << /Helv 4 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 159 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+21 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (subtotal) /Rect [160 518 320 536] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /C << /S /JavaScript /JS (AFSimple_Calculate\("SUM", new Array\("amount1", "amount2"\)\);) >> /F << /S /JavaScript /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) >> >> /Ff 1 /AP << /N 20 0 R >> >>
+endobj
+22 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 160 18] /Resources << /Font << /Helv 4 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 159 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+23 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (tax) /Rect [160 492 320 510] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /C << /S /JavaScript /JS (event.value = Math.round\(this.getField\("subtotal"\).value * TAX_RATE * 100\) / 100;) >> /F << /S /JavaScript /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) >> >> /Ff 1 /AP << /N 22 0 R >> >>
+endobj
+24 0 obj
+<<  /Length 471 >>
+stream
+BT /Helv 14 Tf 0 g 40 740 Td (Invoice) Tj ET
+BT /Helv 10 Tf 0 g 40 705 Td (Total) Tj ET
+BT /Helv 10 Tf 0 g 40 679 Td (Quantity 1) Tj ET
+BT /Helv 10 Tf 0 g 40 653 Td (Unit price 1) Tj ET
+BT /Helv 10 Tf 0 g 40 627 Td (Amount 1) Tj ET
+BT /Helv 10 Tf 0 g 40 601 Td (Quantity 2) Tj ET
+BT /Helv 10 Tf 0 g 40 575 Td (Unit price 2) Tj ET
+BT /Helv 10 Tf 0 g 40 549 Td (Amount 2) Tj ET
+BT /Helv 10 Tf 0 g 40 523 Td (Subtotal) Tj ET
+BT /Helv 10 Tf 0 g 40 497 Td (Tax \(16%\)) Tj ET
+
+endstream
+endobj
+25 0 obj
+<< /Fields [7 0 R 9 0 R 11 0 R 13 0 R 15 0 R 17 0 R 19 0 R 21 0 R 23 0 R] /DR << /Font << /Helv 4 0 R /ZaDb 5 0 R >> >> /DA (/Helv 0 Tf 0 g) /CO [13 0 R 19 0 R 21 0 R 23 0 R 7 0 R] >>
+endobj
+26 0 obj
+<< /S /JavaScript /JS (var TAX_RATE = 0.16;\n// The sum of fields, as a number.\nfunction sumOf\(names\) {\n  var t = 0;\n  for \(var i = 0; i < names.length; i++\) {\n    var v = this.getField\(names[i]\).value;\n    t += Number\(v\) || 0;\n  }\n  return t;\n}) >>
+endobj
+27 0 obj
+<< /Title (Invoice) /Producer (pdftools make_acroform_js_fixtures.py) >>
+endobj
+xref
+0 28
+0000000000 65535 f 
+0000000015 00000 n 
+0000000135 00000 n 
+0000000192 00000 n 
+0000000392 00000 n 
+0000000501 00000 n 
+0000000586 00000 n 
+0000000773 00000 n 
+0000001079 00000 n 
+0000001266 00000 n 
+0000001570 00000 n 
+0000001758 00000 n 
+0000002068 00000 n 
+0000002256 00000 n 
+0000002630 00000 n 
+0000002818 00000 n 
+0000003124 00000 n 
+0000003312 00000 n 
+0000003622 00000 n 
+0000003810 00000 n 
+0000004184 00000 n 
+0000004372 00000 n 
+0000004708 00000 n 
+0000004896 00000 n 
+0000005249 00000 n 
+0000005773 00000 n 
+0000005973 00000 n 
+0000006255 00000 n 
+trailer
+<< /Size 28 /Root 1 0 R /Info 27 0 R >>
+startxref
+6344
+%%EOF

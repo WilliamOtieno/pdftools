@@ -1,6 +1,8 @@
-// Modal dialogs: generic modal, prompts, signature pad, download options.
+// Modal dialogs: generic modal, prompts, signature pad, digital signing,
+// download options.
 
-import { el, icon, pickFile, readDataUrl } from './util.js';
+import { el, icon, pickFile, readDataUrl, readFile } from './util.js';
+import { looksLikePkcs12, toBase64 } from './sigreport.js';
 
 /**
  * Show a modal. `buttons`: [{label, value, primary, danger}]. Resolves with
@@ -33,11 +35,13 @@ export function modal({ title, body, buttons = [{ label: 'OK', value: true, prim
       resolve(v);
     }
     function onKey(ev) {
+      // Hidden while the user picks something on the page.
+      if (backdrop.hidden) return;
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
         done(null);
-      } else if (ev.key === 'Enter' && !ev.shiftKey && ev.target.tagName !== 'TEXTAREA') {
+      } else if (ev.key === 'Enter' && !ev.shiftKey && ev.target.tagName !== 'TEXTAREA' && ev.target.type !== 'file' && !(ev.target.tagName === 'BUTTON' && body.contains(ev.target))) {
         const primary = buttons.find((b) => b.primary);
         if (primary) {
           ev.preventDefault();
@@ -77,17 +81,19 @@ export async function promptText(title, label, value = '', { multiline = false, 
   return ok ? input.value : null;
 }
 
-export async function promptPassword(name) {
+export async function promptPassword(name, { text = null, action = 'Open' } = {}) {
   const input = el('input', { type: 'password', autocomplete: 'off' });
   const ok = await modal({
     title: 'Password required',
-    body: el('div', {}, el('p', {}, `"${name}" is encrypted. Enter its password to open it.`), el('label', { class: 'field' }, el('span', {}, 'Password'), input)),
+    body: el('div', {}, el('p', {}, text || `"${name}" is encrypted. Enter its password to open it.`), el('label', { class: 'field' }, el('span', {}, 'Password'), input)),
     buttons: [
       { label: 'Cancel', value: null },
-      { label: 'Open', value: true, primary: true },
+      { label: action, value: true, primary: true },
     ],
   });
-  return ok ? input.value : null;
+  const pw = ok ? input.value : null;
+  input.value = '';
+  return pw;
 }
 
 export async function confirmDialog(title, text, okLabel = 'OK', danger = false) {
@@ -281,12 +287,393 @@ export async function signatureDialog(color = '#1a237e') {
   return { dataUrl: result, width: w, height: h };
 }
 
+// Digital signature
+
+/**
+ * A file chooser styled like the editor's buttons: "Choose file…", the
+ * chosen file's name and a clear button. The native input stays in the
+ * page (visually hidden) for its `files`.
+ */
+function filePicker({ accept, label = 'Choose file…', onChange = null }) {
+  const input = el('input', { type: 'file', accept, class: 'file-native', tabindex: '-1', 'aria-hidden': 'true' });
+  const name = el('span', { class: 'file-name' }, 'No file chosen');
+  const clear = el('button', { type: 'button', class: 'icon-btn file-clear', title: 'Remove the file', 'aria-label': 'Remove the file', hidden: true }, icon('close'));
+  const choose = el('button', { type: 'button', class: 'btn small' }, label);
+  const sync = (notify = true) => {
+    const f = input.files?.[0];
+    name.textContent = f ? f.name : 'No file chosen';
+    name.classList.toggle('empty', !f);
+    clear.hidden = !f;
+    if (notify) onChange?.(f || null);
+  };
+  choose.addEventListener('click', () => input.click());
+  clear.addEventListener('click', () => {
+    input.value = '';
+    sync();
+    choose.focus();
+  });
+  input.addEventListener('change', () => sync());
+  const root = el('span', { class: 'file-pick' }, choose, name, clear, input);
+  sync(false);
+  return { root, input, button: choose, reset: () => ((input.value = ''), sync()) };
+}
+
+/** The bytes of a chosen file as base64; the bytes are cleared afterwards. */
+async function fileBase64(input) {
+  const f = input.files?.[0];
+  if (!f) return '';
+  const bytes = new Uint8Array(await readFile(f));
+  try {
+    return toBase64(bytes);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+/** A UTC time as pdftools prints it: 2026-12-07 12:00:00 UTC. */
+function utcText(d) {
+  return `${d.toISOString().slice(0, 19).replace('T', ' ')} UTC`;
+}
+
+/**
+ * Draw a signature appearance as `pdftools sign` makes it: the image fitted
+ * and centred, or the text lines in Helvetica (up to 12 pt), left-aligned
+ * and centred vertically. `w` and `h` are the box in points.
+ */
+export function drawSignaturePreview(canvas, { w, h, lines, image }) {
+  const k = Math.min(320 / w, 120 / h, 3);
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.max(1, Math.round(w * k * dpr));
+  canvas.height = Math.max(1, Math.round(h * k * dpr));
+  canvas.style.width = `${Math.round(w * k)}px`;
+  canvas.style.height = `${Math.round(h * k)}px`;
+  const c = canvas.getContext('2d');
+  if (!c) return;
+  c.setTransform(k * dpr, 0, 0, k * dpr, 0, 0);
+  c.fillStyle = '#fff';
+  c.fillRect(0, 0, w, h);
+  if (image) {
+    const s = Math.min(w / image.naturalWidth, h / image.naturalHeight);
+    c.drawImage(image, (w - image.naturalWidth * s) / 2, (h - image.naturalHeight * s) / 2, image.naturalWidth * s, image.naturalHeight * s);
+    return;
+  }
+  const pad = 3;
+  c.font = '100px Helvetica, Arial, sans-serif';
+  const widest = Math.max(1, ...lines.map((l) => c.measureText(l).width / 100));
+  const size = Math.max(1, Math.min(12, (w - 2 * pad) / widest, (h - 2 * pad) / (lines.length * 1.2)));
+  const leading = size * 1.2;
+  const top = h / 2 + (lines.length * leading) / 2 - size;
+  c.font = `${size}px Helvetica, Arial, sans-serif`;
+  c.fillStyle = '#000';
+  lines.forEach((l, i) => c.fillText(l, pad, h - (top - i * leading)));
+}
+
+/**
+ * Sign with a certificate: which field (an empty one, a new invisible one,
+ * or a new visible one whose box `pickBox()` lets the user draw), the
+ * signer's key (PEM, password-protected PEM or PKCS #12) and certificates,
+ * the appearance of a visible signature (text or an image, with a
+ * preview), what to record, and an optional time stamp and validation
+ * data. `fields` are the report's unsigned fields (with `rect` when
+ * visible); `field` the one to preselect. `sign(body)` sends the request;
+ * the dialog stays open with its error until it succeeds. Resolves with
+ * what `sign` returned, or null.
+ */
+export async function digitalSignDialog({ fields = [], field = null, page = 0, pageCount = 1, pickBox = null, sign }) {
+  const target = el('select', {});
+  for (const f of fields) {
+    const where = f.page != null ? ` (page ${f.page + 1}${f.visible ? '' : ', invisible'})` : '';
+    target.append(el('option', { value: `field:${f.field}` }, `${f.field}${where}`));
+  }
+  target.append(el('option', { value: 'new' }, 'New invisible signature'));
+  if (pickBox) target.append(el('option', { value: 'new-visible' }, 'New visible signature (draw its box)'));
+  target.value = field ? `field:${field}` : fields.length === 1 ? `field:${fields[0].field}` : 'new';
+  const newName = el('input', { type: 'text', placeholder: 'SignatureN' });
+  const newPage = el('input', { type: 'number', min: 1, max: pageCount, value: String(page + 1) });
+  const pageLabel = el('label', { class: 'field' }, el('span', {}, 'On page'), newPage);
+  const newBox = el('div', { class: 'pair' }, el('label', { class: 'field' }, el('span', {}, 'New field name'), newName), pageLabel);
+
+  // The box of a new visible signature.
+  let picked = null;
+  const drawButton = el('button', { type: 'button', class: 'btn small' }, 'Draw the box on a page…');
+  const boxText = el('span', { class: 'hint' }, 'Drag a box on a page, or click for 180 × 48 pt.');
+  const drawRow = el('div', { class: 'sign-draw' }, drawButton, boxText);
+
+  const certPick = filePicker({ accept: '.pem,.crt,.cer,.der,application/x-pem-file,application/pkix-cert' });
+  const chainPick = filePicker({ accept: '.pem,.crt,.cer,.der,.p7b' });
+  const keyHint = el('p', { class: 'hint', hidden: true });
+  const keyPassword = el('input', { type: 'password', autocomplete: 'off', placeholder: 'only for a protected key or PKCS #12 file' });
+  const keyPick = filePicker({
+    accept: '.pem,.key,.der,.p12,.pfx,application/x-pem-file,application/x-pkcs12',
+    onChange: async (f) => {
+      say('');
+      keyHint.hidden = true;
+      if (!f) return;
+      const head = new Uint8Array(await f.slice(0, 2048).arrayBuffer());
+      const text = new TextDecoder().decode(head);
+      if (/\.(p12|pfx)$/i.test(f.name) || looksLikePkcs12(head)) {
+        keyHint.textContent = 'A PKCS #12 file: its certificate and chain are used, so the certificate file is optional. Enter its password below.';
+        keyHint.hidden = false;
+      } else if (/ENCRYPTED/.test(text)) {
+        keyHint.textContent = 'This key is password-protected: enter its password below.';
+        keyHint.hidden = false;
+      } else if (/-----BEGIN CERTIFICATE-----/.test(text)) {
+        keyHint.textContent = 'This file also holds a certificate, so the certificate file is optional.';
+        keyHint.hidden = false;
+      }
+    },
+  });
+
+  // Appearance of a visible signature.
+  const name = el('input', { type: 'text', placeholder: "the certificate's name" });
+  const reason = el('input', { type: 'text', placeholder: 'e.g. I approve this document' });
+  const location = el('input', { type: 'text' });
+  const contact = el('input', { type: 'text' });
+  const useText = el('input', { type: 'radio', name: 'sig-look', value: 'text', checked: true });
+  const useImage = el('input', { type: 'radio', name: 'sig-look', value: 'image' });
+  let previewImage = null;
+  let previewUrl = null;
+  const imagePick = filePicker({
+    accept: 'image/png,image/jpeg',
+    label: 'Choose image…',
+    onChange: async (f) => {
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      previewImage = null;
+      previewUrl = null;
+      if (f) {
+        useImage.checked = true;
+        previewUrl = URL.createObjectURL(f);
+        const img = new Image();
+        img.src = previewUrl;
+        try {
+          await img.decode();
+          previewImage = img;
+        } catch {
+          say(`${f.name}: not an image this browser can read`);
+        }
+      }
+      syncLook();
+    },
+  });
+  const preview = el('canvas', { class: 'sign-preview', role: 'img', 'aria-label': 'Preview of the signature' });
+  const previewNote = el('p', { class: 'hint' });
+  const look = el(
+    'fieldset',
+    { class: 'sign-group' },
+    el('legend', {}, 'Appearance'),
+    el('label', { class: 'check' }, useText, 'Text: "Digitally signed by", the name, the date, the reason and the location'),
+    el('label', { class: 'check' }, useImage, 'An image (PNG or JPEG), fitted to the box'),
+    el('div', { class: 'field' }, imagePick.root),
+    el('div', { class: 'sign-preview-wrap' }, preview),
+    previewNote,
+  );
+  const boxSize = () => {
+    if (target.value === 'new-visible') return picked ? [picked.rect[2] - picked.rect[0], picked.rect[3] - picked.rect[1]] : [180, 48];
+    const f = fields.find((x) => `field:${x.field}` === target.value);
+    if (f?.rect) return [Math.abs(f.rect[2] - f.rect[0]), Math.abs(f.rect[3] - f.rect[1])];
+    return [180, 48];
+  };
+  function syncLook() {
+    const [w, h] = boxSize();
+    const lines = ['Digitally signed by', name.value.trim() || "(the certificate's name)", `Date: ${utcText(new Date())}`];
+    if (reason.value.trim()) lines.push(`Reason: ${reason.value.trim()}`);
+    if (location.value.trim()) lines.push(`Location: ${location.value.trim()}`);
+    const image = useImage.checked ? previewImage : null;
+    if (w >= 1 && h >= 1) drawSignaturePreview(preview, { w, h, lines, image });
+    previewNote.textContent = useImage.checked && !previewImage ? 'Choose an image.' : `${Math.round(w)} × ${Math.round(h)} pt; the date is the signing time.`;
+  }
+  for (const input of [name, reason, location]) input.addEventListener('input', syncLook);
+  for (const r of [useText, useImage]) r.addEventListener('change', syncLook);
+
+  const sync = () => {
+    const v = target.value;
+    newBox.hidden = v !== 'new' && v !== 'new-visible';
+    pageLabel.hidden = v !== 'new';
+    drawRow.hidden = v !== 'new-visible';
+    const f = fields.find((x) => `field:${x.field}` === v);
+    look.hidden = !(v === 'new-visible' || f?.visible);
+    if (!look.hidden) syncLook();
+  };
+  target.addEventListener('change', sync);
+
+  drawButton.addEventListener('click', async () => {
+    const backdrop = drawButton.closest('.modal-backdrop');
+    if (backdrop) backdrop.hidden = true;
+    let r = null;
+    try {
+      r = await pickBox();
+    } finally {
+      if (backdrop) backdrop.hidden = false;
+    }
+    if (r) {
+      picked = r;
+      const w = r.rect[2] - r.rect[0];
+      const h = r.rect[3] - r.rect[1];
+      boxText.textContent = `Page ${r.page + 1}: ${Math.round(w)} × ${Math.round(h)} pt at (${Math.round(r.rect[0])}, ${Math.round(r.rect[1])})`;
+      drawButton.textContent = 'Draw again…';
+      say('');
+      syncLook();
+    }
+    drawButton.focus();
+  });
+
+  const tsa = el('input', { type: 'url', placeholder: 'https://… (optional)' });
+  const tsaUser = el('input', { type: 'text', autocomplete: 'off' });
+  const tsaPassword = el('input', { type: 'password', autocomplete: 'off' });
+  const ltv = el('input', { type: 'checkbox' });
+  const problem = el('div', { class: 'form-error', role: 'alert', hidden: true });
+  function say(msg, kind = 'error') {
+    problem.textContent = msg || '';
+    problem.className = kind === 'error' ? 'form-error' : 'form-progress';
+    problem.hidden = !msg;
+  }
+  sync();
+
+  let running = false;
+  let result = null;
+  const v = await modal({
+    title: 'Sign digitally',
+    wide: true,
+    body: el(
+      'div',
+      { class: 'form-stack sign-form' },
+      el('label', { class: 'field' }, el('span', {}, 'Signature field'), target),
+      newBox,
+      drawRow,
+      el(
+        'fieldset',
+        { class: 'sign-group' },
+        el('legend', {}, 'Signer'),
+        el('div', { class: 'field' }, el('span', {}, 'Private key: PEM, DER or PKCS #12 (.p12, .pfx)'), keyPick.root),
+        keyHint,
+        el('label', { class: 'field' }, el('span', {}, 'Key password'), keyPassword),
+        el('div', { class: 'field' }, el('span', {}, 'Certificate (PEM or DER; optional when the key file holds it)'), certPick.root),
+        el('div', { class: 'field' }, el('span', {}, 'Intermediate certificates (optional)'), chainPick.root),
+        el(
+          'p',
+          { class: 'hint' },
+          icon('lock'),
+          ' The key and its password go to this pdftools server for this one request and are not stored or logged.',
+        ),
+      ),
+      look,
+      el(
+        'fieldset',
+        { class: 'sign-group' },
+        el('legend', {}, 'Details (optional)'),
+        el('div', { class: 'pair' }, el('label', { class: 'field' }, el('span', {}, 'Name'), name), el('label', { class: 'field' }, el('span', {}, 'Reason'), reason)),
+        el('div', { class: 'pair' }, el('label', { class: 'field' }, el('span', {}, 'Location'), location), el('label', { class: 'field' }, el('span', {}, 'Contact'), contact)),
+      ),
+      el(
+        'fieldset',
+        { class: 'sign-group' },
+        el('legend', {}, 'Time stamp and validation data (network)'),
+        el('label', { class: 'field' }, el('span', {}, 'Time-stamping authority URL'), tsa),
+        el('div', { class: 'pair' }, el('label', { class: 'field' }, el('span', {}, 'TSA user'), tsaUser), el('label', { class: 'field' }, el('span', {}, 'TSA password'), tsaPassword)),
+        el('label', { class: 'check' }, ltv, 'Add validation data (LTV): fetch OCSP responses and CRLs from the CAs and embed them'),
+        el('p', { class: 'hint' }, 'The pdftools server makes these requests.'),
+      ),
+      problem,
+    ),
+    buttons: [
+      { label: 'Cancel', value: null },
+      { label: 'Sign', value: true, primary: true },
+    ],
+    onSubmit: async () => {
+      if (running) return false;
+      if (!keyPick.input.files?.[0]) {
+        say('Choose the private key file.');
+        keyPick.button.focus();
+        return false;
+      }
+      const body = { ltv: ltv.checked };
+      if (target.value === 'new' || target.value === 'new-visible') {
+        const n = newName.value.trim();
+        if (n.includes('.')) {
+          say('A field name cannot contain a period.');
+          newName.focus();
+          return false;
+        }
+        if (n) body.field = n;
+        if (target.value === 'new') {
+          const p = Number(newPage.value);
+          if (!Number.isInteger(p) || p < 1 || p > pageCount) {
+            say(`The page must be between 1 and ${pageCount}.`);
+            newPage.focus();
+            return false;
+          }
+          body.page = p - 1;
+        } else {
+          if (!picked) {
+            say('Draw the signature box on a page first.');
+            drawButton.focus();
+            return false;
+          }
+          body.page = picked.page;
+          body.rect = picked.rect;
+        }
+      } else {
+        body.field = target.value.slice('field:'.length);
+      }
+      if (!look.hidden && useImage.checked && !imagePick.input.files?.[0]) {
+        say('Choose the image, or use the text appearance.');
+        imagePick.button.focus();
+        return false;
+      }
+      for (const [k, input] of [['name', name], ['reason', reason], ['location', location], ['contact', contact], ['tsa', tsa], ['tsa_user', tsaUser]]) {
+        const val = input.value.trim();
+        if (val) body[k] = val;
+      }
+      if (tsaPassword.value) body.tsa_password = tsaPassword.value;
+      if (keyPassword.value) body.key_password = keyPassword.value;
+      running = true;
+      say('Signing…', 'progress');
+      try {
+        body.key = await fileBase64(keyPick.input);
+        const cert = await fileBase64(certPick.input);
+        if (cert) body.cert = cert;
+        const chain = await fileBase64(chainPick.input);
+        if (chain) body.chain = chain;
+        if (!look.hidden && useImage.checked) body.image = await fileBase64(imagePick.input);
+        result = await sign(body);
+        return true;
+      } catch (err) {
+        say(err?.message || String(err));
+        if (err?.code === 'KeyPasswordRequired' || err?.code === 'WrongKeyPassword') {
+          keyPassword.select();
+          keyPassword.focus();
+        }
+        return false;
+      } finally {
+        // Drop the request's copies of the key and the passwords.
+        for (const k of ['key', 'cert', 'chain', 'key_password', 'tsa_password']) delete body[k];
+        running = false;
+      }
+    },
+  });
+  // The dialog is gone; clear the file choices and the password fields.
+  for (const p of [certPick, keyPick, chainPick, imagePick]) p.input.value = '';
+  keyPassword.value = '';
+  tsaPassword.value = '';
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  return v ? result : null;
+}
+
 // Download options
 
-export async function downloadDialog(name) {
+export async function downloadDialog(name, { signed = false } = {}) {
   const nameInput = el('input', { type: 'text', value: name });
   const compress = el('input', { type: 'checkbox' });
   const encrypt = el('input', { type: 'checkbox' });
+  // Compressing and encrypting rewrite the file, which breaks signatures.
+  const rewriteWarning = el(
+    'div',
+    { class: 'empty warn', role: 'alert', hidden: true },
+    'Compressing or encrypting rewrites the file, so its signatures will no longer verify. Download without them to keep the signatures.',
+  );
+  const syncWarning = () => (rewriteWarning.hidden = !signed || !(compress.checked || encrypt.checked));
+  compress.addEventListener('change', syncWarning);
+  encrypt.addEventListener('change', syncWarning);
   const userPw = el('input', { type: 'password', autocomplete: 'new-password', placeholder: 'required to open (optional)' });
   const ownerPw = el('input', { type: 'password', autocomplete: 'new-password', placeholder: 'required to change permissions' });
   const method = el(
@@ -327,6 +714,7 @@ export async function downloadDialog(name) {
       el('label', { class: 'check' }, compress, 'Compress (object streams, smaller file)'),
       el('label', { class: 'check' }, encrypt, el('span', {}, icon('lock'), ' Protect with a password')),
       encBox,
+      rewriteWarning,
     ),
     buttons: [
       { label: 'Cancel', value: null },

@@ -26,11 +26,18 @@
 //!
 //! Once the values are written, the form's scripts run (xfascript.zig)
 //! over a form DOM built while binding, when the template has any; the
-//! values they change go into the data and the AcroForm fields.
+//! values they change go into the data and the AcroForm fields. With
+//! `restoreState="auto"` on the root subform, what they change in how the
+//! form looks is saved in the form packet and read back when the form is
+//! bound again (xfastate.zig).
 //!
-//! Not modelled: prototypes (`use`, `usehref`), the `consumeData` and
-//! `matchTemplate` merge modes beyond the default, data descriptions and
-//! values bound to XML attributes.
+//! Prototypes (`use`, `usehref`) are applied first (xfaproto.zig). XML
+//! attributes of data elements are data values too, as XFA loads them
+//! (`contains="metaData"`): normal binding passes them over, data
+//! references and global fields reach them.
+//!
+//! Not modelled: the `consumeData` and `matchTemplate` merge modes beyond
+//! the default, and data descriptions.
 //!
 //! Scratch memory comes from an arena over `gpa`; what stays attached to
 //! the document is allocated from the document arena.
@@ -43,6 +50,8 @@ const obj = @import("object.zig");
 const document = @import("document.zig");
 const forms = @import("forms.zig");
 const xfascript = @import("xfascript.zig");
+const xfastate = @import("xfastate.zig");
+const xfaproto = @import("xfaproto.zig");
 const Document = document.Document;
 const Object = obj.Object;
 const Array = obj.Array;
@@ -153,6 +162,16 @@ fn packetStream(doc: *Document, arr: *const Array, name: []const u8) !?*Stream {
 
 /// Where a new datasets packet goes: before the packets Designer writes
 /// after it, else before the last one (the postamble).
+/// Where a new form packet goes: before the postamble.
+fn formSlot(doc: *Document, arr: *const Array) !usize {
+    var i: usize = 0;
+    while (i + 1 < arr.items.len) : (i += 2) {
+        const n = (try packetName(doc, arr.items[i])) orelse continue;
+        if (std.mem.eql(u8, n, "postamble")) return i;
+    }
+    return if (arr.items.len >= 2) arr.items.len - 2 else arr.items.len;
+}
+
 fn datasetsSlot(doc: *Document, arr: *const Array) !usize {
     var i: usize = 0;
     while (i + 1 < arr.items.len) : (i += 2) {
@@ -199,6 +218,13 @@ pub const TNode = struct {
     max_chars: ?u32 = null,
     /// Scripts, validations, value type and display picture (xfascript).
     props: ?*xfascript.Props = null,
+    /// Exclusion group: its radio buttons, for the scripts of the form
+    /// (their on values are `items`).
+    members: []const *TNode = &.{},
+    /// The caption text.
+    caption: ?[]const u8 = null,
+    /// The template element (for drawing the form).
+    el: ?*const xml.Node = null,
 
     fn onValue(t: *const TNode) []const u8 {
         return if (t.items.len > 0) t.items[0] else "1";
@@ -241,7 +267,7 @@ fn buildTemplate(a: Allocator, template: *const xml.Node) Error!?*TNode {
 
 fn buildNode(a: Allocator, el: *const xml.Node, kind: Kind, depth: usize) Error!*TNode {
     const t = try a.create(TNode);
-    t.* = .{ .kind = kind, .name = nonEmpty(el.attr("name")) };
+    t.* = .{ .kind = kind, .name = nonEmpty(el.attr("name")), .el = el };
     try xfascript.nodeAttrs(a, t, el);
     var occur: ?*const xml.Node = null;
     var members: Members = .{};
@@ -256,12 +282,16 @@ fn buildNode(a: Allocator, el: *const xml.Node, kind: Kind, depth: usize) Error!
             occur = c;
         } else if (std.mem.eql(u8, local, "assist")) {
             if (c.child("toolTip")) |tt| t.tooltip = nonEmpty(try tt.textContent(a));
+        } else if (std.mem.eql(u8, local, "caption")) {
+            if (c.child("value")) |v| if (v.firstElement()) |tx| {
+                t.caption = nonEmpty(std.mem.trim(u8, try tx.textContent(a), " \t\r\n"));
+            };
         } else if (try xfascript.property(a, t, c)) {
             // A script, validation or display picture.
         } else if (kind == .field) {
             try fieldProperty(a, t, c);
         } else if (kind == .excl_group) {
-            if (std.mem.eql(u8, local, "field")) try exclMember(a, t, &members, c);
+            if (std.mem.eql(u8, local, "field")) try exclMember(a, t, &members, c, depth);
         } else if (containerKind(local)) |k| {
             if (depth < max_depth) try t.children.append(a, try buildNode(a, c, k, depth + 1));
         }
@@ -269,6 +299,7 @@ fn buildNode(a: Allocator, el: *const xml.Node, kind: Kind, depth: usize) Error!
     if (kind == .excl_group) {
         t.items = try members.on.toOwnedSlice(a);
         t.save = try members.captions.toOwnedSlice(a);
+        t.members = try members.nodes.toOwnedSlice(a);
     }
     readOccur(t, occur);
     return t;
@@ -278,6 +309,7 @@ fn buildNode(a: Allocator, el: *const xml.Node, kind: Kind, depth: usize) Error!
 const Members = struct {
     on: std.ArrayList([]const u8) = .empty,
     captions: std.ArrayList([]const u8) = .empty,
+    nodes: std.ArrayList(*TNode) = .empty,
 };
 
 /// Occurrence limits, defaulted as PDF.js does: min 1 (0 on page areas),
@@ -347,11 +379,17 @@ fn fieldProperty(a: Allocator, t: *TNode, c: *const xml.Node) !void {
 
 /// A radio button of an exclusion group: its on value, and its caption
 /// (also the group's default when its value is the on value).
-fn exclMember(a: Allocator, t: *TNode, m: *Members, f: *const xml.Node) !void {
+fn exclMember(a: Allocator, t: *TNode, m: *Members, f: *const xml.Node, depth: usize) !void {
     var on: []const u8 = "";
     var caption: []const u8 = "";
     var value: ?[]const u8 = null;
+    // The radio button as a field of its own, for scripts: its name,
+    // events and presence.
+    const node = try a.create(TNode);
+    node.* = .{ .kind = .field, .name = nonEmpty(f.attr("name")), .ui = .check, .match = .none, .el = f };
+    try xfascript.nodeAttrs(a, node, f);
     for (f.children.items) |c| {
+        if (c.kind != .element) continue;
         if (c.is(null, "items")) {
             if (std.mem.eql(u8, c.attr("save") orelse "", "1")) continue;
             const texts = try itemTexts(a, c);
@@ -362,13 +400,20 @@ fn exclMember(a: Allocator, t: *TNode, m: *Members, f: *const xml.Node) !void {
             };
         } else if (c.is(null, "value")) {
             if (c.firstElement()) |v| value = try v.textContent(a);
+        } else if (c.is(null, "assist")) {
+            if (c.child("toolTip")) |tt| node.tooltip = nonEmpty(try tt.textContent(a));
+        } else if (depth < max_depth) {
+            _ = try xfascript.property(a, node, c);
         }
     }
     if (value) |v| if (on.len > 0 and std.mem.eql(u8, v, on)) {
         t.default = on;
     };
+    node.items = try a.dupe([]const u8, &.{on});
+    node.caption = nonEmpty(caption);
     try m.on.append(a, on);
     try m.captions.append(a, caption);
+    try m.nodes.append(a, node);
 }
 
 // Data binding
@@ -402,6 +447,12 @@ pub const DNode = struct {
     /// looked up (`ds_known`).
     ds_prefix: ?[]const u8 = null,
     ds_known: bool = false,
+    /// Taken out of the data (with its subform instance).
+    removed: bool = false,
+    /// A data value that is attribute `attr_name` of element `attr_owner`
+    /// (`el` is null).
+    attr_owner: ?*xml.Node = null,
+    attr_name: []const u8 = "",
 };
 
 /// The children of one data node that share a name, in order, with
@@ -452,6 +503,13 @@ pub const Inst = struct {
     node: ?*xfascript.FNode = null,
 };
 
+/// A container of the merged form and the data scope of its children.
+pub const Container = struct { t: *const TNode, scope: *DNode };
+
+/// Most subform instances one fill may add to the data (scripts and
+/// repeated records together).
+pub const max_added = 10_000;
+
 /// A loaded XFA form: packets, template model and merged data.
 pub const Form = struct {
     a: Allocator,
@@ -485,6 +543,22 @@ pub const Form = struct {
     /// Build the form DOM for scripts while binding (`root_node`).
     dom: bool = false,
     root_node: ?*xfascript.FNode = null,
+    /// An XFA-only (dynamic) form: its subform instances follow the data.
+    /// In a hybrid (static) form they are fixed by the AcroForm fields.
+    dynamic: bool = false,
+    /// The data had nothing in it: subforms get their `initial` count.
+    empty_merge: bool = true,
+    /// Data groups of subform instances that only the data keeps (more
+    /// instances than `min`): written when the data is saved.
+    persist: std.ArrayList(*DNode) = .empty,
+    /// The containers (subform instances, areas ...) by SOM path, with
+    /// the data scope of their children.
+    containers: std.StringHashMapUnmanaged(Container) = .empty,
+    /// Instances added to the data by this fill.
+    added: usize = 0,
+    /// The form packet (the saved state of the form), and its stream.
+    form_el: ?*xml.Node = null,
+    form_stream: ?*Stream = null,
 
     fn load(doc: *Document, a: Allocator) Error!?*Form {
         const src = (try source(doc)) orelse return null;
@@ -500,6 +574,7 @@ pub const Form = struct {
                 const root = d.root() orelse return error.InvalidXfa;
                 template = root.child("template");
                 f.datasets = root.child("datasets");
+                f.form_el = root.child("form");
             },
             .packets => |arr| {
                 if (try packetStream(doc, arr, "template")) |s| {
@@ -508,6 +583,18 @@ pub const Form = struct {
                         template = if (d.root()) |r| (if (r.is(null, "template")) r else null) else null;
                     } else |err| switch (err) {
                         error.InvalidXml => {},
+                        else => return mapXml(err),
+                    }
+                }
+                if (try packetStream(doc, arr, "form")) |s| {
+                    // A broken form packet only loses the saved state.
+                    f.form_stream = s;
+                    if (xml.parse(a, try doc.decodeStream(s))) |d| {
+                        if (d.root()) |r| if (r.is(null, "form")) {
+                            f.form_el = r;
+                        };
+                    } else |err| switch (err) {
+                        error.InvalidXml, error.TooDeep => {},
                         else => return mapXml(err),
                     }
                 }
@@ -521,12 +608,15 @@ pub const Form = struct {
                 }
             },
         }
-        if (template) |t| f.template = try buildTemplate(a, t);
+        // Prototypes (use, usehref) are applied to a copy of the template.
+        if (template) |t| f.template = try buildTemplate(a, try xfaproto.expand(a, t));
         if (f.datasets) |ds| for (ds.children.items) |c| if (c.is(null, "data")) {
             data.el = c;
             try wrapChildren(a, data, c, 0);
             break;
         };
+        f.empty_merge = data.children.items.len == 0;
+        f.dynamic = try isXfaOnly(doc);
         return f;
     }
 
@@ -538,6 +628,13 @@ pub const Form = struct {
             const n = try a.create(DNode);
             n.* = .{ .name = c.localName(), .el = c, .parent = d, .depth = d.depth + 1 };
             try d.children.append(a, n);
+            // Its attributes (without a prefix) come first.
+            for (c.attrs.items) |at| {
+                if (std.mem.indexOfScalar(u8, at.name, ':') != null or std.mem.eql(u8, at.name, "xmlns")) continue;
+                const v = try a.create(DNode);
+                v.* = .{ .name = at.name, .parent = n, .depth = n.depth + 1, .attr_owner = c, .attr_name = at.name };
+                try n.children.append(a, v);
+            }
             try wrapChildren(a, n, c, depth + 1);
         }
     }
@@ -575,42 +672,223 @@ pub const Form = struct {
         f.record = rec;
         var counts: std.StringHashMapUnmanaged(usize) = .empty;
         const som = try f.segment("", t, &counts);
-        if (f.dom) f.root_node = try xfascript.addNode(f.a, null, t, som, null, rec);
-        try f.bindChildren(t, rec, som, 0, f.root_node);
+        if (f.dom) f.root_node = try xfascript.addNode(f.a, null, t, som, null, rec, rec);
+        try f.containers.put(f.a, som, .{ .t = t, .scope = rec });
+        try f.bindChildren(t, rec, som, 0, f.root_node, f.empty_merge);
+        // The state the form was saved in, before any script runs.
+        if (f.root_node) |root| if (f.form_el) |el| if (xfastate.enabled(t)) try xfastate.restore(f.a, root, el);
+    }
+
+    /// Save the state of the form (its form packet) when it keeps one.
+    fn saveState(f: *Form) Error!void {
+        const t = f.template orelse return;
+        const root = f.root_node orelse return;
+        if (!xfastate.enabled(t)) return;
+        const da = f.doc.allocator();
+        const bytes = try xfastate.write(f.a, root);
+        switch (f.src) {
+            .single => |s| {
+                const xroot = f.xdp.?.root() orelse return error.InvalidXfa;
+                const d = xml.parse(f.a, bytes) catch |err| return mapXml(err);
+                const fresh = d.root().?;
+                if (f.form_el) |old| if (xroot.indexOf(old)) |i| {
+                    xroot.children.items[i] = fresh;
+                    fresh.parent = xroot;
+                } else try xroot.insertChild(f.a, insertionIndex(xroot), fresh) else try xroot.insertChild(f.a, insertionIndex(xroot), fresh);
+                f.form_el = fresh;
+                try s.setDecoded(da, try da.dupe(u8, try f.xdp.?.toBytes(f.a)));
+            },
+            .packets => |arr| {
+                const kept = try da.dupe(u8, bytes);
+                if (f.form_stream) |s| {
+                    try s.setDecoded(da, kept);
+                } else {
+                    const ref = try f.doc.addStream(null, kept);
+                    const at = try formSlot(f.doc, arr);
+                    try arr.insertSlice(da, at, &.{ Object.str("form"), .{ .ref = ref } });
+                    f.form_stream = try packetStream(f.doc, arr, "form");
+                }
+            },
+        }
     }
 
     /// Bind the children of `t` (recursion bounded by max_depth), adding
-    /// their nodes under `fp` when building the form DOM.
-    fn bindChildren(f: *Form, t: *const TNode, scope: *DNode, prefix: []const u8, depth: usize, fp: ?*xfascript.FNode) Error!void {
+    /// their nodes under `fp` when building the form DOM. `empty`: no data
+    /// to merge (an empty merge, or the inside of a new instance), so
+    /// subforms get their `initial` count.
+    fn bindChildren(f: *Form, t: *const TNode, scope: *DNode, prefix: []const u8, depth: usize, fp: ?*xfascript.FNode, empty: bool) Error!void {
         if (depth > max_depth) return;
         var counts: std.StringHashMapUnmanaged(usize) = .empty;
         for (t.children.items) |c| switch (c.kind) {
             .page_set, .page_area, .area, .subform_set => {
                 try f.spend(1);
                 const som = try f.segment(prefix, c, &counts);
-                const node = if (fp) |p| try xfascript.addNode(f.a, p, c, som, null, null) else null;
-                try f.bindChildren(c, scope, som, depth + 1, node);
+                const node = if (fp) |p| try xfascript.addNode(f.a, p, c, som, null, null, scope) else null;
+                try f.containers.put(f.a, som, .{ .t = c, .scope = scope });
+                try f.bindChildren(c, scope, som, depth + 1, node, empty);
             },
-            .subform => for (0..try f.instanceCount(c, scope)) |k| {
-                try f.spend(1);
-                const som = try f.segment(prefix, c, &counts);
-                const transparent = c.name == null or c.match == .none;
-                const ds = if (transparent) scope else (try f.bindData(c, scope, k, false)) orelse scope;
-                const node = if (fp) |p| try xfascript.addNode(f.a, p, c, som, null, if (transparent) null else ds) else null;
-                try f.bindChildren(c, ds, som, depth + 1, node);
+            .subform => {
+                const n = try f.instanceCount(c, scope, empty);
+                // Instances beyond the minimum stay only if the data has
+                // a group for each (an XFA-only form is merged again from
+                // its data when opened).
+                const keep = f.dynamic and n > c.min;
+                for (0..n) |k| {
+                    const som = try f.segment(prefix, c, &counts);
+                    _ = try f.bindSubform(c, scope, som, k, depth, fp, empty, keep);
+                }
             },
             .field, .excl_group => {
                 const som = try f.segment(prefix, c, &counts);
-                // Listing the field repeats its items for each instance.
-                try f.spend(1 + som.len / 16 + c.items.len + c.save.len);
-                const bound = c.name != null and c.match != .none and c.holdsValue();
-                const inst = try f.a.create(Inst);
-                inst.* = .{ .som = som, .t = c, .data = if (bound) try f.bindData(c, scope, 0, true) else null };
-                if (fp) |p| inst.node = try xfascript.addNode(f.a, p, c, som, inst, inst.data);
-                try f.insts.append(f.a, inst);
-                try f.by_som.put(f.a, som, inst);
+                _ = try f.bindField(c, scope, som, fp);
             },
         };
+    }
+
+    /// Bind instance `k` of subform `c` in `scope`, with its subtree.
+    fn bindSubform(f: *Form, c: *const TNode, scope: *DNode, som: []const u8, k: usize, depth: usize, fp: ?*xfascript.FNode, empty: bool, keep: bool) Error!?*xfascript.FNode {
+        try f.spend(1);
+        const transparent = c.name == null or c.match == .none;
+        const ds = if (transparent) scope else (try f.bindData(c, scope, k, false)) orelse scope;
+        if (keep and ds != scope) try f.persist.append(f.a, ds);
+        const node = if (fp) |p| try xfascript.addNode(f.a, p, c, som, null, if (transparent) null else ds, ds) else null;
+        try f.containers.put(f.a, som, .{ .t = c, .scope = ds });
+        try f.bindChildren(c, ds, som, depth + 1, node, empty);
+        return node;
+    }
+
+    fn bindField(f: *Form, c: *const TNode, scope: *DNode, som: []const u8, fp: ?*xfascript.FNode) Error!void {
+        // Listing the field repeats its items for each instance.
+        try f.spend(1 + som.len / 16 + c.items.len + c.save.len);
+        const bound = c.name != null and c.match != .none and c.holdsValue();
+        const inst = try f.a.create(Inst);
+        inst.* = .{ .som = som, .t = c, .data = if (bound) try f.bindData(c, scope, 0, true) else null };
+        if (fp) |p| {
+            const node = try xfascript.addNode(f.a, p, c, som, inst, inst.data, null);
+            inst.node = node;
+            // The radio buttons of an exclusion group, for its scripts.
+            var counts: std.StringHashMapUnmanaged(usize) = .empty;
+            for (c.members) |m| {
+                try f.spend(1);
+                _ = try xfascript.addNode(f.a, node, m, try f.segment(som, m, &counts), null, null, null);
+            }
+        }
+        try f.insts.append(f.a, inst);
+        try f.by_som.put(f.a, som, inst);
+    }
+
+    /// Add an instance of subform `c` to the form DOM under `parent`
+    /// (which holds the instances of `c`; `scope` is the data scope of
+    /// its children), bound to the next unbound data group when `merge`,
+    /// else to a new one. `k` is its index among the instances. The node
+    /// is not yet linked into `parent` (its SOM path is set when it is).
+    pub fn newInstance(f: *Form, parent: *xfascript.FNode, c: *const TNode, scope: *DNode, k: usize, merge: bool) Error!*xfascript.FNode {
+        if (f.added >= max_added) return error.TooComplex;
+        f.added += 1;
+        var depth: usize = 0;
+        var up: ?*xfascript.FNode = parent;
+        while (up) |u| : (up = u.parent) depth += 1;
+        if (depth > max_depth) return error.TooComplex;
+        const transparent = c.name == null or c.match == .none;
+        const mark = f.persist.items.len;
+        errdefer f.persist.shrinkRetainingCapacity(mark);
+        var ds = scope;
+        var fresh = false;
+        if (!transparent) {
+            const name = c.name.?;
+            const found: ?*DNode = switch (c.match) {
+                .once => if (merge) try f.findOnce(name, scope, false) else null,
+                .data_ref => try f.resolveRef(c.ref orelse "", scope, k),
+                else => null,
+            };
+            ds = found orelse blk: {
+                fresh = true;
+                break :blk (try f.virtualChild(scope, name)) orelse return error.TooComplex;
+            };
+            if (ds.el == null) ds.group = true;
+            ds.consumed = true;
+        }
+        errdefer if (fresh) f.removeData(ds) catch {};
+        const som = try std.fmt.allocPrint(f.a, "{s}.{s}[{d}]", .{ parent.som, c.name orelse "#subform", k });
+        const node = try xfascript.addNode(f.a, null, c, som, null, if (transparent) null else ds, ds);
+        try f.bindChildren(c, ds, som, depth, node, true);
+        if (!transparent) try f.persist.append(f.a, ds);
+        f.changed = true;
+        return node;
+    }
+
+    /// Take a data node (a subform instance's group) out of the data.
+    /// The form merged again with its data as it is now (xfa.form.remerge):
+    /// the data is saved and a new form, with its form DOM, made from it.
+    pub fn remerge(f: *Form) Error!*Form {
+        f.changed = true;
+        try f.save();
+        const g = (try Form.load(f.doc, f.a)) orelse return error.InvalidXfa;
+        g.dom = true;
+        try g.bind();
+        if (g.root_node == null) return error.InvalidXfa;
+        return g;
+    }
+
+    pub fn removeData(f: *Form, d: *DNode) Error!void {
+        if (d.removed or d.is_data) return;
+        const parent = d.parent orelse return;
+        d.removed = true;
+        for (parent.children.items, 0..) |c, i| if (c == d) {
+            _ = parent.children.orderedRemove(i);
+            break;
+        };
+        if (parent.indexed) if (f.names.get(.{ .parent = parent, .name = d.name })) |list| {
+            for (list.nodes.items, 0..) |c, i| if (c == d) {
+                _ = list.nodes.orderedRemove(i);
+                for (list.nodes.items[i..]) |x| x.rank -= 1;
+                if (list.next_value > i) list.next_value -= 1;
+                if (list.next_group > i) list.next_group -= 1;
+                if (list.made > i) list.made -= 1;
+                break;
+            };
+        };
+        if (d.el) |el| if (parent.el) |pel| {
+            pel.removeChild(el);
+            f.changed = true;
+        };
+    }
+
+    /// Put the data groups of a subform's instances in the order of the
+    /// instances, keeping the places among their siblings that the groups
+    /// take (data groups decide the order of instances when the form is
+    /// merged again). Groups are created first where missing.
+    pub fn orderGroups(f: *Form, groups: []const *DNode) Error!void {
+        if (groups.len < 2) return;
+        const parent = groups[0].parent orelse return;
+        for (groups) |g| if (g.parent != parent or g.removed) return;
+        for (groups) |g| _ = try f.materialize(g);
+        try f.order();
+        const pel = parent.el orelse return;
+        // The places the groups take, in order, in each list.
+        var set: std.AutoHashMapUnmanaged(*const DNode, void) = .empty;
+        for (groups) |g| try set.put(f.a, g, {});
+        var j: usize = 0;
+        for (parent.children.items) |*c| if (j < groups.len and set.contains(c.*)) {
+            c.* = groups[j];
+            j += 1;
+        };
+        var els: std.AutoHashMapUnmanaged(*const xml.Node, void) = .empty;
+        for (groups) |g| try els.put(f.a, g.el.?, {});
+        j = 0;
+        for (pel.children.items) |*c| if (j < groups.len and els.contains(c.*)) {
+            c.* = groups[j].el.?;
+            j += 1;
+        };
+        if (parent.indexed) if (f.names.get(.{ .parent = parent, .name = groups[0].name })) |list| {
+            j = 0;
+            for (list.nodes.items, 0..) |*c, i| if (j < groups.len and set.contains(c.*)) {
+                c.* = groups[j];
+                c.*.rank = i;
+                j += 1;
+            };
+        };
+        f.changed = true;
     }
 
     /// The SOM step for the next instance of `c` among its siblings.
@@ -632,19 +910,79 @@ pub const Form = struct {
         return std.fmt.allocPrint(f.a, "{s}.{s}[{d}]", .{ prefix, step, i });
     }
 
-    /// Instances of a subform: its initial count, or as many as the data
-    /// has groups for (within its occurrence limits).
-    fn instanceCount(f: *Form, c: *const TNode, scope: *DNode) !usize {
+    /// Instances of a subform: as many as the data has groups for (within
+    /// its occurrence limits), and at least `min`. Without data (an empty
+    /// merge) there are `initial`, as XFA and PDF.js have it; a hybrid
+    /// (static) form keeps at least `initial`, the instances its AcroForm
+    /// fields were laid out for.
+    fn instanceCount(f: *Form, c: *const TNode, scope: *DNode, empty: bool) !usize {
         var n: usize = 0;
-        if (c.name) |name| if (c.match == .once) if (try f.named(scope, name)) |list| {
-            var i = list.first(false);
-            while (i < list.nodes.items.len) : (i += 1) {
-                if (c.max) |m| if (n >= m) break;
-                const d = list.nodes.items[i];
-                if (!d.consumed and kindFits(d, false)) n += 1;
-            }
+        var counted = false;
+        if (c.name) |name| switch (c.match) {
+            .once => {
+                counted = true;
+                if (try f.named(scope, name)) |list| {
+                    var i = list.first(false);
+                    while (i < list.nodes.items.len) : (i += 1) {
+                        if (c.max) |m| if (n >= m) break;
+                        const d = list.nodes.items[i];
+                        if (!d.consumed and kindFits(d, false)) n += 1;
+                    }
+                }
+            },
+            .data_ref => if (f.dynamic and !empty) if (c.ref) |ref| if (try f.refMatches(ref, scope)) |m| {
+                counted = true;
+                n = if (c.max) |mx| @min(m, mx) else m;
+            },
+            else => {},
         };
+        if (f.dynamic and !empty and counted) return @max(n, c.min);
         return @max(n, @max(c.initial, c.min));
+    }
+
+    /// How many data nodes the `[*]` step of a `bind ref` matches from
+    /// `scope` (null when it has none, or is not supported). Nothing is
+    /// created.
+    fn refMatches(f: *Form, ref: []const u8, scope: *DNode) Error!?usize {
+        var r = std.mem.trim(u8, ref, " \t\r\n");
+        if (std.mem.indexOf(u8, r, "[*]") == null) return null;
+        var cur: *DNode = scope;
+        if (std.mem.startsWith(u8, r, "$record")) {
+            cur = f.record orelse scope;
+            r = r["$record".len..];
+        } else if (std.mem.startsWith(u8, r, "$data")) {
+            cur = f.data;
+            r = r["$data".len..];
+        } else if (std.mem.startsWith(u8, r, "$")) {
+            r = r[1..];
+        } else return null;
+        var i: usize = 0;
+        var steps: usize = 0;
+        while (i < r.len) {
+            if (r[i] != '.') return null;
+            i += 1;
+            steps += 1;
+            if (steps > max_depth or (i < r.len and r[i] == '.')) return null;
+            const start = i;
+            while (i < r.len and r[i] != '.' and r[i] != '[') i += 1;
+            const name = r[start..i];
+            if (name.len == 0 or name[0] == '#' or name[0] == '$') return null;
+            var index: usize = 0;
+            if (i < r.len and r[i] == '[') {
+                const end = std.mem.indexOfScalarPos(u8, r, i, ']') orelse return null;
+                const inner = std.mem.trim(u8, r[i + 1 .. end], " ");
+                i = end + 1;
+                if (std.mem.eql(u8, inner, "*")) {
+                    const list = (try f.named(cur, name)) orelse return 0;
+                    return list.nodes.items.len;
+                }
+                index = std.fmt.parseInt(usize, inner, 10) catch return null;
+            }
+            const list = (try f.named(cur, name)) orelse return 0;
+            if (index >= list.nodes.items.len) return 0;
+            cur = list.nodes.items[index];
+        }
+        return null;
     }
 
     fn bindData(f: *Form, c: *const TNode, scope: *DNode, k: usize, value: bool) Error!?*DNode {
@@ -655,6 +993,8 @@ pub const Form = struct {
             .global => (try f.bindGlobal(name, scope)) orelse return null,
             .once => (try f.findOnce(name, scope, value)) orelse (try f.virtualChild(scope, name)) orelse return null,
         };
+        // A subform does not bind to an attribute.
+        if (!value and d.attr_owner != null) return null;
         if (!value and d.el == null) d.group = true;
         return d;
     }
@@ -683,14 +1023,18 @@ pub const Form = struct {
     fn bindGlobal(f: *Form, name: []const u8, scope: *DNode) Error!?*DNode {
         if (f.globals.get(name)) |g| return g;
         var found: ?*DNode = null;
-        var s: ?*DNode = scope;
-        search: while (s) |sn| : (s = sn.parent) {
-            try f.spend(1);
-            if (try f.named(sn, name)) |list| for (list.nodes.items) |d| if (kindFits(d, true)) {
-                found = d;
-                break :search;
-            };
-            if (sn.is_data) break;
+        // A data value of that name, else an attribute (as PDF.js does).
+        for ([_]bool{ false, true }) |attrs| {
+            var s: ?*DNode = scope;
+            search: while (s) |sn| : (s = sn.parent) {
+                try f.spend(1);
+                if (try f.named(sn, name)) |list| for (list.nodes.items) |d| if (if (attrs) d.attr_owner != null else kindFits(d, true)) {
+                    found = d;
+                    break :search;
+                };
+                if (sn.is_data) break;
+            }
+            if (found != null) break;
         }
         const g = found orelse (try f.virtualChild(scope, name)) orelse return null;
         g.consumed = true;
@@ -809,7 +1153,8 @@ pub const Form = struct {
     /// A data node whose element is created when a value is written to it
     /// (or below it); null where it would nest too deeply.
     fn virtualChild(f: *Form, parent: *DNode, name: []const u8) Error!?*DNode {
-        if (parent.depth >= max_data_depth) return null;
+        // Nothing goes below an attribute.
+        if (parent.depth >= max_data_depth or parent.attr_owner != null) return null;
         try f.spend(1);
         const d = try f.a.create(DNode);
         d.* = .{ .name = name, .parent = parent, .consumed = true, .depth = parent.depth + 1 };
@@ -859,19 +1204,85 @@ pub const Form = struct {
         return if (any) cur else null;
     }
 
+    /// Give a dynamic form the subform instances field path `name` names
+    /// (`form1.Item[3].Qty` when there are fewer Items): the data gets a
+    /// group for each instance up to the one named, so that the form,
+    /// merged again, binds the field. Returns how many instances that
+    /// adds (0 when the template has no such field).
+    fn extendFor(f: *Form, name: []const u8) Error!usize {
+        var steps: std.ArrayList(Step) = .empty;
+        var it = std.mem.splitScalar(u8, name, '.');
+        while (it.next()) |raw| {
+            if (steps.items.len > max_depth) return 0;
+            const st = stepName(raw);
+            if (st.base.len == 0) return 0;
+            try steps.append(f.a, st);
+        }
+        if (steps.items.len < 2) return 0;
+        const last = steps.items[steps.items.len - 1];
+        const path = steps.items[0 .. steps.items.len - 1];
+        // The deepest container of the form the path reaches.
+        var som: std.ArrayList(u8) = .empty;
+        var start: ?Container = null;
+        var k: usize = 0;
+        for (path, 0..) |st, i| {
+            if (i > 0) try som.append(f.a, '.');
+            try som.print(f.a, "{s}[{d}]", .{ st.base, st.index });
+            start = f.containers.get(som.items) orelse break;
+            k = i + 1;
+        }
+        const from = start orelse return 0;
+        if (k == 0 or k == path.len) return 0;
+        // The subforms of the rest of the path, then the field.
+        var chain: std.ArrayList(*const TNode) = .empty;
+        var t = from.t;
+        for (path[k..]) |st| {
+            const c = namedChild(t, st.base) orelse return 0;
+            if (c.kind != .subform or c.match != .once) return 0;
+            if (c.max) |m| if (st.index >= m) return 0;
+            if (st.index >= max_gap) return 0;
+            try chain.append(f.a, c);
+            t = c;
+        }
+        const field = namedChild(t, last.base) orelse return 0;
+        if (!field.holdsValue()) return 0;
+        var scope = from.scope;
+        var added: usize = 0;
+        for (path[k..]) |st| {
+            const have = if (try f.named(scope, st.base)) |list| list.nodes.items.len else 0;
+            const more = (st.index + 1) -| have;
+            if (f.added + more > max_added) return error.TooComplex;
+            const g = (try f.nthChild(scope, st.base, st.index)) orelse return added;
+            const list = (try f.named(scope, st.base)).?;
+            for (list.nodes.items[0 .. st.index + 1]) |x| {
+                if (x.el == null) x.group = true;
+                try f.persist.append(f.a, x);
+            }
+            f.added += more;
+            added += more;
+            scope = g;
+        }
+        if (added > 0) f.changed = true;
+        return added;
+    }
+
     /// The element of a data node, creating it (and its ancestors, and any
     /// earlier same-named siblings, which keep their binding order). New
     /// elements go in binding order among their siblings.
-    fn materialize(f: *Form, d: *DNode) Error!*xml.Node {
+    pub fn materialize(f: *Form, d: *DNode) Error!*xml.Node {
         if (d.el) |e| return e;
         // The ancestors still without elements, nearest first.
         var chain: std.ArrayList(*DNode) = .empty;
         var cur = d;
         while (cur.el == null) {
+            if (cur.removed or cur.attr_owner != null) return error.InvalidXfa;
             try chain.append(f.a, cur);
             if (cur.is_data) break;
             cur = cur.parent.?;
         }
+        // Nothing is written below a group taken out of the data.
+        var up: ?*DNode = cur;
+        while (up) |u| : (up = u.parent) if (u.removed) return error.InvalidXfa;
         var i = chain.items.len;
         while (i > 0) {
             i -= 1;
@@ -1003,6 +1414,20 @@ pub const Form = struct {
         f.new_groups.clearRetainingCapacity();
     }
 
+    /// Create the data groups of the instances only the data keeps (see
+    /// `persist`), so that the form has them when it is opened again.
+    fn keepInstances(f: *Form) Error!void {
+        for (f.persist.items) |d| {
+            if (d.el != null) continue;
+            _ = f.materialize(d) catch |e| switch (e) {
+                // Taken out of the data since.
+                error.InvalidXfa => continue,
+                else => return e,
+            };
+        }
+        f.persist.clearRetainingCapacity();
+    }
+
     /// The datasets element, created when the form has none.
     fn ensureDatasets(f: *Form) Error!*xml.Node {
         if (f.datasets) |ds| return ds;
@@ -1022,6 +1447,16 @@ pub const Form = struct {
     }
 
     pub fn setValue(f: *Form, d: *DNode, v: XValue) Error!void {
+        if (d.attr_owner) |owner| {
+            const s = switch (v) {
+                .one => |x| x,
+                .many => |list| try std.mem.join(f.a, "\n", list),
+            };
+            if (std.mem.eql(u8, owner.attr(d.attr_name) orelse "", s)) return;
+            try owner.setAttr(f.a, d.attr_name, try f.a.dupe(u8, s));
+            f.changed = true;
+            return;
+        }
         const existed = d.el != null;
         const el = try f.materialize(d);
         switch (v) {
@@ -1047,6 +1482,7 @@ pub const Form = struct {
     /// Write the datasets packet back into the document.
     fn save(f: *Form) Error!void {
         if (!f.changed) return;
+        try f.keepInstances();
         try f.order();
         try f.markGroups();
         const da = f.doc.allocator();
@@ -1068,6 +1504,7 @@ pub const Form = struct {
 
     /// The current value of a field: its data, or the template default.
     pub fn current(f: *Form, inst: *const Inst) ![]const []const u8 {
+        if (inst.data) |d| if (d.attr_owner) |owner| return f.a.dupe([]const u8, &.{owner.attr(d.attr_name) orelse ""});
         if (inst.data) |d| if (d.el) |el| {
             var vals: std.ArrayList([]const u8) = .empty;
             if (el.hasElementChildren()) {
@@ -1105,6 +1542,8 @@ fn ancestorsDatasetsPrefix(el: *const xml.Node) ?[]const u8 {
 /// A data value or (with element children other than `<value>` or XHTML)
 /// a data group; nodes still to be created fit either.
 fn kindFits(d: *const DNode, value: bool) bool {
+    // Attributes are left to data references and global fields.
+    if (d.attr_owner != null) return false;
     const el = d.el orelse return true;
     if (el.attrLocal("dataNode")) |kind| {
         if (std.mem.eql(u8, kind, "dataGroup")) return !value;
@@ -1136,6 +1575,12 @@ fn insertionIndex(root: *const xml.Node) usize {
 }
 
 const Step = struct { base: []const u8, index: usize };
+
+/// The child of template node `t` called `name`.
+fn namedChild(t: *const TNode, name: []const u8) ?*const TNode {
+    for (t.children.items) |c| if (c.name) |cn| if (std.mem.eql(u8, cn, name)) return c;
+    return null;
+}
 
 fn stepName(step: []const u8) Step {
     const open = std.mem.indexOfScalar(u8, step, '[') orelse return .{ .base = step, .index = 0 };
@@ -1226,11 +1671,48 @@ pub const Entry = struct {
 
 /// How a fill or import runs the form's scripts.
 pub const ScriptOptions = struct {
-    /// Run the scripts (calculations, validations, initialize events).
+    /// Run the scripts (events, calculations, validations).
     scripts: bool = true,
     /// The time scripts see, in milliseconds since 1970 (UTC).
     now: i64 = 0,
+    /// A field (a button) to click once the values are entered, by SOM
+    /// path: its click event runs, as when it is clicked in the editor.
+    click: ?[]const u8 = null,
+    /// An event of the form as a whole to run then (see FormEvent).
+    event: ?FormEvent = null,
 };
+
+/// Events of the form as a whole that a viewer runs around what it does:
+/// printing (prePrint, postPrint), signing (preSign, postSign) and
+/// closing the document (docClose).
+pub const FormEvent = enum {
+    pre_print,
+    post_print,
+    pre_sign,
+    post_sign,
+    doc_close,
+
+    /// By its XFA name (prePrint ...).
+    pub fn parse(name: []const u8) ?FormEvent {
+        inline for (@typeInfo(FormEvent).@"enum".field_names) |n| {
+            const e = @field(FormEvent, n);
+            if (std.mem.eql(u8, e.activity().name(), name)) return e;
+        }
+        return null;
+    }
+
+    pub fn activity(e: FormEvent) xfascript.Activity {
+        return switch (e) {
+            .pre_print => .pre_print,
+            .post_print => .post_print,
+            .pre_sign => .pre_sign,
+            .post_sign => .post_sign,
+            .doc_close => .doc_close,
+        };
+    }
+};
+
+pub const Request = xfascript.Request;
 
 pub const Note = xfascript.Note;
 
@@ -1245,6 +1727,19 @@ pub const FillResult = struct {
     skipped: []const []const u8 = &.{},
     /// Fields the form's scripts changed.
     calculated: usize = 0,
+    /// Subform instances added for the values given (more records than
+    /// the form had instances), and added and removed by scripts.
+    added: usize = 0,
+    script_added: usize = 0,
+    script_removed: usize = 0,
+    /// The field to click was found (and its events run).
+    clicked: bool = false,
+    /// A script of the form event (ScriptOptions.event) cancelled what
+    /// the viewer was about to do (xfa.event.cancelAction).
+    cancelled: bool = false,
+    /// What the scripts asked the viewer to do: import or export the
+    /// data, print.
+    requests: []const Request = &.{},
     /// What the scripts reported: errors, failed validations, messages.
     notes: []const Note = &.{},
 };
@@ -1263,13 +1758,28 @@ pub fn fill(doc: *Document, gpa: Allocator, entries: []const Entry, opts: Script
     var res: FillResult = .{};
     var unknown: std.ArrayList([]const u8) = .empty;
     var skipped: std.ArrayList([]const u8) = .empty;
-    const f = (try Form.load(doc, a)) orelse {
+    var f = (try Form.load(doc, a)) orelse {
         for (entries) |e| if (!e.acroform) try unknown.append(da, e.value.name);
         res.unknown = try unknown.toOwnedSlice(da);
         return res;
     };
-    f.dom = opts.scripts and f.template != null and xfascript.hasScripts(f.template.?);
+    const dom = opts.scripts and f.template != null and xfascript.hasScripts(f.template.?);
+    f.dom = dom;
     try f.bind();
+    if (f.dynamic) {
+        // Values for more instances of a subform than the form has: the
+        // data gets their groups, and the form is merged again.
+        for (entries) |e| {
+            if (e.acroform or (try f.lookup(e.value.name)) != null) continue;
+            res.added += try f.extendFor(e.value.name);
+        }
+        if (res.added > 0) {
+            try f.save();
+            f = (try Form.load(doc, a)) orelse return error.InvalidXfa;
+            f.dom = dom;
+            try f.bind();
+        }
+    }
     for (entries) |e| {
         const name = e.value.name;
         if (try f.lookup(name)) |inst| {
@@ -1282,7 +1792,7 @@ pub fn fill(doc: *Document, gpa: Allocator, entries: []const Entry, opts: Script
             if (inst.node) |n| try xfascript.userValue(a, n, switch (xv) {
                 .one => |v| v,
                 .many => |list| try std.mem.join(a, "\n", list),
-            });
+            }, try std.mem.join(a, "\n", try f.current(inst)));
             // Fields bound to no data (match="none") keep their value in
             // the form only.
             const d = inst.data orelse continue;
@@ -1296,32 +1806,76 @@ pub fn fill(doc: *Document, gpa: Allocator, entries: []const Entry, opts: Script
         } else try unknown.append(da, name);
     }
     var changed: std.ArrayList([]const u8) = .empty;
+    var notes: std.ArrayList(Note) = .empty;
+    if (res.added > 0) try notes.append(da, .{ .level = .info, .text = try std.fmt.allocPrint(da, "added {d} subform instance(s) for the values given", .{res.added}) });
     if (f.root_node) |root| {
         const run = try runScripts(f, gpa, a, root, opts);
-        res.notes = run.notes;
+        try notes.appendSlice(da, run.notes);
         res.calculated = run.changed.len;
+        res.script_added = run.added;
+        res.script_removed = run.removed;
+        res.clicked = run.clicked;
+        res.cancelled = run.cancelled;
+        res.requests = run.requests;
         for (run.changed) |n| if (n.data != null) try changed.append(a, n.som);
+        // Merged again by a script: the data is that form's.
+        if (run.form) |g| f = g;
+        if (run.state_changed and opts.event != .doc_close) try f.saveState();
     }
-    try f.save();
-    if (changed.items.len > 0) _ = try syncAcroForm(doc, gpa, changed.items);
+    res.notes = try notes.toOwnedSlice(da);
     res.unknown = try unknown.toOwnedSlice(da);
     res.skipped = try skipped.toOwnedSlice(da);
+    // A closed form is not saved.
+    if (opts.event == .doc_close) return res;
+    try f.save();
+    if (changed.items.len > 0) _ = try syncAcroForm(doc, gpa, changed.items);
     return res;
 }
 
-const ScriptRun = struct { notes: []const Note, changed: []const *xfascript.FNode };
+/// Run an event of the form as a whole (see FormEvent), as a viewer does
+/// around printing, signing and closing; the values its scripts set are
+/// saved (except after docClose, which changes nothing).
+pub fn formEvent(doc: *Document, gpa: Allocator, event: FormEvent, opts: ScriptOptions) Error!FillResult {
+    var o = opts;
+    o.event = event;
+    return fill(doc, gpa, &.{}, o);
+}
+
+/// Click field `name` of the XFA form (by SOM path), as the editor does:
+/// the form opens, the field's click events (and the mouse, enter and
+/// exit events around them) run, then calculations, validations,
+/// preSave and postSave, and the data is saved (see fill).
+pub fn click(doc: *Document, gpa: Allocator, name: []const u8, opts: ScriptOptions) Error!FillResult {
+    var o = opts;
+    o.click = name;
+    return fill(doc, gpa, &.{}, o);
+}
+
+const ScriptRun = struct {
+    notes: []const Note,
+    changed: []const *xfascript.FNode,
+    added: usize = 0,
+    removed: usize = 0,
+    clicked: bool = false,
+    cancelled: bool = false,
+    requests: []const Request = &.{},
+    form: ?*Form = null,
+    state_changed: bool = false,
+};
 
 /// Run the scripts of a form bound with its DOM; notes go to the
 /// document arena.
 fn runScripts(f: *Form, gpa: Allocator, a: Allocator, root: *xfascript.FNode, opts: ScriptOptions) Error!ScriptRun {
-    const r = xfascript.run(f, gpa, a, root, .{ .now = opts.now }) catch |e| return switch (e) {
+    const r = xfascript.run(f, gpa, a, root, .{ .now = opts.now, .click = opts.click, .event = if (opts.event) |e| e.activity() else null }) catch |e| return switch (e) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.TooComplex,
     };
     const da = f.doc.allocator();
     const notes = try da.alloc(Note, r.notes.len);
     for (r.notes, notes) |n, *o| o.* = .{ .level = n.level, .text = try da.dupe(u8, n.text) };
-    return .{ .notes = notes, .changed = r.changed };
+    const requests = try da.alloc(Request, r.requests.len);
+    for (r.requests, requests) |q, *o| o.* = .{ .kind = q.kind, .file = try da.dupe(u8, q.file), .xdp = q.xdp };
+    return .{ .notes = notes, .changed = r.changed, .added = r.added, .removed = r.removed, .clicked = r.clicked, .cancelled = r.cancelled, .requests = requests, .form = r.form, .state_changed = r.state_changed };
 }
 
 // Listing
@@ -1334,6 +1888,8 @@ pub fn listFields(doc: *Document, gpa: Allocator) Error![]forms.Field {
     const a = arena.allocator();
     const da = doc.allocator();
     const f = (try Form.load(doc, a)) orelse return &.{};
+    // The form DOM, for the state the form was saved in.
+    f.dom = f.template != null;
     try f.bind();
     var out: std.ArrayList(forms.Field) = .empty;
     // States and options, shared by the instances of a template field.
@@ -1393,11 +1949,273 @@ pub fn listFields(doc: *Document, gpa: Allocator) Error![]forms.Field {
         };
         fld.max_len = t.max_chars;
         fld.values = try dupeAll(da, try f.current(inst));
+        if (inst.node) |n| {
+            if (n.loaded and n.data == null and t.holdsValue()) fld.values = try dupeAll(da, &.{n.value});
+            if (n.items) |items| if (t.ui == .choice) {
+                const opts = try da.alloc(forms.Option, items.display.items.len);
+                for (items.display.items, opts, 0..) |display, *o, i| o.* = .{
+                    .export_value = try da.dupe(u8, if (i < items.save.items.len) items.save.items[i] else display),
+                    .display = try da.dupe(u8, display),
+                };
+                fld.options = opts;
+            };
+        }
         if (fld.values.len > 0) fld.value = fld.values[0];
+        if (stateOf(inst, .access) != null) fld.flags |= forms.ff_read_only;
         if (t.default) |d| fld.default_value = try da.dupe(u8, d);
         try out.append(da, fld);
     }
     return out.toOwnedSlice(da);
+}
+
+/// A field of an XFA form, as the editor shows it.
+pub const FormField = struct {
+    /// Its SOM path, which `fill` takes.
+    name: []const u8,
+    /// text, numeric, date, password, checkbox, radio, combo, list,
+    /// button, signature, image or barcode.
+    kind: []const u8,
+    /// Its caption, else its tooltip.
+    label: []const u8 = "",
+    value: []const u8 = "",
+    values: []const []const u8 = &.{},
+    /// Choice lists: save values and display texts.
+    options: []const forms.Option = &.{},
+    /// Check box: its on value. Exclusion group: the on value of each
+    /// radio button, and their captions.
+    states: []const []const u8 = &.{},
+    captions: []const []const u8 = &.{},
+    multiline: bool = false,
+    multi_select: bool = false,
+    max_len: ?u32 = null,
+    /// Its access (or its subform's) is readOnly, protected or
+    /// nonInteractive.
+    read_only: bool = false,
+    /// Not shown: its presence (or its subform's) is hidden, invisible or
+    /// inactive.
+    hidden: bool = false,
+    /// visible, hidden, invisible or inactive, as the form shows it now.
+    presence: []const u8 = "visible",
+    /// The events it has scripts for (click, change, exit ...): what
+    /// filling or clicking it runs.
+    events: []const []const u8 = &.{},
+    /// The SOM path of the subform (instance) it is in.
+    parent: []const u8 = "",
+};
+
+pub const FormInfo = struct {
+    /// XFA-only: the AcroForm has no fields, and subform instances follow
+    /// the data.
+    dynamic: bool,
+    /// The form has scripts: filling a field or clicking a button runs
+    /// its events.
+    scripts: bool,
+    fields: []const FormField,
+    /// Fields left out (past max_info_fields).
+    more: usize = 0,
+    /// The events of the form as a whole it has scripts for, of those a
+    /// viewer runs around printing, signing and closing (FormEvent).
+    form_events: []const []const u8 = &.{},
+};
+
+/// Most fields formInfo lists.
+pub const max_info_fields = 2000;
+
+/// The fields and buttons of the XFA form with their values, events and
+/// subform instances; null without XFA. Memory belongs to `a`.
+pub fn formInfo(doc: *Document, a: Allocator) Error!?FormInfo {
+    if (!try hasXfa(doc)) return null;
+    const f = (try Form.load(doc, a)) orelse return null;
+    // The form DOM, for the state the form was saved in.
+    f.dom = f.template != null;
+    try f.bind();
+    var out: std.ArrayList(FormField) = .empty;
+    var more: usize = 0;
+    for (f.insts.items) |inst| {
+        if (out.items.len >= max_info_fields) {
+            more += 1;
+            continue;
+        }
+        const t = inst.t;
+        var fld: FormField = .{ .name = inst.som, .kind = "text" };
+        if (std.mem.lastIndexOfScalar(u8, inst.som, '.')) |i| fld.parent = inst.som[0..i];
+        fld.label = t.caption orelse t.tooltip orelse "";
+        if (t.kind == .excl_group) {
+            fld.kind = "radio";
+            fld.states = t.items;
+            fld.captions = t.save;
+        } else switch (t.ui) {
+            .check => {
+                fld.kind = "checkbox";
+                fld.states = t.items[0..@min(t.items.len, 1)];
+                if (fld.states.len == 0) fld.states = &.{"1"};
+            },
+            .choice => {
+                fld.kind = if (t.list_box) "list" else "combo";
+                fld.multi_select = t.multi_select;
+                const opts = try a.alloc(forms.Option, t.items.len);
+                for (t.items, opts, 0..) |display, *o, i| o.* = .{ .export_value = if (i < t.save.len) t.save[i] else display, .display = display };
+                fld.options = opts;
+            },
+            .text => fld.multiline = t.multi_line,
+            .numeric => fld.kind = "numeric",
+            .date => fld.kind = "date",
+            .password => fld.kind = "password",
+            .signature => fld.kind = "signature",
+            .button => fld.kind = "button",
+            .image => fld.kind = "image",
+            .barcode => fld.kind = "barcode",
+        }
+        fld.max_len = t.max_chars;
+        if (t.holdsValue()) {
+            fld.values = try f.current(inst);
+            if (inst.node) |n| if (n.loaded and n.data == null) {
+                fld.values = try a.dupe([]const u8, &.{n.value});
+            };
+            if (fld.values.len > 0) fld.value = fld.values[0];
+        }
+        if (inst.node) |n| {
+            if (n.items) |items| {
+                const opts = try a.alloc(forms.Option, items.display.items.len);
+                for (items.display.items, opts, 0..) |display, *o, i| o.* = .{ .export_value = if (i < items.save.items.len) items.save.items[i] else display, .display = display };
+                if (t.ui == .choice) fld.options = opts;
+            }
+            if (n.props.get("caption.value.text.value")) |c| fld.label = c;
+        }
+        if (stateOf(inst, .presence)) |v| {
+            fld.presence = v;
+            fld.hidden = true;
+        }
+        fld.read_only = stateOf(inst, .access) != null;
+        fld.events = try xfascript.eventNames(a, t);
+        try out.append(a, fld);
+    }
+    return .{
+        .dynamic = f.dynamic,
+        .scripts = if (f.template) |t| xfascript.hasScripts(t) else false,
+        .fields = out.items,
+        .more = more,
+        .form_events = if (f.template) |t| try xfascript.formEventNames(a, t) else &.{},
+    };
+}
+
+// Drawing
+
+/// A node of the XFA form as merged with its data, for drawing it.
+pub const ViewNode = struct {
+    /// Its template element: subform, subformSet, area, pageSet,
+    /// pageArea, exclGroup or field (a radio button under its exclGroup).
+    /// Draws and other content are read from it.
+    el: *const xml.Node,
+    kind: Kind,
+    som: []const u8,
+    /// The instances of its containers and fields, in template order;
+    /// an exclusion group's radio buttons.
+    children: []const *ViewNode = &.{},
+    /// A field's value ("" when empty): a check box's or radio button's
+    /// on value when on; the lines of a multi-select list joined by "\n".
+    value: []const u8 = "",
+    /// The value as shown: formatted with the display picture, or the
+    /// text of the chosen list item.
+    display: []const u8 = "",
+    /// presence and access when the scripts (or the saved form state)
+    /// changed them, else null (the template's).
+    presence: ?[]const u8 = null,
+    access: ?[]const u8 = null,
+    /// Presentation properties scripts set, as (path, value): the path
+    /// names template elements and attributes from the node, as in
+    /// "caption.value.text.value" (the caption text),
+    /// "border.fill.color.value", "font.typeface", "para.hAlign" or "w".
+    /// They take the place of what the template has there.
+    props: []const [2][]const u8 = &.{},
+    /// A choice list's items (display texts) when scripts changed them.
+    items: ?[]const []const u8 = null,
+};
+
+pub const View = struct {
+    /// The template element.
+    template: *const xml.Node,
+    root: *ViewNode,
+    notes: []const Note = &.{},
+};
+
+pub const ViewOptions = struct {
+    /// Run the scripts that run when the form opens (initialize,
+    /// calculations, ready, docReady) first.
+    scripts: bool = true,
+    now: i64 = 0,
+};
+
+/// The XFA form merged with its data, as a viewer shows it when it opens;
+/// null without an XFA template. Memory belongs to `a` (an arena).
+pub fn formView(doc: *Document, a: Allocator, opts: ViewOptions) Error!?View {
+    if (!try hasXfa(doc)) return null;
+    const f = (try Form.load(doc, a)) orelse return null;
+    const t = f.template orelse return null;
+    const template_el = (t.el orelse return null).parent orelse return null;
+    f.dom = true;
+    try f.bind();
+    const root = f.root_node orelse return null;
+    var notes: []const Note = &.{};
+    if (opts.scripts and xfascript.hasScripts(t)) {
+        const r = xfascript.run(f, a, a, root, .{ .now = opts.now, .open_only = true }) catch |e| return switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.TooComplex,
+        };
+        notes = r.notes;
+    }
+    return .{ .template = template_el, .root = try viewNode(f, a, root, 0), .notes = notes };
+}
+
+fn viewNode(f: *Form, a: Allocator, n: *xfascript.FNode, depth: usize) Error!*ViewNode {
+    const v = try a.create(ViewNode);
+    v.* = .{ .el = n.t.el.?, .kind = n.t.kind, .som = n.som, .presence = n.presence, .access = n.access };
+    if (n.props.count() > 0) {
+        const list = try a.alloc([2][]const u8, n.props.count());
+        for (n.props.keys(), n.props.values(), list) |k, val, *o| o.* = .{ k, val };
+        v.props = list;
+    }
+    if (n.items) |items| v.items = items.display.items;
+    if (n.t.holdsValue() or (n.parent != null and n.parent.?.t.kind == .excl_group)) {
+        v.value = try viewValue(f, a, n);
+        v.display = try xfascript.displayText(a, n.t, v.value);
+    }
+    if (depth < max_depth) {
+        var kids: std.ArrayList(*ViewNode) = .empty;
+        for (n.children.items) |c| if (!c.detached and c.t.el != null) try kids.append(a, try viewNode(f, a, c, depth + 1));
+        v.children = kids.items;
+    }
+    return v;
+}
+
+fn viewValue(f: *Form, a: Allocator, n: *xfascript.FNode) Error![]const u8 {
+    if (n.parent) |p| if (p.t.kind == .excl_group) {
+        const on = if (n.t.items.len > 0) n.t.items[0] else "";
+        const gv = try viewValue(f, a, p);
+        return if (on.len > 0 and std.mem.eql(u8, gv, on)) on else "";
+    };
+    if (n.loaded) return n.value;
+    const inst = n.inst orelse return "";
+    return std.mem.join(a, "\n", try f.current(inst));
+}
+
+/// The presence of a field when not visible, or its access when not
+/// open, from it or a container it is in (as scripts and the saved form
+/// state left them, else as the template has them).
+fn stateOf(inst: *const Inst, which: enum { presence, access }) ?[]const u8 {
+    const normal = if (which == .presence) "visible" else "open";
+    if (inst.node) |node| {
+        var up: ?*const xfascript.FNode = node;
+        while (up) |m| : (up = m.parent) {
+            const own = if (which == .presence) m.presence else m.access;
+            const tv = if (m.t.props) |p| (if (which == .presence) p.presence else p.access) else null;
+            if (own orelse tv) |v| if (!std.mem.eql(u8, v, normal)) return v;
+        }
+        return null;
+    }
+    const p = inst.t.props orelse return null;
+    const v = (if (which == .presence) p.presence else p.access) orelse return null;
+    return if (std.mem.eql(u8, v, normal)) null else v;
 }
 
 fn dupeAll(a: Allocator, list: []const []const u8) ![]const []const u8 {
@@ -1467,6 +2285,7 @@ pub const ImportResult = struct {
     /// Fields the form's scripts changed, and what they reported.
     calculated: usize = 0,
     notes: []const Note = &.{},
+    requests: []const Request = &.{},
 };
 
 /// Replace the form data with an XML document: a datasets packet, an XDP
@@ -1524,7 +2343,10 @@ pub fn importXml(doc: *Document, gpa: Allocator, bytes: []const u8, opts: Script
                 const run = try runScripts(g, gpa, a, top, opts);
                 res.notes = run.notes;
                 res.calculated = run.changed.len;
-                try g.save();
+                res.requests = run.requests;
+                const h = run.form orelse g;
+                try h.save();
+                if (run.state_changed) try h.saveState();
             }
         }
     }
@@ -1575,7 +2397,7 @@ fn syncAcroForm(doc: *Document, gpa: Allocator, only: ?[]const []const u8) Error
         }
         try values.append(a, fv);
     }
-    const report = forms.setValues(doc, gpa, values.items, .{ .update_xfa = false }) catch |err| return switch (err) {
+    const report = forms.setValues(doc, gpa, values.items, .{ .update_xfa = false, .scripts = false }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidXfa,
     };
@@ -2084,4 +2906,69 @@ test "wide forms bind in linear time" {
     defer gpa.free(ds);
     try testing.expect(std.mem.indexOf(u8, ds, "</Rows><f0>v</f0><f1>v</f1><f2>v</f2>") != null);
     try testing.expect(std.mem.endsWith(u8, ds, "<f19999>v</f19999><g>19999</g></form1></xfa:data></xfa:datasets>"));
+}
+
+test "formView: instances, values and the display picture" {
+    const gpa = std.testing.allocator;
+    const doc = try openFixture(gpa, "events.pdf");
+    defer doc.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const v = (try formView(doc, arena.allocator(), .{})).?;
+    try std.testing.expect(v.template.is(null, "template"));
+    try std.testing.expectEqualStrings("form1[0]", v.root.som);
+    // form1: its page set, then Customer, Items, ...
+    var names: std.ArrayList(u8) = .empty;
+    defer names.deinit(gpa);
+    for (v.root.children) |c| try names.print(gpa, "{s} ", .{c.el.attr("name") orelse "-"});
+    try std.testing.expect(std.mem.indexOf(u8, names.items, "Customer Items") != null);
+}
+
+test "data values from attributes: data references and global fields, not normal binding" {
+    const gpa = testing.allocator;
+    const doc = try testDoc(gpa, &.{.{
+        "",
+        \\<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+        \\<subform name="form1"><subform name="Person">
+        \\ <field name="Id"><bind match="dataRef" ref="$.id"/></field>
+        \\ <field name="Kind"><bind match="global"/></field>
+        \\ <field name="code"/>
+        \\</subform></subform></template>
+        \\<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1 Kind="staff"><Person id="42" code="c1"><Name>Ann</Name></Person></form1></xfa:data></xfa:datasets>
+        \\</xdp:xdp>
+    }});
+    defer doc.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const info = (try formInfo(doc, arena.allocator())).?;
+    var got: std.ArrayList(u8) = .empty;
+    for (info.fields) |fld| try got.print(arena.allocator(), "{s}={s};", .{ fld.name, fld.value });
+    try testing.expectEqualStrings("form1[0].Person[0].Id[0]=42;form1[0].Person[0].Kind[0]=staff;form1[0].Person[0].code[0]=;", got.items);
+    // Filling writes the attribute back.
+    _ = try fill(doc, gpa, &.{.{ .value = .{ .name = "form1.Person.Id", .value = "7" } }}, .{});
+    const out = try exportXml(doc, gpa, false);
+    defer gpa.free(out);
+    try testing.expect(std.mem.indexOf(u8, out, "<Person id=\"7\" code=\"c1\">") != null);
+}
+
+test "prototypes shape the form: fields and their properties from proto elements" {
+    const gpa = testing.allocator;
+    const doc = try testDoc(gpa, &.{.{
+        "",
+        \\<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+        \\<subform name="form1">
+        \\ <proto><subform id="row"><occur min="2" max="5"/><field name="A"><ui><choiceList/></ui><items><text>x</text><text>y</text></items></field></subform>
+        \\  <field id="num"><ui><numericEdit/></ui><value><integer/></value><calculate><script>2 + 3</script></calculate></field></proto>
+        \\ <subform name="Rows"><subform name="Row" use="#row"/></subform>
+        \\ <field name="Five" usehref="#num"/>
+        \\</subform></template></xdp:xdp>
+    }});
+    defer doc.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    _ = try fill(doc, gpa, &.{}, .{});
+    const info = (try formInfo(doc, arena.allocator())).?;
+    var got: std.ArrayList(u8) = .empty;
+    for (info.fields) |fld| try got.print(arena.allocator(), "{s}:{s}:{s}:{d};", .{ fld.name, fld.kind, fld.value, fld.options.len });
+    try testing.expectEqualStrings("form1[0].Rows[0].Row[0].A[0]:combo::2;form1[0].Rows[0].Row[1].A[0]:combo::2;form1[0].Five[0]:numeric:5:0;", got.items);
 }

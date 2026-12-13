@@ -7,6 +7,7 @@
 const std = @import("std");
 const pdf = @import("pdf");
 const common = @import("common.zig");
+const forms_cli = @import("forms.zig");
 const Ctx = common.Ctx;
 const Document = pdf.Document;
 
@@ -280,7 +281,11 @@ fn finish(ctx: *Ctx, cmd: *const Command, doc: *Document, output_override: ?[]co
             try af.put(doc.allocator(), "NeedAppearances", .{ .boolean = true });
         };
     }
-    if (cmd.flatten) pdf.forms.flatten(doc, gpa) catch |err| return ctx.fail("flatten failed: {s}", .{@errorName(err)});
+    if (cmd.flatten) {
+        // An XFA-only form's pages are drawn from its template first.
+        _ = forms_cli.drawXfaPages(ctx, doc, true) catch |err| return ctx.fail("flatten failed: {s}", .{pdf.xfa.describe(err)});
+        pdf.forms.flatten(doc, gpa) catch |err| return ctx.fail("flatten failed: {s}", .{@errorName(err)});
+    }
     if (cmd.drop_xfa) pdf.forms.dropXfa(doc) catch |err| return ctx.fail("drop_xfa failed: {s}", .{@errorName(err)});
     if (cmd.drop_xmp) {
         const cat = try doc.catalog();
@@ -335,9 +340,17 @@ fn execute(ctx: *Ctx, cmd: *Command) !void {
     if (common.eql(op, "fill_form")) {
         if (cmd.op_args.items.len != 1) return ctx.fail("fill_form takes one FDF, XFDF or JSON file (or -)", .{});
         const data = try ctx.readInput(cmd.op_args.items[0]);
-        // As pdftk, without running the scripts of an XFA form.
-        _ = pdf.forms.fillForm(first, gpa, data, .{ .need_appearances = cmd.need_appearances, .scripts = false }) catch |err|
+        // As pdftk, without running the scripts of an XFA form; the
+        // AcroForm's JavaScript runs (pdftools fill --no-scripts skips it),
+        // and its warnings (rejected values, script errors) are shown.
+        const path = cmd.inputs.items[0].path;
+        const report = pdf.forms.fillForm(first, gpa, data, .{
+            .need_appearances = cmd.need_appearances,
+            .xfa_scripts = false,
+            .file_name = if (common.eql(path, "-")) "document.pdf" else path,
+        }) catch |err|
             return ctx.fail("fill_form failed: {s}", .{@errorName(err)});
+        for (report.notes) |n| if (n.level == .warning) ctx.warn("{s}", .{n.text});
         return finish(ctx, cmd, first, null);
     }
     if (common.eql(op, "generate_fdf")) {

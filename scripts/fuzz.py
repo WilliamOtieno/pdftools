@@ -9,20 +9,34 @@ content (content --delete, --move, --transform, --set-text).
 --kind image mutates the PNG and JPEG fixtures for convert and stamp,
 --kind data FDF and XFDF exported from the form fixtures (and a JSON
 sample) for fill, --kind pem the DER inside the signing fixtures'
-certificates and keys for sign and signatures --trust, --kind
+certificates and keys for sign and signatures --trust, --kind keyfile
+the PKCS #12 files and password-protected keys (the DER of encrypted
+PEM, keeping its Proc-Type and DEK-Info headers) for sign with the key's
+password from the environment, a file, or none, --kind
 revocation the DER of the fixture CRLs, OCSP responses and
 certificates, put in a DSS added to signed fixtures, for signatures
 (offline: --online is never used), --kind script the FormCalc and
-JavaScript in the XFA fixtures' scripts (rewrapped in a valid PDF), for
-fill and xfa import, --kind jpx the JPEG 2000 fixtures
+JavaScript in the XFA fixtures' scripts and the activities of their
+events (rewrapped in a valid PDF; the JavaScript also run through eval,
+the Function constructor, with and strict code, and given ES2015 syntax,
+deep nesting and awkward numbers), for fill (also clicking buttons that
+add and remove subform instances) and xfa import, --kind acrojs the
+JavaScript of the AcroForm fixtures' field, page and document actions
+(tests/fixtures/acroform), for fill (with and without --answers), pdftk
+fill_form, and the editor's form events (a server is started for each
+mutant, which gets the events of each of its fields and pages, a fill,
+and the timers its scripts set), --kind jpx the JPEG 2000 fixtures
 (tests/fixtures/images/jpx: codestreams, JP2 and JPX files, with HTJ2K
 and Part 2 marker segments and JPX boxes among the tokens), each mutant
 drawn by a small PDF at two sizes (full and reduced resolution) with one
 of several image dictionaries (/SMaskInData, /ColorSpace overrides,
 masks), for render,
 and --kind jbig2 the JBIG2 streams of the fixtures (NAME.jb2 with
-globals NAME.glob.jb2 if present), each mutant wrapped in a one-page PDF
-for render. Build the binary
+globals NAME.glob.jb2 if present), some with a flag flipped that changes
+how a segment is read (MMR, TPGDON, the extended template, colour), each
+mutant wrapped in a one-page PDF for render, and --kind xfa the layout
+of the XFA fixtures (sizes, layouts, page areas, breaks, occur, draws)
+for render, flatten and xfa layout. Build the binary
 with runtime safety first, so out-of-bounds access and integer overflow
 panic instead of being undefined:
 
@@ -40,6 +54,8 @@ import argparse
 import base64
 import ctypes
 import hashlib
+import http.client
+import json
 import os
 import random
 import re
@@ -107,8 +123,33 @@ KINDS = {
     ]),
     "script": (".pdf", [
         ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.AddRow", "-o", "{out}/c.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Items.Item[1].Remove", "-o", "{out}/r.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Remerge", "-o", "{out}/m.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Send", "-o", "{out}/s.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Change", "-o", "{out}/t.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Import", "--import-data", "{xfaxml}", "-o", "{out}/d.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Export", "--export-data", "{out}/e.xml", "-o", "{out}/e.pdf"],
         ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf"],
         ["fields", "{in}"],
+    ]),
+    "xfa": (".pdf", [
+        ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "5"],
+        ["render", "{in}", "-o", "{out}/n.png", "--dpi", "5", "--pages", "1", "--no-scripts"],
+        ["flatten", "{in}", "-o", "{out}/f.pdf"],
+        ["xfa", "layout", "{in}"],
+    ]),
+    "keyfile": (".key", [
+        ["sign", "{plain}", "--key", "{in}", "--key-password-env", "PDFTOOLS_FUZZ_KEY_PW", "-o", "{out}/s.pdf"],
+        ["sign", "{plain}", "--key", "{in}", "--cert", "{cert}", "--key-password-file", "{pwfile}", "-o", "{out}/s.pdf"],
+        ["sign", "{plain}", "--key", "{in}", "-o", "{out}/s.pdf"],
+    ]),
+    "acrojs": (".pdf", [
+        ["fill", "{in}", "{acrojson}", "-o", "{out}/a.pdf"],
+        ["fill", "{in}", "{acrojson}", "--flatten", "-o", "{out}/a.pdf"],
+        ["fill", "{in}", "{acrojson}", "--answers", '["No", "Ann", null, 2, "Yes", ""]', "-o", "{out}/a.pdf"],
+        ["pdftk", "{in}", "fill_form", "{acrojson}", "output", "{out}/p.pdf"],
+        ["@events", "{in}"],
     ]),
     "pem": (".pem", [
         ["sign", "{plain}", "--cert", "{in}", "--key", "{key}", "-o", "{out}/s.pdf"],
@@ -206,13 +247,23 @@ JPX_DICTS = [b"", b"/SMaskInData 1", b"/SMaskInData 2", b"/ColorSpace /DeviceRGB
              b"/Mask [0 10 0 10 0 10]", b"/SMaskInData 1 /SMask 6 0 R"]
 
 # JBIG2 segment fragments: headers of each segment type, region and page
-# fields, huge sizes, and the end marker of a region of unknown length.
+# fields, huge sizes, and the end marker of a region of unknown length;
+# a generic region with the extended template (EXTTEMPLATE, 12 AT
+# pixels), region information of a coloured region (COLEXTFLAG), page
+# flags of a page with coloured regions, a colour palette and a profiles
+# segment.
 JBIG2_TOKENS = [b"\x00\x00\x00\x00\x30\x00\x01\x00\x00\x00\x13", b"\x00\x00\x00\x01\x26\x00\x01\xff\xff\xff\xff",
                 b"\x00\x00\x00\x02\x00\x21\x01\x01", b"\x00\x00\x00\x03\x06\xe0\x00\x00\x00\x05\x01\x02\x03\x04\x05",
                 b"\x00\x00\x00\x04\x10\x00\x01", b"\x00\x00\x00\x05\x16\x20\x04\x01", b"\x00\x00\x00\x06\x2a\x20\x05\x01",
                 b"\x00\x00\x00\x07\x35\x00\x01", b"\x00\x00\x00\x08\x32\x00\x01\x00\x00\x00\x04",
                 b"\xff\xac", b"\xff\xff\xff\xff", b"\x7f\xff\xff\xff", b"\x80\x00\x00\x00", b"\x00\x00\x00\x00",
-                b"\x00\x01\x00\x00", b"\x00\x00\x10\x00", b"\xff", b"\x00", b"\x01", b"\x80", b"\x7f"]
+                b"\x00\x01\x00\x00", b"\x00\x00\x10\x00", b"\xff", b"\x00", b"\x01", b"\x80", b"\x7f",
+                b"\x00\x00\x00\x09\x26\x00\x01\x00\x00\x00\x2a" + b"\x00\x00\x00\x10" * 2 + b"\x00" * 8 + b"\x00\x18"
+                + b"\xfe\x00\x00\xfe\xfe\xff\xff\xfe\x01\xfe\x02\xff\xfd\x00\xfc\x00\x02\xfe\x03\xff\xfe\xfe\xfd\xff",
+                b"\x80\x00\xff\x00\x80\x81\x7f\xff\x00\x80", b"\x00\x00\x00\x10" * 2 + b"\x00" * 8 + b"\x0c",
+                b"\x00\x00\x00\x00\x00\x00\x00\x20", b"\x84", b"\x80\x00\x00", b"\x18", b"\x10",
+                b"\x00\x00\x00\x0a\x36\x00\x01\x00\x00\x00\x0a\x02\x03\x01\x00\x00\x00\x01\xcc\x00\x00",
+                b"\x00\x00\x00\x0b\x34\x00\x01\x00\x00\x00\x08\x00\x00\x00\x01\x00\x00\x00\x08"]
 
 # Script text: FormCalc and JavaScript (XML-escaped, as in the template).
 SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { return f(n + 1) } f(0);",
@@ -226,17 +277,201 @@ SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { ret
                  b"var s = \"x\"; while (1) s += s;", b"Array(1e6).join(\"x\")", b"try {", b"} catch (e) {}",
                  b"throw ", b"switch (1) { case 1: }", b"&lt;", b"&gt;", b"&amp;&amp;", b"||", b"&quot;",
                  b"1e308", b"-0", b"NaN", b"null", b"undefined", b"Infinity", b"\\u", b"\"", b"'", b"(", b")",
-                 b"{", b"}", b";", b"\n", b"then", b"endif", b"do", b"endfor", b"foreach", b"in", b"step"]
+                 b"{", b"}", b";", b"\n", b"then", b"endif", b"do", b"endfor", b"foreach", b"in", b"step",
+                 b"_Item.addInstance(1);", b"_Item.removeInstance(0);", b"_Item.setInstances(9999);",
+                 b"_Item.moveInstance(0, 5);", b"_Item.insertInstance(0, 0);", b"_Item.count = -1;",
+                 b"_Item.occur.max = 0;", b"_Item.occur.min = 99;", b"while (1) _Item.addInstance();",
+                 b"this.parent.instanceManager.removeInstance(this.parent.index);", b"Items._Item.addInstance(true)",
+                 b"xfa.event.change = ", b"xfa.event.selStart = -5;", b"xfa.event.selEnd = 1e9;",
+                 b"xfa.event.newText", b"xfa.event.prevText", b"xfa.event.cancelAction = true;",
+                 b"this.execEvent(\"click\");", b"this.execEvent(\"enter\");", b"xfa.form.execInitialize();",
+                 b"xfa.form.recalculate(1);", b"xfa.host.resetData();", b"this.addItem(\"x\", \"y\");",
+                 b"this.clearItems();", b"this.setItems(\"a,b,c\", 2);", b"this.selectedIndex = 7;",
+                 b"this.border.fill.color.value = ", b"this.caption.value.text.value = ", b"this.presence = \"hidden\";",
+                 b"Eval(\"Eval(\\\"1\\\")\")", b"Eval(", b"$event.change", b"xfa.form.remerge();",
+                 b"while (1) xfa.form.remerge();", b"xfa.host.importData();", b"xfa.host.exportData(\"x\", 0);",
+                 b"xfa.host.print(1, \"0\", \"0\", 0, 1, 0, 0, 0);", b"xfa.host.gotoURL(\"http://x\");"]
+
+# Template and form packet pieces, for --kind script: prototypes, the
+# saved form state, data attributes.
+XDP_TOKENS = [b' use="#TextBase"', b' usehref="#TextBase"', b' usehref=".#som($template.form1.#proto.Address)"',
+              b' use="$template.form1.#proto.Address"', b' use="#Big"', b' usehref="lib.xdp#x"', b' id="TextBase"',
+              b'<proto><field id="L1" use="#L2"/><field id="L2" use="#L1"/><subform id="S" use="#S"><field/></subform></proto>',
+              b' restoreState="auto"', b' presence="hidden"', b' access="readOnly"',
+              b'<form xmlns="http://www.xfa.org/schema/xfa-form/2.8/"><subform name="form1"><field name="Note" presence="invisible">'
+              b'<value><text>x</text></value><items><text>a</text></items><caption><value><text>C</text></value></caption></field>'
+              b'<subform name="Rows"><instanceManager name="_Row"/><subform name="Row" w="1in"/></subform></subform></form>',
+              b'<bind match="dataRef" ref="$.id"/>', b'<bind match="global"/>', b' id="a1" Level="x"']
+
+# Event activities, for --kind script.
+ACTIVITIES = [b"click", b"change", b"enter", b"exit", b"full", b"initialize", b"indexChange", b"preSave",
+              b"postSave", b"docReady", b"ready", b"mouseDown", b"preOpen", b"validationState", b"calculate", b"x",
+              b"preSubmit", b"postSubmit", b"preExecute", b"postExecute", b"prePrint", b"preSign", b"docClose"]
+ACTIVITY_RE = re.compile(rb'activity="[^"]*"')
+
+# JavaScript only: the corners of ES5.1 and the ES2015 syntax the
+# interpreter has (XML-escaped too).
+JS_TOKENS = [b"get x() { return this.x; }", b"set x(v) { this.x = v; }", b"Object.defineProperty(this, \"x\", { get: function () { return x; } });",
+             b"Object.freeze(", b"Object.create(null)", b"Object.getOwnPropertyNames(this)", b"Object.keys(",
+             b"with (this) {", b"with ({ rawValue: 1 }) ", b"\"use strict\";", b"'use strict'; ", b"eval(", b"(0, eval)(",
+             b"new Function(\"a\", \"return a\")", b"Function(\"return this\")()", b"arguments.callee", b"arguments[0] = ",
+             b"JSON.parse(\"[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]\")", b"JSON.stringify(this)", b"JSON.stringify({}, null, 9)",
+             b"JSON.parse(\"{\\\"a\\\":1}\", function (k, v) { return v; })", b"/(?=(a+))a*b\\1/", b"/(a|ab)(c|bcd)(d*)/",
+             b"/^(\\w+\\s?)*$/.test(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaa!\")", b"/[^]*?x/i", b"/\\u{1}/", b"/(?:a{2,3}){1000}/",
+             b"new RegExp(\"(\" + \"a|\".repeat(9) + \")*\")", b"\"ab\".replace(/(?:)/g, \"$&$`$'\")", b"\"x\".split(/(?:)/)",
+             b"=> ", b"(a, b = a) => a + b", b"(...r) => r", b"`${", b"}`", b"String.raw`x\\u`", b"tag`a${1}b`",
+             b"let ", b"const ", b"{ let x = x; }", b"for (const c of \"\\ud83d\\ude00x\") ", b"for (let i = 0; i &lt; 3; i++) ",
+             b"var [a, , ...b] = ", b"var { a, b: [c = 1] = [] } = ", b"[a, b] = [b, a];", b"...", b"{ a, b }",
+             b"Math.max(...[1, 2], 3, ...\"45\", 6)", b"new Array(...[1], 2, ...[])", b"[...\"ab\", 1, ...[2]]",
+             b"{ [\"k\" + 1]: 1, m() { return super; } }", b"label: for (;;) { break label; }", b"debugger;",
+             b"typeof ", b"delete ", b" in ", b" instanceof ", b"void 0", b"**", b"0x7fffffff", b"0b101", b"0o17", b"010",
+             b"\\ud800", b"\\u2028", b"\"\\u0000\"", b"Array.prototype.concat.apply([], Array(9999))",
+             b"[].concat.apply([], new Array(65536))", b"Function.prototype.apply.call(Math.max, null, Array(1e5))",
+             b"Date.parse(\"+275760-09-13T00:00:00Z\")", b"new Date(8.64e15 + 1).toISOString()", b"(1e21).toFixed(100)",
+             b"(0.000001).toPrecision(100)", b"(-0).toString(36)", b"Number.MAX_SAFE_INTEGER", b"\"\\u03a3\".toLowerCase()",
+             b"util.printf(\"%,0.100f\", 1e300)", b"console.println(", b"app.alert(", b"globalThis",
+             b"/[\\u{1F600}-\\u{1F64F}]+/giu", b"/(?:)/uy", b"/\\u{110000}/u", b"/(.+)\\1/iu.exec(\"\\u212a\\u212ak\")",
+             b"[1, , 3].entries()", b"for (var [k, v] of [1, 2].entries()) ", b"var i = [].keys(); i.next(); i.next()",
+             b"\"o\\u0308\".localeCompare(\"\\u00f6\")", b"var a = []; a[4294967294] = 1; a.length"]
+
+# AcroForm JavaScript: Acrobat's objects and the AForm functions.
+ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'this.getField("a.0")', b"event.value = ",
+                 b"event.value", b"event.rc = false;", b"event.change", b"event.willCommit", b"event.target.",
+                 b"event.source.", b".value = ", b".valueAsString", b'.setItems([["One", "1"], "Two", [3]])',
+                 b".currentValueIndices = [0, 1];", b".checkThisBox(0, true);", b".textColor = color.red;",
+                 b".display = display.hidden;", b".textSize = 1e9;", b'.fillColor = ["CMYK", 2, -1];',
+                 b'.setAction("Calculate", "event.value = 1");', b'.setAction("MouseUp", "x()");',
+                 b'this.addScript("s", "app.alert(1)");', b'this.info.title = "x";', b"this.calculateNow();",
+                 b'this.resetForm(["qty1"]);', b"this.resetForm();", b"this.calculate = false;",
+                 b'this.submitForm({cURL: "http://x"});', b'app.launchURL("http://x");', b"this.print();",
+                 b'app.alert("m", 1, 2);', b'app.response("q");', b'app.setTimeOut("f()", 1);',
+                 b'util.printf("%,0.2f|%x|%s", ', b'util.printd("dd mmmm yyyy", ', b'util.printx("(999) 999-9999", ',
+                 b'util.scand("mm/dd/yyyy", ', b'AFNumber_Format(2, 0, 3, 0, "$", true);',
+                 b'AFNumber_Keystroke(2, 1, 0, 0, "EUR", false);', b"AFPercent_Format(1e9, 0);",
+                 b'AFDate_FormatEx("dd mmm yyyy HH:MM");', b'AFDate_KeystrokeEx("yyyy-mm-dd");', b"AFTime_Format(3);",
+                 b"AFSpecial_Format(3);", b'AFSpecial_KeystrokeEx("999-AAA-OOO");',
+                 b'AFSimple_Calculate("AVG", ["qty1", "qty2", "nope"]);', b"AFRange_Validate(true, -1, false, 0);",
+                 b'AFParseDateEx("31 feb", "dd mmm")', b"AFMakeNumber(", b"AFMergeChange(event)",
+                 b'color.convert(["RGB", 1, 0, 0], "CMYK")', b"this.getNthFieldName(-1)", b"this.numFields",
+                 b"function f(n) { return f(n + 1) } f(0);", b"for (;;) {}", b"while (1) this.getField(\"a\").value += \"xx\";",
+                 b"new Array(4294967295)", b"var s = \"x\"; while (1) s += s;", b"try {", b"} catch (e) {}",
+                 b"throw ", b"\\\\", b"\\)", b"\\(", b"\\n", b"null", b"undefined", b"NaN", b"1e308", b"-0", b";", b"{", b"}"]
+
+# Form data filled into AcroForm JavaScript mutants (the fixtures' fields).
+ACRO_JSON = (b'{"qty1": "3", "price1": "12.5", "qty2": "-2", "price2": "1,000.25", "date": "2/29/2024", '
+             b'"longdate": "5 March 2024", "time": "14:30", "zip": "12345", "zip4": "123456789", "phone": "5551234567", '
+             b'"ssn": "123-45-6789", "rate": "0.075", "balance": "-1234.5", "age": "130", "code": "abc", '
+             b'"email": "x@y", "agree": true, "a": "5", "qty": "3", "price": "2.5", "name": "Ann"}')
+
+# Events sent to the editor's server for --kind acrojs: for each field (the
+# first 12), then for each page (the first 3), then for the document.
+FIELD_EVENTS = ["Focus", "Keystroke", "MouseEnter", "MouseDown", "MouseUp", "MouseExit", "Blur"]
+DOC_EVENTS = ["WillSave", "DidSave", "WillPrint", "DidPrint", "WillClose"]
+KEYS = ["a", "1", "-", "12.5", ".", "x\u00e9", "", "0123456789" * 30]
+ANSWERS = [[], [4], ["Ann"], ["Ann", 4], [None, 3], [1, 1, 1, 2]]
 
 NUM_RE = re.compile(rb"\d+")
 SCRIPT_RE = re.compile(rb"(<script[^>]*>)(.*?)(</script>)", re.S)
+JS_IDENT_RE = re.compile(rb"[A-Za-z_$][\w$]*")
+JS_NUMBERS = [b"0", b"-0", b"1", b"-1", b"0.1", b"1e21", b"1e-7", b"4294967295", b"4294967296", b"2147483648",
+              b"9007199254740993", b"1.7976931348623157e308", b"5e-324", b"NaN", b"Infinity", b"0x10", b"1e6"]
+
+
+def js_string(body):
+    """`body` (XML-escaped JavaScript) as a JavaScript string literal."""
+    body = body.replace(b"\\", b"\\\\").replace(b'"', b'\\"').replace(b"\n", b"\\n").replace(b"\r", b"\\r")
+    return b'"' + body.replace(b"&quot;", b"\\x22").replace(b"&apos;", b"\\x27") + b'"'
+
+
+def mutate_js(rng, body):
+    """A JavaScript-aware mutation of one script's text."""
+    op = rng.randrange(8)
+    if op == 0:  # run it through eval, the Function constructor, with, strict code, an arrow ...
+        wrap = rng.choice([b"eval(%s)", b"(0, eval)(%s)", b"new Function(%s)()", b"Function(\"a\", %s)(1)"])
+        if rng.randrange(2):
+            return wrap % js_string(body)
+        return rng.choice([b"with (this) { %s }", b"\"use strict\"; %s", b"(() => { %s })()",
+                           b"try { %s } catch (e) { e.message }", b"for (const i of [1, 2]) { %s }",
+                           b"JSON.parse(JSON.stringify((function () { return %s; })()))",
+                           b"Object.defineProperty(this, \"rawValue\", { get: function () { return %s; } }); rawValue"]) % body
+    if op == 1:  # a token of the newer syntax
+        pos = rng.randrange(len(body) + 1)
+        return body[:pos] + rng.choice(JS_TOKENS) + body[pos:]
+    lines = body.split(b"\n")
+    if op == 2 and len(lines) > 1:  # repeat or drop a line
+        i = rng.randrange(len(lines))
+        if rng.randrange(2):
+            lines.insert(i, lines[i])
+        else:
+            del lines[i]
+        return b"\n".join(lines)
+    idents = JS_IDENT_RE.findall(body)
+    if op == 3 and len(idents) > 1:  # one identifier for another
+        a, b = rng.choice(idents), rng.choice(idents)
+        return body.replace(a, b, 1)
+    nums = list(NUM_RE.finditer(body))
+    if op == 4 and nums:  # an awkward number
+        m = rng.choice(nums)
+        return body[:m.start()] + rng.choice(JS_NUMBERS) + body[m.end():]
+    if op == 5:  # nest deeply
+        n = rng.choice((10, 100, 300, 1000))
+        return rng.choice([b"(" * n + b"1" + b")" * n, b"[" * n + b"]" * n, b"{" * n + b"}" * n,
+                           b"function f() {" * min(n, 300) + b"}" * min(n, 300), b"-" * n + b"1",
+                           b"`${" * min(n, 300) + b"1" + b"}`" * min(n, 300)])
+    if op == 6:  # a long string or array
+        return body + rng.choice([b"; var s = \"x\"; for (var i = 0; i &lt; 40; i++) s += s;",
+                                  b"; var a = []; a[4294967294] = 1; a.join();",
+                                  b"; JSON.stringify(Array(100000).fill ? 1 : Array(100000).join(\"[\"))"])
+    return body + b"\n" + rng.choice(JS_TOKENS)
+
+# Layout attributes and their values, and elements, for --kind xfa.
+LAYOUT_ATTR_RE = re.compile(rb'\b(w|h|x|y|minW|minH|maxW|maxH|columnWidths|colSpan|layout|anchorType|presence|placement|'
+                            rb'reserve|size|thickness|radius|startAngle|sweepAngle|targetType|target|startNew|min|max|initial|'
+                            rb'hAlign|vAlign|lineHeight|textIndent|spaceAbove|topInset|leftInset|multiLine|short|long|'
+                            rb'orientation|relation|pagePosition|oddOrEven|intact|next|previous|typeface|aspect)="[^"]*"')
+LAYOUT_VALUES = [b"0", b"-1", b"1", b"2", b"1in", b"-5in", b"1e9in", b"99999in", b"0.0001mm", b"nan", b"inf", b"",
+                 b"tb", b"lr-tb", b"rl-tb", b"table", b"row", b"rl-row", b"position", b"middleCenter", b"bottomRight",
+                 b"hidden", b"invisible", b"inactive", b"pageArea", b"contentArea", b"pageOdd", b"#Page1", b"Page1",
+                 b"1in 2in -1", b"-1 -1 -1", b"0 0 0 0 0", b"duplexPaginated", b"simplexPaginated", b"rest", b"even",
+                 b"landscape", b"Times New Roman Bold", b"ZapfDingbats", b"bottom", b"inline"]
+LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakAfter targetType="contentArea" startNew="1"/>',
+                 b'<break before="pageArea" beforeTarget="#Page1" overflowTarget="Page1"/>', b'<overflow target="x"/>',
+                 b'<occur min="200" max="-1" initial="200"/>', b'<occur max="0"/>', b'<keep intact="contentArea" next="pageArea"/>',
+                 b' layout="table" columnWidths="-1 1in -1"', b' layout="row"', b' colSpan="-1"', b'<contentArea w="0" h="0"/>',
+                 b'<contentArea x="-1in" y="9in" w="1in" h="1in"/>', b'<pageArea name="Z"><contentArea w="1in" h="0.1in"/></pageArea>',
+                 b'<draw w="1in"><value><text>' + b"word " * 50 + b'</text></value></draw>', b'<draw><value><arc sweepAngle="1e9"/></value></draw>',
+                 b'<draw w="1in" h="1in"><value><image>iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB</image></value></draw>',
+                 b'<draw><value><exData contentType="text/html"><p><b><i>x</i></b></p></exData></value></draw>',
+                 b'<draw><value><rectangle><corner join="round" radius="9in"/><fill><linear/></fill></rectangle></value></draw>',
+                 b'<border><edge thickness="-3pt"/><edge stroke="lowered"/><corner join="round"/></border>',
+                 b'<caption placement="top" reserve="-1in"><value><text>c</text></value></caption>',
+                 b'<subform layout="lr-tb" w="0.01in"><field w="1in" h="1in"/><field w="2in" h="2in"/></subform>',
+                 b'<subform layout="tb"><subform layout="tb"><subform layout="tb"><field h="11in"/></subform></subform></subform>',
+                 b'<ui><checkButton size="99in" shape="round" mark="star"/></ui>', b'<font size="0pt"/>', b'<font size="9999pt"/>',
+                 b'<para lineHeight="-5pt" textIndent="-9in" marginLeft="9in"/>', b'<medium short="0" long="1e9in"/>',
+                 b' presence="hidden"', b' presence="invisible"', b' minH="20in"', b' maxW="0.1pt"', b' anchorType="bottomRight"']
+
+
+def mutate_layout(rng, xdp, seeds):
+    """A layout attribute given another value, or a token put in."""
+    for _ in range(rng.choice((1, 1, 2, 4))):
+        attrs = list(LAYOUT_ATTR_RE.finditer(xdp))
+        if attrs and rng.randrange(3):
+            m = rng.choice(attrs)
+            xdp = xdp[:m.start()] + m.group(1) + b'="' + rng.choice(LAYOUT_VALUES) + b'"' + xdp[m.end():]
+        else:
+            xdp = mutate(rng, xdp, seeds, LAYOUT_TOKENS)
+    return xdp
+
 
 # Form data filled into XFA mutants (names of the XFA fixtures' fields).
 XFA_JSON = (b'{"form1.Order.Customer": "Acme", "form1.Order.FirstName": "Ada", "form1.Order.Phone": "5551234567", '
             b'"form1.Order.Items.Item[0].Qty": "3", "form1.Order.Items.Item[0].Price": "1.5", '
             b'"form1.Order.Items.Item[1].Qty": "-2", "form1.Order.Insurance": "9", "form1.Order.OrderDate": "2024-02-29", '
             b'"form1[0].Page1[0].Name[0]": "Grace", "form1[0].Page1[0].Qty1[0]": "2", "form1[0].Page1[0].Price1[0]": "10.25", '
-            b'"form1[0].Page1[0].Code[0]": "AB-123", "form1.Applicant.FullName": "Bo", "form1.Items.Item[1].Quantity": "4"}')
+            b'"form1[0].Page1[0].Code[0]": "AB-123", "form1.Applicant.FullName": "Bo", "form1.Items.Item[1].Quantity": "4", '
+            b'"form1.Customer.Name": "ann", "form1.Customer.Code": "ABCDEFGH", "form1.Items.Item[3].Qty": "2", '
+            b'"form1.Items.Item[1].Price": "1.5", "form1.Rows": "4", "form1[0].Page1[0].Row[0].A[0]": "r"}')
 XFA_XML = (b'<?xml version="1.0"?>\n<form1><Order><FirstName>Ada</FirstName><Items><Item><Qty>2</Qty><Price>3</Price></Item>'
            b'</Items></Order><Page1><Qty1>1</Qty1><Price1>2</Price1></Page1></form1>')
 
@@ -322,15 +557,32 @@ def jpx_pdf(data, extra):
 
 
 def mutate_script(rng, xdp, seeds):
-    """Mutate the text of one or more scripts of an XDP document."""
+    """Mutate the text of one or more scripts of an XDP document, and
+    sometimes the activity of an event or the template around them."""
+    if rng.random() < 0.2:
+        # An attribute into a start tag, an element after one.
+        tok = rng.choice(XDP_TOKENS)
+        ends = [m.start() for m in re.finditer(rb"[^/?]>", xdp)]
+        if ends:
+            pos = rng.choice(ends) + 1
+            xdp = xdp[:pos] + tok + xdp[pos:] if tok.startswith(b" ") else xdp[:pos + 1] + tok + xdp[pos + 1:]
+    if rng.random() < 0.25:
+        events = list(ACTIVITY_RE.finditer(xdp))
+        if events:
+            m = rng.choice(events)
+            xdp = xdp[:m.start()] + b'activity="%s"' % rng.choice(ACTIVITIES) + xdp[m.end():]
     for _ in range(rng.choice((1, 1, 2, 4))):
         scripts = list(SCRIPT_RE.finditer(xdp))
         if not scripts:
-            return mutate(rng, xdp, seeds, SCRIPT_TOKENS)
+            return mutate(rng, xdp, seeds, SCRIPT_TOKENS + JS_TOKENS)
         m = rng.choice(scripts)
         head, body = m.group(1), m.group(2)
-        op = rng.randrange(6)
-        if op == 0:  # swap the language
+        op = rng.randrange(9)
+        if op >= 6:  # JavaScript mutations
+            if b"javascript" not in head:
+                head = head.replace(b"<script", b'<script contentType="application/x-javascript"')
+            body = mutate_js(rng, body)
+        elif op == 0:  # swap the language
             head = (head.replace(b' contentType="application/x-javascript"', b"") if b"javascript" in head
                     else head.replace(b"<script", b'<script contentType="application/x-javascript"'))
         elif op == 1:  # another script's text
@@ -348,6 +600,63 @@ def mutate_script(rng, xdp, seeds):
             body = mutate(rng, body or b" ", [body or b" "], SCRIPT_TOKENS)
         xdp = xdp[:m.start()] + head + body + m.group(3) + xdp[m.end():]
     return xdp
+
+
+# A JavaScript action's script: a PDF literal string after /JS.
+JS_RE = re.compile(rb"(/JS \()((?:\\.|[^\\()])*)(\))", re.S)
+OBJ_RE = re.compile(rb"(?:^|\n)(\d+) 0 obj\b")
+
+
+def mutate_acrojs(rng, pdf, seeds):
+    """Mutate the scripts of an AcroForm fixture (uncompressed, scripts in
+    /JS literal strings), then rebuild its cross-reference table."""
+    for _ in range(rng.choice((1, 1, 2, 4))):
+        scripts = list(JS_RE.finditer(pdf))
+        if not scripts:
+            return mutate(rng, pdf, seeds, ACROJS_TOKENS)
+        m = rng.choice(scripts)
+        body = m.group(2)
+        op = rng.randrange(6)
+        if op == 5:  # JavaScript mutations, as for --kind script
+            body = mutate_js(rng, body)
+        elif op == 0:  # another script's text
+            others = list(JS_RE.finditer(rng.choice(seeds)))
+            if others:
+                body = rng.choice(others).group(2)
+        elif op in (1, 2):  # tokens
+            body = bytearray(body)
+            for _ in range(rng.choice((1, 2, 5))):
+                pos = rng.randrange(len(body) + 1)
+                body[pos:pos] = rng.choice(ACROJS_TOKENS)
+            body = bytes(body)
+        else:  # bytes
+            body = mutate(rng, body or b" ", [body or b" "], ACROJS_TOKENS)
+        # Keep the string a string: escape what would end it.
+        body = re.sub(rb"(?<!\\)([()])", rb"\\\1", body)
+        if body.endswith(b"\\") and not body.endswith(b"\\\\"):
+            body += b" "
+        pdf = pdf[:m.start()] + m.group(1) + body + m.group(3) + pdf[m.end():]
+    return fix_xref(pdf)
+
+
+def fix_xref(pdf):
+    """The cross-reference table of a classic PDF made again for its objects."""
+    end = pdf.rfind(b"\nxref\n")
+    trailer = re.search(rb"trailer\s*(<<.*?>>)\s*startxref", pdf[end:], re.S) if end >= 0 else None
+    if not trailer:
+        return pdf
+    body = pdf[:end + 1]
+    offsets = {}
+    for m in OBJ_RE.finditer(body):
+        offsets[int(m.group(1))] = m.start(1)
+    size = max(offsets) + 1 if offsets else 1
+    out = bytearray(body)
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % size
+    for n in range(1, size):
+        out += (b"%010d 00000 n \n" % offsets[n]) if n in offsets else b"0000000000 65535 f \n"
+    out += b"trailer\n" + trailer.group(1) + b"\nstartxref\n%d\n%%%%EOF\n" % xref
+    return bytes(out)
 
 
 def xdp_of(pdf):
@@ -388,9 +697,28 @@ def wrap_xdp(xdp):
 
 
 def pem_parts(text):
-    """(label, DER) of each PEM block."""
-    return [(m.group(1), base64.b64decode(re.sub(rb"\s", b"", m.group(2))))
+    """(label, DER) of each PEM block, without its headers (Proc-Type...)."""
+    return [(m.group(1), base64.b64decode(re.sub(rb"\s", b"", re.sub(rb"(?m)^[A-Za-z-]+: .*$", b"", m.group(2)))))
             for m in re.finditer(rb"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END ", text, re.S)]
+
+
+# The password of the protected fixture keys (tests/fixtures/sign/make_protected.sh).
+KEY_PASSWORD = b"secret"
+
+
+def relabel(text):
+    """The fixtures' test keys are "TESTING KEY" blocks (so that secret
+    scanners skip them); pdftools reads "PRIVATE KEY"."""
+    return text.replace(b"TESTING KEY-----", b"PRIVATE KEY-----")
+
+
+def protected_parts(text):
+    """(PEM head with its headers, DER) of each password-protected key."""
+    out = []
+    for m in re.finditer(rb"(-----BEGIN ([A-Z0-9 ]+)-----\r?\n((?:[A-Za-z-]+: [^\n]*\n)*\r?\n?))(.*?)-----END ", text, re.S):
+        if b"ENCRYPTED" in m.group(2) or b"ENCRYPTED" in m.group(3):
+            out.append((relabel(m.group(1)), base64.b64decode(re.sub(rb"\s", b"", m.group(4)))))
+    return out
 
 
 def to_pem(label, der):
@@ -399,8 +727,9 @@ def to_pem(label, der):
     return b"-----BEGIN " + label + b"-----\n" + b"\n".join(lines) + b"\n-----END " + label + b"-----\n"
 
 
-def jbig2_size(data):
-    """Width and height of the first page information segment, or None."""
+def jbig2_segments(data):
+    """(type, data offset) of the segments of a JBIG2 stream, up to the
+    first of unknown length or the first header that makes no sense."""
     pos = 0
     if data[:8] == b"\x97JB2\r\n\x1a\n":
         pos = 9 if len(data) > 8 and data[8] & 2 else 13
@@ -409,17 +738,45 @@ def jbig2_size(data):
         flags, count = data[pos + 4], data[pos + 5] >> 5
         pos += 6
         if count > 4:
-            return None
+            return
         pos += count * (1 if number <= 256 else 2 if number <= 65536 else 4)
         pos += 4 if flags & 0x40 else 1
         length = int.from_bytes(data[pos:pos + 4], "big")
         pos += 4
-        if flags & 0x3F == 48 and pos + 8 <= len(data):
-            return int.from_bytes(data[pos:pos + 4], "big"), int.from_bytes(data[pos + 4:pos + 8], "big")
+        yield flags & 0x3F, pos
         if length == 0xFFFFFFFF:
-            return None
+            return
         pos += length
+
+
+def jbig2_size(data):
+    """Width and height of the first page information segment, or None."""
+    for kind, pos in jbig2_segments(data):
+        if kind == 48 and pos + 8 <= len(data):
+            return int.from_bytes(data[pos:pos + 4], "big"), int.from_bytes(data[pos + 4:pos + 8], "big")
     return None
+
+
+def jbig2_flip(rng, data):
+    """Flips one of the flags that change how segments are read: a generic
+    region's MMR, TPGDON or EXTTEMPLATE (the AT field grows from 8 bytes
+    to 24 or shrinks), a region's COLEXTFLAG (the end of the data holds a
+    colour ID or section), a page's 'may hold coloured regions'."""
+    flips = []
+    for kind, pos in jbig2_segments(data):
+        if kind in (36, 38, 39):
+            flips += [(pos + 17, 0x10), (pos + 17, 0x08), (pos + 17, 0x01)]
+        if kind in (4, 6, 7, 20, 22, 23, 36, 38, 39, 40, 42, 43):
+            flips.append((pos + 16, 0x08))
+        if kind == 48:
+            flips.append((pos + 16, 0x80))
+    flips = [f for f in flips if f[0] < len(data)]
+    if not flips:
+        return data
+    at, bit = rng.choice(flips)
+    data = bytearray(data)
+    data[at] ^= bit
+    return bytes(data)
 
 
 def jbig2_pdf(rng, globals_, page, size):
@@ -487,7 +844,7 @@ def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem,
     and (globals, (width, height)) for --kind jbig2."""
     exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
-            "script": (".pdf",), "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2", ".jpx"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
+            "script": (".pdf",), "xfa": (".pdf",), "acrojs": (".pdf",), "pem": (".pem", ".key"), "keyfile": (".p12", ".pfx", ".key"), "jpx": (".j2k", ".jp2", ".jpx"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
     files = []
     for s in dirs:
         for root, _, names in os.walk(s):
@@ -510,12 +867,24 @@ def load_seeds(kind, binary, dirs, work):
         with open(f, "rb") as fh:
             data = fh.read()
         if kind == "pem":
-            seeds += pem_parts(data)
+            seeds += [(relabel(label + b"-----")[:-5], d) for label, d in pem_parts(data)]
+        elif kind == "keyfile":
+            # Raw PKCS #12; the DER of encrypted PEM, re-wrapped after it.
+            seeds += [(b"", data)] if not f.endswith(".key") else protected_parts(data)
         elif kind == "script":
             # The XDP of the XFA fixtures that have scripts.
             xdp = xdp_of(data)
             if xdp and SCRIPT_RE.search(xdp):
                 seeds.append((b"", xdp))
+        elif kind == "xfa":
+            # The XDP of every XFA fixture.
+            xdp = xdp_of(data)
+            if xdp:
+                seeds.append((b"", xdp))
+        elif kind == "acrojs":
+            # The fixtures with JavaScript actions.
+            if JS_RE.search(data):
+                seeds.append((b"", data))
         elif kind == "revocation":
             if f.endswith(".pem"):
                 seeds += [(b"", d) for label, d in pem_parts(data) if label == b"CERTIFICATE"]
@@ -542,8 +911,105 @@ def load_seeds(kind, binary, dirs, work):
     return seeds
 
 
+def serve_events(binary, case_path, timeout, max_rss):
+    """Start the editor's server, open the case and send it the form events
+    of its fields, pages and document. A finding when the server dies, does
+    not answer in time, or grows above max_rss."""
+    errs = tempfile.TemporaryFile()
+    p = subprocess.Popen([binary, "serve", "--port", "0", "--quiet"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=errs)
+    argv = [binary, "@events", case_path]
+    start = time.monotonic()
+    rng = random.Random(case_path)
+
+    def finding(kind, why):
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+        errs.seek(0)
+        return (kind, argv, errs.read()[-4000:] + why.encode())
+
+    conn = None
+
+    def call(method, path, body=None, raw=None):
+        left = timeout - (time.monotonic() - start)
+        if left <= 0:
+            raise TimeoutError
+        data = raw if raw is not None else (json.dumps(body).encode() if body is not None else None)
+        # One connection, kept open: a connection a request would run the
+        # machine out of ports.
+        conn.timeout = left
+        if conn.sock:
+            conn.sock.settimeout(left)
+        conn.request(method, path, body=data, headers={"Content-Type": "application/json"})
+        r = conn.getresponse()
+        text = r.read()
+        if rss_of(p.pid) > max_rss:
+            raise MemoryError
+        return json.loads(text or b"null") if r.status < 300 else None
+
+    try:
+        line = p.stdout.readline().decode()
+        m = re.search(r"http://[^/\s]+:(\d+)/", line)
+        if not m:
+            return finding("crash", "\nthe server did not start")
+        conn = http.client.HTTPConnection("127.0.0.1", int(m.group(1)), timeout=timeout)
+        with open(case_path, "rb") as fh:
+            info = call("POST", "/api/docs?name=case.pdf", raw=fh.read())
+        if not info:
+            return None
+        doc = f"/api/docs/{info['id']}"
+        timers = set()
+
+        def event(body):
+            body["answers"] = rng.choice(ANSWERS)
+            r = call("POST", doc + "/events", body)
+            for t in (r or {}).get("script", {}).get("timers", []):
+                timers.add(t["id"])
+
+        event({"event": "Open"})
+        names = [a["widget"]["name"] for a in info.get("annotations", []) if a.get("widget")][:12]
+        for name in names:
+            for ev in FIELD_EVENTS:
+                body = {"event": ev, "field": name}
+                if ev == "Keystroke":
+                    body.update(value=rng.choice(KEYS), change=rng.choice(KEYS), selStart=rng.randrange(3), selEnd=rng.randrange(3))
+                event(body)
+        for page in range(min(info.get("pageCount", 0), 3)):
+            event({"event": "PageOpen", "page": page})
+            event({"event": "PageClose", "page": page})
+        call("POST", doc + "/ops", {"ops": [{"op": "fill", "values": {n: rng.choice(KEYS[:6]) for n in names[:4]}}],
+                                    "interactive": True, "answers": rng.choice(ANSWERS)})
+        for ev in DOC_EVENTS:
+            event({"event": ev})
+        for t in sorted(timers)[:5]:
+            for _ in range(3):
+                event({"event": "Timer", "timer": t})
+        call("DELETE", doc)
+        if p.poll() is not None:
+            return finding("crash", f"\nexit {p.returncode}")
+        return None
+    except TimeoutError:
+        return finding("timeout", "")
+    except MemoryError:
+        return finding("memory", f"killed above {max_rss >> 20} MiB")
+    except (OSError, http.client.HTTPException) as e:  # the server is gone, or slow
+        time.sleep(0.05)
+        return finding("crash" if p.poll() is not None else "timeout", f"\n{e}")
+    finally:
+        if conn:
+            conn.close()
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+        p.stdout.close()
+        errs.close()
+
+
 def run_one(args):
     binary, case_path, cmd, timeout, max_rss, fixed = args
+    if cmd[0] == "@events":
+        return serve_events(binary, case_path, timeout, max_rss)
     out = tempfile.mkdtemp(prefix="fz")
     argv = [binary]
     for a in cmd:
@@ -609,15 +1075,19 @@ def main():
 
     ext, commands = KINDS[args.kind]
     fixed = {k: os.path.abspath(os.path.join(args.fixtures, v)) for k, v in FIXED.items()}
-    for name, body in (("xfajson", XFA_JSON), ("xfaxml", XFA_XML)):
-        fixed[name] = os.path.join(work, name.replace("xfa", "xfa.", 1))
+    os.environ["PDFTOOLS_FUZZ_KEY_PW"] = KEY_PASSWORD.decode()
+    with open(fixed["key"], "rb") as fh:
+        key = relabel(fh.read())
+    files = {"xfajson": "xfa.json", "xfaxml": "xfa.xml", "acrojson": "acro.json", "key": "key", "pwfile": "pwfile"}
+    for name, body in (("xfajson", XFA_JSON), ("xfaxml", XFA_XML), ("acrojson", ACRO_JSON), ("key", key), ("pwfile", KEY_PASSWORD + b"\n")):
+        fixed[name] = os.path.join(work, files[name])
         with open(fixed[name], "wb") as fh:
             fh.write(body)
     seeds = load_seeds(args.kind, binary, args.seeds or [args.fixtures], work)
     if not seeds:
         sys.exit("no seeds found")
     tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS,
-              "script": SCRIPT_TOKENS, "pem": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
+              "script": SCRIPT_TOKENS, "xfa": LAYOUT_TOKENS, "acrojs": ACROJS_TOKENS, "pem": DER_TOKENS, "keyfile": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
     bases = dss_bases(args.fixtures) if args.kind == "revocation" else []
     raw = [d for _, d in seeds]
     print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
@@ -634,10 +1104,20 @@ def main():
                 label, data = rng.choice(seeds)
                 if args.kind == "script":
                     data = wrap_xdp(mutate_script(rng, data, raw))
+                elif args.kind == "xfa":
+                    data = wrap_xdp(mutate_layout(rng, data, raw))
+                elif args.kind == "acrojs":
+                    data = mutate_acrojs(rng, data, raw)
                 else:
+                    if args.kind == "jbig2" and rng.randrange(3) == 0:
+                        data = jbig2_flip(rng, data)
                     data = mutate(rng, data, raw, tokens)
                 if args.kind == "pem":
                     data = to_pem(label, data)
+                elif args.kind == "keyfile" and label:
+                    b64 = base64.b64encode(data)
+                    end = b"-----END " + label.split(b"-----BEGIN ", 1)[1].split(b"-----", 1)[0] + b"-----\n"
+                    data = label + b"\n".join(b64[i:i + 64] for i in range(0, len(b64), 64)) + b"\n" + end
                 elif args.kind == "jpx":
                     data = jpx_pdf(data, rng.choice(JPX_DICTS))
                 elif args.kind == "jbig2":

@@ -248,6 +248,50 @@ test "JBIG2 images: no page information, a page smaller than the image, garbage"
     try expectColor(red, r.px(45, 50), 0);
 }
 
+fn readJbig2Fixture(name: []const u8) ![]u8 {
+    var dir = std.Io.Dir.cwd().openDir(testing.io, "tests/fixtures/images/jbig2", .{}) catch return error.SkipZigTest;
+    defer dir.close(testing.io);
+    return dir.readFileAlloc(testing.io, name, testing.allocator, .unlimited);
+}
+
+test "JBIG2 images: the extended template and coloured regions, one bit per pixel" {
+    // T.88's colour extension does not reach PDF: JBIG2Decode gives one
+    // bit per pixel, /ColorSpace or the fill colour of a mask colours it.
+    const gpa = testing.allocator;
+    for ([_][]const u8{ "generic-ext", "colour" }) |name| {
+        var buf: [64]u8 = undefined;
+        const jb2 = try readJbig2Fixture(try std.fmt.bufPrint(&buf, "{s}.jb2", .{name}));
+        defer gpa.free(jb2);
+        const pbm = try readJbig2Fixture(try std.fmt.bufPrint(&buf, "{s}.pbm", .{name}));
+        defer gpa.free(pbm);
+        // P4, width, height, one white space, then the rows.
+        var it = std.mem.tokenizeAny(u8, pbm, " \n");
+        try testing.expectEqualStrings("P4", it.next().?);
+        const w = try std.fmt.parseInt(usize, it.next().?, 10);
+        const h = try std.fmt.parseInt(usize, it.next().?, 10);
+        const stride = (w + 7) / 8;
+        const bits = pbm[pbm.len - stride * h ..];
+        const im = "<</Type/XObject/Subtype/Image/Width {d}/Height {d}/Filter/JBIG2Decode{s}/Length L>>\nstream\n{s}\nendstream";
+        const gray = try std.fmt.allocPrint(gpa, im, .{ w, h, "/ColorSpace/DeviceGray/BitsPerComponent 1", jb2 });
+        defer gpa.free(gray);
+        const mask = try std.fmt.allocPrint(gpa, im, .{ w, h, "/ImageMask true", jb2 });
+        defer gpa.free(mask);
+        const media = try std.fmt.allocPrint(gpa, "[0 0 {d} {d}]", .{ 2 * w, h });
+        defer gpa.free(media);
+        const content = try std.fmt.allocPrint(gpa, "q {d} 0 0 {d} 0 0 cm /Im1 Do Q 0 0 1 rg {d} 0 {d} {d} re f 1 0 0 rg q {d} 0 0 {d} {d} 0 cm /Im2 Do Q", .{ w, h, w, w, h, w, h, w });
+        defer gpa.free(content);
+        var r = try renderPdf(.{ .media = media, .content = content, .resources = "<</XObject<</Im1 5 0 R/Im2 6 0 R>>>>" }, &.{ gray, mask }, .{});
+        defer r.deinit();
+        try testing.expectEqual(0, r.warnings);
+        for (0..h) |y| for (0..w) |x| {
+            const one = bits[y * stride + x / 8] & (@as(u8, 0x80) >> @intCast(x % 8)) != 0;
+            errdefer std.debug.print("{s}: pixel {d},{d}\n", .{ name, x, y });
+            try expectColor(if (one) black else white, r.px(x, y), 0);
+            try expectColor(if (one) red else blue, r.px(w + x, y), 0);
+        };
+    }
+}
+
 fn readJpxFixture(name: []const u8) ![]u8 {
     var dir = std.Io.Dir.cwd().openDir(testing.io, "tests/fixtures/images/jpx", .{}) catch return error.SkipZigTest;
     defer dir.close(testing.io);
@@ -684,4 +728,126 @@ test "rendering intent from ri, ExtGState /RI and image /Intent" {
     try expectColor(.{ 57, 57, 57 }, r.px(87, 75), 1);
     try expectColor(.{ 57, 57, 57 }, r.px(25, 25), 1);
     try expectColor(black, r.px(75, 25), 1);
+}
+
+// Transparency groups (ISO 32000-2 11)
+
+test "an isolated DeviceCMYK group blends inks" {
+    // Multiply of 50% cyan and 50% magenta in a CMYK group is the ink
+    // mixture, drawn on the right for comparison; in RGB it is darker.
+    var r = try renderPdf(.{
+        .content = "/G Do 0.5 0.5 0 0 k 50 0 50 50 re f",
+        .resources = "<</XObject<</G 5 0 R>>>>",
+    }, &.{"<</Type/XObject/Subtype/Form/BBox[0 0 50 100]/Group<</S/Transparency/CS/DeviceCMYK/I true>>/Resources<</ExtGState<</M<</BM/Multiply>>>>>>/Length L>>\nstream\n0.5 0 0 0 k 0 0 50 100 re f /M gs 0 0.5 0 0 k 0 0 50 100 re f\nendstream"}, .{});
+    defer r.deinit();
+    try expectColor(r.px(75, 75), r.px(25, 75), 2);
+}
+
+test "non-isolated groups blend with the page and ignore their /CS" {
+    const group = "/Resources<</ExtGState<</M<</BM/Multiply>>>>>>/Length L>>\nstream\n/M gs 1 0 0 rg 0 0 100 100 re f\nendstream";
+    var r = try renderPdf(.{
+        .content = "0 0 1 rg 0 0 100 100 re f /N Do /I Do",
+        .resources = "<</XObject<</N 5 0 R/I 6 0 R>>>>",
+    }, &.{
+        "<</Type/XObject/Subtype/Form/BBox[0 0 50 100]/Group<</S/Transparency/CS/DeviceCMYK>>" ++ group,
+        "<</Type/XObject/Subtype/Form/BBox[50 0 100 100]/Group<</S/Transparency/I true>>" ++ group,
+    }, .{});
+    defer r.deinit();
+    // Red multiplied with the blue page is black; isolated, red stays red.
+    try expectColor(black, r.px(25, 50), 1);
+    try expectColor(red, r.px(75, 50), 1);
+}
+
+test "a non-isolated group drawn with alpha loses its backdrop" {
+    // Multiply inside, ca 0.5 outside: half of red-times-blue (black) over
+    // the blue page.
+    var r = try renderPdf(.{
+        .content = "0 0 1 rg 0 0 100 100 re f /A gs /N Do",
+        .resources = "<</XObject<</N 5 0 R>>/ExtGState<</A<</ca 0.5>>>>>>",
+    }, &.{"<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency>>/Resources<</ExtGState<</M<</BM/Multiply>>>>>>/Length L>>\nstream\n/M gs 1 0 0 rg 0 0 100 100 re f\nendstream"}, .{});
+    defer r.deinit();
+    try expectColor(.{ 0, 0, 128 }, r.px(50, 50), 1);
+}
+
+test "knockout groups, the alpha source flag and fill-and-stroke knockout" {
+    var r = try renderPdf(.{
+        .content = "/K Do /S Do /A gs 1 0 0 rg 0 0 1 RG 10 w 10 60 30 30 re B",
+        .resources = "<</XObject<</K 5 0 R/S 6 0 R>>/ExtGState<</A<</ca 0.5/CA 0.5>>>>>>",
+    }, &.{
+        // Two red-then-blue fills at ca 0.5: the blue knocks the red out.
+        "<</Type/XObject/Subtype/Form/BBox[0 0 50 50]/Group<</S/Transparency/K true>>/Resources<</ExtGState<</A<</ca 0.5>>>>>>/Length L>>\nstream\n/A gs 1 0 0 rg 0 0 50 50 re f 0 0 1 rg 0 0 50 50 re f\nendstream",
+        // AIS: the 50% constant is shape: half of the red is knocked out
+        // and the blue is opaque where it lands.
+        "<</Type/XObject/Subtype/Form/BBox[50 0 100 50]/Group<</S/Transparency/K true>>/Resources<</ExtGState<</S<</ca 0.5/AIS true>>>>>>/Length L>>\nstream\n1 0 0 rg 50 0 50 50 re f /S gs 0 0 1 rg 50 0 50 50 re f\nendstream",
+    }, .{});
+    defer r.deinit();
+    try expectColor(.{ 127, 127, 255 }, r.px(25, 75), 1);
+    try expectColor(.{ 127, 0, 128 }, r.px(75, 75), 1);
+    // B with ca/CA 0.5: the fill inside, and where the stroke covers the
+    // fill blue alone.
+    try expectColor(.{ 255, 127, 127 }, r.px(25, 25), 1);
+    try expectColor(.{ 127, 127, 255 }, r.px(25, 10), 1);
+}
+
+test "text objects are knockout groups unless /TK is false" {
+    const font = "<</Type/Font/Subtype/Type3/FontBBox[0 0 1000 1000]/FontMatrix[0.001 0 0 0.001 0 0]/CharProcs<</sq 6 0 R>>/Encoding<</Type/Encoding/Differences[97/sq]>>/FirstChar 97/LastChar 97/Widths[1000]>>";
+    var r = try renderPdf(.{
+        // Two overlapping squares (advance 10 of 20) at ca 0.5.
+        .content = "/On gs 0 0 1 rg BT /F1 20 Tf -10 Tc 10 60 Td (aa) Tj ET /Off gs BT /F1 20 Tf -10 Tc 10 10 Td (aa) Tj ET",
+        .resources = "<</Font<</F1 5 0 R>>/ExtGState<</On<</ca 0.5>>/Off<</ca 0.5/TK false>>>>>>",
+    }, &.{ font, "<</Length L>>\nstream\n1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f\nendstream" }, .{});
+    defer r.deinit();
+    try expectColor(.{ 127, 127, 255 }, r.px(25, 30), 1);
+    try expectColor(.{ 63, 63, 255 }, r.px(25, 80), 1);
+}
+
+test "a DeviceCMYK page group composites in CMYK" {
+    // ca 0.5 of CMYK red over the page: half the ink, as drawn on the
+    // right (the page uses transparency, so its /Group applies).
+    var r = try renderPdf(.{
+        .content = "/A gs 0 1 1 0 k 0 0 50 100 re f /O gs 0 0.5 0.5 0 k 50 0 50 100 re f",
+        .resources = "<</ExtGState<</A<</ca 0.5>>/O<</ca 1>>>>>>",
+        .extra = "/Group<</S/Transparency/CS/DeviceCMYK>>",
+    }, &.{}, .{});
+    defer r.deinit();
+    try expectColor(r.px(75, 50), r.px(25, 50), 2);
+}
+
+test "the page group is isolated: blend modes over the empty page" {
+    var r = try renderPdf(.{
+        .content = "/D gs 1 1 1 rg 0 0 100 100 re f",
+        .resources = "<</ExtGState<</D<</BM/Difference>>>>>>",
+    }, &.{}, .{});
+    defer r.deinit();
+    try expectColor(white, r.px(50, 50), 0);
+}
+
+test "soft masks: luminosity in the group's space, /BC and /TR outside the group" {
+    var r = try renderPdf(.{
+        .content = "/M gs 1 0 0 rg 0 0 100 100 re f /T gs 0 0 1 rg 0 0 100 100 re f",
+        .resources = "<</ExtGState<</M<</SMask<</S/Luminosity/G 5 0 R/BC[0 0 0 0]>>>>/T<</SMask<</S/Luminosity/G 6 0 R/TR 7 0 R>>>>>>>>",
+    }, &.{
+        // 50% black ink in a CMYK group: luminosity 0.5; outside the
+        // group's box BC (no ink) gives 1.
+        "<</Type/XObject/Subtype/Form/BBox[0 50 50 100]/Group<</S/Transparency/CS/DeviceCMYK>>/Length L>>\nstream\n0 0 0 0.5 k 0 50 50 50 re f\nendstream",
+        // A gray group, transfer function 1 - x: inside 1 - 1 = 0, outside
+        // the default black backdrop gives 1 - 0 = 1.
+        "<</Type/XObject/Subtype/Form/BBox[50 0 100 50]/Group<</S/Transparency/CS/DeviceGray>>/Length L>>\nstream\n1 g 50 0 50 50 re f\nendstream",
+        "<</FunctionType 2/Domain[0 1]/C0[1]/C1[0]/N 1>>",
+    }, .{});
+    defer r.deinit();
+    // Top left: red at 0.5 over white, then blue at full (outside the
+    // second group's box).
+    try expectColor(blue, r.px(25, 25), 1);
+    // Bottom right: red outside the first group (BC: 1), blue masked out.
+    try expectColor(red, r.px(75, 75), 1);
+}
+
+test "luminosity of a DeviceCMYK mask group with ink" {
+    var r = try renderPdf(.{
+        .content = "/M gs 0 0 0 rg 0 0 100 100 re f",
+        .resources = "<</ExtGState<</M<</SMask<</S/Luminosity/G 5 0 R/BC[0 0 0 0]>>>>>>>>",
+    }, &.{"<</Type/XObject/Subtype/Form/BBox[0 0 100 100]/Group<</S/Transparency/CS/DeviceCMYK>>/Length L>>\nstream\n0 0 0 0.5 k 0 0 100 100 re f\nendstream"}, .{});
+    defer r.deinit();
+    try expectColor(.{ 127, 127, 127 }, r.px(50, 50), 1);
 }

@@ -34,8 +34,17 @@ jpx             8     *         skip      skip
 # smooths the edges.
 jbig2           *     gs        2.5       1.5
 jbig2           *     pdftoppm  6         4
-# Knockout groups: gs implements them, pdftools and poppler don't.
-transparency    5     gs        12        9
+# Knockout groups: poppler doesn't implement them.
+transparency    5     pdftoppm  10        8
+# Transparency groups (scripts/make_transparency_fixtures.py). Against gs
+# most of the difference is the DeviceCMYK conversion (pdftools' model
+# against gs's default CMYK profile); page 5 has a knockout group with the
+# alpha source flag set, which gs ignores. poppler blends every group in
+# RGB and has no knockout or text knockout; page 7 uses CIE, ICC and CMYK
+# group spaces throughout.
+transparency-groups  *  gs        5.5       2
+transparency-groups  *  pdftoppm  7         5
+transparency-groups  7  pdftoppm  13        12
 # pdftoppm ignores /UserUnit.
 pages           6     pdftoppm  skip      skip
 # ICC fixtures (scripts/make_icc_fixtures.py). Page 5: Ghostscript draws

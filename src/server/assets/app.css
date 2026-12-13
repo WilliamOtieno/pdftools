@@ -28,6 +28,14 @@
   --warn-text: #92400e;
   --warn-bg: #fffbeb;
   --warn-border: #fde68a;
+  /* Signature verdicts. */
+  --ok-text: #166534;
+  --ok-bg: #f0fdf4;
+  --ok-border: #bbf7d0;
+  --bad-text: #991b1b;
+  --bad-bg: #fef2f2;
+  --bad-border: #fecaca;
+  --caution: #d97706;
   --toast-bg: #1f2937;
   --toast-text: #ffffff;
   --toast-error: #b91c1c;
@@ -96,6 +104,12 @@
   --warn-text: #fcd34d;
   --warn-bg: #2a2210;
   --warn-border: #5c4a1a;
+  --ok-text: #86efac;
+  --ok-bg: #12261a;
+  --ok-border: #24502f;
+  --bad-text: #fca5a5;
+  --bad-bg: #2c1515;
+  --bad-border: #5f2626;
   --toast-bg: #2b3039;
   --toast-text: #f3f4f6;
   --backdrop: rgb(0 0 0 / 0.6);
@@ -343,6 +357,66 @@ body:not(.has-doc) #sidebar > *, body:not(.has-doc) #panel { visibility: hidden;
   --user-unit: 1;
 }
 .page > canvas { display: block; position: absolute; left: 0; top: 0; }
+
+/* XFA form pages drawn by PDF.js's XFA layer (xfaview.js): its HTML,
+   positioned and flowed with these rules. */
+.xfaPageLayer { position: absolute; inset: 0; z-index: 6; overflow: hidden; background: #fff; color: #000; }
+.xfaLayer { position: absolute; top: 0; left: 0; transform-origin: 0 0; text-align: initial; line-height: 1.2; }
+.xfaLayer * {
+  color: inherit;
+  font: inherit;
+  font-kerning: inherit;
+  letter-spacing: -0.01px;
+  text-align: inherit;
+  text-decoration: inherit;
+  box-sizing: border-box;
+  background-color: transparent;
+  padding: 0;
+  margin: 0;
+  pointer-events: auto;
+  line-height: inherit;
+}
+.xfaLayer div, .xfaLayer svg, .xfaLayer svg * { pointer-events: none; }
+.xfaLayer a { color: #0645ad; }
+.xfaFont { color: #000; font-weight: normal; font-kerning: none; font-size: 10px; font-style: normal; letter-spacing: 0; text-decoration: none; vertical-align: 0; }
+.xfaPage { position: relative; overflow: hidden; }
+.xfaContentarea { overflow: visible; }
+.xfaCaption { overflow: hidden; flex: 0 0 auto; }
+.xfaCaptionForCheckButton { overflow: hidden; flex: 1 1 auto; }
+.xfaLabel { width: 100%; height: 100%; }
+.xfaLeft { display: flex; flex-direction: row; align-items: center; }
+.xfaRight { display: flex; flex-direction: row-reverse; align-items: center; }
+.xfaTop { display: flex; flex-direction: column; align-items: flex-start; }
+.xfaBottom { display: flex; flex-direction: column-reverse; align-items: flex-start; }
+:is(.xfaLeft, .xfaRight) > :is(.xfaCaption, .xfaCaptionForCheckButton) { max-height: 100%; }
+:is(.xfaTop, .xfaBottom) > :is(.xfaCaption, .xfaCaptionForCheckButton) { width: 100%; }
+.xfaBorder { position: absolute; background-color: transparent; pointer-events: none; }
+.xfaWrapped { width: 100%; height: 100%; }
+/* Scoped to .xfaLayer so these outrank the panel's input[type='text']
+   rule (0,1,1), whose dark-theme background, padding, minimum height and
+   rounded corners would otherwise land on the form's fields. */
+.xfaLayer :is(.xfaTextfield, .xfaSelect) { width: 100%; height: 100%; min-height: 0; flex: 1 1 auto; border: none; border-radius: 0; padding: 0; resize: none; background: rgb(0 54 255 / 0.08); }
+.xfaLayer .xfaSelect { padding-inline: 2px; }
+:is(.xfaTop, .xfaBottom) > :is(.xfaTextfield, .xfaSelect) { flex: 0 1 auto; }
+.xfaLayer :is(.xfaTextfield, .xfaSelect):focus { background: transparent; outline: 1.5px solid var(--accent, #2f6fde); outline-offset: -1px; }
+:is(.xfaCheckbox, .xfaRadio):focus { outline: 1.5px solid var(--accent, #2f6fde); }
+.xfaButton { width: 100%; height: 100%; border: none; text-align: center; cursor: pointer; }
+.xfaButton:disabled { cursor: default; }
+.xfaLink { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+.xfaCheckbox, .xfaRadio { width: 100%; height: 100%; flex: 0 0 auto; border: none; }
+.xfaRich { white-space: pre-wrap; width: 100%; height: 100%; }
+.xfaImage { width: 100%; height: 100%; object-position: left top; object-fit: contain; }
+.xfaLrTb, .xfaRlTb, .xfaTb, .xfaTable { display: flex; flex-direction: column; align-items: stretch; }
+.xfaLr { display: flex; flex-direction: row; align-items: stretch; }
+.xfaRl { display: flex; flex-direction: row-reverse; align-items: stretch; }
+.xfaTb > div { justify-content: left; }
+.xfaPosition, .xfaArea { position: relative; }
+.xfaValignMiddle { display: flex; align-items: center; }
+.xfaTable .xfaRow { display: flex; flex-direction: row; align-items: stretch; }
+.xfaTable .xfaRlRow { display: flex; flex-direction: row-reverse; align-items: stretch; flex: 1; }
+.xfaTable .xfaRlRow > div { flex: 1; }
+:is(.xfaNonInteractive, .xfaDisabled, .xfaReadOnly) :is(input, textarea) { background: initial; }
+.xfaLayer :disabled { background: transparent; }
 .annotLayer, .formLayer, .overlay { position: absolute; inset: 0; pointer-events: none; }
 .annotLayer { z-index: 2; }
 .formLayer { z-index: 3; }
@@ -446,10 +520,13 @@ body[data-tool='content'] .contentLayer { pointer-events: auto; touch-action: no
 .content-bar .content-size { display: flex; align-items: center; gap: 2px; padding: 0 4px; background: var(--paper); color: var(--page-ink); border-radius: 4px; box-shadow: var(--shadow); font-size: 12px; }
 .content-bar input[type='number'] { width: 52px; padding: 2px 3px; }
 .content-bar input[type='color'] { width: 30px; height: 26px; padding: 1px; border-radius: 4px; box-shadow: var(--shadow); }
-.content-input {
+/* Scoped to the layer so the panel's input[type='text'] rule (dark surface,
+   padding, min-height) does not apply to the box drawn over the page. */
+.contentLayer .content-input {
   position: absolute;
   margin: 0;
   padding: 0 2px;
+  min-height: 0;
   border: 1.5px dashed var(--sel);
   border-radius: 2px;
   background: var(--paper);
@@ -499,6 +576,14 @@ select.form-input option { background: var(--paper); color: var(--page-ink); }
 .formLayer textarea.form-input { resize: none; padding: 2px 3px; line-height: 1.15; }
 .formLayer input[type='checkbox'].form-input, .formLayer input[type='radio'].form-input { accent-color: var(--sel); background: none; border: none; }
 .formLayer .sig-field { font-size: 12px; color: var(--sel); cursor: pointer; border-style: dashed; }
+/* An XFA button: its own appearance shows through. */
+.formLayer .xfa-button { background: transparent; border-color: transparent; cursor: pointer; }
+.formLayer .xfa-button:hover { border-color: var(--sel-line); background: var(--accent-soft); }
+/* A push button: the page draws it, the input only takes the clicks. */
+.formLayer .push-field, .formLayer .push-field:focus { background: transparent; border-color: transparent; cursor: pointer; }
+.formLayer .push-field:hover { border-color: var(--sel-line); }
+.formLayer .push-field:active { background: color-mix(in srgb, var(--sel) 18%, transparent); }
+.modal .script-message { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* PDF.js text layer (from pdfjs-dist web/pdf_viewer.css) */
 .textLayer {
@@ -668,6 +753,8 @@ body[data-tool='prepare'] .viewer-inner { padding-top: 66px; }
 .field-item input[type='text'], .field-item textarea, .field-item select { width: 100%; }
 .field-item.selected { background: var(--accent-soft); margin: 0 -8px; padding: 6px 8px 10px; border-radius: 6px; }
 .field-head { display: flex; align-items: center; gap: 6px; }
+.xfa-group { margin: 8px 0 0; font-size: 12px; color: var(--muted); font-weight: 600; overflow-wrap: anywhere; }
+.xfa-label { font-size: 12px; color: var(--muted); }
 .field-name { font-weight: 600; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
 .field-name:hover { color: var(--accent); }
 .row-actions.center { justify-content: center; }
@@ -700,6 +787,68 @@ body[data-tool='prepare'] .viewer-inner { padding-top: 66px; }
 .comment-text { margin-top: 2px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .comment .icon-btn { visibility: hidden; min-width: 26px; height: 26px; }
 .comment:hover .icon-btn { visibility: visible; }
+
+/* Signatures tab. With six tabs, each takes the width of its label (all
+   fit at the default panel width); labels shorten rather than overflow. */
+/* Six tabs: labels while they fit, else icons (the label stays the tooltip
+   and the accessible name). */
+.tabs.many { container-type: inline-size; column-gap: 4px; }
+.tabs.many .tab { flex: 1 1 auto; min-width: 0; padding: 8px 4px 6px; }
+.tabs.many .tab > span:not([class]) { white-space: nowrap; }
+@container (max-width: 400px) {
+  .tabs.many .tab { padding: 9px 2px 8px; }
+  .tabs.many .tab > span:not([class]) { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .tabs.many .tab .icon svg { width: 20px; height: 20px; }
+  .tabs.many .badge { right: auto; left: calc(50% + 4px); top: 2px; }
+}
+.sig-notice { border: 1px solid var(--accent-border); background: var(--accent-soft); border-radius: 6px; padding: 8px 10px; margin-bottom: 10px; font-size: 12px; }
+.sig-notice.warn { color: var(--warn-text); background: var(--warn-bg); border-color: var(--warn-border); }
+.sig-summary { display: flex; gap: 10px; align-items: center; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface-2); }
+.sig-summary-icon { flex: none; }
+.sig-summary-icon svg { width: 24px; height: 24px; }
+.sig-summary.valid { color: var(--ok-text); background: var(--ok-bg); border-color: var(--ok-border); }
+.sig-summary.invalid { color: var(--bad-text); background: var(--bad-bg); border-color: var(--bad-border); }
+.sig-summary.unknown { color: var(--warn-text); background: var(--warn-bg); border-color: var(--warn-border); }
+.sig-summary .muted { color: inherit; opacity: 0.8; }
+.sig-card { border: 1px solid var(--border); border-left-width: 3px; border-radius: var(--radius); padding: 8px 10px 4px; margin-bottom: 12px; background: var(--surface); }
+.sig-card.valid { border-left-color: var(--ok); }
+.sig-card.invalid { border-left-color: var(--danger); }
+.sig-card.unknown { border-left-color: var(--warn-border); }
+.sig-head { display: flex; align-items: center; gap: 6px; width: 100%; padding: 2px 0; border: none; background: none; cursor: pointer; text-align: left; }
+.sig-head:hover .sig-field { color: var(--accent); }
+.sig-head:focus-visible, .sig-details summary:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 2px; border-radius: 4px; }
+.sig-field { flex: 1; min-width: 0; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sig-pill { flex: none; font-size: 10px; font-weight: 600; padding: 1px 7px; border-radius: 8px; border: 1px solid var(--border); background: var(--chip); color: var(--muted); }
+.sig-pill.valid { color: var(--ok-text); background: var(--ok-bg); border-color: var(--ok-border); }
+.sig-pill.invalid { color: var(--bad-text); background: var(--bad-bg); border-color: var(--bad-border); }
+.sig-pill.unknown { color: var(--warn-text); background: var(--warn-bg); border-color: var(--warn-border); }
+.sig-who { margin: 4px 0 6px; overflow-wrap: anywhere; }
+.sig-reasons { margin: 0 0 8px; padding: 6px 8px 6px 22px; border-radius: 6px; font-size: 12px; overflow-wrap: anywhere; }
+.sig-reasons.invalid { color: var(--bad-text); background: var(--bad-bg); }
+.sig-reasons.unknown { color: var(--warn-text); background: var(--warn-bg); }
+.sig-reasons.remarks { color: var(--muted); background: var(--surface-2); }
+/* One label column for every card, so the cards line up. */
+.sig-facts { font-size: 12px; margin: 0 0 8px; grid-template-columns: 88px minmax(0, 1fr); }
+.sig-facts dt { overflow-wrap: anywhere; }
+.sig-sub { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 8px 0 4px; }
+.sig-changes { margin: 0 0 8px; padding-left: 18px; font-size: 12px; overflow-wrap: anywhere; }
+.sig-changes li.not-permitted { color: var(--bad-text); font-weight: 600; }
+.sig-checks { list-style: none; margin: 0 0 8px; padding: 0; font-size: 12px; }
+.sig-checks li { display: grid; grid-template-columns: 10px 72px 1fr; gap: 6px; align-items: baseline; padding: 2px 0; line-height: 16px; overflow-wrap: anywhere; }
+.sig-check-label { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+/* On the first line of its row: (line height - dot) / 2. */
+.sig-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); align-self: start; margin-top: 4px; }
+.sig-dot.ok { background: var(--ok); }
+.sig-dot.warning { background: var(--caution); }
+.sig-dot.failed { background: var(--danger); }
+.sig-details { margin: 4px 0 6px; font-size: 12px; }
+.sig-details summary { cursor: pointer; color: var(--accent); padding: 2px 0; }
+.sig-details[open] summary { margin-bottom: 6px; }
+.sig-chain { margin: 0 0 8px; padding-left: 20px; overflow-wrap: anywhere; }
+.sig-chain li { padding: 2px 0; }
+.sig-flash { position: absolute; z-index: 5; pointer-events: none; border: 2px solid var(--sel); background: var(--sel-fill); border-radius: 3px; animation: sig-flash 1.8s ease-out forwards; }
+@keyframes sig-flash { 0%, 60% { opacity: 1; } 100% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .sig-flash { animation-duration: 2.2s; animation-timing-function: steps(1, end); } }
 
 /* Statusbar */
 #statusbar {
@@ -762,6 +911,26 @@ body[data-tool='prepare'] .viewer-inner { padding-top: 66px; }
 fieldset.enc { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px 2px; margin: 0; }
 fieldset.enc:disabled { opacity: 0.5; }
 .perm-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 12px; }
+fieldset.sign-group { border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px 2px; margin: 0; }
+fieldset.sign-group legend { padding: 0 4px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.sign-form .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; }
+.sign-form .hint { margin: 0 0 8px; }
+.sign-form .hint .icon svg { width: 13px; height: 13px; vertical-align: -2px; }
+.sign-form input[type='url'], .sign-form input[type='number'] { border: 1px solid var(--border); border-radius: 6px; background: var(--surface); padding: 5px 8px; min-height: 30px; }
+.file-pick { display: flex; align-items: center; gap: 8px; min-height: 30px; min-width: 0; }
+.file-pick .btn { flex: none; }
+.file-pick .file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.file-pick .file-name.empty { color: var(--muted); }
+.file-pick .file-clear { flex: none; min-width: 24px; height: 24px; }
+.file-pick .file-native { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; overflow: hidden; }
+.sign-draw { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.sign-draw .hint { margin: 0; }
+.sign-preview-wrap { display: flex; justify-content: center; padding: 8px; margin-bottom: 6px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; }
+.sign-preview { display: block; outline: 1px dashed var(--sel); box-shadow: var(--shadow); }
+body.picking-box .overlay { pointer-events: auto; cursor: crosshair; touch-action: none; }
+.drag-preview.pick { border-style: solid; }
+.form-error { color: var(--bad-text); background: var(--bad-bg); border: 1px solid var(--bad-border); border-radius: 6px; padding: 8px 10px; overflow-wrap: anywhere; }
+.form-progress { color: var(--muted); padding: 4px 2px; }
 .sig-pad { display: block; border: 1px solid var(--border); border-radius: 8px; background: var(--paper); touch-action: none; cursor: crosshair; margin: 10px 0 8px; max-width: 100%; }
 .sig-pane { min-height: 260px; padding-top: 6px; }
 .sig-tools { display: flex; align-items: center; gap: 12px; margin: 8px 0; }
