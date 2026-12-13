@@ -175,7 +175,8 @@ CONVERT_BIN=/usr/local/bin/pdftools</pre>
             <tr><td><code>dump_data_annots</code></td><td>annotations</td></tr>
             <tr><td><code>update_info</code>, <code>update_info_utf8</code></td><td>a file in dump_data format (or <code>-</code>) with new metadata</td></tr>
             <tr><td><code>attach_files</code></td><td>files to embed, optionally followed by <code>to_page N</code></td></tr>
-            <tr><td><code>unpack_files</code></td><td>writes the attachments into the <code>output</code> directory (default <code>.</code>)</td></tr>
+            <tr><td><code>unpack_files</code></td><td>writes the attachments into the <code>output</code> directory (default <code>.</code>);
+              a file that exists there already is not replaced, and then nothing is written, unless <code>dont_ask</code> is given</td></tr>
           </tbody>
         </table>
         <p>Options: <code>output</code>, <code>input_pw</code> (in input order, or <code>H=pw</code>),
@@ -185,8 +186,9 @@ CONVERT_BIN=/usr/local/bin/pdftools</pre>
           <code>CopyContents</code>, <code>ScreenReaders</code>, <code>ModifyAnnotations</code>, <code>FillIn</code>,
           <code>AllFeatures</code>), <code>flatten</code>, <code>need_appearances</code>, <code>compress</code>,
           <code>uncompress</code>, <code>keep_first_id</code>, <code>keep_final_id</code>, <code>drop_xfa</code>,
-          <code>drop_xmp</code>, <code>verbose</code>. <code>replacement_font</code>, <code>dont_ask</code> and
-          <code>do_ask</code> are accepted and ignored. <code>fragments &lt;dir&gt;</code> (or
+          <code>drop_xmp</code>, <code>verbose</code>, <code>dont_ask</code> (lets <code>unpack_files</code>
+          replace existing files) and <code>do_ask</code> (the default). <code>replacement_font</code> is
+          accepted and ignored. <code>fragments &lt;dir&gt;</code> (or
           <code>--fragments &lt;dir&gt;</code>), a pdftools addition, reads the XFA template fragments of the
           forms under that directory instead of each PDF's own (see <a href="#xfa-prototypes">fragments</a>). As in pdftk, a password without an <code>encrypt_*</code>
           keyword uses 128-bit RC4, and <code>allow</code> defaults to no permissions.</p>

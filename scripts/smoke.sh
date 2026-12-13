@@ -441,6 +441,23 @@ grep -q '<Name>Ada Lovelace</Name>' <<< "$("$bin" xfa export "$out/hybrid_pdftk.
 if "$bin" xfa export "$out/hybrid_pdftk_drop.pdf" > /dev/null 2>&1; then fail "pdftk drop_xfa: XFA kept"; fi
 echo "ok   pdftk fill_form (XFA)"
 
+# Unpacking never replaces a file unless asked to (--force, pdftk's
+# dont_ask); a refused unpack writes nothing.
+mkdir -p "$out/att" "$out/unpacked"
+printf 'attached\n' > "$out/att/.bashrc"
+printf 'notes\n' > "$out/att/notes.txt"
+"$bin" attach "$letter" "$out/att/.bashrc" "$out/att/notes.txt" -o "$out/dotfile.pdf"
+printf '# mine\n' > "$out/unpacked/.bashrc"
+if "$bin" unpack "$out/dotfile.pdf" -d "$out/unpacked" 2> "$out/unpack.log"; then fail "unpack: replaced an existing file"; fi
+grep -q 'exists already' "$out/unpack.log" || fail "unpack: no error for an existing file"
+expect "unpack keeps existing files" "# mine|no" "$(tr -d '\r' < "$out/unpacked/.bashrc")|$([ -e "$out/unpacked/notes.txt" ] && echo yes || echo no)"
+if "$bin" "$out/dotfile.pdf" unpack_files output "$out/unpacked" 2> /dev/null; then fail "pdftk unpack_files: replaced an existing file"; fi
+"$bin" "$out/dotfile.pdf" unpack_files output "$out/unpacked" dont_ask
+expect "pdftk unpack_files dont_ask" "attached" "$(tr -d '\r' < "$out/unpacked/.bashrc")"
+printf '# mine\n' > "$out/unpacked/.bashrc"
+"$bin" unpack "$out/dotfile.pdf" -d "$out/unpacked" --force > /dev/null
+expect "unpack --force" "attached|notes" "$(tr -d '\r' < "$out/unpacked/.bashrc")|$(tr -d '\r' < "$out/unpacked/notes.txt")"
+
 # convert command lines
 "$bin" - -alpha off pdf:- < "$fx/images/go/go_rgba.png" > "$out/sig.pdf"
 expect "convert stdin" 1 "$(pages "$out/sig.pdf")"

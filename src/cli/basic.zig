@@ -39,7 +39,13 @@ pub const meta_usage =
 pub const attach_usage =
     \\usage: pdftools attach <in.pdf> <file...> -o out.pdf [--page N] [--description TEXT]
 ;
-pub const unpack_usage = "usage: pdftools unpack <in.pdf> [-d dir] [--list]";
+pub const unpack_usage =
+    \\usage: pdftools unpack <in.pdf> [-d dir] [--list] [--force] [--password PW]
+    \\  writes the attached files into dir (default: the current directory) under their
+    \\  own names, without their folders; --list only lists them. A file that exists
+    \\  already is not replaced (nothing is written then) unless --force (-f) is given;
+    \\  a symlink in the way is replaced, never written through
+;
 pub const compress_usage = "usage: pdftools compress <in.pdf> -o out.pdf";
 pub const uncompress_usage = "usage: pdftools uncompress <in.pdf> -o out.pdf";
 pub const encrypt_usage =
@@ -440,6 +446,7 @@ pub fn runUnpack(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var dir: []const u8 = ".";
     var password: ?[]const u8 = null;
     var list_only = false;
+    var force = false;
     while (try a.nextFlag(ctx.arena)) |f| {
         if (common.eql(f, "-d") or common.eql(f, "--dir")) {
             dir = try a.value(ctx, f);
@@ -447,27 +454,26 @@ pub fn runUnpack(ctx: *Ctx, args: []const []const u8) anyerror!void {
             password = try a.value(ctx, f);
         } else if (common.eql(f, "--list") or common.eql(f, "-l")) {
             list_only = true;
+        } else if (common.eql(f, "--force") or common.eql(f, "-f")) {
+            force = true;
         } else return ctx.fail("unpack: unknown option {s}", .{f});
     }
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{unpack_usage});
     const doc = try ctx.openPdf(a.positional.items[0], password);
     defer doc.deinit();
     const atts = try pdf.attach.list(doc, ctx.arena);
-    for (atts) |att| {
-        // Never let an embedded name escape the target directory.
-        const name = (try pdf.attach.safeFileName(ctx.arena, att.name)) orelse continue;
-        if (list_only) {
+    if (atts.len == 0) ctx.warn("no attachments found", .{});
+    if (list_only) {
+        for (atts) |att| {
+            const name = (try pdf.attach.safeFileName(ctx.arena, att.name)) orelse continue;
             try ctx.stdout.print("{s}\t{d} bytes", .{ name, att.data.len });
             if (att.page) |p| try ctx.stdout.print("\tpage {d}", .{p + 1});
             if (att.description.len > 0) try ctx.stdout.print("\t{s}", .{att.description});
             try ctx.stdout.writeByte('\n');
-            continue;
         }
-        const path = try std.fs.path.join(ctx.arena, &.{ dir, name });
-        try ctx.writeExtracted(path, att.data);
-        try ctx.stdout.print("{s}\n", .{path});
+        return;
     }
-    if (atts.len == 0) ctx.warn("no attachments found", .{});
+    for (try common.extractAttachments(ctx, atts, dir, force, "--force")) |path| try ctx.stdout.print("{s}\n", .{path});
 }
 
 // encrypt / decrypt

@@ -135,10 +135,11 @@ pub const Ctx = struct {
             return ctx.fail("cannot write '{s}': {s}", .{ path, @errorName(err) });
     }
 
-    /// Write a file named by the input document (an attachment): an
-    /// existing file is replaced, but a symlink planted at `path` is
-    /// replaced too rather than written through.
-    pub fn writeExtracted(ctx: *Ctx, path: []const u8, bytes: []const u8) !void {
+    /// Write a file named by the input document (an attachment) where
+    /// nothing exists yet. Something at `path` is an error that names
+    /// `force_option`, unless `force`: then it is replaced. Either way a
+    /// symlink at `path` is replaced, never written through.
+    pub fn writeExtracted(ctx: *Ctx, path: []const u8, bytes: []const u8, force: bool, force_option: []const u8) !void {
         const cwd = Io.Dir.cwd();
         const opts: Io.Dir.WriteFileOptions = .{
             .sub_path = path,
@@ -147,11 +148,24 @@ pub const Ctx = struct {
         };
         cwd.writeFile(ctx.io, opts) catch |err| switch (err) {
             error.PathAlreadyExists => {
+                if (!force) return ctx.existsError(path, force_option);
                 cwd.deleteFile(ctx.io, path) catch |e| return ctx.fail("cannot replace '{s}': {s}", .{ path, @errorName(e) });
                 cwd.writeFile(ctx.io, opts) catch |e| return ctx.fail("cannot write '{s}': {s}", .{ path, @errorName(e) });
             },
             else => return ctx.fail("cannot write '{s}': {s}", .{ path, @errorName(err) }),
         };
+    }
+
+    /// Fails, naming `force_option`, when something (a file, a directory,
+    /// a symlink) exists at `path`: checked for every file before any is
+    /// written.
+    pub fn checkAbsent(ctx: *Ctx, path: []const u8, force_option: []const u8) !void {
+        _ = Io.Dir.cwd().statFile(ctx.io, path, .{ .follow_symlinks = false }) catch return;
+        return ctx.existsError(path, force_option);
+    }
+
+    fn existsError(ctx: *Ctx, path: []const u8, force_option: []const u8) error{CommandFailed} {
+        return ctx.fail("'{s}' exists already and was left as it is; {s} replaces it", .{ printable(ctx.arena, path), force_option });
     }
 
     pub fn openPdf(ctx: *Ctx, path: []const u8, password: ?[]const u8) !*pdf.Document {
@@ -220,6 +234,31 @@ pub const Ctx = struct {
         return ctx.environ.get(name);
     }
 };
+
+/// Write `atts` into `dir` under their file names (those that would leave
+/// it are skipped); returns the paths written. A file that exists already
+/// is an error naming `force_option` (checked for all of them before any
+/// is written), unless `force`: then it is replaced.
+pub fn extractAttachments(ctx: *Ctx, atts: []const pdf.attach.Attachment, dir: []const u8, force: bool, force_option: []const u8) ![]const []const u8 {
+    var paths: std.ArrayList([]const u8) = .empty;
+    for (atts) |att| {
+        // Never let an embedded name escape the target directory.
+        const name = (try pdf.attach.safeFileName(ctx.arena, att.name)) orelse {
+            try paths.append(ctx.arena, "");
+            continue;
+        };
+        const path = try std.fs.path.join(ctx.arena, &.{ dir, name });
+        if (!force) try ctx.checkAbsent(path, force_option);
+        try paths.append(ctx.arena, path);
+    }
+    var written: std.ArrayList([]const u8) = .empty;
+    for (atts, paths.items) |att, path| {
+        if (path.len == 0) continue;
+        try ctx.writeExtracted(path, att.data, force, force_option);
+        try written.append(ctx.arena, path);
+    }
+    return written.items;
+}
 
 /// Where the template fragments of a PDF read from `pdf_path` (null:
 /// stdin or an upload) come from: the fragment root (`--fragments DIR`,
@@ -578,4 +617,42 @@ test "readInput: an encrypted or private input narrows the output permissions" {
     try std.testing.expectEqual(@as(u32, 0o660), ctx.out_mode);
     ctx.narrowMode(0o604);
     try std.testing.expectEqual(@as(u32, 0o600), ctx.out_mode);
+}
+
+test "writeExtracted: an existing file is kept unless forced; symlinks are not followed" {
+    if (!file_modes) return error.SkipZigTest;
+    const t = std.testing;
+    var tc: TestCtx = undefined;
+    tc.init();
+    defer tc.deinit();
+    const ctx = &tc.ctx;
+    const a = ctx.arena;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try testDirPath(a, &tmp);
+    const rc = try std.fs.path.join(a, &.{ root, ".bashrc" });
+
+    try tmp.dir.writeFile(io, .{ .sub_path = ".bashrc", .data = "# mine" });
+    try t.expectError(error.CommandFailed, ctx.checkAbsent(rc, "--force"));
+    try t.expectError(error.CommandFailed, ctx.writeExtracted(rc, "evil", false, "--force"));
+    try t.expect(std.mem.indexOf(u8, tc.errors(), "--force") != null);
+    try t.expectEqualStrings("# mine", try tmp.dir.readFileAlloc(io, ".bashrc", a, .limited(64)));
+    try ctx.writeExtracted(rc, "forced", true, "--force");
+    try t.expectEqualStrings("forced", try tmp.dir.readFileAlloc(io, ".bashrc", a, .limited(64)));
+
+    // A planted symlink: refused, and replaced (not written through) when forced.
+    try tmp.dir.writeFile(io, .{ .sub_path = "target", .data = "keep" });
+    try tmp.dir.symLink(io, "target", "link", .{});
+    const link = try std.fs.path.join(a, &.{ root, "link" });
+    try t.expectError(error.CommandFailed, ctx.checkAbsent(link, "--force"));
+    try t.expectError(error.CommandFailed, ctx.writeExtracted(link, "x", false, "--force"));
+    try ctx.writeExtracted(link, "x", true, "--force");
+    try t.expectEqualStrings("keep", try tmp.dir.readFileAlloc(io, "target", a, .limited(64)));
+    try t.expectEqual(Io.File.Kind.file, (try tmp.dir.statFile(io, "link", .{ .follow_symlinks = false })).kind);
+
+    // Nothing there: written.
+    const fresh = try std.fs.path.join(a, &.{ root, "fresh.txt" });
+    try ctx.checkAbsent(fresh, "--force");
+    try ctx.writeExtracted(fresh, "data", false, "--force");
 }

@@ -18,7 +18,7 @@ pub const usage =
     \\           [allow <perms...>] [owner_pw <pw>] [user_pw <pw>]
     \\           [flatten] [need_appearances] [compress | uncompress]
     \\           [keep_first_id | keep_final_id] [drop_xfa] [drop_xmp] [verbose]
-    \\           [fragments <dir>]
+    \\           [dont_ask | do_ask] [fragments <dir>]
     \\
     \\operations: cat, shuffle, burst, rotate, generate_fdf, fill_form,
     \\  background, multibackground, stamp, multistamp, dump_data, dump_data_utf8,
@@ -27,6 +27,9 @@ pub const usage =
     \\
     \\page ranges: [handle][begin[-end[even|odd]]][north|south|east|west|left|right|down][~excl]
     \\  e.g. 1-5  A  B3-end  1-endodd  r1  5-1  A2east  1-end~3-5
+    \\
+    \\unpack_files: a file that exists already in the output directory is not replaced
+    \\  (nothing is written then) unless dont_ask is given
     \\
     \\fragments <dir> (or --fragments <dir>; a pdftools addition): read the XFA
     \\  template fragments the forms name (usehref="lib.xdp#...") under <dir>
@@ -82,6 +85,8 @@ const Command = struct {
     drop_xfa: bool = false,
     drop_xmp: bool = false,
     verbose: bool = false,
+    /// dont_ask: unpack_files replaces existing files.
+    dont_ask: bool = false,
     /// `fragments DIR`: where XFA template fragments are read.
     fragments: ?[]const u8 = null,
 };
@@ -189,8 +194,10 @@ fn parse(ctx: *Ctx, args: []const []const u8) !Command {
             if (i >= args.len) return ctx.fail("missing directory after '{s}'", .{kw});
             cmd.fragments = args[i];
             i += 1;
-        } else if (common.eql(kw, "dont_ask") or common.eql(kw, "do_ask")) {
-            // never prompts
+        } else if (common.eql(kw, "dont_ask")) {
+            cmd.dont_ask = true;
+        } else if (common.eql(kw, "do_ask")) {
+            cmd.dont_ask = false;
         } else {
             return ctx.fail("unexpected argument '{s}'", .{kw});
         }
@@ -418,12 +425,9 @@ fn execute(ctx: *Ctx, cmd: *Command) !void {
     if (common.eql(op, "unpack_files")) {
         const dir = cmd.output orelse ".";
         const atts = try pdf.attach.list(first, ctx.arena);
-        for (atts) |att| {
-            const name = (try pdf.attach.safeFileName(ctx.arena, att.name)) orelse continue;
-            const path = try std.fs.path.join(ctx.arena, &.{ dir, name });
-            try ctx.writeExtracted(path, att.data);
-            if (cmd.verbose) try ctx.stdout.print("unpacked {s}\n", .{path});
-        }
+        // As pdftk, dont_ask lets existing files be replaced.
+        const written = try common.extractAttachments(ctx, atts, dir, cmd.dont_ask, "dont_ask");
+        if (cmd.verbose) for (written) |path| try ctx.stdout.print("unpacked {s}\n", .{path});
         return;
     }
     return ctx.fail("operation '{s}' is not supported", .{op});
@@ -622,6 +626,42 @@ test "formatPattern" {
     const v = try formatPattern(a, "%999999999x.pdf", 1);
     defer a.free(v);
     try std.testing.expectEqualStrings("%999999999x.pdf", v);
+}
+
+test "unpack_files keeps existing files unless dont_ask" {
+    const t = std.testing;
+    var tc: common.TestCtx = undefined;
+    tc.init();
+    defer tc.deinit();
+    const ctx = &tc.ctx;
+    const a = ctx.arena;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try a.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
+
+    const base = try pdf.document.buildTestPdf(t.allocator, 1);
+    defer t.allocator.free(base);
+    const doc = try Document.open(t.allocator, base, .{});
+    defer doc.deinit();
+    try pdf.attach.add(doc, ".bashrc", "evil", .{});
+    try pdf.attach.add(doc, "notes.txt", "notes", .{});
+    const bytes = try pdf.writer.saveToBytes(doc, t.allocator, .{});
+    defer t.allocator.free(bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.pdf", .data = bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".bashrc", .data = "# mine" });
+    const in = try std.fs.path.join(a, &.{ root, "in.pdf" });
+
+    // Refused before anything is written.
+    try t.expectError(error.CommandFailed, run(ctx, &.{ in, "unpack_files", "output", root }));
+    try t.expect(std.mem.indexOf(u8, tc.errors(), "dont_ask") != null);
+    try t.expectEqualStrings("# mine", try tmp.dir.readFileAlloc(io, ".bashrc", a, .limited(64)));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "notes.txt", .{}));
+
+    try run(ctx, &.{ in, "unpack_files", "output", root, "dont_ask" });
+    try t.expectEqualStrings("evil", try tmp.dir.readFileAlloc(io, ".bashrc", a, .limited(64)));
+    try t.expectEqualStrings("notes", try tmp.dir.readFileAlloc(io, "notes.txt", a, .limited(64)));
 }
 
 test "burst refuses a pattern padded wider than a file name" {
