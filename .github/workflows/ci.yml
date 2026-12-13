@@ -34,13 +34,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # The zig build steps keep the local cache out of the directory
+      # setup-zig caches: any change to the sources rebuilds the program and
+      # the tests, so only the global cache (compiler_rt, libc) is worth
+      # keeping, and small caches do not evict each other. The cache key
+      # leaves behind the caches that held both.
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
-      - name: Unit tests
-        run: zig build test --summary all
-      - name: Build
-        run: zig build -Doptimize=ReleaseSafe
+          cache-key: global
+      # One run compiles the Debug unit tests and the ReleaseSafe program at
+      # the same time, then runs the tests.
+      - name: Unit tests and build
+        env:
+          ZIG_LOCAL_CACHE_DIR: ${{ runner.temp }}/zig-local-cache
+        run: zig build test install -Doptimize=ReleaseSafe -Dtest-optimize=Debug --summary all
       - name: Smoke tests
         shell: bash
         run: bash scripts/smoke.sh
@@ -54,6 +62,7 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
+          use-cache: false
       - name: zig fmt
         run: zig fmt --check src build.zig
       - name: Shell scripts
@@ -83,6 +92,7 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
+          cache-key: global
       - name: Install pdftk and Ghostscript
         run: |
           sudo apt-get update
@@ -91,12 +101,24 @@ jobs:
           gs --version
           pdftoppm -v 2>&1 | head -1
       - run: zig build -Doptimize=ReleaseSafe
+        env:
+          ZIG_LOCAL_CACHE_DIR: ${{ runner.temp }}/zig-local-cache
       - run: bash scripts/compat.sh
       - name: Compare rendering with Ghostscript and pdftoppm
         run: python3 scripts/render-compare.py --thresholds tests/fixtures/render/thresholds.txt tests/fixtures/render
 
-  release:
-    name: release binaries
+  # zig build release in two jobs. Each compiles its four platforms at
+  # once, as fast as one: a compile uses about one core.
+  release-target:
+    name: release (${{ matrix.group }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: linux-macos
+            targets: linux-x86_64 linux-aarch64 macos-x86_64 macos-aarch64
+          - group: windows-freebsd
+            targets: windows-x86_64 windows-aarch64 freebsd-x86_64 freebsd-aarch64
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -105,13 +127,43 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
-      - run: zig build release
+          cache-key: ${{ matrix.group }}
+      - name: zig build release
+        env:
+          TARGETS: ${{ matrix.targets }}
+          ZIG_LOCAL_CACHE_DIR: ${{ runner.temp }}/zig-local-cache
+        run: |
+          args=()
+          for t in $TARGETS; do args+=("-Drelease-target=$t"); done
+          zig build release "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.group }}
+          path: zig-out/release/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The required check: it fails unless every platform built.
+  release:
+    name: release binaries
+    needs: release-target
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every platform built
+        env:
+          RESULT: ${{ needs.release-target.result }}
+        run: |
+          [ "$RESULT" = success ] || { echo "::error::a release build did not succeed ($RESULT)"; exit 1; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Release notes
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash scripts/release-notes.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # zig-out/release/ of every platform, as `zig build release` makes it.
+      - uses: actions/upload-artifact/merge@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pdftools-${{ github.sha }}
-          path: zig-out/release/
-          if-no-files-found: error
+          pattern: release-*

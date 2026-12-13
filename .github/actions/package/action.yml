@@ -1,10 +1,13 @@
 name: Package
-description: Build the release binaries and package them into dist/, with a signed SHA256SUMS (Ubuntu x86_64 runner, Zig set up)
+description: Build the release binaries and package them into dist/, with a signed SHA256SUMS (Ubuntu x86_64 runner, Zig set up unless build is 'false')
 
 inputs:
   signing-key:
     description: Armored private GPG key; signs the .rpm packages and SHA256SUMS, and is imported into GNUPGHOME for scripts/repo.sh
     required: true
+  build:
+    description: Whether to run `zig build release`; 'false' packages the binaries already in zig-out/release/
+    default: 'true'
 
 outputs:
   version:
@@ -51,6 +54,7 @@ runs:
       run: echo "version=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",.*/\1/p' build.zig.zon)" >> "$GITHUB_OUTPUT"
 
     - name: Build release binaries
+      if: inputs.build == 'true'
       shell: bash
       run: zig build release
 
