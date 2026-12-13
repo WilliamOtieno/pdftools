@@ -2130,6 +2130,10 @@ pub const ViewNode = struct {
     props: []const [2][]const u8 = &.{},
     /// A choice list's items (display texts) when scripts changed them.
     items: ?[]const []const u8 = null,
+    /// A field whose value is rich text (exData text/html), unchanged by
+    /// scripts: the element holding its XHTML (in the data, or the
+    /// template's default).
+    rich: ?*const xml.Node = null,
 };
 
 pub const View = struct {
@@ -2179,6 +2183,7 @@ fn viewNode(f: *Form, a: Allocator, n: *xfascript.FNode, depth: usize) Error!*Vi
     if (n.t.holdsValue() or (n.parent != null and n.parent.?.t.kind == .excl_group)) {
         v.value = try viewValue(f, a, n);
         v.display = try xfascript.displayText(a, n.t, v.value);
+        if (!n.loaded or std.mem.eql(u8, n.value, n.original)) v.rich = richValue(n);
     }
     if (depth < max_depth) {
         var kids: std.ArrayList(*ViewNode) = .empty;
@@ -2186,6 +2191,22 @@ fn viewNode(f: *Form, a: Allocator, n: *xfascript.FNode, depth: usize) Error!*Vi
         v.children = kids.items;
     }
     return v;
+}
+
+/// The XHTML of a rich text field's value: its data element when that
+/// holds elements, else the template's exData.
+fn richValue(n: *const xfascript.FNode) ?*const xml.Node {
+    const tel = n.t.el orelse return null;
+    const value = tel.child("value") orelse return null;
+    const ex = value.firstElement() orelse return null;
+    if (!ex.is(null, "exData")) return null;
+    const ct = ex.attr("contentType") orelse "";
+    if (std.ascii.findIgnoreCase(ct, "html") == null) return null;
+    if (n.inst) |inst| if (inst.data) |d| if (d.el) |el| {
+        if (el.hasElementChildren()) return el;
+        for (el.children.items) |c| if ((c.kind == .text or c.kind == .cdata) and std.mem.trim(u8, c.text, " \t\r\n").len > 0) return null;
+    };
+    return if (ex.hasElementChildren()) ex else null;
 }
 
 fn viewValue(f: *Form, a: Allocator, n: *xfascript.FNode) Error![]const u8 {

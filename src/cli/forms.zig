@@ -6,6 +6,10 @@ const Ctx = common.Ctx;
 const Args = common.Args;
 const forms = pdf.forms;
 const xfa = pdf.xfa;
+const assets = @import("../server/assets.zig");
+
+/// The bundled fonts XFA forms are drawn with where the PDF has none.
+const std_fonts = assets.renderFonts();
 
 pub const fields_usage =
     \\usage: pdftools fields <in.pdf> [--utf8] [--json] [--password PW]
@@ -39,7 +43,8 @@ pub const flatten_usage =
     \\usage: pdftools flatten <in.pdf> [-o out.pdf] [--no-scripts] [--password PW]
     \\  draws the form fields into the pages and removes the form; an XFA-only form is
     \\  laid out and its pages are drawn in place of its placeholder page (after the
-    \\  scripts that run when it opens, unless --no-scripts), without the XFA
+    \\  scripts that run when it opens, unless --no-scripts), without the XFA; images it
+    \\  names by file are read from the PDF's folder, never from the network
 ;
 pub const xfa_usage =
     \\usage: pdftools xfa export <in.pdf> [-o data.xml] [--xdp] [--password PW]
@@ -86,10 +91,23 @@ pub fn runFields(ctx: *Ctx, args: []const []const u8) anyerror!void {
 /// Draw the pages of an XFA-only form in place of its placeholder page
 /// ("Please wait..."), and remove the XFA. False when `doc` is not an
 /// XFA-only form; errors when its XFA cannot be laid out.
-pub fn drawXfaPages(ctx: *Ctx, doc: *pdf.Document, scripts: bool) !bool {
+/// `path` is the PDF's (images the form names by a relative path are
+/// read from its directory); null or "-" when it has none.
+pub fn drawXfaPages(ctx: *Ctx, doc: *pdf.Document, scripts: bool, path: ?[]const u8) !bool {
     if (!(xfa.isXfaOnly(doc) catch false)) return false;
     const now = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
-    const res = (try pdf.xfapages.drawForm(doc, ctx.gpa, .{ .scripts = scripts, .now = now })) orelse return error.NoXfa;
+    var dir: ?std.Io.Dir = null;
+    defer if (dir) |d| d.close(ctx.io);
+    if (path) |p| if (!common.eql(p, "-")) {
+        dir = std.Io.Dir.cwd().openDir(ctx.io, std.fs.path.dirname(p) orelse ".", .{}) catch null;
+    };
+    const res = (try pdf.xfapages.drawForm(doc, ctx.gpa, .{
+        .scripts = scripts,
+        .now = now,
+        .std_fonts = &std_fonts,
+        .base_dir = dir,
+        .io = ctx.io,
+    })) orelse return error.NoXfa;
     printNotes(ctx, res.script_notes);
     for (res.notes) |n| ctx.warn("XFA layout: {s}", .{n});
     return true;
@@ -97,8 +115,8 @@ pub fn drawXfaPages(ctx: *Ctx, doc: *pdf.Document, scripts: bool) !bool {
 
 /// Flattening an XFA-only form draws its pages: they exist only in the
 /// XFA template, so flattening alone would leave the placeholder page.
-fn flattenXfa(ctx: *Ctx, doc: *pdf.Document, cmd: []const u8, scripts: bool) !void {
-    _ = drawXfaPages(ctx, doc, scripts) catch |err|
+fn flattenXfa(ctx: *Ctx, doc: *pdf.Document, cmd: []const u8, scripts: bool, path: []const u8) !void {
+    _ = drawXfaPages(ctx, doc, scripts, path) catch |err|
         return ctx.fail("{s}: cannot lay out the XFA-only form: {s}", .{ cmd, xfa.describe(err) });
 }
 
@@ -186,7 +204,7 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
         },
         .print => {},
     };
-    if (draw_xfa) try flattenXfa(ctx, doc, "fill", opts.scripts);
+    if (draw_xfa) try flattenXfa(ctx, doc, "fill", opts.scripts, a.positional.items[0]);
     try ctx.savePdf(doc, output, .{});
 }
 
@@ -241,7 +259,7 @@ pub fn runFlatten(ctx: *Ctx, args: []const []const u8) anyerror!void {
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{flatten_usage});
     const doc = try ctx.openPdf(a.positional.items[0], password);
     defer doc.deinit();
-    try flattenXfa(ctx, doc, "flatten", scripts);
+    try flattenXfa(ctx, doc, "flatten", scripts, a.positional.items[0]);
     forms.flatten(doc, ctx.gpa) catch |err| return ctx.fail("flatten: {s}", .{@errorName(err)});
     try ctx.savePdf(doc, output, .{});
 }
@@ -282,7 +300,8 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
         const now = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
         const view = (xfa.formView(doc, arena.allocator(), .{ .scripts = scripts, .now = now }) catch |err|
             return ctx.fail("xfa: {s}", .{xfa.describe(err)})) orelse return ctx.fail("xfa: '{s}' has no XFA form", .{pos[1]});
-        const res = pdf.xfalayout.layout(arena.allocator(), view, .{}) catch |err|
+        const book = try pdf.xfafont.Book.init(arena.allocator(), doc, &std_fonts);
+        const res = pdf.xfalayout.layout(arena.allocator(), view, .{ .fonts = book }) catch |err|
             return ctx.fail("xfa: cannot lay out the form: {s}", .{xfa.describe(err)});
         var aw: std.Io.Writer.Allocating = .init(arena.allocator());
         try pdf.xfalayout.writeJson(res, &aw.writer);

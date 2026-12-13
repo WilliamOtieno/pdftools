@@ -4,17 +4,38 @@
 //! XFA is removed. `pdftools render` draws such a form this way, and
 //! `pdftools flatten` writes it.
 //!
-//! Drawn: borders (edges, round corners, solid fills; gradients as their
-//! first colour), captions, values (text in the Standard 14 fonts,
-//! wrapped to the field), check box and radio button marks, choice list
-//! text, button captions, and the text, rectangle, line, arc and image
-//! (embedded PNG or JPEG) draws. Fields are drawn as they look, not as
-//! form fields.
+//! Drawn: borders (edges, round corners; solid, linear and radial
+//! gradient fills as shadings, pattern and stipple fills as tiling
+//! patterns), captions and values (plain and rich text, xfatext.zig),
+//! check box and radio button marks, choice lists, buttons, comb fields
+//! (a character a cell, with the cell dividers), barcodes (barcode.zig),
+//! signature fields (their border and the tag of an unsigned field), and
+//! the text, rectangle, line, arc and image draws. Fields are drawn as
+//! they look, not as form fields.
+//!
+//! Text is drawn with the fonts that measured it (xfafont.zig): a font
+//! file the PDF holds is used again, the bundled fonts are embedded as
+//! subsets; both as Type 0 fonts with a ToUnicode CMap (fontembed.zig),
+//! so any character can be drawn and extracted again. Without font
+//! programs (no bundled fonts and none in the PDF) the Standard 14 fonts
+//! draw WinAnsi text.
+//!
+//! Images come from the image element's content (base64 or not), or from
+//! its href: an image the PDF holds by that name (the /XFAImages name
+//! tree), a data: URI, or a file named relative to the PDF
+//! (Options.base_dir); nothing is fetched from the network. PNG, JPEG,
+//! GIF, BMP and TIFF are read.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const xfa = @import("xfa.zig");
 const lay = @import("xfalayout.zig");
+const xfatext = @import("xfatext.zig");
+const xfafont = @import("xfafont.zig");
+const fontembed = @import("fontembed.zig");
+const barcode = @import("barcode.zig");
+const filters = @import("filters.zig");
+const nametree = @import("nametree.zig");
 const std14 = @import("std14.zig");
 const object = @import("object.zig");
 const document = @import("document.zig");
@@ -34,6 +55,13 @@ pub const Options = struct {
     scripts: bool = true,
     now: i64 = 0,
     max_pages: usize = lay.max_pages,
+    /// The bundled fonts: text the PDF's own fonts cannot draw is drawn
+    /// with these. Null: the Standard 14 fonts stand in for them.
+    std_fonts: ?*const xfafont.StdFonts = null,
+    /// Images an href names by a relative path are read from this
+    /// directory (the PDF's); null: they are not drawn.
+    base_dir: ?std.Io.Dir = null,
+    io: ?std.Io = null,
 };
 
 pub const Result = struct {
@@ -53,10 +81,12 @@ pub fn drawForm(doc: *Document, gpa: Allocator, opts: Options) Error!?Result {
     defer arena.deinit();
     const a = arena.allocator();
     const view = (try xfa.formView(doc, a, .{ .scripts = opts.scripts, .now = opts.now })) orelse return null;
-    const laid = try lay.layout(a, view, .{ .max_pages = opts.max_pages });
-    var res: Resources = .{ .doc = doc };
+    const book = try xfafont.Book.init(a, doc, opts.std_fonts);
+    const laid = try lay.layout(a, view, .{ .max_pages = opts.max_pages, .fonts = book });
+    var res: Resources = .{ .doc = doc, .a = a, .opts = opts, .emb = .{ .doc = doc, .a = a } };
     const refs = try a.alloc(Ref, laid.pages.len);
     for (laid.pages, refs) |p, *r| r.* = try paintPage(a, &res, p);
+    try res.emb.finish();
     try doc.setPages(refs);
     try dropXfa(doc);
     const da = doc.allocator();
@@ -83,9 +113,14 @@ fn dropXfa(doc: *Document) Error!void {
 /// Fonts and images shared by the pages.
 const Resources = struct {
     doc: *Document,
+    a: Allocator,
+    opts: Options,
     fonts: [std14.all.len]?Ref = @splat(null),
+    emb: fontembed.Embedder,
     /// Images by the look that holds them (null: not decodable).
     images: std.AutoHashMapUnmanaged(*const lay.Look, ?image.EmbeddedImage) = .empty,
+    /// Images by href.
+    named: std.StringHashMapUnmanaged(?image.EmbeddedImage) = .empty,
 
     fn font(r: *Resources, i: usize) Error!Ref {
         if (r.fonts[i]) |ref| return ref;
@@ -129,12 +164,18 @@ fn paintPage(a: Allocator, res: *Resources, p: lay.Page) Error!Ref {
         };
         try fd.put(da, try std.fmt.allocPrint(da, "F{d}", .{i}), .{ .ref = try res.font(i) });
     }
-    if (font_dict) |fd| try resources.put(da, "Font", .{ .dict = fd });
-    if (P.used_images.items.len > 0) {
-        const xd = try Dict.create(da);
-        for (P.used_images.items, 0..) |ref, i| try xd.put(da, try std.fmt.allocPrint(da, "Im{d}", .{i}), .{ .ref = ref });
-        try resources.put(da, "XObject", .{ .dict = xd });
+    for (P.used_outs.items) |o| {
+        const fd = font_dict orelse blk: {
+            const d = try Dict.create(da);
+            font_dict = d;
+            break :blk d;
+        };
+        try fd.put(da, try std.fmt.allocPrint(da, "X{d}", .{o.index}), .{ .ref = o.ref });
     }
+    if (font_dict) |fd| try resources.put(da, "Font", .{ .dict = fd });
+    try named(da, resources, "XObject", "Im", P.used_images.items);
+    try named(da, resources, "Shading", "Sh", P.shadings.items);
+    try named(da, resources, "Pattern", "P", P.patterns.items);
     const page = try Dict.create(da);
     try page.put(da, "Type", .{ .name = "Page" });
     try page.put(da, "MediaBox", try Object.rect(da, .{ 0, 0, p.w, p.h }));
@@ -143,13 +184,37 @@ fn paintPage(a: Allocator, res: *Resources, p: lay.Page) Error!Ref {
     return doc.add(.{ .dict = page });
 }
 
+/// A resource category of numbered names: prefix0, prefix1 ...
+fn named(da: Allocator, resources: *Dict, key: []const u8, prefix: []const u8, refs: []const Ref) Error!void {
+    if (refs.len == 0) return;
+    const d = try Dict.create(da);
+    for (refs, 0..) |ref, i| try d.put(da, try std.fmt.allocPrint(da, "{s}{d}", .{ prefix, i }), .{ .ref = ref });
+    try resources.put(da, key, .{ .dict = d });
+}
+
+/// Where a glyph's font is: a Standard 14 font (by index) or a font of
+/// the embedder.
+const Target = union(enum) { std: usize, out: *fontembed.Out };
+
+/// A line drawn over text: underline, line-through, overline, a leader.
+const Deco = struct { x0: f64, x1: f64, y: f64, thick: f64, color: Color, dots: bool = false };
+
+/// Millimetres in points.
+const mm = 72.0 / 25.4;
+
 const Painter = struct {
     a: Allocator,
     res: *Resources,
     w: *Writer,
     page_h: f64,
     used_fonts: [std14.all.len]bool = @splat(false),
+    used_outs: std.ArrayList(*fontembed.Out) = .empty,
     used_images: std.ArrayList(Ref) = .empty,
+    shadings: std.ArrayList(Ref) = .empty,
+    patterns: std.ArrayList(Ref) = .empty,
+    // Text state inside BT ... ET.
+    cur_target: ?Target = null,
+    cur_color: ?Color = null,
 
     fn put(P: *Painter, comptime fmt: []const u8, args: anytype) Error!void {
         P.w.print(fmt, args) catch return error.OutOfMemory;
@@ -241,14 +306,128 @@ const Painter = struct {
         };
     }
 
+    // Fills
+
+    /// Paint the current path (already a clip) with a fill over `r`.
+    fn paintFill(P: *Painter, f: lay.Fill, r: Rect) Error!void {
+        if (f.gradient != .none) {
+            const i = try P.shading(f, r);
+            try P.put("/Sh{d} sh\n", .{i});
+            return;
+        }
+        if (f.pattern != null or f.stipple != null) {
+            const i = try P.pattern(f);
+            try P.put("/Pattern cs /P{d} scn\n", .{i});
+            try P.rectPath(r);
+            try P.op("f");
+            return;
+        }
+        try P.fillColor(f.color);
+        try P.rectPath(r);
+        try P.op("f");
+    }
+
+    /// A gradient fill as a shading: linear from one side to the other,
+    /// radial from the middle to the corners (toEdge) or back (toCenter);
+    /// from the fill colour to the gradient's.
+    fn shading(P: *Painter, f: lay.Fill, r: Rect) Error!usize {
+        const doc = P.res.doc;
+        const a = doc.allocator();
+        var c0 = f.color;
+        var c1 = f.end;
+        const sh = try Dict.create(a);
+        const x0 = r.x;
+        const x1 = r.x + r.w;
+        const top = P.py(r.y);
+        const bottom = P.py(r.y + r.h);
+        switch (f.gradient) {
+            .to_right, .to_left, .to_top, .to_bottom, .none => {
+                try sh.put(a, "ShadingType", .{ .integer = 2 });
+                const coords: [4]f64 = switch (f.gradient) {
+                    .to_left => .{ x1, top, x0, top },
+                    .to_top => .{ x0, bottom, x0, top },
+                    .to_bottom => .{ x0, top, x0, bottom },
+                    else => .{ x0, top, x1, top },
+                };
+                try sh.put(a, "Coords", try numArray(a, &coords));
+            },
+            .to_edge, .to_center => {
+                if (f.gradient == .to_center) std.mem.swap(Color, &c0, &c1);
+                try sh.put(a, "ShadingType", .{ .integer = 3 });
+                const cx = r.x + r.w / 2;
+                const cy = P.py(r.y + r.h / 2);
+                const rad = @max(0.01, @sqrt(r.w * r.w + r.h * r.h) / 2);
+                try sh.put(a, "Coords", try numArray(a, &.{ cx, cy, 0, cx, cy, rad }));
+            },
+        }
+        try sh.put(a, "ColorSpace", .{ .name = "DeviceRGB" });
+        const func = try Dict.create(a);
+        try func.put(a, "FunctionType", .{ .integer = 2 });
+        try func.put(a, "Domain", try numArray(a, &.{ 0, 1 }));
+        try func.put(a, "C0", try numArray(a, &.{ c0[0], c0[1], c0[2] }));
+        try func.put(a, "C1", try numArray(a, &.{ c1[0], c1[1], c1[2] }));
+        try func.put(a, "N", .{ .integer = 1 });
+        try sh.put(a, "Function", .{ .dict = func });
+        try sh.put(a, "Extend", try Object.newArray(a, &.{ .{ .boolean = true }, .{ .boolean = true } }));
+        try P.shadings.append(P.a, try doc.add(.{ .dict = sh }));
+        return P.shadings.items.len - 1;
+    }
+
+    /// A pattern or stipple fill as a tiling pattern: lines (hatching) or
+    /// dots of the pattern's colour over the fill colour.
+    fn pattern(P: *Painter, f: lay.Fill) Error!usize {
+        const doc = P.res.doc;
+        const a = doc.allocator();
+        var aw: Writer.Allocating = .init(a);
+        var T: Painter = .{ .a = P.a, .res = P.res, .w = &aw.writer, .page_h = 0 };
+        const cell: f64 = if (f.stipple != null) 2 else 5;
+        try T.fillColor(f.color);
+        try T.nums(&.{ 0, 0, cell, cell });
+        try T.op("re f");
+        if (f.stipple) |rate| {
+            if (rate > 0) {
+                const side = cell * @sqrt(@min(rate, 1));
+                try T.fillColor(f.end);
+                try T.nums(&.{ 0, 0, side, side });
+                try T.op("re f");
+            }
+        } else if (f.pattern) |h| {
+            try T.strokeColor(f.end);
+            try T.op("0.6 w 0 J");
+            const half = cell / 2;
+            const horizontal = h == .horizontal or h == .cross_hatch;
+            const vertical = h == .vertical or h == .cross_hatch;
+            const rising = h == .diagonal_right or h == .cross_diagonal;
+            const falling = h == .diagonal_left or h == .cross_diagonal;
+            if (horizontal) try T.put("0 {d:.3} m {d:.3} {d:.3} l S\n", .{ half, cell, half });
+            if (vertical) try T.put("{d:.3} 0 m {d:.3} {d:.3} l S\n", .{ half, half, cell });
+            for ([_]f64{ -1, 0, 1 }) |k| {
+                if (rising) try T.put("{d:.3} {d:.3} m {d:.3} {d:.3} l S\n", .{ -cell, -cell + k * cell, 2 * cell, 2 * cell + k * cell });
+                if (falling) try T.put("{d:.3} {d:.3} m {d:.3} {d:.3} l S\n", .{ -cell, 2 * cell + k * cell, 2 * cell, -cell + k * cell });
+            }
+        }
+        const d = try Dict.create(a);
+        try d.put(a, "Type", .{ .name = "Pattern" });
+        try d.put(a, "PatternType", .{ .integer = 1 });
+        try d.put(a, "PaintType", .{ .integer = 1 });
+        try d.put(a, "TilingType", .{ .integer = 1 });
+        try d.put(a, "BBox", try Object.rect(a, .{ 0, 0, cell, cell }));
+        try d.put(a, "XStep", Object.num(cell));
+        try d.put(a, "YStep", Object.num(cell));
+        try d.put(a, "Resources", .{ .dict = try Dict.create(a) });
+        try P.patterns.append(P.a, try doc.addStream(d, aw.written()));
+        return P.patterns.items.len - 1;
+    }
+
     /// A border (or a rectangle draw) around `r0`: its fill, then its edges.
     fn border(P: *Painter, bd: lay.Border, r0: Rect) Error!void {
         const r = r0.inset(bd.inset);
         if (bd.fill) |f| {
             try P.op("q");
-            try P.fillColor(f.color);
             try P.roundRectPath(r, bd.radius);
-            try P.op("f Q");
+            try P.op("W n");
+            try P.paintFill(f, r);
+            try P.op("Q");
         }
         const e0 = bd.edges[0];
         var uniform = e0.stroke != .lowered and e0.stroke != .raised;
@@ -322,74 +501,174 @@ const Painter = struct {
         };
     }
 
-    fn useFont(P: *Painter, f: lay.Font) Error!void {
-        const i = fontIndex(f.metrics);
-        P.used_fonts[i] = true;
-        try P.put("/F{d} ", .{i});
-        try P.num(f.size);
-        try P.op("Tf");
-    }
+    // Text
 
-    /// Text in `r`, aligned by its paragraph; wrapped to its width unless
-    /// `wrap` is false; clipped to `r` when `clip`.
+    /// Plain text in `r`, aligned by its paragraph; wrapped to its width
+    /// unless `wrap` is false; clipped to `r` when `clip`.
     fn text(P: *Painter, font: lay.Font, para: lay.Para, s: []const u8, r: Rect, wrap: bool, clip: bool) Error!void {
         if (s.len == 0) return;
-        const block = try lay.layoutText(P.a, font, para, s, if (wrap) r.w else null);
-        if (block.lines.len == 0) return;
-        const top = switch (para.v_align) {
+        const tb = try lay.layoutText(P.a, font, para, s, if (wrap) r.w else null);
+        try P.block(tb, para.v_align, r, clip);
+    }
+
+    /// Laid out text in `r`: each line aligned by its paragraph, the
+    /// block by `v_align`; clipped to `r` when `clip`.
+    fn block(P: *Painter, b: lay.TextBlock, v_align: lay.VAlign, r: Rect, clip: bool) Error!void {
+        if (b.lines.len == 0) return;
+        const top = switch (v_align) {
             .top => r.y,
-            .middle => r.y + (r.h - block.h) / 2,
-            .bottom => r.y + r.h - block.h,
+            .middle => r.y + (r.h - b.h) / 2,
+            .bottom => r.y + r.h - b.h,
         };
         try P.op("q");
         if (clip) {
             try P.rectPath(r);
             try P.op("W n");
         }
-        try P.op("BT");
-        try P.useFont(font);
-        try P.fillColor(font.color);
-        var y = top + para.space_above;
-        const desc = font.descent();
-        var marks: std.ArrayList([3]f64) = .empty;
-        for (block.lines) |ln| {
-            const avail = r.w - ln.x - para.margin_right;
-            const dx = switch (para.h_align) {
-                .left => 0,
-                .center => (avail - ln.width) / 2,
-                .right => avail - ln.width,
-            };
-            const x = r.x + ln.x + dx;
-            const base = y + ln.h - desc;
+        var decos: std.ArrayList(Deco) = .empty;
+        var y = top;
+        try P.beginText();
+        for (b.lines, 0..) |*ln, li| {
+            y += if (li < b.above.len) b.above[li] else 0;
+            const avail = r.w - ln.x - ln.right;
+            const pl = xfatext.place(ln, avail);
+            const xs = try xfatext.positions(P.a, ln, pl);
+            const base = y + ln.h - ln.descent;
+            const x0 = r.x + ln.x;
+            try P.glyphs(ln.items, xs, x0, base);
+            try decorations(P.a, &decos, ln.items, xs, x0, base);
             y += ln.h;
-            if (ln.text.len == 0) continue;
-            try P.nums(&.{ 1, 0, 0, 1, x, P.py(base) });
-            try P.op("Tm");
-            object.writeString(P.w, ln.text, false) catch return error.OutOfMemory;
-            try P.op(" Tj");
-            if (font.underline > 0 or font.line_through > 0) try marks.append(P.a, .{ x, base, ln.width });
         }
         try P.op("ET");
-        if (marks.items.len > 0) {
-            try P.strokeColor(font.color);
-            try P.num(@max(0.5, font.size / 20));
-            try P.op("w");
-            for (marks.items) |mk| {
-                if (font.underline > 0) try P.hline(mk[0], mk[1] + font.size * 0.12, mk[2]);
-                if (font.underline > 1) try P.hline(mk[0], mk[1] + font.size * 0.22, mk[2]);
-                if (font.line_through > 0) try P.hline(mk[0], mk[1] - font.size * 0.28, mk[2]);
-            }
-            try P.op("S");
-        }
+        try P.strokeDecos(decos.items);
         try P.op("Q");
     }
 
-    fn hline(P: *Painter, x: f64, y: f64, w: f64) Error!void {
-        try P.nums(&.{ x, P.py(y) });
-        try P.op("m");
-        try P.nums(&.{ x + w, P.py(y) });
-        try P.op("l");
+    fn beginText(P: *Painter) Error!void {
+        try P.op("BT");
+        P.cur_target = null;
+        P.cur_color = null;
     }
+
+    /// Glyphs at `x0 + xs[i]` on the baseline `base` (XFA y), as runs of
+    /// one font and style, inside BT ... ET.
+    fn glyphs(P: *Painter, items: []const xfatext.Item, xs: []const f64, x0: f64, base: f64) Error!void {
+        var i: usize = 0;
+        while (i < items.len) {
+            const it = items[i];
+            if (it.kind == .tab) {
+                i += 1;
+                continue;
+            }
+            const f = it.font;
+            const t0 = try P.target(it);
+            // The run: glyphs of the same font (and style) and target.
+            var codes: std.ArrayList(u32) = .empty;
+            var run_xs: std.ArrayList(f64) = .empty;
+            var advs: std.ArrayList(f64) = .empty;
+            var j = i;
+            while (j < items.len) : (j += 1) {
+                const g = items[j];
+                if (g.kind == .tab) break;
+                if (g.font != f and !sameStyle(g.font, f)) break;
+                const tj = if (j == i) t0 else try P.target(g);
+                if (!sameTarget(tj.t, t0.t)) break;
+                try codes.append(P.a, tj.code);
+                try run_xs.append(P.a, x0 + xs[j]);
+                try advs.append(P.a, g.g.adv);
+            }
+            try P.run(t0.t, f, codes.items, run_xs.items, advs.items, base);
+            i = j;
+        }
+    }
+
+    fn sameStyle(a: *const xfatext.Font, b: *const xfatext.Font) bool {
+        return a.size == b.size and a.h_scale == b.h_scale and a.v_scale == b.v_scale and
+            a.baseline_shift == b.baseline_shift and std.meta.eql(a.color, b.color);
+    }
+
+    fn sameTarget(a: Target, b: Target) bool {
+        return switch (a) {
+            .std => |i| b == .std and b.std == i,
+            .out => |o| b == .out and b.out == o,
+        };
+    }
+
+    const Coded = struct { t: Target, code: u32 };
+
+    /// The font and code that draw an item's glyph.
+    fn target(P: *Painter, it: xfatext.Item) Error!Coded {
+        if (it.g.src == null) {
+            const i = fontIndex(it.font.metrics);
+            P.used_fonts[i] = true;
+            return .{ .t = .{ .std = i }, .code = it.g.key & 0xFF };
+        }
+        const u = try P.res.emb.use(it.g, it.cp);
+        for (P.used_outs.items) |o| {
+            if (o == u.out) break;
+        } else try P.used_outs.append(P.a, u.out);
+        return .{ .t = .{ .out = u.out }, .code = u.cid };
+    }
+
+    /// One run of glyphs: Tm at its first glyph, TJ moving each glyph to
+    /// its place (letter spacing, kerning, justification).
+    fn run(P: *Painter, t: Target, f: *const xfatext.Font, codes: []const u32, xs: []const f64, advs: []const f64, base: f64) Error!void {
+        if (codes.len == 0) return;
+        const hs = f.size * f.h_scale;
+        const vs = f.size * f.v_scale;
+        if (hs <= 0 or vs <= 0) return;
+        if (P.cur_target == null or !sameTarget(P.cur_target.?, t)) {
+            switch (t) {
+                .std => |i| try P.put("/F{d} 1 Tf\n", .{i}),
+                .out => |o| try P.put("/X{d} 1 Tf\n", .{o.index}),
+            }
+            P.cur_target = t;
+        }
+        if (P.cur_color == null or !std.meta.eql(P.cur_color.?, f.color)) {
+            try P.fillColor(f.color);
+            P.cur_color = f.color;
+        }
+        try P.nums(&.{ hs, 0, 0, vs, xs[0], P.py(base - f.baseline_shift) });
+        try P.op("Tm");
+        const two = t == .out;
+        try P.put("[", .{});
+        var open = false;
+        for (codes, 0..) |c, k| {
+            if (k > 0) {
+                // Where the glyph would go, against where it goes, in
+                // thousandths of the text space unit.
+                const natural = xs[k - 1] + advs[k - 1] * hs;
+                const adj = (natural - xs[k]) / hs * 1000;
+                if (@abs(adj) > 0.05) {
+                    if (open) try P.put(">", .{});
+                    open = false;
+                    try P.put("{d:.2}", .{std.math.clamp(adj, -1e6, 1e6)});
+                }
+            }
+            if (!open) try P.put("<", .{});
+            open = true;
+            if (two) try P.put("{X:0>4}", .{c & 0xFFFF}) else try P.put("{X:0>2}", .{c & 0xFF});
+        }
+        if (open) try P.put(">", .{});
+        try P.op("] TJ");
+    }
+
+    fn strokeDecos(P: *Painter, ds: []const Deco) Error!void {
+        for (ds) |d| {
+            if (d.x1 <= d.x0) continue;
+            try P.strokeColor(d.color);
+            try P.num(d.thick);
+            if (d.dots) {
+                try P.put("w 1 J [0 {d:.3}] 0 d\n", .{d.thick * 3});
+            } else try P.op("w 0 J [] 0 d");
+            try P.nums(&.{ d.x0, P.py(d.y) });
+            try P.op("m");
+            try P.nums(&.{ d.x1, P.py(d.y) });
+            try P.op("l S");
+        }
+    }
+
+    // Boxes
 
     fn box(P: *Painter, b: *const lay.Box, ox: f64, oy: f64, depth: usize) Error!void {
         if (depth > 200) return;
@@ -405,21 +684,26 @@ const Painter = struct {
         for (b.children) |c| try P.box(c, r.x, r.y, depth + 1);
     }
 
+    fn caption(P: *Painter, cap: *const lay.Caption, r: Rect, clip: bool) Error!void {
+        const tb = try lay.captionText(P.a, cap, r.w);
+        try P.block(tb, cap.para.v_align, r, clip);
+    }
+
     fn field(P: *Painter, n: *const lay.Node, r: Rect) Error!void {
         const look = n.look orelse return;
         if (look.border) |bd| try P.border(bd, r);
         const regions = try lay.fieldRegions(P.a, n, r.inset(n.margin));
         const wr = regions.widget;
         if (look.ui != .button) if (regions.caption) |cr| {
-            const cap = look.caption.?;
-            try P.text(cap.font, cap.para, cap.text, cr.inset(cap.margin), true, false);
+            const cap = &look.caption.?;
+            try P.caption(cap, cr.inset(cap.margin), false);
         };
         switch (look.ui) {
             .button => {
                 if (look.ui_border) |ub| try P.border(ub, wr);
                 if (regions.caption) |cr| {
-                    const cap = look.caption.?;
-                    try P.text(cap.font, cap.para, cap.text, cr.inset(cap.margin), true, true);
+                    const cap = &look.caption.?;
+                    try P.caption(cap, cr.inset(cap.margin), true);
                 }
             },
             .check, .radio => try P.checkButton(n, look, wr),
@@ -431,18 +715,134 @@ const Painter = struct {
                 if (look.ui_border) |ub| try P.border(ub, wr);
                 if (look.content == .image) try P.picture(look, look.content.image, wr.inset(look.ui_margin), look.para);
             },
+            .signature => try P.signature(look, wr),
+            .barcode => {
+                if (look.ui_border) |ub| try P.border(ub, wr);
+                if (look.barcode) |bc| {
+                    try P.barcodeField(n, look, bc, wr.inset(look.ui_margin));
+                } else try P.value(n, look, wr);
+            },
             else => {
                 if (look.ui_border) |ub| try P.border(ub, wr);
-                var shown = n.text();
-                if (look.ui == .password) {
-                    const stars = try P.a.alloc(u8, @min(std.unicode.utf8CountCodepoints(shown) catch shown.len, lay.max_text));
-                    @memset(stars, '*');
-                    shown = stars;
-                }
-                const inner = wr.inset(look.ui_margin);
-                try P.text(look.font, look.para, shown, inner, look.multi_line, true);
+                try P.value(n, look, wr);
             },
         }
+    }
+
+    /// A field's value as text in its widget: comb cells, or lines.
+    fn value(P: *Painter, n: *const lay.Node, look: *const lay.Look, wr: Rect) Error!void {
+        var shown = n.text();
+        if (look.ui == .password) {
+            const stars = try P.a.alloc(u8, @min(std.unicode.utf8CountCodepoints(shown) catch shown.len, lay.max_text));
+            @memset(stars, '*');
+            shown = stars;
+        }
+        const inner = wr.inset(look.ui_margin);
+        if (look.comb > 0 and !look.multi_line and n.rich == null) return P.comb(look, wr, inner, shown);
+        if (n.rich) |rich| {
+            const tb = try xfatext.layout(P.a, rich, if (look.multi_line) inner.w else null);
+            return P.block(tb, look.para.v_align, inner, true);
+        }
+        try P.text(look.font, look.para, shown, inner, look.multi_line, true);
+    }
+
+    /// A comb field: the widget split in `look.comb` cells, a character
+    /// centred in each (aligned by the paragraph), dividers between the
+    /// cells drawn as the widget's (or the field's) border edge.
+    fn comb(P: *Painter, look: *const lay.Look, wr: Rect, inner: Rect, shown: []const u8) Error!void {
+        const cells = look.comb;
+        if (cells == 0 or wr.w <= 0) return;
+        const cw = wr.w / @as(f64, @floatFromInt(cells));
+        if (combEdge(look)) |e| if (cells > 1) {
+            try P.op("q");
+            try P.strokeColor(e.color);
+            try P.num(e.thickness);
+            try P.op("w 0 J");
+            try P.dash(e);
+            for (1..cells) |i| {
+                const x = wr.x + cw * @as(f64, @floatFromInt(i));
+                try P.nums(&.{ x, P.py(wr.y) });
+                try P.op("m");
+                try P.nums(&.{ x, P.py(wr.y + wr.h) });
+                try P.op("l");
+            }
+            try P.op("S Q");
+        };
+        const f = &look.font;
+        const all = try xfatext.shape(P.a, f, shown);
+        const items = all[0..@min(all.len, cells)];
+        if (items.len == 0) return;
+        const free = cells - items.len;
+        const first: usize = switch (look.para.h_align) {
+            .right, .radix => free,
+            .center => free / 2,
+            else => 0,
+        };
+        const lh = f.lineHeights()[0];
+        const top = switch (look.para.v_align) {
+            .top => inner.y,
+            .middle => inner.y + (inner.h - lh) / 2,
+            .bottom => inner.y + inner.h - lh,
+        };
+        const base = top + lh - f.descent();
+        const xs = try P.a.alloc(f64, items.len);
+        for (items, xs, 0..) |it, *x, k| x.* = cw * (@as(f64, @floatFromInt(first + k)) + 0.5) - it.adv / 2;
+        try P.op("q");
+        try P.rectPath(wr);
+        try P.op("W n");
+        try P.beginText();
+        // One glyph at a time: each is placed in its cell.
+        for (items, 0..) |_, k| try P.glyphs(items[k .. k + 1], xs[k .. k + 1], wr.x, base);
+        try P.op("ET Q");
+    }
+
+    fn combEdge(look: *const lay.Look) ?lay.Edge {
+        for ([_]?lay.Border{ look.ui_border, look.border }) |b| if (b) |bd| {
+            for ([_]usize{ 3, 0, 1, 2 }) |side| {
+                const e = bd.edges[side];
+                if (e.visible and e.thickness > 0) return e;
+            }
+        };
+        return null;
+    }
+
+    /// An unsigned signature field: its widget's border, and the tag
+    /// viewers show at its top left corner until it is signed.
+    fn signature(P: *Painter, look: *const lay.Look, wr: Rect) Error!void {
+        if (look.ui_border) |ub| try P.border(ub, wr);
+        const h = @min(14, wr.h * 0.8, wr.w / 2.5);
+        if (h < 4) return;
+        const w = h * 1.8;
+        const x = wr.x + @min(2, wr.w / 20);
+        const y = wr.y + @min(2, wr.h / 20);
+        try P.op("q");
+        // A red tag with a point on the right.
+        try P.fillColor(.{ 0.85, 0.11, 0.11 });
+        try P.nums(&.{ x, P.py(y) });
+        try P.op("m");
+        try P.nums(&.{ x + w - h / 2, P.py(y) });
+        try P.op("l");
+        try P.nums(&.{ x + w, P.py(y + h / 2) });
+        try P.op("l");
+        try P.nums(&.{ x + w - h / 2, P.py(y + h) });
+        try P.op("l");
+        try P.nums(&.{ x, P.py(y + h) });
+        try P.op("l h f");
+        // A white pen nib on it.
+        try P.fillColor(.{ 1, 1, 1 });
+        const cx = x + w * 0.38;
+        const cy = y + h / 2;
+        const s = h * 0.32;
+        try P.nums(&.{ cx - s, P.py(cy + s) });
+        try P.op("m");
+        try P.nums(&.{ cx - s * 0.4, P.py(cy - s * 0.2) });
+        try P.op("l");
+        try P.nums(&.{ cx + s * 0.9, P.py(cy - s * 1.1) });
+        try P.op("l");
+        try P.nums(&.{ cx + s * 1.3, P.py(cy - s * 0.7) });
+        try P.op("l");
+        try P.nums(&.{ cx + s * 0.4, P.py(cy + s * 0.6) });
+        try P.op("l h f Q");
     }
 
     /// A list box: its items, one a line, the chosen ones highlighted.
@@ -478,19 +878,27 @@ const Painter = struct {
         return false;
     }
 
+    fn alignX(h: lay.HAlign, r: Rect, w: f64) f64 {
+        return switch (h) {
+            .center => r.x + (r.w - w) / 2,
+            .right, .radix => r.x + r.w - w,
+            else => r.x,
+        };
+    }
+
+    fn alignY(v: lay.VAlign, r: Rect, h: f64) f64 {
+        return switch (v) {
+            .top => r.y,
+            .middle => r.y + (r.h - h) / 2,
+            .bottom => r.y + r.h - h,
+        };
+    }
+
     fn checkButton(P: *Painter, n: *const lay.Node, look: *const lay.Look, wr: Rect) Error!void {
         const s = @min(look.check.size, @min(wr.w, wr.h));
         if (s <= 0) return;
-        const x = switch (look.para.h_align) {
-            .left => wr.x,
-            .center => wr.x + (wr.w - s) / 2,
-            .right => wr.x + wr.w - s,
-        };
-        const y = switch (look.para.v_align) {
-            .top => wr.y,
-            .middle => wr.y + (wr.h - s) / 2,
-            .bottom => wr.y + wr.h - s,
-        };
+        const x = alignX(look.para.h_align, wr, s);
+        const y = alignY(look.para.v_align, wr, s);
         const sq: Rect = .{ .x = x, .y = y, .w = s, .h = s };
         const round = look.check.round;
         var frame = look.ui_border orelse lay.Border{};
@@ -566,7 +974,12 @@ const Painter = struct {
         const c = r.inset(n.margin);
         switch (look.content) {
             .none => {},
-            .text => |t| try P.text(look.font, look.para, t, c, true, false),
+            .text => |t| {
+                if (n.rich) |rich| {
+                    const tb = try xfatext.layout(P.a, rich, c.w);
+                    try P.block(tb, look.para.v_align, c, false);
+                } else try P.text(look.font, look.para, t, c, true, false);
+            },
             .rect => |rc| try P.border(rc, c),
             .line => |lv| try P.line(lv, c),
             .arc => |ac| try P.arc(ac, c),
@@ -614,9 +1027,10 @@ const Painter = struct {
         const full = @abs(a.sweep) >= 360;
         if (a.fill) |f| {
             try P.op("q");
-            try P.fillColor(f.color);
             try P.arcPath(cx, cy, rx, ry, a.start, a.sweep, true);
-            try P.op("h f Q");
+            try P.op("h W n");
+            try P.paintFill(f, .{ .x = cx - rx, .y = cy - ry, .w = 2 * rx, .h = 2 * ry });
+            try P.op("Q");
         }
         if (!a.edge.visible or a.edge.thickness <= 0) return;
         try P.op("q");
@@ -628,9 +1042,11 @@ const Painter = struct {
         try P.op(if (full) "h S Q" else "S Q");
     }
 
+    // Images
+
     /// An embedded image in `c`, sized by its aspect.
     fn picture(P: *Painter, look: *const lay.Look, img: lay.Image, c: Rect, para: lay.Para) Error!void {
-        const emb = (try P.embed(look, img.data)) orelse return;
+        const emb = (try P.embed(look, img)) orelse return;
         const iw = @as(f64, @floatFromInt(emb.width)) * 72 / @max(1, emb.dpi_x);
         const ih = @as(f64, @floatFromInt(emb.height)) * 72 / @max(1, emb.dpi_y);
         if (iw <= 0 or ih <= 0 or c.w <= 0 or c.h <= 0) return;
@@ -656,16 +1072,8 @@ const Painter = struct {
             },
             .actual => {},
         }
-        const x = switch (para.h_align) {
-            .left => c.x,
-            .center => c.x + (c.w - w) / 2,
-            .right => c.x + c.w - w,
-        };
-        const y = switch (para.v_align) {
-            .top => c.y,
-            .middle => c.y + (c.h - h) / 2,
-            .bottom => c.y + c.h - h,
-        };
+        const x = alignX(para.h_align, c, w);
+        const y = alignY(para.v_align, c, h);
         const name = P.used_images.items.len;
         try P.used_images.append(P.a, emb.ref);
         try P.op("q");
@@ -676,22 +1084,329 @@ const Painter = struct {
     }
 
     /// The image of a look, embedded once; null when it cannot be read.
-    fn embed(P: *Painter, look: *const lay.Look, data: []const u8) Error!?image.EmbeddedImage {
-        if (P.res.images.get(look)) |e| return e;
-        const emb: ?image.EmbeddedImage = blk: {
-            if (data.len > max_image_text) break :blk null;
-            const dec = std.base64.standard.decoderWithIgnore(" \t\r\n");
-            const buf = try P.a.alloc(u8, data.len);
-            const len = dec.decode(buf, data) catch break :blk null;
-            break :blk image.embedImage(P.res.doc, buf[0..len], .{}) catch |e| switch (e) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => null,
+    fn embed(P: *Painter, look: *const lay.Look, img: lay.Image) Error!?image.EmbeddedImage {
+        if (img.href) |href| {
+            const emb = P.res.named.get(href) orelse blk: {
+                const e = try P.embedBytes(try P.hrefBytes(href));
+                try P.res.named.put(P.a, href, e);
+                break :blk e;
             };
-        };
+            // An href that names nothing readable falls back to the data.
+            if (emb != null) return emb;
+        }
+        if (P.res.images.get(look)) |e| return e;
+        const emb = try P.embedBytes(try P.inlineBytes(img));
         try P.res.images.put(P.a, look, emb);
         return emb;
     }
+
+    fn embedBytes(P: *Painter, bytes: ?[]const u8) Error!?image.EmbeddedImage {
+        const b = bytes orelse return null;
+        return image.embedImage(P.res.doc, b, .{}) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+    }
+
+    /// The image the element holds: base64, or its bytes as they are.
+    fn inlineBytes(P: *Painter, img: lay.Image) Error!?[]const u8 {
+        if (img.data.len == 0 or img.data.len > max_image_text) return null;
+        if (!img.base64) return img.data;
+        return decodeBase64(P.a, img.data);
+    }
+
+    /// The image an href names: one the PDF holds by that name, a data:
+    /// URI, or a file next to the PDF. Nothing from the network.
+    fn hrefBytes(P: *Painter, href0: []const u8) Error!?[]const u8 {
+        const href = std.mem.trim(u8, href0, " \t\r\n");
+        if (href.len == 0 or href.len > max_image_text) return null;
+        if (try P.pdfImage(href)) |b| return b;
+        if (std.ascii.startsWithIgnoreCase(href, "data:")) return dataUri(P.a, href[5..]);
+        return P.fileImage(href);
+    }
+
+    /// An image of the /XFAImages name tree (streams of image files).
+    fn pdfImage(P: *Painter, href: []const u8) Error!?[]const u8 {
+        const doc = P.res.doc;
+        const cat = try doc.catalog();
+        const names = (try doc.getDict(cat, "Names")) orelse return null;
+        const tree = (try doc.getDict(names, "XFAImages")) orelse return null;
+        const v = (try nametree.lookupName(doc, tree, href)) orelse return null;
+        const st = switch (try doc.resolve(v)) {
+            .stream => |s| s,
+            else => return null,
+        };
+        return doc.decodeStream(st) catch |e| switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => null,
+        };
+    }
+
+    /// A file named relative to the PDF's directory: no absolute paths,
+    /// no "..", no URL schemes.
+    fn fileImage(P: *Painter, href0: []const u8) Error!?[]const u8 {
+        const dir = P.res.opts.base_dir orelse return null;
+        const io = P.res.opts.io orelse return null;
+        var href = href0;
+        if (std.ascii.startsWithIgnoreCase(href, "file:")) href = href[5..];
+        if (!safeRelative(href)) return null;
+        const path = try P.a.dupe(u8, href);
+        for (path) |*ch| if (ch.* == '\\') {
+            ch.* = '/';
+        };
+        return dir.readFileAlloc(io, path, P.a, .limited(max_image_text)) catch |e| switch (e) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => null,
+        };
+    }
+
+    // Barcodes
+
+    /// A barcode field: its value as bars (or modules), and the text the
+    /// symbology prints with them.
+    fn barcodeField(P: *Painter, n: *const lay.Node, look: *const lay.Look, bc: lay.Barcode, r: Rect) Error!void {
+        const v = n.view orelse return;
+        var data: []const u8 = v.value;
+        if (data.len == 0 or r.w <= 0 or r.h <= 0) return;
+        if (bc.compress) data = try filters.flateEncode(P.a, data, .default);
+        const sym = barcode.encode(P.a, bc.kind, data, bc.opts) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        try P.op("q");
+        try P.rectPath(r);
+        try P.op("W n");
+        try P.fillColor(look.font.color);
+        switch (sym) {
+            .linear => |lin| try P.linearBarcode(look, bc, lin, r),
+            .matrix => |m| try P.matrixBarcode(look, bc, m, r),
+            .postal => |p| try P.postalBarcode(look, bc, p, r),
+        }
+        try P.op("Q");
+    }
+
+    fn linearBarcode(P: *Painter, look: *const lay.Look, bc: lay.Barcode, lin: barcode.Linear, r: Rect) Error!void {
+        const modules = lin.modules();
+        if (modules <= 0) return;
+        const f = &look.font;
+        var lo: f64 = 0;
+        var hi: f64 = modules;
+        for (lin.text) |seg| {
+            lo = @min(lo, seg.start);
+            hi = @max(hi, seg.end);
+        }
+        var mw = bc.module_width orelse 0.25 * mm;
+        if ((hi - lo) * mw > r.w) mw = r.w / (hi - lo);
+        const sym_w = (hi - lo) * mw;
+        const x0 = alignX(look.para.h_align, r, sym_w) - lo * mw;
+        const show_text = bc.text_location != .none and lin.text.len > 0;
+        const th = if (show_text) f.ascent() + f.descent() else 0;
+        const above = bc.text_location == .above or bc.text_location == .above_embedded;
+        const embedded = bc.text_location == .below_embedded or bc.text_location == .above_embedded;
+        // Bars: the whole height, less the text's and a gap of a fifth of
+        // its size (unless the text is embedded in them).
+        const gap = if (show_text and !embedded) f.size / 5 else 0;
+        var bar_top = r.y;
+        var bar_bottom = r.y + r.h;
+        if (show_text and !embedded) {
+            if (above) bar_top += th + gap else bar_bottom -= th + gap;
+        }
+        const guard_bottom = if (show_text and !embedded and !above) @min(r.y + r.h, bar_bottom + gap + th / 2) else bar_bottom;
+        var x = x0;
+        var bar: usize = 0;
+        for (lin.widths, 0..) |wd, i| {
+            const w = wd * mw;
+            if (i % 2 == 0) {
+                const guard = bar < lin.guard.len and lin.guard[bar];
+                var top = bar_top;
+                if (lin.addon) |first| if (bar >= first) {
+                    top = @max(top, r.y + th + gap);
+                };
+                const bottom = if (guard) guard_bottom else bar_bottom;
+                if (bottom > top) try P.rectPath(.{ .x = x, .y = top, .w = w, .h = bottom - top });
+                bar += 1;
+            }
+            x += w;
+        }
+        try P.op("f");
+        if (!show_text) return;
+        for (lin.text) |seg| {
+            const tw = f.width(seg.text);
+            const cx = x0 + (seg.start + seg.end) / 2 * mw;
+            const base = if (seg.above or above) r.y + f.ascent() else r.y + r.h - f.descent();
+            if (embedded) {
+                // The text knocks the bars out behind it.
+                try P.op("q 1 1 1 rg");
+                try P.rectPath(.{ .x = cx - tw / 2 - mw, .y = base - f.ascent(), .w = tw + 2 * mw, .h = th });
+                try P.op("f Q");
+            }
+            try P.text(f.*, .{}, seg.text, .{ .x = cx - tw / 2, .y = base - f.ascent() - (f.lineHeights()[0] - th), .w = tw + 1, .h = f.lineHeights()[0] }, false, false);
+            try P.fillColor(f.color);
+        }
+    }
+
+    fn matrixBarcode(P: *Painter, look: *const lay.Look, bc: lay.Barcode, m: barcode.Matrix, r: Rect) Error!void {
+        if (m.width == 0 or m.height == 0) return;
+        const cols: f64 = @floatFromInt(m.width);
+        const rows: f64 = @floatFromInt(m.height * @max(1, m.row_height));
+        // The symbol fills the widget (its modules square, or PDF417's
+        // rows moduleHeight high), never larger than moduleWidth says.
+        var mod = @min(r.w / cols, r.h / rows);
+        if (bc.module_width) |mw| if (mw < mod) {
+            mod = mw;
+        };
+        var row_h = mod * @as(f64, @floatFromInt(@max(1, m.row_height)));
+        if (bc.module_height) |mh| if (m.row_height > 1) {
+            row_h = @min(mh, r.h / @as(f64, @floatFromInt(m.height)));
+        };
+        const w = cols * mod;
+        const h = row_h * @as(f64, @floatFromInt(m.height));
+        const x0 = alignX(look.para.h_align, r, w);
+        const y0 = alignY(look.para.v_align, r, h);
+        for (0..m.height) |yi| {
+            var xi: usize = 0;
+            while (xi < m.width) {
+                if (!m.at(xi, yi)) {
+                    xi += 1;
+                    continue;
+                }
+                var end = xi;
+                while (end < m.width and m.at(end, yi)) end += 1;
+                try P.rectPath(.{ .x = x0 + @as(f64, @floatFromInt(xi)) * mod, .y = y0 + @as(f64, @floatFromInt(yi)) * row_h, .w = @as(f64, @floatFromInt(end - xi)) * mod, .h = row_h });
+                xi = end;
+            }
+        }
+        try P.op("f");
+    }
+
+    fn postalBarcode(P: *Painter, look: *const lay.Look, bc: lay.Barcode, p: barcode.Postal, r: Rect) Error!void {
+        if (p.bars.len == 0) return;
+        const f = &look.font;
+        const show_text = bc.text_location != .none and p.text.len > 0;
+        const th = if (show_text) f.ascent() + f.descent() else 0;
+        const modules: f64 = @floatFromInt(p.bars.len * 2 - 1);
+        var mw = bc.module_width orelse 0.5 * mm;
+        if (modules * mw > r.w) mw = r.w / modules;
+        const x0 = alignX(look.para.h_align, r, modules * mw);
+        const above = bc.text_location == .above or bc.text_location == .above_embedded;
+        const top = if (above) r.y + th else r.y;
+        const hgt = @max(0, r.h - th);
+        for (p.bars, 0..) |b, i| {
+            const x = x0 + @as(f64, @floatFromInt(i * 2)) * mw;
+            const y0 = top + @as(f64, b.top) * hgt;
+            const y1 = top + @as(f64, b.bottom) * hgt;
+            if (y1 > y0) try P.rectPath(.{ .x = x, .y = y0, .w = mw, .h = y1 - y0 });
+        }
+        try P.op("f");
+        if (show_text) {
+            const tr: Rect = .{ .x = x0, .y = if (above) r.y else r.y + r.h - th, .w = modules * mw, .h = th };
+            try P.text(f.*, .{ .h_align = .center }, p.text, tr, false, false);
+        }
+    }
 };
+
+/// Underlines, line-throughs, overlines and tab leaders of a line of
+/// glyphs placed at `x0 + xs[i]`.
+fn decorations(a: Allocator, out: *std.ArrayList(Deco), items: []const xfatext.Item, xs: []const f64, x0: f64, base: f64) Error!void {
+    const Kind = enum { under, strike, over };
+    for ([_]Kind{ .under, .strike, .over }) |kind| {
+        var i: usize = 0;
+        while (i < items.len) {
+            const f = items[i].font;
+            const level: u2, const word: bool = switch (kind) {
+                .under => .{ f.underline, f.underline_word },
+                .strike => .{ f.line_through, f.line_through_word },
+                .over => .{ f.overline, f.overline_word },
+            };
+            if (level == 0 or items[i].kind == .tab or (word and items[i].kind == .space)) {
+                i += 1;
+                continue;
+            }
+            var j = i;
+            var last = i;
+            while (j < items.len and items[j].font == f and items[j].kind != .tab and !(word and items[j].kind == .space)) : (j += 1) {
+                if (items[j].kind == .glyph) last = j;
+            }
+            const d = f.decorations();
+            const shift = f.baseline_shift;
+            const xa = x0 + xs[i];
+            const xb = x0 + xs[last] + items[last].adv - f.letter_spacing;
+            const pos, const thick = switch (kind) {
+                .under => .{ d.under, d.thick },
+                .strike => .{ d.strike, d.strike_thick },
+                .over => .{ d.over, d.thick },
+            };
+            const y = base - shift - pos;
+            try out.append(a, .{ .x0 = xa, .x1 = xb, .y = y, .thick = thick, .color = f.color });
+            if (level > 1) {
+                const gap = 2 * thick;
+                const y2 = switch (kind) {
+                    .under => y + gap,
+                    .strike => y - gap,
+                    .over => y - gap,
+                };
+                try out.append(a, .{ .x0 = xa, .x1 = xb, .y = y2, .thick = thick, .color = f.color });
+            }
+            i = j;
+        }
+    }
+    for (items, xs) |it, x| {
+        if (it.kind != .tab or it.leader == .none or it.adv <= 0) continue;
+        const f = it.font;
+        const d = f.decorations();
+        if (it.leader == .dot) {
+            try out.append(a, .{ .x0 = x0 + x + f.size * 0.2, .x1 = x0 + x + it.adv - f.size * 0.2, .y = base - f.size * 0.05, .thick = @max(0.5, f.size * 0.1), .color = f.color, .dots = true });
+        } else {
+            try out.append(a, .{ .x0 = x0 + x, .x1 = x0 + x + it.adv, .y = base - d.under, .thick = d.thick, .color = f.color });
+        }
+    }
+}
+
+fn numArray(a: Allocator, vs: []const f64) Error!Object {
+    const arr = try a.create(object.Array);
+    arr.* = .empty;
+    for (vs) |v| try arr.append(a, Object.num(@round(v * 10000) / 10000));
+    return .{ .array = arr };
+}
+
+fn decodeBase64(a: Allocator, text: []const u8) Error!?[]const u8 {
+    const dec = std.base64.standard.decoderWithIgnore(" \t\r\n");
+    const buf = try a.alloc(u8, text.len);
+    const len = dec.decode(buf, text) catch return null;
+    return buf[0..len];
+}
+
+/// The bytes of a data: URI (after "data:"): base64 or percent-encoded.
+fn dataUri(a: Allocator, rest: []const u8) Error!?[]const u8 {
+    const comma = std.mem.indexOfScalar(u8, rest, ',') orelse return null;
+    const meta = rest[0..comma];
+    const body = rest[comma + 1 ..];
+    if (std.ascii.endsWithIgnoreCase(meta, ";base64")) return decodeBase64(a, body);
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < body.len) : (i += 1) {
+        if (body[i] == '%' and i + 2 < body.len) {
+            if (std.fmt.parseInt(u8, body[i + 1 .. i + 3], 16)) |b| {
+                try out.append(a, b);
+                i += 2;
+                continue;
+            } else |_| {}
+        }
+        try out.append(a, body[i]);
+    }
+    return out.items;
+}
+
+/// A path that stays inside the directory it is relative to.
+fn safeRelative(path: []const u8) bool {
+    if (path.len == 0 or path.len > 1024) return false;
+    if (path[0] == '/' or path[0] == '\\') return false;
+    if (std.mem.indexOfScalar(u8, path, ':') != null) return false;
+    if (std.mem.indexOfScalar(u8, path, 0) != null) return false;
+    var it = std.mem.tokenizeAny(u8, path, "/\\");
+    while (it.next()) |seg| if (std.mem.eql(u8, seg, "..")) return false;
+    return true;
+}
 
 // Tests
 
@@ -839,6 +1554,188 @@ test "hostile forms draw or fail cleanly" {
             else => return err,
         }
     }
+}
+
+test "text fixture: fonts, Unicode, rich text, comb and signature" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const sf = try xfafont.testFonts(arena.allocator());
+    const doc = try drawnFixture("layout-text.pdf", .{ .std_fonts = sf });
+    defer doc.deinit();
+    const t = try pageText(doc, 0);
+    defer gpa.free(t);
+    for ([_][]const u8{
+        "Helvetica AVATAR",                 "Times bold italic",                                                "Arial from the PDF",                                                       "Myriad Pro bold",
+        "\u{2714}\u{2718}\u{2605}\u{260E}", "\u{0395}\u{03BB}\u{03BB}\u{03B7}\u{03BD}\u{03B9}\u{03BA}\u{03AC}", "\u{041A}\u{0438}\u{0440}\u{0438}\u{043B}\u{043B}\u{0438}\u{0446}\u{0430}", "\u{20AC}\u{2030}",
+        "\u{4E2D}",                         "judges my vow.",                                                   "Spread all of these lines",                                                "1234.75",
+        "L e t t e r s p a c i n g",        "Dear Ada Lovelace, this is bold, italic, red and Times",           "E = mc2 and H2O.",                                                         "Total 42.00",
+        "A rich default value in blue.",    "K E 1 2 3",                                                        "4 7 1 1",                                                                  "Sign here",
+    }) |want| {
+        if (std.mem.indexOf(u8, t, want) == null) {
+            std.debug.print("missing '{s}' in:\n{s}\n", .{ want, t });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try testing.expect(std.mem.indexOfScalar(u8, t, '?') == null);
+
+    // Text is drawn with Type0 fonts that carry a ToUnicode CMap: subsets
+    // of the bundled fonts (CID-keyed CFF), and the PDF's own Arial reused
+    // as it is (TrueType).
+    const res = (try doc.getDict(try doc.pageDict(0), "Resources")).?;
+    const fonts = (try doc.getDict(res, "Font")).?;
+    var subsets: usize = 0;
+    var reused: usize = 0;
+    for (fonts.entries.items) |e| {
+        const f = (try doc.resolveDict(e.value)).?;
+        const sub = (try doc.getName(f, "Subtype")).?;
+        if (!std.mem.eql(u8, sub, "Type0")) continue;
+        try testing.expect(f.get("ToUnicode") != null);
+        try testing.expectEqualStrings("Identity-H", (try doc.getName(f, "Encoding")).?);
+        const desc = (try doc.getArray(f, "DescendantFonts")).?;
+        const cid = (try doc.resolveDict(desc.items[0])).?;
+        try testing.expect(cid.get("W") != null);
+        const fd = (try doc.getDict(cid, "FontDescriptor")).?;
+        if (fd.get("FontFile3") != null) {
+            subsets += 1;
+            try testing.expectEqual(@as(usize, 7), std.mem.indexOfScalar(u8, (try doc.getName(f, "BaseFont")).?, '+').? + 1);
+        }
+        if (fd.get("FontFile2") != null) {
+            reused += 1;
+            try testing.expectEqualStrings("Arial", (try doc.getName(f, "BaseFont")).?);
+            try testing.expectEqualStrings("CIDFontType2", (try doc.getName(cid, "Subtype")).?);
+        }
+    }
+    try testing.expect(subsets >= 4);
+    try testing.expectEqual(@as(usize, 1), reused);
+
+    var r = interp.Renderer.init(gpa, doc, .{ .std_fonts = sf });
+    defer r.deinit();
+    var bm = try r.renderPage(0);
+    defer bm.deinit(gpa);
+    // Code: eight comb cells 21.6pt wide from x = 36; the last three are
+    // empty, with their dividers drawn.
+    try expectDark(&bm, 186, 189, 545);
+    try expectDark(&bm, 164, 167, 545);
+    try expectPixel(&bm, 176, 545, .{ 255, 255, 255 }, 2);
+    try expectPixel(&bm, 198, 545, .{ 255, 255, 255 }, 2);
+    // Signature: the red tag at the top left of the unsigned field.
+    try expectPixel(&bm, 408, 534, .{ 220, 30, 30 }, 50);
+    try expectPixel(&bm, 500, 550, .{ 255, 255, 255 }, 2);
+}
+
+test "fills fixture: gradients, patterns, stipple and images by href" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var dir = std.Io.Dir.cwd().openDir(io, "tests/fixtures/xfa", .{}) catch return error.SkipZigTest;
+    defer dir.close(io);
+    for ([_]bool{ true, false }) |with_dir| {
+        const doc = try drawnFixture("layout-fills.pdf", if (with_dir) .{ .base_dir = dir, .io = io } else .{});
+        defer doc.deinit();
+        var r = interp.Renderer.init(gpa, doc, .{});
+        defer r.deinit();
+        var bm = try r.renderPage(0);
+        defer bm.deinit(gpa);
+        // Linear: from the fill colour (white) to the gradient's.
+        try expectPixel(&bm, 40, 97, .{ 255, 255, 255 }, 15);
+        try expectPixel(&bm, 154, 97, .{ 0, 0, 255 }, 15);
+        try expectPixel(&bm, 177, 97, .{ 0, 0, 255 }, 15);
+        try expectPixel(&bm, 291, 97, .{ 255, 255, 255 }, 15);
+        try expectPixel(&bm, 370, 68, .{ 0, 160, 0 }, 20);
+        try expectPixel(&bm, 370, 126, .{ 255, 255, 255 }, 15);
+        // Radial: white in the middle to red at the edge, and the reverse.
+        try expectPixel(&bm, 97, 169, .{ 255, 255, 255 }, 5);
+        try expectPixel(&bm, 39, 140, .{ 200, 0, 0 }, 25);
+        try expectPixel(&bm, 234, 169, .{ 200, 0, 0 }, 5);
+        try expectPixel(&bm, 176, 140, .{ 255, 255, 255 }, 25);
+        // The oval: a radial fill clipped to the arc.
+        try expectPixel(&bm, 234, 313, .{ 255, 255, 0 }, 5);
+        try expectPixel(&bm, 175, 283, .{ 255, 255, 255 }, 2);
+        // Horizontal hatching: lines on white; stipple: 30% black.
+        const hatch = meanRed(&bm, 313, 213, 428, 270);
+        try testing.expect(hatch > 150 and hatch < 240);
+        const stipple = meanRed(&bm, 40, 285, 155, 342);
+        try testing.expect(stipple > 155 and stipple < 200);
+        // Images, 72pt boxes from x = 36 every 75.6pt at y = 367.2: a data:
+        // URI, an image of the PDF, a file next to it (only with the
+        // directory), GIF, BMP and TIFF data, and an http href (never fetched).
+        const top = 385;
+        try expectPixel(&bm, 54, top, .{ 255, 0, 0 }, 2);
+        try expectPixel(&bm, 90, top, .{ 0, 0, 255 }, 2);
+        try expectPixel(&bm, 129, top, .{ 255, 0, 0 }, 2);
+        try expectPixel(&bm, 205, top, if (with_dir) .{ 0, 128, 255 } else .{ 255, 255, 255 }, 2);
+        try expectPixel(&bm, 280, top, .{ 255, 128, 0 }, 2);
+        try expectPixel(&bm, 316, top, .{ 255, 255, 255 }, 2);
+        try expectPixel(&bm, 392, top, .{ 0, 192, 0 }, 2);
+        try expectPixel(&bm, 432, top, .{ 128, 0, 128 }, 2);
+        try expectPixel(&bm, 543, 403, .{ 255, 255, 255 }, 2);
+    }
+}
+
+test "barcodes fixture: every type draws its bars" {
+    const gpa = testing.allocator;
+    const doc = try drawnFixture("layout-barcodes.pdf", .{});
+    defer doc.deinit();
+    var r = interp.Renderer.init(gpa, doc, .{});
+    defer r.deinit();
+    var bm = try r.renderPage(0);
+    defer bm.deinit(gpa);
+    // Eighteen fields, three to a row 2.5in apart, rows 1.6in apart from
+    // (0.5in, 0.9in), each under a 0.2in caption: linear ones 2.3 x 1.1in,
+    // QR Code, Data Matrix and Aztec 1.4in square, PDF417 3in wide, and
+    // the Intelligent Mail barcode 0.5in high.
+    for (0..18) |i| {
+        const x: usize = @intFromFloat(72 * (0.5 + 2.5 * @as(f64, @floatFromInt(i % 3))));
+        const y: usize = @intFromFloat(72 * (0.9 + 1.6 * @as(f64, @floatFromInt(i / 3))));
+        const square = i == 12 or i == 13 or i == 15;
+        const w: usize = if (i == 14) 216 else if (square) 100 else 165;
+        const h: usize = if (square) 100 else if (i == 17) 36 else 79;
+        // Bars or modules across the symbol's middle row.
+        var changes: usize = 0;
+        var dark = false;
+        const row = if (i == 17) y + 20 else y + h / 3;
+        for (x..x + w) |px| {
+            const d = bm.data[(row * bm.width() + px) * 4] < 128;
+            if (d != dark) changes += 1;
+            dark = d;
+        }
+        // The square symbols have fewer, larger modules in a row.
+        if (changes < @as(usize, if (square) 4 else 12)) {
+            std.debug.print("barcode {d}: {d} changes in its row\n", .{ i, changes });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "image hrefs stay in the PDF's directory and read data: URIs" {
+    try testing.expect(safeRelative("logo.png"));
+    try testing.expect(safeRelative("img/logo.png"));
+    try testing.expect(!safeRelative("../logo.png"));
+    try testing.expect(!safeRelative("img/../../logo.png"));
+    try testing.expect(!safeRelative("/etc/passwd"));
+    try testing.expect(!safeRelative("C:\\logo.png"));
+    try testing.expect(!safeRelative("http://example.org/a.png"));
+    try testing.expect(!safeRelative(""));
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("hi!", (try dataUri(a, "text/plain;base64,aGkh")).?);
+    try testing.expectEqualStrings("a b", (try dataUri(a, "text/plain,a%20b")).?);
+    try testing.expect((try dataUri(a, "no comma")) == null);
+}
+
+fn expectDark(bm: anytype, x0: usize, x1: usize, y: usize) !void {
+    for (x0..x1 + 1) |x| if (bm.data[(y * bm.width() + x) * 4] < 128) return;
+    std.debug.print("nothing dark at y {d} from x {d} to {d}\n", .{ y, x0, x1 });
+    return error.TestUnexpectedResult;
+}
+
+fn meanRed(bm: anytype, x0: usize, y0: usize, x1: usize, y1: usize) f64 {
+    var sum: f64 = 0;
+    for (y0..y1) |y| for (x0..x1) |x| {
+        sum += @floatFromInt(bm.data[(y * bm.width() + x) * 4]);
+    };
+    return sum / @as(f64, @floatFromInt((x1 - x0) * (y1 - y0)));
 }
 
 /// An XFA-only document of a template body.

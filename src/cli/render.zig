@@ -39,6 +39,8 @@ pub const usage =
     \\An XFA-only form (whose pages exist only in its XFA template; other viewers
     \\show a "Please wait..." page) is laid out and its pages are drawn, with its
     \\data and after the scripts that run when it opens. --pages counts those pages.
+    \\Images the form names by file are read from the PDF's folder, never from the
+    \\network.
     \\
     \\ImageMagick syntax works too: pdftools -density 150 in.pdf[0] page.png
 ;
@@ -65,8 +67,8 @@ const Input = struct {
 
 /// An XFA-only form: its pages, laid out from the XFA template, in place
 /// of its placeholder page (which is drawn when that fails).
-fn drawXfa(ctx: *Ctx, doc: *pdf.Document, scripts: bool) void {
-    _ = forms_cli.drawXfaPages(ctx, doc, scripts) catch |err|
+fn drawXfa(ctx: *Ctx, doc: *pdf.Document, scripts: bool, path: []const u8) void {
+    _ = forms_cli.drawXfaPages(ctx, doc, scripts, path) catch |err|
         ctx.warn("cannot lay out the XFA form ({s}); drawing its placeholder page", .{pdf.xfa.describe(err)});
 }
 
@@ -104,7 +106,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
 
     const doc = try ctx.openPdf(a.positional.items[0], password);
     defer doc.deinit();
-    drawXfa(ctx, doc, scripts);
+    drawXfa(ctx, doc, scripts, a.positional.items[0]);
     const count = doc.pageCount() catch |err| return ctx.fail("render: cannot read the page tree: {s}", .{@errorName(err)});
     var pages: []const u32 = undefined;
     if (pages_spec) |spec| {
@@ -382,7 +384,7 @@ pub fn runConvert(ctx: *Ctx, args: []const []const u8, one_arg: []const []const 
             doc.deinit();
             return err;
         };
-        drawXfa(ctx, doc, true);
+        drawXfa(ctx, doc, true, path);
         const count = doc.pageCount() catch |err| return ctx.fail("convert: '{s}': {s}", .{ spec, @errorName(err) });
         var pages: std.ArrayList(u32) = .empty;
         if (sel.selector) |s| {
