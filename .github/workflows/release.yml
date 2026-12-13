@@ -5,8 +5,11 @@ name: Release
 # with a warning while its secret (TAP_TOKEN, AUR_SSH_KEY, WINGET_TOKEN) is
 # not set.
 #
-# The build uses no caches, which other workflows' runs could have filled,
-# and SHA256SUMS is signed and attested.
+# No job restores a cache, which other workflows' runs could have filled.
+# The build job runs the compiler, a Zig tarball checked against the SHA-256
+# below and Zig's signature, and holds no secrets. The sign job gets only the
+# binaries, runs no compiler and nothing that was built, and is the one that
+# signs the .rpm packages and SHA256SUMS and attests the release files.
 
 on:
   push:
@@ -21,7 +24,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # ZIG_SHA256 is the "shasum" of the x86_64-linux tarball of ZIG_VERSION
+  # in https://ziglang.org/download/index.json: change them together.
   ZIG_VERSION: 0.17.1
+  ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
   SITE_URL: https://williamotieno.github.io/pdftools
   GIT_NAME: williamotieno
   GIT_EMAIL: jimmywilliamotieno@gmail.com
@@ -29,20 +35,10 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    outputs:
-      version: ${{ steps.package.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: ${{ env.ZIG_VERSION }}
-          use-cache: false
       - name: Check the tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,13 +54,47 @@ jobs:
             identical | behind) ;;
             *) echo "::error::tag $GITHUB_REF_NAME is not on master ($status)"; exit 1 ;;
           esac
+      - name: Install Zig
+        run: |
+          bash scripts/get-zig.sh "zig-x86_64-linux-$ZIG_VERSION.tar.xz" "$ZIG_SHA256" "$RUNNER_TEMP/zig"
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
       - run: zig build test
+      - run: zig build release
+      - run: bash scripts/smoke.sh zig-out/release/linux-x86_64/pdftools
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries
+          path: zig-out/release/
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries
+          path: zig-out/release
       - id: package
         uses: ./.github/actions/package
         with:
           signing-key: ${{ secrets.PACKAGE_SIGNING_KEY }}
+      - name: Remove the signing key
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/signing-key.asc"
+          gpgconf --kill gpg-agent
+          rm -rf "${GNUPGHOME:-$RUNNER_TEMP/gnupg}"
       - run: bash scripts/manifests.sh
-      - run: bash scripts/smoke.sh zig-out/release/linux-x86_64/pdftools
       - name: Attest the build provenance of the release files
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -77,7 +107,7 @@ jobs:
           if-no-files-found: error
 
   github:
-    needs: build
+    needs: sign
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -92,7 +122,7 @@ jobs:
       - name: Create the release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.sign.outputs.version }}
         run: |
           bash scripts/release-notes.sh "$SITE_URL" > notes.txt
           files=(dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/SHA256SUMS dist/SHA256SUMS.asc)
@@ -142,6 +172,11 @@ jobs:
                 --pattern '*-freebsd-*.tar.gz' --dir "packages/$tag"
             done
       - run: bash scripts/repo.sh site "$SITE_URL" packages/*
+      - name: Remove the signing key
+        if: always()
+        run: |
+          gpgconf --kill gpg-agent
+          rm -rf "${GNUPGHOME:-$RUNNER_TEMP/gnupg}"
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site
@@ -149,11 +184,11 @@ jobs:
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   taps:
-    needs: [build, github]
+    needs: [sign, github]
     runs-on: ubuntu-latest
     env:
       HAS_TAP_TOKEN: ${{ secrets.TAP_TOKEN != '' }}
-      VERSION: ${{ needs.build.outputs.version }}
+      VERSION: ${{ needs.sign.outputs.version }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -180,11 +215,11 @@ jobs:
         run: echo "::warning::TAP_TOKEN is not set; the Homebrew tap and Scoop bucket were not updated"
 
   aur:
-    needs: [build, github]
+    needs: [sign, github]
     runs-on: ubuntu-latest
     env:
       HAS_AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY != '' }}
-      VERSION: ${{ needs.build.outputs.version }}
+      VERSION: ${{ needs.sign.outputs.version }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -210,11 +245,11 @@ jobs:
         run: echo "::warning::AUR_SSH_KEY is not set; the AUR package was not updated"
 
   winget:
-    needs: [build, github]
+    needs: [sign, github]
     runs-on: windows-latest
     env:
       HAS_WINGET_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
-      VERSION: ${{ needs.build.outputs.version }}
+      VERSION: ${{ needs.sign.outputs.version }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
