@@ -231,6 +231,9 @@ pub const EventIn = struct {
     change: []const u8 = "",
     sel_start: usize = 0,
     sel_end: usize = 0,
+    /// A keystroke that picks an item of a combo box's or list box's list:
+    /// the item's export value (event.changeEx; `change` is its text).
+    change_ex: ?[]const u8 = null,
     timer: u32 = 0,
 };
 
@@ -1366,7 +1369,9 @@ pub const Runner = struct {
 
     /// A keystroke as the user types: the field's keystroke script with
     /// event.willCommit false, on the whole change, and when it rejects
-    /// a change of several characters (a paste), on each.
+    /// a change of several characters (a paste), on each. An item picked
+    /// from a combo box's or list box's list is one keystroke, with its
+    /// export value in event.changeEx, as in Acrobat.
     fn keystroke(r: *Runner, i: usize, e: EventIn) !void {
         const fi = &r.fields[i];
         r.source = i;
@@ -1377,12 +1382,12 @@ pub const Runner = struct {
             r.out = .{ .value = try merge(r.a, value, from, to, e.change), .sel_start = from + units16(e.change), .sel_end = from + units16(e.change) };
             return;
         };
-        if (try r.typed1(i, code, value, from, to, e.change)) |res| {
+        if (try r.typed1(i, code, value, from, to, e.change, e.change_ex orelse "")) |res| {
             r.out = .{ .value = res.value, .sel_start = res.caret, .sel_end = res.caret };
             return;
         }
         const n = std.unicode.utf8CountCodepoints(e.change) catch 0;
-        if (n < 2 or e.change.len > max_split_change) {
+        if (e.change_ex != null or n < 2 or e.change.len > max_split_change) {
             r.out = .{ .rc = false, .value = value, .sel_start = from, .sel_end = to };
             return;
         }
@@ -1396,7 +1401,7 @@ pub const Runner = struct {
         var it = view.iterator();
         while (it.nextCodepointSlice()) |ch| {
             if (r.stopped) break;
-            if (try r.typed1(i, code, value, from, to, ch)) |res| {
+            if (try r.typed1(i, code, value, from, to, ch, "")) |res| {
                 value = res.value;
                 from = res.caret;
                 to = res.caret;
@@ -1410,11 +1415,12 @@ pub const Runner = struct {
 
     /// One keystroke: the text after it and the caret, null when the
     /// script rejected it.
-    fn typed1(r: *Runner, i: usize, code: *Code, value: []const u8, from: usize, to: usize, change: []const u8) !?Typed {
+    fn typed1(r: *Runner, i: usize, code: *Code, value: []const u8, from: usize, to: usize, change: []const u8, change_ex: []const u8) !?Typed {
         const ok = try r.fire(i, .keystroke, code, .{
             .source = i,
             .value = .{ .string = value },
             .change = change,
+            .change_ex = change_ex,
             .will_commit = false,
             .sel_start = @floatFromInt(from),
             .sel_end = @floatFromInt(to),
@@ -4037,6 +4043,43 @@ test "keystrokes as they are typed" {
     res = try ed.event(.{ .kind = .keystroke, .field = "bad", .value = "", .change = "z", .sel_start = 0, .sel_end = 0 }, &.{});
     try testing.expectEqualStrings("z", res.value.?);
     try testing.expect(!res.mutated);
+}
+
+test "keystrokes of combo boxes and list boxes: typed, and items picked from the list" {
+    const gpa = testing.allocator;
+    const log = "this.getField(\"log\").value = [event.value, event.change, event.changeEx, event.willCommit, event.commitKey].join(\"|\");";
+    const fields = [_]TestField{
+        .{ .name = "log" },
+        .{ .name = "size", .ft = "/FT /Ch /Ff 393216", .extra = "/Opt [(Small) (Medium) (Large)]", .k = "if (event.willCommit) {} else if (!event.changeEx && /[0-9]/.test(event.change)) event.rc = false; else " ++ log, .v = "if (event.value == \"Huge\") event.rc = false;", .f = "event.value = \"Size: \" + event.value;" },
+        .{ .name = "color", .ft = "/FT /Ch", .extra = "/Opt [[(R) (Red)] [(G) (Green)]]", .k = "if (event.willCommit) {} else if (event.change == \"Green\") event.rc = false; else " ++ log },
+    };
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, null, &.{}), .{});
+    defer ed.deinit();
+    // Typed into an editable combo box, as into a text field.
+    var res = try ed.event(.{ .kind = .keystroke, .field = "size", .value = "Sm", .change = "1", .sel_start = 2, .sel_end = 2 }, &.{});
+    try testing.expect(!res.rc);
+    res = try ed.event(.{ .kind = .keystroke, .field = "size", .value = "Sm", .change = "a", .sel_start = 2, .sel_end = 2 }, &.{});
+    try testing.expect(res.rc);
+    try testing.expectEqualStrings("Sma", res.value.?);
+    try testing.expectEqualStrings("Sm|a||false|0", try ed.value("log"));
+    // Picked from the list: one keystroke, with the export value.
+    res = try ed.event(.{ .kind = .keystroke, .field = "size", .value = "Small", .change = "Large", .change_ex = "Large", .sel_start = 0, .sel_end = 5 }, &.{});
+    try testing.expect(res.rc);
+    try testing.expectEqualStrings("Large", res.value.?);
+    try testing.expectEqualStrings("Small|Large|Large|false|0", try ed.value("log"));
+    res = try ed.event(.{ .kind = .keystroke, .field = "color", .value = "Red", .change = "Green", .change_ex = "G", .sel_start = 0, .sel_end = 3 }, &.{});
+    try testing.expect(!res.rc);
+    try testing.expectEqualStrings("Red", res.value.?);
+    res = try ed.event(.{ .kind = .keystroke, .field = "color", .value = "", .change = "Red", .change_ex = "R", .sel_start = 0, .sel_end = 0 }, &.{});
+    try testing.expect(res.rc);
+    try testing.expectEqualStrings("|Red|R|false|0", try ed.value("log"));
+    // The commit: validate, then format.
+    const doc = try Document.open(gpa, ed.bytes, .{});
+    defer doc.deinit();
+    var r = try forms.setValues(doc, gpa, &.{.{ .name = "size", .value = "Huge" }}, .{ .session = ed.sess, .interactive = true });
+    try testing.expectEqual(@as(usize, 1), r.rejected);
+    r = try forms.setValues(doc, gpa, &.{.{ .name = "size", .value = "Medium" }}, .{ .session = ed.sess, .interactive = true });
+    try testing.expectEqualStrings("Size: Medium", ed.sess.displayText("size", "Medium").?);
 }
 
 test "timers fire in the editor, within their limits" {

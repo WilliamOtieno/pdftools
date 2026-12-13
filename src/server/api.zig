@@ -14,7 +14,7 @@
 //!   POST   /api/docs/:id/ops                  JSON op, or {"ops":[...], "version":N}; the
 //!                                             reply adds `notes` and `select` {page, index}
 //!   POST   /api/docs/:id/events               JSON {event, field?, page?, index?, value?, change?,
-//!                                             selStart?, selEnd?, timer?, answers?}: an event of
+//!                                             selStart?, selEnd?, changeEx?, timer?, answers?}: an event of
 //!                                             the editor for the form's scripts (`formEvent`)
 //!   POST   /api/docs/:id/undo | /redo
 //!   GET    /api/docs/:id/text?page=N          extracted text (all pages without `page`)
@@ -1179,7 +1179,9 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
 ///    "field": name, "page": n, "index": n (the widget's annotation; the
 ///    page alone for PageOpen and PageClose), "value", "change",
 ///    "selStart", "selEnd" (a keystroke: the text before it, what is typed,
-///    the part replaced, in UTF-16 code units), "timer": id,
+///    the part replaced, in UTF-16 code units), "changeEx" (an item picked
+///    from a combo box's or list box's list: its export value, and
+///    "change" its text), "timer": id,
 ///    "answers": [...] (see parseAnswers), "version"?}
 /// The reply: {"event": {rc, value?, selStart, selEnd}, "script": {dialogs,
 /// ask?, timers, cleared, focus?, page?}, "notes", "version", "changed",
@@ -1201,7 +1203,7 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
         return x.sendError(.bad_request, "InvalidEvent", "unknown event (Open, Keystroke, Focus, Blur, MouseEnter, MouseExit, MouseDown, MouseUp, PageOpen, PageClose, WillSave, DidSave, WillClose, WillPrint, DidPrint, Timer)");
     const answers = (try parseAnswers(arena, root.object.get("answers"))) orelse
         return x.sendError(.bad_request, "InvalidJson", "'answers' must be an array of at most 64 numbers, strings or nulls");
-    if (req.value.len > max_event_text or req.change.len > max_event_text)
+    if (req.value.len > max_event_text or req.change.len > max_event_text or (if (req.changeEx) |c| c.len else 0) > max_event_text)
         return x.sendError(.bad_request, "InvalidEvent", "the value or change is too long");
 
     sess.mutex.lockUncancelable(x.io());
@@ -1225,6 +1227,7 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
         .change = req.change,
         .sel_start = req.selStart,
         .sel_end = req.selEnd,
+        .change_ex = req.changeEx,
         .timer = req.timer,
     };
     if (req.page != null and req.index != null) ev.annot = .{ .page = req.page.?, .index = req.index.? };
@@ -1303,6 +1306,7 @@ const EventReq = struct {
     change: []const u8 = "",
     selStart: usize = 0,
     selEnd: usize = 0,
+    changeEx: ?[]const u8 = null,
     timer: u32 = 0,
     version: ?i64 = null,
 };

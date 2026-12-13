@@ -2649,6 +2649,9 @@ pub const FormEvent = struct {
     change: []const u8 = "",
     sel_start: usize = 0,
     sel_end: usize = 0,
+    /// An item picked from a combo box's or list box's list: its export
+    /// value (`change` is its text).
+    change_ex: ?[]const u8 = null,
     timer: u32 = 0,
 };
 
@@ -2672,6 +2675,7 @@ pub fn runEvent(doc: *Document, gpa: Allocator, sess: *acrojs.Session, ev: FormE
         .change = ev.change,
         .sel_start = ev.sel_start,
         .sel_end = ev.sel_end,
+        .change_ex = ev.change_ex,
         .timer = ev.timer,
     };
     if (ev.field) |name| {

@@ -76,6 +76,7 @@ const SKIP_SUBTYPES = new Set(['Popup', 'Link']);
 // Field kinds filled on the page; push buttons are left alone.
 const FILLABLE = new Set(['text', 'checkbox', 'radio', 'combo', 'list', 'signature']);
 const FF_REQUIRED = 1 << 1;
+const FF_EDIT = 1 << 18;
 
 export class Tools {
   constructor(app) {
@@ -451,6 +452,16 @@ export class Tools {
         input = el('input', { type: 'radio', name: `radio:${w.name}`, title });
         input.checked = !!w.on_state && (w.state === w.on_state || (w.state == null && w.value === w.on_state));
         input.addEventListener('change', () => input.checked && this.app.fillFields({ [w.name]: w.on_state || 'Yes' }));
+      } else if (w.kind === 'combo' && w.flags & FF_EDIT) {
+        // An editable combo box: type, or pick from its list (its items'
+        // text; the value sent is the export value of the item picked).
+        const opts = w.options || [];
+        const id = `combo-list-${a.page}-${a.index}`;
+        input = el('input', { type: 'text', title, list: id, autocomplete: 'off' });
+        input.value = opts.find((o) => o.value === w.value)?.label ?? (w.value || '');
+        input.style.fontSize = `${fs}px`;
+        v.formLayer.append(el('datalist', { id }, opts.map((o) => el('option', { value: o.label, 'data-export': o.value }))));
+        this.sendValue(input, w, (text) => opts.find((o) => o.label === text)?.value ?? text);
       } else if (w.kind === 'combo' || w.kind === 'list') {
         input = el('select', { title, size: w.kind === 'list' ? String(Math.max(2, Math.floor(height / (fs * 1.3)))) : null });
         const opts = w.options?.length ? w.options : [{ value: w.value || '', label: w.value || '' }];
@@ -477,17 +488,19 @@ export class Tools {
       // The form's scripts for focus, blur, the mouse and keystrokes.
       if (w.actions?.length) this.app.formEvents?.bind(input, { field: w.name, page: a.page, index: a.index, kind: w.kind, events: w.actions });
       // Out of focus, a field with a format script shows its formatted text.
-      if (w.kind === 'text' && !w.password && w.actions?.includes('F')) this.app.formEvents?.formatted(input, w.name, w.value || '', this.app.info?.display?.[w.name]);
+      const typed = (w.kind === 'text' && !w.password) || (w.kind === 'combo' && input.tagName === 'INPUT');
+      if (typed && w.actions?.includes('F')) this.app.formEvents?.formatted(input, w.name, input.value, this.app.info?.display?.[w.name]);
       v.formLayer.append(input);
     }
   }
 
   /** Fill the field of a text or choice input when it changes, or on blur:
-   *  text put back after a rebuild fires no change event. */
-  sendValue(input, w) {
+   *  text put back after a rebuild fires no change event. `toValue` makes
+   *  the field's value of the input's text. */
+  sendValue(input, w, toValue = (text) => text) {
     let sent = w.value || '';
     // The value typed, not the formatted text a field may show (formevents.js).
-    const value = () => this.app.formEvents?.rawValue(input) ?? input.value;
+    const value = () => toValue(this.app.formEvents?.rawValue(input) ?? input.value);
     const send = async () => {
       // The keystroke scripts see what was typed first.
       await this.app.formEvents?.idle(input);

@@ -75,12 +75,25 @@ export function rebase(sent, reply, now) {
 const plainText = { get: (input) => input.value, set: (input, v) => (input.value = v) };
 
 /**
+ * The item of an editable combo box's list (`input.list`, options with
+ * the item's text as value and its export value as data-export) that the
+ * input event `ev` picked: {change, changeEx}, or null when it was typed.
+ */
+export function pickedItem(input, ev) {
+  if (ev?.inputType && ev.inputType !== 'insertReplacementText') return null;
+  const o = Array.from(input.list?.options || []).find((x) => x.value === input.value);
+  return o ? { change: o.value, changeEx: o.dataset?.export ?? o.value } : null;
+}
+
+/**
  * Keystroke checks of one text input: one at a time, each on what was
  * typed since the text the scripts last accepted, so the input stays
  * responsive and nothing typed is lost while a check is under way.
- * `send({value, change, selStart, selEnd})` resolves with the server's
- * event reply ({rc, value, selStart, selEnd}) or null. `text` reads and
- * writes the input's value (not the formatted text it may show).
+ * `send({value, change, selStart, selEnd, changeEx?})` resolves with the
+ * server's event reply ({rc, value, selStart, selEnd}) or null. `text`
+ * reads and writes the input's value (not the formatted text it may
+ * show). An item picked from an editable combo box's list is one
+ * keystroke that replaces the text, with its export value (changeEx).
  */
 export class Keystrokes {
   constructor(send, value, text = plainText) {
@@ -88,10 +101,12 @@ export class Keystrokes {
     this.accepted = value;
     this.text = text;
     this.running = null;
+    this.pick = null;
   }
 
-  /** The input changed. */
-  changed(input) {
+  /** The input changed; `pick` ({change, changeEx}): an item of its list was picked. */
+  changed(input, pick = null) {
+    if (pick) this.pick = pick;
     if (!this.running) this.running = this.check(input).finally(() => (this.running = null));
     return this.running;
   }
@@ -105,9 +120,14 @@ export class Keystrokes {
     for (let round = 0; round < 1000; round++) {
       const sent = this.text.get(input);
       if (sent === this.accepted) return;
+      const pick = this.pick?.change === sent ? this.pick : null;
+      this.pick = null;
+      const k = pick
+        ? { value: this.accepted, change: pick.change, changeEx: pick.changeEx, selStart: 0, selEnd: this.accepted.length }
+        : { value: this.accepted, ...textChange(this.accepted, sent) };
       let reply = null;
       try {
-        reply = await this.send({ value: this.accepted, ...textChange(this.accepted, sent) });
+        reply = await this.send(k);
       } catch {
         reply = null;
       }
@@ -121,6 +141,49 @@ export class Keystrokes {
         input.setSelectionRange?.(caret, caret);
       }
       this.accepted = result;
+    }
+  }
+}
+
+/**
+ * Keystroke checks of a combo box's or list box's list (a select): a new
+ * selection is a keystroke with the item's text (change) and export value
+ * (changeEx) in place of the text selected before; when the scripts
+ * refuse it, the selection goes back. `send` as for Keystrokes.
+ */
+export class Selections {
+  constructor(send, value) {
+    this.send = send;
+    this.accepted = value;
+    this.running = null;
+  }
+
+  changed(select) {
+    if (!this.running) this.running = this.check(select).finally(() => (this.running = null));
+    return this.running;
+  }
+
+  idle() {
+    return this.running || Promise.resolve();
+  }
+
+  async check(select) {
+    const text = (v) => Array.from(select.options || []).find((o) => o.value === v)?.text ?? v;
+    for (let round = 0; round < 100; round++) {
+      const now = select.value;
+      if (now === this.accepted) return;
+      const before = text(this.accepted);
+      let reply = null;
+      try {
+        reply = await this.send({ value: before, change: text(now), changeEx: now, selStart: 0, selEnd: before.length });
+      } catch {
+        reply = null;
+      }
+      if (reply?.rc === false) {
+        if (select.value === now) select.value = this.accepted;
+        return;
+      }
+      this.accepted = now;
     }
   }
 }
@@ -313,7 +376,13 @@ export class FormEvents {
       const text = { get: (input) => this.rawValue(input), set: (input, v) => this.setRaw(input, v) };
       const ks = new Keystrokes((k) => this.keystroke(target, k), this.rawValue(element), text);
       this.inputs.set(element, ks);
-      element.addEventListener('input', () => ks.changed(element));
+      // An editable combo box's list: an item picked from it.
+      element.addEventListener('input', (ev) => ks.changed(element, element.list ? pickedItem(element, ev) : null));
+    } else if (keys.has('K') && element.tagName === 'SELECT') {
+      // Before the change event that fills the field (it waits for idle).
+      const sel = new Selections((k) => this.keystroke(target, k), element.value);
+      this.inputs.set(element, sel);
+      element.addEventListener('input', () => sel.changed(element));
     }
   }
 
