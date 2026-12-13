@@ -599,14 +599,21 @@ const Saver = struct {
         const k, const new = try sv.shared(SSymbol, &sv.symbols, sy, .{ .live = sy, .index = 0, .description = null, .registered = sy.registered });
         if (new) {
             sv.symbols.items[k].index = std.mem.readInt(u32, sy.key[1..5], .little);
-            if (sy.description) |d| sv.symbols.items[k].description = try sv.text(d);
+            if (sy.description) |d| {
+                const t = try sv.text(d);
+                sv.symbols.items[k].description = t;
+            }
         }
         return k;
     }
 
     fn cell(sv: *Saver, c: *ThisCell) Fail!u32 {
         const k, const new = try sv.shared(SCell, &sv.cells, c, .{ .live = c, .value = .undefined, .init = c.init });
-        if (new) sv.cells.items[k].value = try sv.slot(c.value);
+        if (new) {
+            // Not into the list while `slot` may add to it.
+            const v = try sv.slot(c.value);
+            sv.cells.items[k].value = v;
+        }
         return k;
     }
 
