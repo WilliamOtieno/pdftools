@@ -84,26 +84,34 @@ var color = {
     "spawnPageFromTemplate", "gotoNamedDest", "scroll", "bringToFront", "getOCGs", "getLinks",
     "getDataObject", "createDataObject", "exportDataObject", "getIcon", "addIcon"];
   for (var i = 0; i < m.length; i++) G[m[i]] = D[m[i]];
-  var p = ["numFields", "numPages", "info", "path", "documentFileName", "filesize", "title", "author",
-    "subject", "keywords", "creator", "producer", "creationDate", "modDate", "URL", "external", "layout",
-    "zoom", "zoomType", "pageNum", "hidden"];
+  var p = ["info", "path", "documentFileName", "filesize", "URL", "external", "layout", "zoom", "zoomType",
+    "hidden"];
   for (i = 0; i < p.length; i++) G[p[i]] = D[p[i]];
 
-  // app: alerts and questions are recorded, never shown; an alert is
-  // answered with its first button (OK, or Yes), a question with null
-  // (Cancel). Nothing that would reach outside the document runs.
+  // app: alerts and questions are dialogs in the editor, notes elsewhere
+  // (answered with the first button, OK or Yes, and null). Nothing that
+  // would reach outside the document runs.
+  function text(x) { return x === undefined || x === null ? "" : String(x); }
   app.alert = function (cMsg, nIcon, nType, cTitle) {
-    if (cMsg !== null && typeof cMsg == "object") { nType = cMsg.nType; cMsg = cMsg.cMsg; }
-    return H.alert(cMsg === undefined ? "" : String(cMsg), Number(nType) || 0);
+    if (cMsg !== null && typeof cMsg == "object") { nIcon = cMsg.nIcon; nType = cMsg.nType; cTitle = cMsg.cTitle; cMsg = cMsg.cMsg; }
+    return H.alert(text(cMsg), Number(nIcon) || 0, Number(nType) || 0, text(cTitle));
   };
-  app.response = function (cQuestion) {
-    if (cQuestion !== null && typeof cQuestion == "object") cQuestion = cQuestion.cQuestion;
-    return H.response(cQuestion === undefined ? "" : String(cQuestion));
+  app.response = function (cQuestion, cTitle, cDefault, bPassword, cLabel) {
+    if (cQuestion !== null && typeof cQuestion == "object") {
+      var o = cQuestion;
+      cQuestion = o.cQuestion; cTitle = o.cTitle; cDefault = o.cDefault; bPassword = o.bPassword; cLabel = o.cLabel;
+    }
+    return H.response(text(cQuestion), text(cTitle), text(cDefault), !!bPassword, text(cLabel));
   };
   app.beep = function () {};
-  app.setTimeOut = function (cExpr, nMilliseconds) { H.timer("app.setTimeOut", String(cExpr)); return { cExpr: cExpr }; };
-  app.setInterval = function (cExpr, nMilliseconds) { H.timer("app.setInterval", String(cExpr)); return { cExpr: cExpr }; };
-  app.clearTimeOut = app.clearInterval = function () {};
+  // Timers fire in the editor; elsewhere their scripts do not run.
+  function timer(what, cExpr, nMilliseconds, repeat) {
+    var id = H.timer(what, text(cExpr), Number(nMilliseconds) || 0, repeat);
+    return { cExpr: cExpr, nMilliseconds: nMilliseconds, __timer: id };
+  }
+  app.setTimeOut = function (cExpr, nMilliseconds) { return timer("app.setTimeOut", cExpr, nMilliseconds, false); };
+  app.setInterval = function (cExpr, nMilliseconds) { return timer("app.setInterval", cExpr, nMilliseconds, true); };
+  app.clearTimeOut = app.clearInterval = function (oTime) { if (oTime && oTime.__timer) H.clearTimer(oTime.__timer); };
   app.launchURL = function (cURL) { H.outside("app.launchURL", cURL); };
   app.mailMsg = function (bUI, cTo) {
     if (bUI !== null && typeof bUI == "object") cTo = bUI.cTo;

@@ -1,19 +1,20 @@
-//! The JavaScript of AcroForm forms, run when a form is filled
-//! (forms.setValues: `pdftools fill`, pdftk's fill_form, the editor's fill
-//! operation): Acrobat's form scripting model, in the sandbox.
+//! The JavaScript of AcroForm forms: Acrobat's form scripting model, in the
+//! sandbox. It runs when a form is filled (forms.setValues: `pdftools
+//! fill`, pdftk's fill_form, the editor's fill operation), and for the
+//! events of a user's interaction in the editor (forms.runEvent).
 //!
 //! Order of a fill:
-//!   1. The document-level scripts (/Names /JavaScript, in name order) run
-//!      once, after Acrobat's JavaScript library (acrojs.js: the constants,
-//!      app and util, the AForm functions).
+//!   1. The document-level scripts (/Names /JavaScript, in name order) and
+//!      the open action run once, after Acrobat's JavaScript library
+//!      (acrojs.js: the constants, app and util, the AForm functions).
 //!   2. For each value given, in the order of the data: the field's
 //!      keystroke script (/AA /K) as Acrobat runs it when a value is
 //!      committed (event.willCommit true, event.value the whole value), then
 //!      its validate script (/AA /V). Either may change the value or reject
 //!      it (event.rc = false): a rejected value is not set, the field keeps
 //!      its own, and a note says why (what the script alerted). A check box
-//!      or radio button the fill turns runs its mouse-up script (/AA /U), as
-//!      a click does.
+//!      or radio button the fill turns runs its mouse-up script (/AA /U)
+//!      and action (/A), as a click does.
 //!   3. Once the values are in, when anything changed, the calculate
 //!      scripts (/AA /C) run once each in /AcroForm /CO order (fields with
 //!      one that /CO leaves out follow in field order); a calculated value
@@ -21,25 +22,58 @@
 //!   4. The format scripts (/AA /F) of the fields whose values changed set
 //!      the text their appearances show (event.value), while /V keeps the
 //!      value; those appearances, and those of fields whose look scripts
-//!      changed, are drawn again.
+//!      changed (push button captions, check box styles, colours, fonts),
+//!      are drawn again.
 //! `this.calculateNow()` asks for the calculation of step 3, and
 //! `this.calculate = false` turns it off unless asked.
 //!
+//! Events (the editor, Runner.dispatch): a field's focus and blur (/AA /Fo
+//! /Bl), mouse enter, exit, down and up (/E /X /D /U, and on mouse up the
+//! widget's action /A), keystrokes as the user types (event.willCommit
+//! false: the script may change the change or reject it), a page's open
+//! and close (the page's /AA /O /C), the document's WillSave, DidSave,
+//! WillClose, WillPrint and DidPrint (the catalog's /AA) and the timers
+//! scripts set. Of the other actions buttons carry, ResetForm and Hide
+//! are done, the Named page actions move the editor to another page, and
+//! those that would reach outside the document (SubmitForm, URI, Launch,
+//! ...) are notes. Each event ends as a fill does, with steps 3 and 4
+//! when a script changed a value.
+//!
+//! A Session holds a document's JavaScript context: the editor keeps one
+//! per open document, so that the document's scripts run once (when it is
+//! opened) and their functions and variables stay for the events and
+//! fills that follow; a fill without one makes its own. A context's memory
+//! is capped (Limits.run_memory): when it fills up, a new one is made and
+//! the document's scripts run again in it quietly (what they would change,
+//! say or ask is dropped).
+//!
 //! Scripts see the Acrobat objects forms use: the document (`this`), its
 //! fields, `event`, app, util, console, color, display and the other
-//! constants (see the host functions below for the properties and methods).
-//! Alerts and console output become notes; an alert is answered with its
-//! first button (OK or Yes) and app.response with null. Nothing that would
-//! reach outside the document runs (submitForm, mailDoc, print, saveAs,
-//! importDataObject, app.launchURL, app.openDoc, ...): each call is a note.
-//! Timers (app.setTimeOut, app.setInterval) never fire.
+//! constants (see the host functions below for the properties and
+//! methods). doc.path and documentFileName are the document's file name
+//! (no directories). Nothing that would reach outside the document runs
+//! (submitForm, mailDoc, print, saveAs, importDataObject, app.launchURL,
+//! app.openDoc, ...): each call is a note.
 //!
-//! All the scripts of a fill share one JavaScript context (js.Context):
-//! the functions and variables of the document's scripts stay for the
-//! field scripts. Every run is within sandbox.Limits (steps, calls, stack;
-//! the context's memory is capped at run_memory, and a context that runs
-//! out is made again); script errors are notes and never stop the fill.
-//! The time scripts see is the fill's (Options.now), in UTC.
+//! Dialogs: in the editor (Request.interactive) alerts and app.response
+//! are dialogs for the user. A run that comes to a question (an alert with
+//! buttons to choose from, app.response) stops and is dropped, with what
+//! it changed; the question goes to the user, and the run is made again
+//! with the answers given so far (Request.answers, one for each dialog in
+//! order, alerts with only OK included). Scripts are deterministic, so the
+//! run comes to the same dialogs. Elsewhere (a fill from the command line)
+//! alerts and console output are notes, an alert is answered with its
+//! first button (OK or Yes) and app.response with null, unless answers are
+//! given (Request.answers, one for each question).
+//!
+//! Timers (app.setTimeOut, app.setInterval) fire in the editor: the
+//! Session keeps at most max_timers, the client schedules them (no more
+//! often than every min_interval ms) and sends a Timer event, at most
+//! max_firings in a session. Elsewhere they are notes.
+//!
+//! Every run is within sandbox.Limits (steps, calls, stack, memory);
+//! script errors are notes and never stop the fill. The time scripts see
+//! is the request's (Request.now), in UTC.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -65,16 +99,130 @@ pub const Note = xfascript.Note;
 /// or limit, or a damaged document (a script error for the script).
 const Error = document.Error || sandbox.Error;
 
-pub const Options = struct {
+pub const SessionOptions = struct {
+    limits: sandbox.Limits = .{},
+    /// The document's file name (doc.documentFileName); directories are
+    /// dropped.
+    file_name: []const u8 = "document.pdf",
+};
+
+/// One fill or event.
+pub const Request = struct {
     /// The time scripts see, in milliseconds since 1970 (UTC).
     now: i64 = 0,
-    limits: sandbox.Limits = .{},
+    /// A user is there: alerts and questions are dialogs, timers are set.
+    interactive: bool = false,
+    /// Answers to the dialogs, in order: one for each dialog when
+    /// interactive, else one for each question.
+    answers: []const Answer = &.{},
 };
+
+/// An answer to a dialog: an alert's button (1 OK, 2 Cancel, 3 No, 4
+/// Yes), or the text given to app.response (null: cancelled).
+pub const Answer = union(enum) {
+    button: u8,
+    text: ?[]const u8,
+};
+
+/// An alert or a question for the user.
+pub const Dialog = struct {
+    pub const Kind = enum { alert, response };
+    kind: Kind,
+    message: []const u8,
+    title: []const u8 = "",
+    /// An alert's icon (0 error, 1 warning, 2 question, 3 status) and
+    /// buttons (0 OK, 1 OK and Cancel, 2 Yes and No, 3 Yes, No and Cancel).
+    icon: u8 = 0,
+    buttons: u8 = 0,
+    /// app.response: the text offered, the label before the entry, and
+    /// whether it is a password.
+    default: []const u8 = "",
+    label: []const u8 = "",
+    password: bool = false,
+};
+
+/// A timer a script set: the client sends a Timer event with its id
+/// after `ms`, and again every `ms` when it repeats.
+pub const Timer = struct { id: u32, ms: u32, repeat: bool };
 
 pub const Result = struct {
     notes: []const Note = &.{},
     /// Fields whose values the scripts set (numbered as in the ScriptForm).
     changed: []const usize = &.{},
+    /// The scripts changed the document.
+    mutated: bool = false,
+    /// Alerts to show, in order (interactive).
+    dialogs: []const Dialog = &.{},
+    /// The question the run stopped at (interactive): the document it
+    /// changed is to be dropped, and the run made again with one more
+    /// answer (after one for each of `dialogs`).
+    ask: ?Dialog = null,
+    /// Answers the run took.
+    answers_used: usize = 0,
+    /// Timers set, and timers no longer set (interactive).
+    timers: []const Timer = &.{},
+    cleared: []const u32 = &.{},
+    /// The field a script gave the focus (Field.setFocus).
+    focus: ?[]const u8 = null,
+    /// The page a script went to (this.pageNum, Named actions).
+    page: ?usize = null,
+    /// The event's rc; for a keystroke, the field's text after the change
+    /// and the caret (in UTF-16 code units, as in the browser).
+    rc: bool = true,
+    value: ?[]const u8 = null,
+    sel_start: usize = 0,
+    sel_end: usize = 0,
+};
+
+pub const EventKind = enum {
+    open,
+    keystroke,
+    focus,
+    blur,
+    mouse_enter,
+    mouse_exit,
+    mouse_down,
+    mouse_up,
+    page_open,
+    page_close,
+    will_save,
+    did_save,
+    will_close,
+    will_print,
+    did_print,
+    timer,
+};
+
+const event_names = [_]struct { []const u8, EventKind }{
+    .{ "Open", .open },            .{ "Keystroke", .keystroke },    .{ "Focus", .focus },
+    .{ "Blur", .blur },            .{ "MouseEnter", .mouse_enter }, .{ "MouseExit", .mouse_exit },
+    .{ "MouseDown", .mouse_down }, .{ "MouseUp", .mouse_up },       .{ "PageOpen", .page_open },
+    .{ "PageClose", .page_close }, .{ "WillSave", .will_save },     .{ "DidSave", .did_save },
+    .{ "WillClose", .will_close }, .{ "WillPrint", .will_print },   .{ "DidPrint", .did_print },
+    .{ "Timer", .timer },
+};
+
+/// The event a name stands for ("MouseUp", "PageOpen", "WillSave", ...).
+pub fn eventKind(name: []const u8) ?EventKind {
+    for (event_names) |e| if (eql(name, e[0])) return e[1];
+    return null;
+}
+
+/// An event of the editor.
+pub const EventIn = struct {
+    kind: EventKind,
+    /// The field (numbered as in the ScriptForm) and its widget.
+    field: ?usize = null,
+    widget: usize = 0,
+    page: usize = 0,
+    /// A keystroke: the field's text before it, the text typed (or
+    /// pasted; empty for a deletion) and the part of the text it replaces
+    /// (UTF-16 code units).
+    value: []const u8 = "",
+    change: []const u8 = "",
+    sel_start: usize = 0,
+    sel_end: usize = 0,
+    timer: u32 = 0,
 };
 
 /// Acrobat's JavaScript library for forms.
@@ -84,6 +232,12 @@ const library = @embedFile("acrojs.js");
 const max_notes = 100;
 /// Longest note, in bytes.
 const max_note = 400;
+/// Longest dialog text, in bytes.
+const max_dialog = 4000;
+/// Most alerts shown after one run.
+const max_dialogs = 32;
+/// Most answers a request may give.
+pub const max_answers = 64;
 /// What scripts may set in all (values and properties, counted with an
 /// overhead for each change), so a runaway script cannot fill memory with
 /// field changes before its step budget is gone.
@@ -91,6 +245,15 @@ const max_set_bytes = 16 << 20;
 const set_overhead = 256;
 /// Longest script chain followed (/Next actions).
 const max_actions = 32;
+/// Timers: most set at once, the shortest interval, most firings in a
+/// session, longest script.
+pub const max_timers = 16;
+pub const min_interval = 200;
+const max_firings = 1000;
+const max_timer_script = 64 << 10;
+/// Longest change a keystroke tries one character at a time when the
+/// whole is rejected.
+const max_split_change = 256;
 
 const Trigger = enum {
     keystroke,
@@ -98,6 +261,19 @@ const Trigger = enum {
     calculate,
     format,
     mouse_up,
+    mouse_down,
+    mouse_enter,
+    mouse_exit,
+    focus,
+    blur,
+    page_open,
+    page_close,
+    will_save,
+    did_save,
+    will_close,
+    will_print,
+    did_print,
+    timer,
 
     fn text(t: Trigger) []const u8 {
         return switch (t) {
@@ -106,6 +282,19 @@ const Trigger = enum {
             .calculate => "calculate",
             .format => "format",
             .mouse_up => "mouse up",
+            .mouse_down => "mouse down",
+            .mouse_enter => "mouse enter",
+            .mouse_exit => "mouse exit",
+            .focus => "focus",
+            .blur => "blur",
+            .page_open => "open",
+            .page_close => "close",
+            .will_save => "WillSave",
+            .did_save => "DidSave",
+            .will_close => "WillClose",
+            .will_print => "WillPrint",
+            .did_print => "DidPrint",
+            .timer => "timer",
         };
     }
 
@@ -116,17 +305,41 @@ const Trigger = enum {
             .calculate => "Calculate",
             .format => "Format",
             .mouse_up => "Mouse Up",
+            .mouse_down => "Mouse Down",
+            .mouse_enter => "Mouse Enter",
+            .mouse_exit => "Mouse Exit",
+            .focus => "Focus",
+            .blur => "Blur",
+            .page_open => "Open",
+            .page_close => "Close",
+            .will_save => "WillSave",
+            .did_save => "DidSave",
+            .will_close => "WillClose",
+            .will_print => "WillPrint",
+            .did_print => "DidPrint",
+            .timer => "Exec",
         };
+    }
+
+    fn eventType(t: Trigger) []const u8 {
+        return switch (t) {
+            .page_open, .page_close => "Page",
+            .will_save, .did_save, .will_close, .will_print, .did_print => "Doc",
+            .timer => "App",
+            else => "Field",
+        };
+    }
+
+    fn onField(t: Trigger) bool {
+        return eql(t.eventType(), "Field");
     }
 };
 
-/// A script and, once compiled, its syntax tree (null when it does not
-/// compile).
-const Code = struct {
-    text: []const u8,
-    script: ?js.Script = null,
-    compiled: bool = false,
-};
+/// A script of the document.
+const Code = struct { text: []const u8 };
+
+/// A script compiled in a context (null when it does not compile).
+const Compiled = struct { script: ?js.Script, message: []const u8 = "", line: u32 = 0 };
 
 const DocScript = struct { name: []const u8, code: *Code };
 
@@ -137,8 +350,6 @@ const FieldInfo = struct {
     v: ?*Code = null,
     c: ?*Code = null,
     f: ?*Code = null,
-    /// Mouse-up scripts of the widgets.
-    up: []?*Code = &.{},
     /// The value before the fill set it.
     before: ?[]const u8 = null,
     /// The fill set the value.
@@ -149,13 +360,20 @@ const FieldInfo = struct {
     restyled: bool = false,
     /// What the format script made of the value.
     shown: ?[]const u8 = null,
-    drawn: bool = false,
     /// Script errors already noted.
     reported: std.EnumSet(Trigger) = .empty,
 };
 
-/// A widget of a field, as `getField("name.1")` names it.
-const WidgetRef = struct { field: usize, widget: usize };
+/// A field, a widget of one (`getField("name.1")`) or a parent field, as
+/// scripts hold them: by name, so that the objects outlive the document
+/// a request opened (the context outlives them all).
+const Handle = struct {
+    name: []const u8,
+    widget: usize = 0,
+    /// The field's number in the request `gen` (ScriptForm numbering).
+    gen: u64 = 0,
+    index: usize = 0,
+};
 
 /// A field that is not terminal: its terminal fields.
 const Group = struct { name: []const u8, members: []const usize };
@@ -188,27 +406,115 @@ const Where = union(enum) {
     doc: []const u8,
     open,
     field: struct { i: usize, t: Trigger },
+    page: struct { p: usize, t: Trigger },
+    event: Trigger,
 };
 
+const TimerEntry = struct { id: u32, ms: u32, repeat: bool, script: []u8 };
+
+/// The JavaScript context of a document, and what outlives one request:
+/// the editor keeps one for each open document.
+pub const Session = struct {
+    gpa: Allocator,
+    limits: sandbox.Limits,
+    file_name: []u8,
+    ctx: ?*js.Context = null,
+    ctx_limit: sandbox.LimitedAllocator = undefined,
+    ctx_arena: std.heap.ArenaAllocator = undefined,
+    budget: sandbox.Budget = .{},
+    d: Diag = .{},
+    /// The field, widget and group objects of the context, by kind, widget
+    /// and name, and the scripts compiled in it, by their text (both in
+    /// the context's memory).
+    handles: std.StringHashMapUnmanaged(*Handle) = .empty,
+    compiled: std.StringHashMapUnmanaged(Compiled) = .empty,
+    /// The context is being made (the library and document scripts run).
+    building: bool = false,
+    /// The runner of the request in progress.
+    cur: ?*Runner = null,
+    /// Requests made (Handle.gen).
+    gen: u64 = 0,
+    /// The document's scripts ran.
+    started: bool = false,
+    /// this.calculate.
+    calc_enabled: bool = true,
+    /// The page the user is on (this.pageNum).
+    page: usize = 0,
+    timers: std.ArrayList(TimerEntry) = .empty,
+    next_timer: u32 = 1,
+    fired: usize = 0,
+
+    pub fn create(gpa: Allocator, o: SessionOptions) !*Session {
+        const s = try gpa.create(Session);
+        errdefer gpa.destroy(s);
+        s.* = .{ .gpa = gpa, .limits = o.limits, .file_name = try gpa.dupe(u8, baseName(o.file_name)) };
+        return s;
+    }
+
+    pub fn destroy(s: *Session) void {
+        s.dropContext();
+        for (s.timers.items) |t| s.gpa.free(t.script);
+        s.timers.deinit(s.gpa);
+        s.gpa.free(s.file_name);
+        s.gpa.destroy(s);
+    }
+
+    /// The timers set, in the order they were.
+    pub fn activeTimers(s: *const Session, a: Allocator) ![]Timer {
+        const out = try a.alloc(Timer, s.timers.items.len);
+        for (s.timers.items, out) |t, *o| o.* = .{ .id = t.id, .ms = t.ms, .repeat = t.repeat };
+        return out;
+    }
+
+    fn dropContext(s: *Session) void {
+        if (s.ctx == null) return;
+        s.ctx_arena.deinit();
+        s.ctx = null;
+        s.handles = .empty;
+        s.compiled = .empty;
+    }
+
+    fn host(s: *Session) sandbox.Host {
+        return .{ .ctx = s, .vt = &Runner.vtable };
+    }
+
+    fn findTimer(s: *const Session, id: u32) ?usize {
+        for (s.timers.items, 0..) |t, n| if (t.id == id) return n;
+        return null;
+    }
+
+    fn removeTimer(s: *Session, id: u32) void {
+        const n = s.findTimer(id) orelse return;
+        s.gpa.free(s.timers.items[n].script);
+        _ = s.timers.orderedRemove(n);
+    }
+};
+
+/// The file name of a path: what follows the last slash or backslash.
+fn baseName(path: []const u8) []const u8 {
+    var p = path;
+    if (std.mem.lastIndexOfAny(u8, p, "/\\")) |i| p = p[i + 1 ..];
+    return if (p.len == 0) "document.pdf" else p;
+}
+
 pub const Runner = struct {
+    sess: *Session,
+    /// The session is the runner's own (a fill without one).
+    own_session: bool = false,
     form: *forms.ScriptForm,
     doc: *Document,
     gpa: Allocator,
-    /// Lives as long as the fill.
+    /// Lives as long as the request.
     a: Allocator,
-    opts: Options,
-    budget: sandbox.Budget,
-    d: Diag = .{},
+    req: Request,
+    budget: *sandbox.Budget,
+    d: *Diag,
     fields: []FieldInfo,
     /// Fields with calculate scripts, in calculation order.
     order: std.ArrayList(usize) = .empty,
     doc_scripts: []const DocScript,
     /// The JavaScript of the document's open action.
     open_code: ?*Code = null,
-    library_code: Code = .{ .text = library },
-    ctx: ?*js.Context = null,
-    ctx_limit: sandbox.LimitedAllocator,
-    ctx_arena: std.heap.ArenaAllocator,
     ev: Event = .{},
     where: Where = .library,
     notes: std.ArrayList(Note) = .empty,
@@ -219,26 +525,36 @@ pub const Runner = struct {
     holding: bool = false,
     alerts: std.ArrayList([]const u8) = .empty,
     stopped: bool = false,
-    calc_enabled: bool = true,
     calc_requested: bool = false,
     in_calc: bool = false,
     /// The field the fill set last (event.source of calculations).
     source: ?usize = null,
     set_bytes: usize = 0,
-    widget_refs: std.AutoHashMapUnmanaged(u64, *WidgetRef) = .empty,
     groups: std.StringHashMapUnmanaged(*Group) = .empty,
+    /// The document's scripts run again in a new context: what they
+    /// change, say and ask is dropped.
+    quiet: bool = false,
+    mutated: bool = false,
+    answer_at: usize = 0,
+    dialogs: std.ArrayList(Dialog) = .empty,
+    ask: ?Dialog = null,
+    timers_set: std.ArrayList(Timer) = .empty,
+    timers_cleared: std.ArrayList(u32) = .empty,
+    focus: ?[]const u8 = null,
+    goto_page: ?usize = null,
+    /// The document's scripts ran in this run (the session's first).
+    opened: bool = false,
+    out: struct { rc: bool = true, value: ?[]const u8 = null, sel_start: usize = 0, sel_end: usize = 0 } = .{},
 
     pub fn deinit(r: *Runner) void {
-        r.dropContext();
-    }
-
-    fn host(r: *Runner) sandbox.Host {
-        return .{ .ctx = r, .vt = &vtable };
+        if (r.sess.cur == r) r.sess.cur = null;
+        if (r.own_session) r.sess.destroy();
     }
 
     // Notes
 
     fn note(r: *Runner, level: Note.Level, comptime fmt: []const u8, args: anytype) !void {
+        if (r.quiet) return;
         if (r.notes.items.len >= max_notes) {
             r.dropped += 1;
             return;
@@ -256,6 +572,8 @@ pub const Runner = struct {
             .doc => |name| try std.fmt.allocPrint(r.a, "document script '{s}'", .{name}),
             .open => "the document's open action",
             .field => |f| try std.fmt.allocPrint(r.a, "{s} ({s})", .{ r.form.name(f.i), f.t.text() }),
+            .page => |p| try std.fmt.allocPrint(r.a, "page {d} ({s})", .{ p.p + 1, p.t.text() }),
+            .event => |t| if (t == .timer) "a timer" else try std.fmt.allocPrint(r.a, "the document's {s} action", .{t.text()}),
         };
     }
 
@@ -283,18 +601,21 @@ pub const Runner = struct {
         r.stopped = true;
     }
 
-    /// A message from a script: held back while a keystroke or validate
-    /// script runs, else a note.
+    /// Console output: held back while a keystroke or validate script
+    /// runs (outside the editor), else a note.
     fn message(r: *Runner, text: []const u8) !void {
-        if (r.holding) {
+        if (r.quiet) return;
+        if (r.holding and !r.req.interactive) {
             if (r.alerts.items.len < 8) try r.alerts.append(r.a, try cleanText(r.a, text));
             return;
         }
         try r.note(.info, "{s}: message: {s}", .{ try r.whereText(r.where), text });
     }
 
+    /// After a keystroke or validate script accepted a value: what it
+    /// alerted (notes, outside the editor, where alerts were dialogs).
     fn flushAlerts(r: *Runner) !void {
-        for (r.alerts.items) |t| try r.note(.info, "{s}: message: {s}", .{ try r.whereText(r.where), t });
+        if (!r.req.interactive) for (r.alerts.items) |t| try r.note(.info, "{s}: message: {s}", .{ try r.whereText(r.where), t });
         r.alerts.clearRetainingCapacity();
     }
 
@@ -303,74 +624,232 @@ pub const Runner = struct {
         return std.fmt.allocPrint(r.a, " ({s})", .{try std.mem.join(r.a, "; ", r.alerts.items)});
     }
 
-    /// Count a change a script makes against max_set_bytes.
-    fn account(r: *Runner, len: usize) sandbox.Error!void {
+    /// Before a script changes the document: false when the change is to
+    /// be dropped (a quiet run); it counts against max_set_bytes.
+    fn mutate(r: *Runner, len: usize) sandbox.Error!bool {
+        if (r.quiet) return false;
         r.set_bytes += len + set_overhead;
         if (r.set_bytes > max_set_bytes) {
             r.halt("the scripts changed the form too often") catch {};
             r.d.message = "the scripts changed the form too often";
             return error.ScriptError;
         }
+        r.mutated = true;
+        return true;
+    }
+
+    // Dialogs
+
+    fn nextAnswer(r: *Runner) ?Answer {
+        if (r.answer_at >= r.req.answers.len) return null;
+        defer r.answer_at += 1;
+        return r.req.answers[r.answer_at];
+    }
+
+    /// Stop the run at a question: the request is made again with its
+    /// answer.
+    fn awaitAnswer(r: *Runner, dlg: Dialog) sandbox.Error {
+        r.ask = dlg;
+        r.stopped = true;
+        r.d.message = "waiting for an answer";
+        return error.StepLimit;
+    }
+
+    /// app.alert(cMsg, nIcon, nType, cTitle): the button pressed.
+    fn alert(r: *Runner, a: Allocator, args: []const HValue) Error!HValue {
+        const buttons = smallArg(args, 2, 3);
+        const default: u8 = if (buttons >= 2) 4 else 1;
+        if (r.quiet) return num(default);
+        const msg = try r.textOf(a, arg(args, 0), 0);
+        if (r.req.interactive) {
+            if (r.holding and r.alerts.items.len < 8) try r.alerts.append(r.a, try cleanText(r.a, msg));
+            if (r.nextAnswer()) |ans| return num(buttonAnswer(buttons, ans) orelse default);
+            const dlg: Dialog = .{
+                .kind = .alert,
+                .message = try dialogText(r.a, msg),
+                .title = try dialogText(r.a, try r.textOf(a, arg(args, 3), 0)),
+                .icon = smallArg(args, 1, 3),
+                .buttons = buttons,
+            };
+            if (buttons == 0) {
+                if (r.dialogs.items.len < max_dialogs) try r.dialogs.append(r.a, dlg);
+                return num(1);
+            }
+            return r.awaitAnswer(dlg);
+        }
+        var answer = default;
+        if (buttons > 0) if (r.nextAnswer()) |ans| {
+            answer = buttonAnswer(buttons, ans) orelse default;
+        };
+        const text = if (buttons > 0) try std.fmt.allocPrint(a, "{s} (answered {s})", .{ msg, buttonName(answer) }) else msg;
+        if (r.holding) {
+            if (r.alerts.items.len < 8) try r.alerts.append(r.a, try cleanText(r.a, text));
+        } else try r.note(.info, "{s}: message: {s}", .{ try r.whereText(r.where), text });
+        return num(answer);
+    }
+
+    /// app.response(cQuestion, cTitle, cDefault, bPassword, cLabel): the
+    /// text given, null when cancelled.
+    fn response(r: *Runner, a: Allocator, args: []const HValue) Error!HValue {
+        if (r.quiet) return .null;
+        const question = try r.textOf(a, arg(args, 0), 0);
+        if (r.req.interactive) {
+            if (r.nextAnswer()) |ans| return switch (ans) {
+                .text => |t| if (t) |s| HValue{ .string = s } else .null,
+                .button => .null,
+            };
+            return r.awaitAnswer(.{
+                .kind = .response,
+                .message = try dialogText(r.a, question),
+                .title = try dialogText(r.a, try r.textOf(a, arg(args, 1), 0)),
+                .default = try dialogText(r.a, try r.textOf(a, arg(args, 2), 0)),
+                .password = truthy(arg(args, 3)),
+                .label = try dialogText(r.a, try r.textOf(a, arg(args, 4), 0)),
+            });
+        }
+        const where = try r.whereText(r.where);
+        if (r.nextAnswer()) |ans| switch (ans) {
+            .text => |t| if (t) |s| {
+                try r.note(.info, "{s}: question answered: {s}", .{ where, question });
+                return .{ .string = s };
+            },
+            .button => {},
+        };
+        try r.note(.info, "{s}: question not answered (null): {s}", .{ where, question });
+        return .null;
+    }
+
+    // Timers
+
+    /// app.setTimeOut, app.setInterval: the timer's id (0 when not set).
+    fn setTimer(r: *Runner, a: Allocator, args: []const HValue) Error!HValue {
+        if (r.quiet) return num(0);
+        const what = try r.textOf(a, arg(args, 0), 0);
+        const where = try r.whereText(r.where);
+        if (!r.req.interactive) {
+            try r.note(.info, "{s}: {s}: the script it schedules does not run", .{ where, what });
+            return num(0);
+        }
+        const s = r.sess;
+        const script = try r.textOf(a, arg(args, 1), 0);
+        if (s.timers.items.len >= max_timers) {
+            try r.note(.warning, "{s}: {s}: no more than {d} timers are kept; this one was not set", .{ where, what, max_timers });
+            return num(0);
+        }
+        if (script.len > max_timer_script) {
+            try r.note(.warning, "{s}: {s}: the script is too long; the timer was not set", .{ where, what });
+            return num(0);
+        }
+        const ms_arg = number(arg(args, 2)) orelse 0;
+        const ms: u32 = @intFromFloat(std.math.clamp(ms_arg, min_interval, 86_400_000));
+        const id = s.next_timer;
+        s.next_timer = if (s.next_timer == std.math.maxInt(u32)) 1 else s.next_timer + 1;
+        const copy = try s.gpa.dupe(u8, script);
+        errdefer s.gpa.free(copy);
+        const repeat = truthy(arg(args, 3));
+        try s.timers.append(s.gpa, .{ .id = id, .ms = ms, .repeat = repeat, .script = copy });
+        try r.timers_set.append(r.a, .{ .id = id, .ms = ms, .repeat = repeat });
+        return num(id);
+    }
+
+    /// app.clearTimeOut, app.clearInterval (done when the run is kept).
+    fn clearTimer(r: *Runner, id_arg: HValue) !void {
+        const x = number(id_arg) orelse return;
+        if (!(x >= 1 and x <= std.math.maxInt(u32))) return;
+        const id: u32 = @intFromFloat(x);
+        if (r.sess.findTimer(id) == null) return;
+        if (std.mem.indexOfScalar(u32, r.timers_cleared.items, id) == null) try r.timers_cleared.append(r.a, id);
     }
 
     // Running
 
-    fn dropContext(r: *Runner) void {
-        if (r.ctx == null) return;
-        r.ctx_arena.deinit();
-        r.ctx = null;
-    }
-
-    /// The JavaScript context of the fill, made (with the library and the
-    /// document's scripts run in it) when first needed.
+    /// The JavaScript context, made (with the library and the document's
+    /// scripts run in it) when first needed.
     fn context(r: *Runner) Allocator.Error!?*js.Context {
-        if (r.ctx) |c| return c;
-        if (r.stopped) return null;
-        r.ctx_limit = .init(r.gpa, r.opts.limits.run_memory);
-        r.ctx_arena = .init(r.ctx_limit.allocator());
-        r.ctx = js.Context.init(r.ctx_arena.allocator(), r.host(), &r.budget, &r.d) catch {
-            r.ctx_arena.deinit();
-            r.ctx = null;
+        const s = r.sess;
+        if (s.ctx) |c| return c;
+        if (r.stopped or s.building) return null;
+        s.building = true;
+        defer s.building = false;
+        s.ctx_limit = .init(s.gpa, s.limits.run_memory);
+        s.ctx_arena = .init(s.ctx_limit.allocator());
+        s.ctx = js.Context.init(s.ctx_arena.allocator(), s.host(), &s.budget, &s.d) catch {
+            s.ctx_arena.deinit();
+            s.ctx = null;
             try r.halt("no memory for the scripts");
             return null;
         };
-        if (!try r.run(.library, &r.library_code)) {
+        var lib: Code = .{ .text = library };
+        if (!try r.run(.library, &lib)) {
+            s.dropContext();
             try r.halt("the AcroForm script library failed");
             return null;
         }
+        // The document's scripts run once in a session: in a context made
+        // again later, quietly.
+        const saved = r.quiet;
+        r.quiet = saved or s.started;
+        defer r.quiet = saved;
+        r.opened = !r.quiet;
         for (r.doc_scripts) |ds| _ = try r.run(.{ .doc = ds.name }, ds.code);
         if (r.open_code) |code| _ = try r.run(.open, code);
-        return r.ctx;
+        if (r.ask != null) {
+            // Made again from the start, with the answer.
+            s.dropContext();
+            return null;
+        }
+        if (s.ctx == null) {
+            r.quiet = saved;
+            try r.halt("no memory for the scripts");
+            return null;
+        }
+        s.started = true;
+        return s.ctx;
     }
 
+    /// A script compiled in the context (once in a context), null when it
+    /// does not compile (noted).
     fn compile(r: *Runner, w: Where, code: *Code) Allocator.Error!?js.Script {
-        if (code.compiled) return code.script;
-        code.compiled = true;
+        const s = r.sess;
+        if (s.compiled.get(code.text)) |c| {
+            if (c.script == null) try r.scriptError(w, c.message, c.line);
+            return c.script;
+        }
+        const ca = s.ctx_arena.allocator();
+        // The syntax tree points into its text, which stays with it.
+        const key = ca.dupe(u8, code.text) catch return r.noMemory();
         var d: Diag = .{};
-        code.script = js.parse(r.a, code.text, &d) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.ScriptError => {
-                try r.scriptError(w, d.message, d.line);
-                return null;
-            },
+        const script: ?js.Script = js.parse(ca, key, &d) catch |e| switch (e) {
+            error.OutOfMemory => return r.noMemory(),
+            error.ScriptError => null,
         };
-        return code.script;
+        const msg = if (script == null) (ca.dupe(u8, d.message) catch return r.noMemory()) else "";
+        s.compiled.put(ca, key, .{ .script = script, .message = msg, .line = d.line }) catch return r.noMemory();
+        if (script == null) try r.scriptError(w, d.message, d.line);
+        return script;
     }
 
-    /// Run a script in the fill's context; false when it failed (noted)
-    /// or did not run.
+    /// The context ran out of memory: it is made again for the next script.
+    fn noMemory(r: *Runner) Allocator.Error!?js.Script {
+        r.sess.dropContext();
+        try r.note(.warning, "scripts: the JavaScript context ran out of memory and was made again", .{});
+        return null;
+    }
+
+    /// Run a script in the context; false when it failed (noted) or did
+    /// not run.
     fn run(r: *Runner, w: Where, code: *Code) Allocator.Error!bool {
         if (r.stopped) return false;
         if (r.budget.exhausted()) {
             try r.halt("the form's scripts used up their step budget");
             return false;
         }
-        const script = (try r.compile(w, code)) orelse return false;
         const ctx = (try r.context()) orelse return false;
+        const script = (try r.compile(w, code)) orelse return false;
         const saved = r.where;
         r.where = w;
         defer r.where = saved;
-        r.d = .{};
+        r.d.* = .{};
         r.budget.begin();
         _ = ctx.run(script) catch |e| {
             if (r.stopped) return false;
@@ -380,7 +859,7 @@ pub const Runner = struct {
             };
             try r.scriptError(w, msg, r.d.line);
             // A context out of memory is made again for the next script.
-            if (e == error.OutOfMemory) r.dropContext();
+            if (e == error.OutOfMemory) r.sess.dropContext();
             return false;
         };
         return true;
@@ -395,6 +874,12 @@ pub const Runner = struct {
         r.ev.rc = true;
         if (!try r.run(.{ .field = .{ .i = i, .t = t } }, code)) return null;
         return r.ev.rc;
+    }
+
+    /// Run a page's, the document's or a timer's script.
+    fn fireOther(r: *Runner, w: Where, t: Trigger, code: *Code) !void {
+        r.ev = .{ .trigger = t };
+        _ = try r.run(w, code);
     }
 
     // Values
@@ -464,12 +949,12 @@ pub const Runner = struct {
                 o.* = try r.a.dupe(u8, try r.textOf(a, x, 0));
                 len += o.len;
             }
-            try r.account(len + vals.len * 32);
+            if (!try r.mutate(len + vals.len * 32)) return;
             fv.values = vals;
             if (vals.len > 0) fv.value = vals[0];
         } else {
             const t = try r.textOf(a, v, 0);
-            try r.account(t.len);
+            if (!try r.mutate(t.len)) return;
             fv.value = try r.a.dupe(u8, t);
         }
         if (fi.kind == .checkbox or fi.kind == .radio) {
@@ -499,8 +984,8 @@ pub const Runner = struct {
                 .value = .{ .string = value },
                 .will_commit = true,
                 .commit_key = 2,
-                .sel_start = @floatFromInt(value.len),
-                .sel_end = @floatFromInt(value.len),
+                .sel_start = @floatFromInt(units16(value)),
+                .sel_end = @floatFromInt(units16(value)),
             });
             r.holding = false;
             if (ok) |accepted| {
@@ -550,7 +1035,7 @@ pub const Runner = struct {
     }
 
     /// After the fill set a value: a check box or radio button it turned
-    /// runs its mouse-up script.
+    /// runs its mouse-up script and action, as a click does.
     pub fn changed(r: *Runner, i: usize) !void {
         const fi = &r.fields[i];
         fi.given = true;
@@ -564,9 +1049,19 @@ pub const Runner = struct {
                 break;
             };
         }
-        if (w >= fi.up.len) return;
-        const code = fi.up[w] orelse return;
-        _ = try r.fire(i, .mouse_up, code, .{ .source = i, .value = .{ .string = state } });
+        if (w >= r.form.widgetCount(i)) return;
+        try r.mouseUp(i, w);
+    }
+
+    /// A click: the widget's mouse-up script (/AA /U), then its action
+    /// (/A).
+    fn mouseUp(r: *Runner, i: usize, w: usize) !void {
+        try r.fieldEvent(i, w, .mouse_up, "U");
+        if (r.stopped) return;
+        const wd = r.form.widgetDict(i, w);
+        const action = wd.get("A") orelse return;
+        var count: usize = 0;
+        try r.perform(.{ .field = .{ .i = i, .t = .mouse_up } }, action, &count);
     }
 
     /// The calculations, once: each calculate script in order.
@@ -590,18 +1085,288 @@ pub const Runner = struct {
             const value = try r.a.dupe(u8, try r.textOf(r.a, r.ev.value, 0));
             if (std.mem.eql(u8, value, before)) continue;
             if (fi.v) |vcode| if (!try r.validate(i, vcode, value, true)) continue;
-            try r.account(value.len);
+            if (!try r.mutate(value.len)) continue;
             try r.form.set(i, .{ .name = r.form.name(i), .value = value });
             fi.by_script = true;
         }
     }
 
+    // Events
+
+    /// Run the scripts of an event of the editor (then `finish`).
+    pub fn dispatch(r: *Runner, e: EventIn) !void {
+        switch (e.kind) {
+            // The document's scripts ran when the runner started.
+            .open => {},
+            .keystroke => if (e.field) |i| try r.keystroke(i, e),
+            .focus, .blur, .mouse_enter, .mouse_exit, .mouse_down, .mouse_up => {
+                const i = e.field orelse return;
+                if (e.widget >= r.form.widgetCount(i)) return;
+                r.source = i;
+                switch (e.kind) {
+                    .focus => try r.fieldEvent(i, e.widget, .focus, "Fo"),
+                    .blur => try r.fieldEvent(i, e.widget, .blur, "Bl"),
+                    .mouse_enter => try r.fieldEvent(i, e.widget, .mouse_enter, "E"),
+                    .mouse_exit => try r.fieldEvent(i, e.widget, .mouse_exit, "X"),
+                    .mouse_down => try r.fieldEvent(i, e.widget, .mouse_down, "D"),
+                    else => try r.mouseUp(i, e.widget),
+                }
+            },
+            .page_open, .page_close => {
+                const count = r.doc.pageCount() catch 0;
+                if (e.page >= count) return;
+                const open = e.kind == .page_open;
+                if (open) r.sess.page = e.page;
+                const page = r.doc.pageDict(e.page) catch return;
+                const aa = (r.doc.getDict(page, "AA") catch null) orelse return;
+                const action = aa.get(if (open) "O" else "C") orelse return;
+                var n: usize = 0;
+                try r.perform(.{ .page = .{ .p = e.page, .t = if (open) .page_open else .page_close } }, action, &n);
+            },
+            .will_save, .did_save, .will_close, .will_print, .did_print => {
+                const t: Trigger, const key: []const u8 = switch (e.kind) {
+                    .will_save => .{ .will_save, "WS" },
+                    .did_save => .{ .did_save, "DS" },
+                    .will_close => .{ .will_close, "WC" },
+                    .will_print => .{ .will_print, "WP" },
+                    else => .{ .did_print, "DP" },
+                };
+                const cat = r.doc.catalog() catch return;
+                const aa = (r.doc.getDict(cat, "AA") catch null) orelse return;
+                const action = aa.get(key) orelse return;
+                var n: usize = 0;
+                try r.perform(.{ .event = t }, action, &n);
+            },
+            .timer => try r.timerEvent(e.timer),
+        }
+    }
+
+    /// A field event's action: the widget's /AA entry, else the field's.
+    fn fieldEvent(r: *Runner, i: usize, w: usize, t: Trigger, key: []const u8) !void {
+        const wd = r.form.widgetDict(i, w);
+        const fd = r.form.fieldDict(i);
+        var action: ?Object = null;
+        if (r.doc.getDict(wd, "AA") catch null) |aa| action = aa.get(key);
+        if (action == null and fd != wd) if (r.doc.getDict(fd, "AA") catch null) |aa| {
+            action = aa.get(key);
+        };
+        var count: usize = 0;
+        if (action) |act| try r.perform(.{ .field = .{ .i = i, .t = t } }, act, &count);
+    }
+
+    /// Do an action and those after it (/Next): run JavaScript, reset or
+    /// hide fields; note what would reach outside the document.
+    fn perform(r: *Runner, w: Where, action: Object, count: *usize) Error!void {
+        count.* += 1;
+        if (count.* > max_actions or r.stopped) return;
+        const d = ((r.doc.resolve(action) catch return).asDict()) orelse return;
+        const saved = r.where;
+        r.where = w;
+        defer r.where = saved;
+        const s = (r.doc.getName(d, "S") catch null) orelse "";
+        if (eql(s, "JavaScript")) {
+            if (try jsOf(r.doc, r.a, d)) |text| {
+                const code = try r.a.create(Code);
+                code.* = .{ .text = text };
+                switch (w) {
+                    .field => |f| {
+                        _ = try r.fire(f.i, f.t, code, .{ .source = f.i, .value = try r.typedValue(r.a, f.i) });
+                    },
+                    .page => |p| try r.fireOther(w, p.t, code),
+                    .event => |t| try r.fireOther(w, t, code),
+                    else => {},
+                }
+            }
+        } else if (eql(s, "ResetForm")) {
+            try r.actionStep(r.resetAction(d));
+        } else if (eql(s, "Hide")) {
+            try r.actionStep(r.hideAction(d));
+        } else if (eql(s, "Named")) {
+            try r.actionStep(r.namedAction(d));
+        } else if (eql(s, "GoTo") or eql(s, "Thread") or eql(s, "SetOCGState") or eql(s, "Trans") or eql(s, "Rendition") or eql(s, "Sound") or eql(s, "Movie")) {
+            // What the view shows: nothing to do in a form.
+        } else if (s.len > 0) {
+            const detail = try actionDetail(r.doc, r.a, d, s);
+            if (eql(s, "SubmitForm")) {
+                try r.outside("submitForm", detail);
+            } else try r.outside(try std.fmt.allocPrint(r.a, "the {s} action", .{s}), detail);
+        }
+        if (r.doc.getObj(d, "Next") catch null) |next| switch (next) {
+            .array => |arr| for (arr.items) |x| try r.perform(w, x, count),
+            else => try r.perform(w, next, count),
+        };
+    }
+
+    /// An action's errors: a note for a script error, the request's error
+    /// for no memory.
+    fn actionStep(r: *Runner, res: Error!void) Allocator.Error!void {
+        res catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.ScriptError => if (r.d.message.len > 0) try r.scriptError(r.where, r.d.message, 0),
+            else => {},
+        };
+    }
+
+    /// The ResetForm action: /Fields (names or field references) reset,
+    /// or all but them with /Flags bit 1, or all.
+    fn resetAction(r: *Runner, d: *Dict) Error!void {
+        const flags = (r.doc.getInt(d, "Flags") catch null) orelse 0;
+        const listed = try r.actionFields(d, "Fields");
+        var targets: std.ArrayList(usize) = .empty;
+        if (listed == null) {
+            for (0..r.form.count()) |i| try targets.append(r.a, i);
+        } else if (flags & 1 != 0) {
+            outer: for (0..r.form.count()) |i| {
+                for (listed.?) |x| if (x == i) continue :outer;
+                try targets.append(r.a, i);
+            }
+        } else try targets.appendSlice(r.a, listed.?);
+        try r.resetFields(r.a, targets.items);
+    }
+
+    /// The Hide action: the fields of /T hidden, or shown with /H false.
+    fn hideAction(r: *Runner, d: *Dict) Error!void {
+        const hide = if (r.doc.getObj(d, "H") catch null) |h| (h.asBool() orelse true) else true;
+        const listed = (try r.actionFields(d, "T")) orelse return;
+        for (listed) |i| try r.setHidden(i, 0, r.form.widgetCount(i), hide);
+    }
+
+    /// The Named actions that go to a page (in the editor).
+    fn namedAction(r: *Runner, d: *Dict) Error!void {
+        const n = (r.doc.getName(d, "N") catch null) orelse return;
+        const count = r.doc.pageCount() catch 0;
+        if (count == 0) return;
+        const cur = @min(r.sess.page, count - 1);
+        const to: ?usize = if (eql(n, "NextPage")) @min(cur + 1, count - 1) else if (eql(n, "PrevPage")) (if (cur > 0) cur - 1 else 0) else if (eql(n, "FirstPage")) 0 else if (eql(n, "LastPage")) count - 1 else null;
+        if (to) |p| {
+            if (r.req.interactive) r.goto_page = p;
+            return;
+        }
+        try r.outside(try std.fmt.allocPrint(r.a, "the menu item {s}", .{n}), "");
+    }
+
+    /// The fields an action names (/Fields, /T: a name, a field or widget,
+    /// or an array of them), parent fields standing for their terminal
+    /// fields; null when the entry is missing.
+    fn actionFields(r: *Runner, d: *Dict, key: []const u8) Error!?[]const usize {
+        const entry = d.get(key) orelse return null;
+        const items: []const Object = switch (entry) {
+            .array => |arr| arr.items,
+            else => blk: {
+                const one = try r.a.alloc(Object, 1);
+                one[0] = entry;
+                break :blk one;
+            },
+        };
+        var out: std.ArrayList(usize) = .empty;
+        for (items) |item| {
+            try r.budget.step(1);
+            const name: []const u8 = switch (item) {
+                .string => |s| try forms.decodeText(r.a, s.bytes),
+                else => blk: {
+                    const fd = ((r.doc.resolve(item) catch continue).asDict()) orelse continue;
+                    break :blk (try fullName(r.doc, r.a, fd)) orelse continue;
+                },
+            };
+            if (r.form.indexOf(name)) |i| {
+                try out.append(r.a, i);
+            } else if (try r.group(name)) |g| try out.appendSlice(r.a, g.members);
+        }
+        return out.items;
+    }
+
+    /// A keystroke as the user types: the field's keystroke script with
+    /// event.willCommit false, on the whole change, and when it rejects
+    /// a change of several characters (a paste), on each.
+    fn keystroke(r: *Runner, i: usize, e: EventIn) !void {
+        const fi = &r.fields[i];
+        r.source = i;
+        var value = e.value;
+        var from = @min(e.sel_start, units16(value));
+        var to = std.math.clamp(e.sel_end, from, units16(value));
+        const code = fi.k orelse {
+            r.out = .{ .value = try merge(r.a, value, from, to, e.change), .sel_start = from + units16(e.change), .sel_end = from + units16(e.change) };
+            return;
+        };
+        if (try r.typed1(i, code, value, from, to, e.change)) |res| {
+            r.out = .{ .value = res.value, .sel_start = res.caret, .sel_end = res.caret };
+            return;
+        }
+        const n = std.unicode.utf8CountCodepoints(e.change) catch 0;
+        if (n < 2 or e.change.len > max_split_change) {
+            r.out = .{ .rc = false, .value = value, .sel_start = from, .sel_end = to };
+            return;
+        }
+        // Character by character: the first one accepted replaces the
+        // selection.
+        var any = false;
+        const view = std.unicode.Utf8View.init(e.change) catch {
+            r.out = .{ .rc = false, .value = value, .sel_start = from, .sel_end = to };
+            return;
+        };
+        var it = view.iterator();
+        while (it.nextCodepointSlice()) |ch| {
+            if (r.stopped) break;
+            if (try r.typed1(i, code, value, from, to, ch)) |res| {
+                value = res.value;
+                from = res.caret;
+                to = res.caret;
+                any = true;
+            }
+        }
+        r.out = .{ .rc = any, .value = value, .sel_start = from, .sel_end = to };
+    }
+
+    const Typed = struct { value: []const u8, caret: usize };
+
+    /// One keystroke: the text after it and the caret, null when the
+    /// script rejected it.
+    fn typed1(r: *Runner, i: usize, code: *Code, value: []const u8, from: usize, to: usize, change: []const u8) !?Typed {
+        const ok = try r.fire(i, .keystroke, code, .{
+            .source = i,
+            .value = .{ .string = value },
+            .change = change,
+            .will_commit = false,
+            .sel_start = @floatFromInt(from),
+            .sel_end = @floatFromInt(to),
+        });
+        // A script that fails does not stop the typing.
+        const accepted = ok orelse return .{ .value = try merge(r.a, value, from, to, change), .caret = from + units16(change) };
+        if (!accepted) return null;
+        const new_change = try r.a.dupe(u8, r.ev.change);
+        const len = units16(value);
+        const s0 = if (r.ev.sel_start >= 0 and r.ev.sel_start <= @as(f64, @floatFromInt(len))) @as(usize, @intFromFloat(r.ev.sel_start)) else from;
+        const s1 = if (r.ev.sel_end >= @as(f64, @floatFromInt(s0)) and r.ev.sel_end <= @as(f64, @floatFromInt(len))) @as(usize, @intFromFloat(r.ev.sel_end)) else @max(to, s0);
+        return .{ .value = try merge(r.a, value, s0, s1, new_change), .caret = s0 + units16(new_change) };
+    }
+
+    /// A timer fires: its script runs in the document's context.
+    fn timerEvent(r: *Runner, id: u32) !void {
+        const s = r.sess;
+        const n = s.findTimer(id) orelse {
+            try r.timers_cleared.append(r.a, id);
+            return;
+        };
+        if (s.fired >= max_firings) {
+            for (s.timers.items) |t| try r.timers_cleared.append(r.a, t.id);
+            try r.note(.warning, "timers stopped: they fired {d} times", .{max_firings});
+            return;
+        }
+        s.fired += 1;
+        const entry = s.timers.items[n];
+        const code = try r.a.create(Code);
+        code.* = .{ .text = try r.a.dupe(u8, entry.script) };
+        if (!entry.repeat) try r.timers_cleared.append(r.a, id);
+        try r.fireOther(.{ .event = .timer }, .timer, code);
+    }
+
     /// The calculations, formats and appearances once the fill's values
-    /// are set; the notes.
+    /// are set (or the event's scripts ran); the notes and what the
+    /// client is to do.
     pub fn finish(r: *Runner) !Result {
         var any = r.calc_requested;
         for (r.fields) |fi| any = any or fi.given or fi.by_script;
-        if (any and (r.calc_enabled or r.calc_requested)) try r.calculate();
+        if (any and (r.sess.calc_enabled or r.calc_requested)) try r.calculate();
 
         // Formats, and appearances.
         for (r.fields, 0..) |*fi, i| {
@@ -613,12 +1378,11 @@ pub const Runner = struct {
                         if (ok) fi.shown = try r.a.dupe(u8, try r.textOf(r.a, r.ev.value, 0));
                     }
                 },
-                .list => {},
+                .list, .pushbutton, .checkbox, .radio => {},
                 else => continue,
             }
-            if (fi.shown != null or fi.restyled or fi.by_script) {
+            if (fi.shown != null or fi.restyled or (fi.by_script and fi.kind != .checkbox and fi.kind != .radio)) {
                 try r.form.redraw(i, fi.shown);
-                fi.drawn = true;
                 fi.restyled = false;
             }
         }
@@ -627,6 +1391,21 @@ pub const Runner = struct {
             try r.form.redraw(i, fi.shown);
             fi.restyled = false;
         };
+
+        // Timers: those a dropped run set are gone, those a kept run
+        // cleared too.
+        const s = r.sess;
+        if (r.ask != null) {
+            // The run is made again from the start, the document's scripts
+            // too: their dialogs were shown, and take their answers again.
+            if (r.opened) {
+                s.dropContext();
+                s.started = false;
+            }
+            for (r.timers_set.items) |t| s.removeTimer(t.id);
+            r.timers_set.clearRetainingCapacity();
+            r.timers_cleared.clearRetainingCapacity();
+        } else for (r.timers_cleared.items) |id| s.removeTimer(id);
 
         var changed_fields: std.ArrayList(usize) = .empty;
         var names: std.ArrayList(u8) = .empty;
@@ -637,6 +1416,7 @@ pub const Runner = struct {
             } else if (changed_fields.items.len == 10) try names.appendSlice(r.a, ", ...");
             try changed_fields.append(r.a, i);
         };
+        // What the caller keeps lives with the document.
         const da = r.doc.allocator();
         var out: std.ArrayList(Note) = .empty;
         if (changed_fields.items.len > 0) {
@@ -645,48 +1425,81 @@ pub const Runner = struct {
         }
         for (r.notes.items) |n| try out.append(da, .{ .level = n.level, .text = try da.dupe(u8, n.text) });
         if (r.dropped > 0) try out.append(da, .{ .level = .info, .text = try std.fmt.allocPrint(da, "{d} more note(s) from scripts not shown", .{r.dropped}) });
-        return .{ .notes = out.items, .changed = changed_fields.items };
+        const dialogs = try da.alloc(Dialog, r.dialogs.items.len);
+        for (r.dialogs.items, dialogs) |dlg, *o| o.* = try copyDialog(da, dlg);
+        return .{
+            .notes = out.items,
+            .changed = try da.dupe(usize, changed_fields.items),
+            .mutated = r.mutated,
+            .dialogs = dialogs,
+            .ask = if (r.ask) |q| try copyDialog(da, q) else null,
+            .answers_used = r.answer_at,
+            .timers = try da.dupe(Timer, r.timers_set.items),
+            .cleared = try da.dupe(u32, r.timers_cleared.items),
+            .focus = if (r.focus) |f| try da.dupe(u8, f) else null,
+            .page = r.goto_page,
+            .rc = r.out.rc,
+            .value = if (r.out.value) |v| try da.dupe(u8, v) else null,
+            .sel_start = r.out.sel_start,
+            .sel_end = r.out.sel_end,
+        };
     }
 
     // Host objects
 
-    fn fieldRef(r: *Runner, i: usize) Ref {
-        return .{ .ptr = &r.fields[i], .kind = ref_field };
+    /// The object of a field, widget or parent field: one for each in the
+    /// context (identity holds), by name.
+    fn handle(r: *Runner, kind: u8, name: []const u8, widget: usize) !*Handle {
+        const s = r.sess;
+        var buf: [256]u8 = undefined;
+        const key = std.fmt.bufPrint(&buf, "{d}:{d}:{s}", .{ kind, widget, name }) catch try std.fmt.allocPrint(r.a, "{d}:{d}:{s}", .{ kind, widget, name });
+        if (s.handles.get(key)) |h| return h;
+        const ca = s.ctx_arena.allocator();
+        const h = try ca.create(Handle);
+        h.* = .{ .name = try ca.dupe(u8, name), .widget = widget };
+        try s.handles.put(ca, try ca.dupe(u8, key), h);
+        return h;
+    }
+
+    fn fieldRef(r: *Runner, i: usize) !Ref {
+        const h = try r.handle(ref_field, r.form.name(i), 0);
+        h.gen = r.sess.gen;
+        h.index = i;
+        return .{ .ptr = h, .kind = ref_field };
     }
 
     fn selfRef(r: *Runner, kind: u8) Ref {
-        return .{ .ptr = r, .kind = kind };
+        return .{ .ptr = r.sess, .kind = kind };
     }
 
-    /// The field of a field or widget object.
+    fn handleOf(ref: Ref) *Handle {
+        return @ptrCast(@alignCast(ref.ptr));
+    }
+
+    /// The field of a field or widget object; null when it is gone.
     fn fieldOf(r: *Runner, ref: Ref) ?usize {
-        _ = r;
-        return switch (ref.kind) {
-            ref_field => @as(*FieldInfo, @ptrCast(@alignCast(ref.ptr))).index,
-            ref_widget => @as(*WidgetRef, @ptrCast(@alignCast(ref.ptr))).field,
-            else => null,
-        };
+        if (ref.kind != ref_field and ref.kind != ref_widget) return null;
+        const h = handleOf(ref);
+        if (h.gen == r.sess.gen) return h.index;
+        const i = r.form.indexOf(h.name) orelse return null;
+        h.gen = r.sess.gen;
+        h.index = i;
+        return i;
     }
 
     /// getField: a field, a widget ("name.0"), or a field's parent.
     fn getField(r: *Runner, name: []const u8) Error!HValue {
-        if (r.form.indexOf(name)) |i| return .{ .ref = r.fieldRef(i) };
+        if (r.form.indexOf(name)) |i| return .{ .ref = try r.fieldRef(i) };
         // Looking for a parent field goes through all fields.
         try r.budget.step(r.form.count() / 8 + name.len / 64);
         if (std.mem.lastIndexOfScalar(u8, name, '.')) |dot| {
             const n = std.fmt.parseInt(usize, name[dot + 1 ..], 10) catch null;
             if (n) |w| if (r.form.indexOf(name[0..dot])) |i| if (w < r.form.widgetCount(i)) {
-                const key = (@as(u64, i) << 20) | w;
-                const gop = try r.widget_refs.getOrPut(r.a, key);
-                if (!gop.found_existing) {
-                    const wr = try r.a.create(WidgetRef);
-                    wr.* = .{ .field = i, .widget = w };
-                    gop.value_ptr.* = wr;
-                }
-                return .{ .ref = .{ .ptr = gop.value_ptr.*, .kind = ref_widget } };
+                const h = try r.handle(ref_widget, name[0..dot], w);
+                return .{ .ref = .{ .ptr = h, .kind = ref_widget } };
             };
         }
-        if (try r.group(name)) |g| return .{ .ref = .{ .ptr = g, .kind = ref_group } };
+        if (try r.group(name) != null) return .{ .ref = .{ .ptr = try r.handle(ref_group, name, 0), .kind = ref_group } };
         return .null;
     }
 
@@ -708,22 +1521,51 @@ pub const Runner = struct {
         return g;
     }
 
-    fn me(ctx: *anyopaque) *Runner {
-        return @ptrCast(@alignCast(ctx));
+    /// The runner of the request in progress (the host's context is the
+    /// session).
+    fn me(ctx: *anyopaque) ?*Runner {
+        const s: *Session = @ptrCast(@alignCast(ctx));
+        return s.cur;
+    }
+
+    /// A value scripts may keep: its text copied into the context's
+    /// memory, as what it points to goes with the request.
+    fn own(a: Allocator, v: ?HValue) Allocator.Error!?HValue {
+        return try ownValue(a, v orelse return null, 0);
+    }
+
+    fn ownValue(a: Allocator, v: HValue, depth: usize) Allocator.Error!HValue {
+        return switch (v) {
+            .string => |s| .{ .string = try a.dupe(u8, s) },
+            .array => |items| blk: {
+                if (depth > 8) break :blk .undefined;
+                const out = try a.alloc(HValue, items.len);
+                for (items, out) |x, *o| o.* = try ownValue(a, x, depth + 1);
+                break :blk .{ .array = out };
+            },
+            .object => |members| blk: {
+                if (depth > 8) break :blk .undefined;
+                const out = try a.alloc(sandbox.Member, members.len);
+                for (members, out) |m, *o| o.* = .{ .key = try a.dupe(u8, m.key), .value = try ownValue(a, m.value, depth + 1) };
+                break :blk .{ .object = out };
+            },
+            .method => |m| .{ .method = .{ .obj = m.obj, .name = try a.dupe(u8, m.name) } },
+            else => v,
+        };
     }
 
     const vtable: sandbox.Host.VTable = .{
         .this = struct {
             fn f(ctx: *anyopaque) ?Ref {
-                return me(ctx).selfRef(ref_doc);
+                return .{ .ptr = ctx, .kind = ref_doc };
             }
         }.f,
         .lookup = struct {
             fn f(ctx: *anyopaque, a: Allocator, name: []const u8, _: sandbox.Index) sandbox.Error!?HValue {
-                const r = me(ctx);
+                const r = me(ctx) orelse return error.ScriptError;
                 if (eql(name, "event")) return .{ .ref = r.selfRef(ref_event) };
                 if (eql(name, "__pdftools")) return .{ .ref = r.selfRef(ref_host) };
-                return r.docGet(a, name) catch |e| r.hostErr(e);
+                return own(a, r.docGet(a, name) catch |e| return r.hostErr(e));
             }
         }.f,
         .step = struct {
@@ -733,7 +1575,7 @@ pub const Runner = struct {
         }.f,
         .get = struct {
             fn f(ctx: *anyopaque, a: Allocator, o: Ref, name: []const u8) sandbox.Error!?HValue {
-                const r = me(ctx);
+                const r = me(ctx) orelse return error.ScriptError;
                 try r.budget.step(1);
                 const res = switch (o.kind) {
                     ref_doc => r.docGet(a, name),
@@ -741,15 +1583,15 @@ pub const Runner = struct {
                     ref_group => r.groupGet(a, o, name),
                     ref_event => r.eventGet(a, name),
                     ref_info => r.infoGet(a, name),
-                    ref_host => return if (hostMethod(name)) .{ .method = .{ .obj = o, .name = name } } else null,
+                    ref_host => return if (hostMethod(name)) .{ .method = .{ .obj = o, .name = try a.dupe(u8, name) } } else null,
                     else => return null,
                 };
-                return res catch |e| r.hostErr(e);
+                return own(a, res catch |e| return r.hostErr(e));
             }
         }.f,
         .set = struct {
             fn f(ctx: *anyopaque, a: Allocator, o: Ref, name: []const u8, v: HValue) sandbox.Error!bool {
-                const r = me(ctx);
+                const r = me(ctx) orelse return error.ScriptError;
                 try r.budget.step(1);
                 const res = switch (o.kind) {
                     ref_doc => r.docSet(name, v),
@@ -774,7 +1616,7 @@ pub const Runner = struct {
         }.f,
         .call = struct {
             fn f(ctx: *anyopaque, a: Allocator, o: Ref, name: []const u8, args: []const HValue) sandbox.Error!?HValue {
-                const r = me(ctx);
+                const r = me(ctx) orelse return error.ScriptError;
                 try r.budget.step(1);
                 const res = switch (o.kind) {
                     ref_doc => r.docCall(a, name, args),
@@ -783,22 +1625,23 @@ pub const Runner = struct {
                     ref_host => r.hostCall(a, name, args),
                     else => return null,
                 };
-                return res catch |e| r.hostErr(e);
+                return own(a, res catch |e| return r.hostErr(e));
             }
         }.f,
         .now = struct {
             fn f(ctx: *anyopaque) i64 {
-                return me(ctx).opts.now;
+                return if (me(ctx)) |r| r.req.now else 0;
             }
         }.f,
         .diag = struct {
             fn f(ctx: *anyopaque) *Diag {
-                return &me(ctx).d;
+                const s: *Session = @ptrCast(@alignCast(ctx));
+                return &s.d;
             }
         }.f,
         .note = struct {
             fn f(ctx: *anyopaque, t: []const u8) void {
-                me(ctx).message(t) catch {};
+                if (me(ctx)) |r| r.message(t) catch {};
             }
         }.f,
         .structured = true,
@@ -826,12 +1669,12 @@ pub const Runner = struct {
         if (eql(name, "numFields")) return num(r.form.count());
         if (eql(name, "numPages")) return num(r.doc.pageCount() catch 0);
         if (eql(name, "info")) return .{ .ref = r.selfRef(ref_info) };
-        if (eql(name, "calculate")) return .{ .boolean = r.calc_enabled };
+        if (eql(name, "calculate")) return .{ .boolean = r.sess.calc_enabled };
         if (eql(name, "dirty")) return .{ .boolean = false };
-        if (eql(name, "pageNum")) return num(0);
-        if (eql(name, "path")) return str("/document.pdf");
-        if (eql(name, "documentFileName")) return str("document.pdf");
-        if (eql(name, "URL")) return str("file:///document.pdf");
+        if (eql(name, "pageNum")) return num(r.sess.page);
+        if (eql(name, "path")) return .{ .string = try std.fmt.allocPrint(a, "/{s}", .{r.sess.file_name}) };
+        if (eql(name, "documentFileName")) return str(r.sess.file_name);
+        if (eql(name, "URL")) return .{ .string = try std.fmt.allocPrint(a, "file:///{s}", .{r.sess.file_name}) };
         if (eql(name, "filesize")) return num(0);
         if (eql(name, "external") or eql(name, "hidden") or eql(name, "delay") or eql(name, "disclosed") or eql(name, "requiresFullSave")) return .{ .boolean = false };
         if (eql(name, "layout")) return str("SinglePage");
@@ -847,10 +1690,19 @@ pub const Runner = struct {
 
     fn docSet(r: *Runner, name: []const u8, v: HValue) Error!bool {
         if (eql(name, "calculate")) {
-            r.calc_enabled = truthy(v);
+            if (!r.quiet or !r.sess.started) r.sess.calc_enabled = truthy(v);
             return true;
         }
-        if (eql(name, "dirty") or eql(name, "pageNum") or eql(name, "zoom") or eql(name, "zoomType") or
+        if (eql(name, "pageNum")) {
+            const x = number(v) orelse return true;
+            const count = r.doc.pageCount() catch 0;
+            if (x >= 0 and x < @as(f64, @floatFromInt(count)) and !r.quiet) {
+                r.sess.page = @intFromFloat(x);
+                if (r.req.interactive) r.goto_page = r.sess.page;
+            }
+            return true;
+        }
+        if (eql(name, "dirty") or eql(name, "zoom") or eql(name, "zoomType") or
             eql(name, "layout") or eql(name, "delay") or eql(name, "hidden") or eql(name, "disclosed")) return true;
         for (info_props) |p| if (eql(name, p[0])) return r.infoSet(r.a, p[1], v);
         return false;
@@ -949,6 +1801,8 @@ pub const Runner = struct {
         return "";
     }
 
+    /// this.resetForm(aFields): all fields, or those named (parent fields
+    /// standing for their terminal fields).
     fn resetForm(r: *Runner, a: Allocator, which: HValue) !void {
         var targets: std.ArrayList(usize) = .empty;
         switch (which) {
@@ -969,7 +1823,12 @@ pub const Runner = struct {
                 }
             },
         }
-        for (targets.items) |i| {
+        try r.resetFields(a, targets.items);
+    }
+
+    /// Fields back to their default values (/DV).
+    fn resetFields(r: *Runner, a: Allocator, targets: []const usize) !void {
+        for (targets) |i| {
             const fi = &r.fields[i];
             const defaults = try r.form.defaults(r.a, i);
             var fv: forms.FieldValue = .{ .name = r.form.name(i), .value = if (defaults.len > 0) defaults[0] else "" };
@@ -984,7 +1843,7 @@ pub const Runner = struct {
                 else => {},
             }
             if (std.mem.eql(u8, try r.valueText(a, i), try r.textOf(a, .{ .string = fv.value }, 0)) and fv.values.len == 0) continue;
-            try r.account(fv.value.len);
+            if (!try r.mutate(fv.value.len)) return;
             try r.form.set(i, fv);
             fi.by_script = true;
         }
@@ -996,7 +1855,7 @@ pub const Runner = struct {
     fn docAction(r: *Runner, trigger: []const u8, script: []const u8) !void {
         const keys = [_][2][]const u8{ .{ "WillClose", "WC" }, .{ "WillSave", "WS" }, .{ "DidSave", "DS" }, .{ "WillPrint", "WP" }, .{ "DidPrint", "DP" } };
         for (keys) |k| if (eql(trigger, k[0])) {
-            try r.account(script.len);
+            if (!try r.mutate(script.len)) return;
             const cat = r.doc.catalog() catch return r.fail("the document has no catalog");
             const aa = try ensureDict(r.doc, cat, "AA");
             try aa.put(r.doc.allocator(), k[1], try r.jsAction(script));
@@ -1008,7 +1867,7 @@ pub const Runner = struct {
     /// this.addScript: a document-level script written into /Names
     /// /JavaScript (it runs when the document is next opened).
     fn addScript(r: *Runner, name: []const u8, script: []const u8) !void {
-        try r.account(script.len + name.len);
+        if (!try r.mutate(script.len + name.len)) return;
         const doc = r.doc;
         const da = doc.allocator();
         const cat = doc.catalog() catch return r.fail("the document has no catalog");
@@ -1062,7 +1921,7 @@ pub const Runner = struct {
     fn infoSet(r: *Runner, a: Allocator, name: []const u8, v: HValue) Error!bool {
         const key = try infoKey(a, name);
         const t = try r.textOf(a, v, 0);
-        try r.account(t.len);
+        if (!try r.mutate(t.len)) return true;
         meta.setInfo(r.doc, key, t) catch return r.fail("cannot set the document information");
         return true;
     }
@@ -1077,11 +1936,12 @@ pub const Runner = struct {
         if (eql(name, "change")) return str(ev.change);
         if (eql(name, "changeEx")) return str(ev.change_ex);
         if (eql(name, "willCommit")) return .{ .boolean = ev.will_commit };
+        const on_field = if (ev.trigger) |t| t.onField() else false;
         if (eql(name, "name")) return str(if (ev.trigger) |t| t.eventName() else "Open");
-        if (eql(name, "type")) return str(if (ev.trigger != null) "Field" else "Doc");
-        if (eql(name, "target")) return if (ev.trigger != null) (if (ev.target) |i| HValue{ .ref = r.fieldRef(i) } else .null) else .{ .ref = r.selfRef(ref_doc) };
-        if (eql(name, "targetName")) return if (ev.trigger != null) (if (ev.target) |i| str(r.form.name(i)) else str("")) else str("");
-        if (eql(name, "source")) return if (ev.source) |i| HValue{ .ref = r.fieldRef(i) } else .{ .ref = r.selfRef(ref_doc) };
+        if (eql(name, "type")) return str(if (ev.trigger) |t| t.eventType() else "Doc");
+        if (eql(name, "target")) return if (on_field) (if (ev.target) |i| HValue{ .ref = try r.fieldRef(i) } else .null) else .{ .ref = r.selfRef(ref_doc) };
+        if (eql(name, "targetName")) return if (on_field) (if (ev.target) |i| str(r.form.name(i)) else str("")) else str("");
+        if (eql(name, "source")) return if (ev.source) |i| HValue{ .ref = try r.fieldRef(i) } else .{ .ref = r.selfRef(ref_doc) };
         if (eql(name, "commitKey")) return .{ .number = ev.commit_key };
         if (eql(name, "selStart")) return .{ .number = ev.sel_start };
         if (eql(name, "selEnd")) return .{ .number = ev.sel_end };
@@ -1119,18 +1979,11 @@ pub const Runner = struct {
     // The helper of the script library (__pdftools)
 
     fn hostCall(r: *Runner, a: Allocator, name: []const u8, args: []const HValue) Error!?HValue {
-        if (eql(name, "alert")) {
-            try r.message(try r.textOf(a, arg(args, 0), 0));
-            // The first button: OK (1), or Yes (4) for Yes/No questions.
-            const t = number(arg(args, 1)) orelse 0;
-            return num(@as(usize, if (t >= 2) 4 else 1));
-        }
-        if (eql(name, "response")) {
-            try r.note(.info, "{s}: question not answered (null): {s}", .{ try r.whereText(r.where), try r.textOf(a, arg(args, 0), 0) });
-            return .null;
-        }
-        if (eql(name, "timer")) {
-            try r.note(.info, "{s}: {s}: the script it schedules does not run", .{ try r.whereText(r.where), try r.textOf(a, arg(args, 0), 0) });
+        if (eql(name, "alert")) return try r.alert(a, args);
+        if (eql(name, "response")) return try r.response(a, args);
+        if (eql(name, "timer")) return try r.setTimer(a, args);
+        if (eql(name, "clearTimer")) {
+            try r.clearTimer(arg(args, 0));
             return .undefined;
         }
         if (eql(name, "outside")) {
@@ -1143,17 +1996,20 @@ pub const Runner = struct {
     // Fields
 
     /// The widgets a field or widget object stands for.
-    fn widgetRange(r: *Runner, o: Ref) struct { i: usize, from: usize, to: usize } {
+    const Widgets = struct { i: usize, from: usize, to: usize };
+
+    fn widgetRange(r: *Runner, o: Ref) Error!Widgets {
+        const i = r.fieldOf(o) orelse return r.fail("the field is no longer in the document");
         if (o.kind == ref_widget) {
-            const w: *WidgetRef = @ptrCast(@alignCast(o.ptr));
-            return .{ .i = w.field, .from = w.widget, .to = w.widget + 1 };
+            const w = handleOf(o).widget;
+            if (w >= r.form.widgetCount(i)) return r.fail("the widget is no longer in the document");
+            return .{ .i = i, .from = w, .to = w + 1 };
         }
-        const i = r.fieldOf(o).?;
         return .{ .i = i, .from = 0, .to = r.form.widgetCount(i) };
     }
 
     fn fieldGet(r: *Runner, a: Allocator, o: Ref, name: []const u8) Error!?HValue {
-        const wr = r.widgetRange(o);
+        const wr = try r.widgetRange(o);
         const i = wr.i;
         const fi = &r.fields[i];
         const w0 = if (wr.from < wr.to) wr.from else 0;
@@ -1264,7 +2120,7 @@ pub const Runner = struct {
     }
 
     fn fieldSet(r: *Runner, a: Allocator, o: Ref, name: []const u8, v: HValue) Error!bool {
-        const wr = r.widgetRange(o);
+        const wr = try r.widgetRange(o);
         const i = wr.i;
         const fi = &r.fields[i];
         if (eql(name, "value")) {
@@ -1274,7 +2130,7 @@ pub const Runner = struct {
         try r.budget.step(4);
         if (fieldMethod(name) or eql(name, "name") or eql(name, "type") or eql(name, "doc") or eql(name, "numItems") or
             eql(name, "valueAsString") or eql(name, "page") or eql(name, "exportValues")) return true;
-        try r.account(0);
+        if (!try r.mutate(0)) return true;
         if (eql(name, "display") or eql(name, "hidden") or eql(name, "print")) {
             for (wr.from..wr.to) |w| {
                 const wd = r.form.widgetDict(i, w);
@@ -1293,7 +2149,8 @@ pub const Runner = struct {
             var ff: i64 = @intCast(r.form.flags(i) catch 0);
             if (truthy(v)) ff |= p.bit else ff &= ~@as(i64, p.bit);
             try r.form.fieldDict(i).put(r.doc.allocator(), "Ff", Object.int(ff));
-            fi.restyled = true;
+            // Flags change how text and choice fields are drawn.
+            if (fi.kind == .text or fi.kind == .combo or fi.kind == .list) fi.restyled = true;
             return true;
         };
         const da_alloc = r.doc.allocator();
@@ -1378,13 +2235,13 @@ pub const Runner = struct {
         }
         if (eql(name, "userName") or eql(name, "submitName")) {
             const t = try r.textOf(a, v, 0);
-            try r.account(t.len);
+            if (!try r.mutate(t.len)) return true;
             try r.form.fieldDict(i).put(da_alloc, if (eql(name, "userName")) "TU" else "TM", Object.str(try textstr.fromUtf8(da_alloc, t)));
             return true;
         }
         if (eql(name, "defaultValue")) {
             const t = try r.textOf(a, v, 0);
-            try r.account(t.len);
+            if (!try r.mutate(t.len)) return true;
             const dv: Object = switch (fi.kind) {
                 .checkbox, .radio => .{ .name = try da_alloc.dupe(u8, if (t.len == 0) "Off" else t) },
                 else => Object.str(try textstr.fromUtf8(da_alloc, t)),
@@ -1406,6 +2263,7 @@ pub const Runner = struct {
             _ = r.order.orderedRemove(from);
             const to: usize = if (n <= 0) 0 else @min(@as(usize, @intFromFloat(@min(n, 1e9))), r.order.items.len);
             try r.order.insert(r.a, to, i);
+            try r.writeCalcOrder();
             return true;
         }
         if (eql(name, "rotation")) {
@@ -1420,9 +2278,12 @@ pub const Runner = struct {
         }
         if (eql(name, "style")) {
             const s = try r.textOf(a, v, 0);
-            for (check_styles) |e| if (eql(e[1], s)) for (wr.from..wr.to) |w| {
-                const mk = try ensureDict(r.doc, r.form.widgetDict(i, w), "MK");
-                try mk.put(da_alloc, "CA", Object.str(try da_alloc.dupe(u8, e[0])));
+            for (check_styles) |e| if (eql(e[1], s)) {
+                for (wr.from..wr.to) |w| {
+                    const mk = try ensureDict(r.doc, r.form.widgetDict(i, w), "MK");
+                    try mk.put(da_alloc, "CA", Object.str(try da_alloc.dupe(u8, e[0])));
+                }
+                if (fi.kind == .checkbox or fi.kind == .radio) fi.restyled = true;
             };
             return true;
         }
@@ -1441,12 +2302,12 @@ pub const Runner = struct {
     }
 
     fn fieldCall(r: *Runner, a: Allocator, o: Ref, name: []const u8, args: []const HValue) Error!?HValue {
-        const wr = r.widgetRange(o);
+        const wr = try r.widgetRange(o);
         const i = wr.i;
         const fi = &r.fields[i];
         if (eql(name, "getArray")) {
             const out = try a.alloc(HValue, 1);
-            out[0] = .{ .ref = r.fieldRef(i) };
+            out[0] = .{ .ref = try r.fieldRef(i) };
             return .{ .array = out };
         }
         if (eql(name, "getItemAt")) {
@@ -1541,7 +2402,7 @@ pub const Runner = struct {
             const on = (r.form.onState(a, i, w) catch null) orelse return .{ .boolean = false };
             const check = if (args.len > 1) truthy(args[1]) else true;
             const da_alloc = r.doc.allocator();
-            try r.account(on.len);
+            if (!try r.mutate(on.len)) return .{ .boolean = true };
             try r.form.fieldDict(i).put(da_alloc, "DV", .{ .name = try da_alloc.dupe(u8, if (check) on else "Off") });
             return .{ .boolean = true };
         }
@@ -1556,15 +2417,20 @@ pub const Runner = struct {
         }
         if (eql(name, "buttonSetCaption")) {
             const t = try r.textOf(a, arg(args, 0), 0);
-            try r.account(t.len);
+            if (!try r.mutate(t.len)) return .undefined;
             const da_alloc = r.doc.allocator();
             for (wr.from..wr.to) |w| {
                 const mk = try ensureDict(r.doc, r.form.widgetDict(i, w), "MK");
                 try mk.put(da_alloc, "CA", Object.str(try textstr.fromUtf8(da_alloc, t)));
             }
+            if (fi.kind == .pushbutton) fi.restyled = true;
             return .undefined;
         }
-        if (eql(name, "setFocus") or eql(name, "signatureSetSeedValue")) return .undefined;
+        if (eql(name, "setFocus")) {
+            if (r.req.interactive and !r.quiet) r.focus = try r.a.dupe(u8, r.form.name(i));
+            return .undefined;
+        }
+        if (eql(name, "signatureSetSeedValue")) return .undefined;
         if (eql(name, "buttonGetIcon") or eql(name, "getLock") or eql(name, "signatureGetSeedValue") or eql(name, "signatureInfo")) return .null;
         if (eql(name, "setLock")) return .{ .boolean = false };
         if (eql(name, "signatureValidate")) return num(0);
@@ -1575,35 +2441,35 @@ pub const Runner = struct {
         return null;
     }
 
-    fn groupOf(o: Ref) *Group {
-        return @ptrCast(@alignCast(o.ptr));
+    fn groupOf(r: *Runner, o: Ref) Error!*Group {
+        return (try r.group(handleOf(o).name)) orelse r.fail("the field is no longer in the document");
     }
 
     /// A parent field: its name and children; other properties are its
     /// first child's, and setting one sets it on all children.
     fn groupGet(r: *Runner, a: Allocator, o: Ref, name: []const u8) Error!?HValue {
-        const g = groupOf(o);
+        const g = try r.groupOf(o);
         if (eql(name, "name")) return str(g.name);
         if (eql(name, "getArray")) return .{ .method = .{ .obj = o, .name = name } };
-        return r.fieldGet(a, r.fieldRef(g.members[0]), name);
+        return r.fieldGet(a, try r.fieldRef(g.members[0]), name);
     }
 
     fn groupSet(r: *Runner, a: Allocator, o: Ref, name: []const u8, v: HValue) Error!bool {
-        const g = groupOf(o);
+        const g = try r.groupOf(o);
         if (eql(name, "name")) return true;
         var any = false;
-        for (g.members) |i| any = (try r.fieldSet(a, r.fieldRef(i), name, v)) or any;
+        for (g.members) |i| any = (try r.fieldSet(a, try r.fieldRef(i), name, v)) or any;
         return any;
     }
 
     fn groupCall(r: *Runner, a: Allocator, o: Ref, name: []const u8, args: []const HValue) Error!?HValue {
-        const g = groupOf(o);
+        const g = try r.groupOf(o);
         if (eql(name, "getArray")) {
             const out = try a.alloc(HValue, g.members.len);
-            for (g.members, out) |i, *x| x.* = .{ .ref = r.fieldRef(i) };
+            for (g.members, out) |i, *x| x.* = .{ .ref = try r.fieldRef(i) };
             return .{ .array = out };
         }
-        return r.fieldCall(a, r.fieldRef(g.members[0]), name, args);
+        return r.fieldCall(a, try r.fieldRef(g.members[0]), name, args);
     }
 
     // Field properties in the document
@@ -1688,7 +2554,7 @@ pub const Runner = struct {
         const da_alloc = r.doc.allocator();
         var len: usize = 0;
         for (opts) |o| len += o.display.len + o.export_value.len;
-        try r.account(len + opts.len * 64);
+        if (!try r.mutate(len + opts.len * 64)) return;
         var items: std.ArrayList(Object) = .empty;
         try items.ensureTotalCapacityPrecise(da_alloc, opts.len);
         for (opts) |o| {
@@ -1722,7 +2588,7 @@ pub const Runner = struct {
             key = m[1];
         };
         const k = key orelse return r.fail("setAction: unknown trigger");
-        try r.account(script.len);
+        if (!try r.mutate(script.len)) return;
         const action = try r.jsAction(script);
         const field_level = k.len == 1 and std.mem.indexOfScalar(u8, "KVCF", k[0]) != null;
         if (field_level) {
@@ -1748,11 +2614,28 @@ pub const Runner = struct {
         for (wr.from..wr.to) |w| {
             const aa = try ensureDict(r.doc, r.form.widgetDict(i, w), "AA");
             try aa.put(r.doc.allocator(), k, action);
-            if (eql(k, "U") and w < fi.up.len) {
-                const code = try r.a.create(Code);
-                code.* = .{ .text = try r.a.dupe(u8, script) };
-                fi.up[w] = code;
-            }
+        }
+    }
+
+    /// The calculation order (calcOrderIndex) written into /AcroForm /CO,
+    /// when all the fields in it have references.
+    fn writeCalcOrder(r: *Runner) !void {
+        const af = r.form.acroform() orelse return;
+        const da_alloc = r.doc.allocator();
+        var items: std.ArrayList(Object) = .empty;
+        for (r.order.items) |i| {
+            const ref = r.refOf(r.form.fieldDict(i)) orelse return;
+            try items.append(r.a, .{ .ref = ref });
+        }
+        try af.put(da_alloc, "CO", try Object.newArray(da_alloc, items.items));
+    }
+
+    /// Show or hide a field's widgets (display, the Hide action).
+    fn setHidden(r: *Runner, i: usize, from: usize, to: usize, hidden: bool) !void {
+        if (!try r.mutate(0)) return;
+        for (from..to) |w| {
+            const wd = r.form.widgetDict(i, w);
+            try wd.put(r.doc.allocator(), "F", Object.int(withDisplay(r.annotFlags(i, w), if (hidden) 1 else 0)));
         }
     }
 
@@ -1789,12 +2672,20 @@ pub const Runner = struct {
     }
 };
 
-// Starting a fill
+// Starting
 
-/// The runner of a form's AcroForm scripts for one fill, after the
-/// document's scripts ran; null when the form has no JavaScript.
-/// `a` lives as long as the fill.
-pub fn start(form: *forms.ScriptForm, gpa: Allocator, a: Allocator, opts: Options) !?*Runner {
+/// Where a runner's context comes from: a session that outlives the
+/// request (the editor's), or one made for it.
+pub const Context = union(enum) {
+    session: *Session,
+    own: SessionOptions,
+};
+
+/// The runner of a form's AcroForm scripts for one fill or event, after
+/// the document's scripts ran (when they had not in the session); null
+/// when the form has no JavaScript, unless `always` (an event: buttons
+/// have other actions too). `a` lives as long as the request.
+pub fn start(form: *forms.ScriptForm, gpa: Allocator, a: Allocator, req: Request, from: Context, always: bool) !?*Runner {
     const doc = form.doc;
     const n = form.count();
     const fields = try a.alloc(FieldInfo, n);
@@ -1815,38 +2706,50 @@ pub fn start(form: *forms.ScriptForm, gpa: Allocator, a: Allocator, opts: Option
             if (fi.c == null) fi.c = try actionCode(doc, a, aa, "C");
             if (fi.f == null) fi.f = try actionCode(doc, a, aa, "F");
         }
-        if (fi.kind == .checkbox or fi.kind == .radio) {
-            fi.up = try a.alloc(?*Code, nw);
-            for (fi.up, 0..) |*u, w| {
-                u.* = null;
-                const aa = (doc.getDict(form.widgetDict(i, w), "AA") catch null) orelse continue;
-                u.* = try actionCode(doc, a, aa, "U");
-                if (u.* != null) any = true;
-            }
-        }
+        // A fill turns check boxes and radio buttons as clicks do.
+        if (!any and (fi.kind == .checkbox or fi.kind == .radio)) for (0..nw) |w| {
+            const wd = form.widgetDict(i, w);
+            if (wd.get("A") != null) any = true;
+            if (doc.getDict(wd, "AA") catch null) |aa| if (aa.get("U") != null) {
+                any = true;
+            };
+        };
         if (fi.k != null or fi.v != null or fi.c != null or fi.f != null) any = true;
     }
     const doc_scripts = try docScripts(doc, a);
     const open_code = try openAction(doc, a);
-    if (!any and doc_scripts.len == 0 and open_code == null) return null;
+    const scripts = any or doc_scripts.len > 0 or open_code != null;
+    if (!scripts and !always) return null;
 
+    const sess = switch (from) {
+        .session => |s| s,
+        .own => |o| try Session.create(gpa, o),
+    };
+    errdefer if (from == .own) sess.destroy();
     const r = try a.create(Runner);
     r.* = .{
+        .sess = sess,
+        .own_session = from == .own,
         .form = form,
         .doc = doc,
         .gpa = gpa,
         .a = a,
-        .opts = opts,
-        .budget = .{ .limits = opts.limits },
+        .req = req,
+        .budget = &sess.budget,
+        .d = &sess.d,
         .fields = fields,
         .doc_scripts = doc_scripts,
         .open_code = open_code,
-        .ctx_limit = .init(gpa, opts.limits.run_memory),
-        .ctx_arena = .init(gpa),
     };
+    sess.cur = r;
+    sess.gen +%= 1;
+    sess.budget = .{ .limits = sess.limits };
     try calcOrder(r);
+    // A context that grew big is made again (the document's scripts run
+    // in it quietly) before it runs out in the middle of a script.
+    if (sess.ctx != null and sess.ctx_limit.used > sess.limits.run_memory / 4 * 3) sess.dropContext();
     // The document's scripts run first.
-    _ = try r.context();
+    if (scripts) _ = try r.context();
     return r;
 }
 
@@ -1912,18 +2815,7 @@ fn scriptText(doc: *Document, a: Allocator, action: Object, count: *usize) docum
     if (count.* > max_actions) return null;
     const d = ((doc.resolve(action) catch return null).asDict()) orelse return null;
     var parts: std.ArrayList([]const u8) = .empty;
-    const s = (doc.getName(d, "S") catch null) orelse "";
-    if (eql(s, "JavaScript")) if (doc.getObj(d, "JS") catch null) |js_obj| {
-        const t: ?[]const u8 = switch (js_obj) {
-            .string => |str_| try forms.decodeText(a, str_.bytes),
-            .stream => |st| blk: {
-                const bytes = doc.decodeStream(st) catch break :blk null;
-                break :blk try forms.decodeText(a, bytes);
-            },
-            else => null,
-        };
-        if (t) |x| if (std.mem.trim(u8, x, " \t\r\n").len > 0) try parts.append(a, x);
-    };
+    if (try jsOf(doc, a, d)) |x| try parts.append(a, x);
     if (doc.getObj(d, "Next") catch null) |next| switch (next) {
         .array => |arr| for (arr.items) |x| {
             if (try scriptText(doc, a, x, count)) |t| try parts.append(a, t);
@@ -1935,7 +2827,195 @@ fn scriptText(doc: *Document, a: Allocator, action: Object, count: *usize) docum
     return try std.mem.join(a, "\n", parts.items);
 }
 
+/// The JavaScript of one action (not those after it); null when it is
+/// not a JavaScript action or has none.
+fn jsOf(doc: *Document, a: Allocator, d: *Dict) Allocator.Error!?[]const u8 {
+    const s = (doc.getName(d, "S") catch null) orelse return null;
+    if (!eql(s, "JavaScript")) return null;
+    const js_obj = (doc.getObj(d, "JS") catch null) orelse return null;
+    const t: []const u8 = switch (js_obj) {
+        .string => |str_| try forms.decodeText(a, str_.bytes),
+        .stream => |st| blk: {
+            const bytes = doc.decodeStream(st) catch return null;
+            break :blk try forms.decodeText(a, bytes);
+        },
+        else => return null,
+    };
+    if (std.mem.trim(u8, t, " \t\r\n").len == 0) return null;
+    return t;
+}
+
+/// What an action that is not done is about, for its note: a URL or a
+/// file name.
+fn actionDetail(doc: *Document, a: Allocator, d: *Dict, s: []const u8) ![]const u8 {
+    const key: []const u8 = if (eql(s, "URI")) "URI" else "F";
+    const v = (doc.getObj(d, key) catch null) orelse return "";
+    switch (v) {
+        .string => |x| return forms.decodeText(a, x.bytes),
+        .dict => |fs| {
+            for ([_][]const u8{ "UF", "F" }) |k| if (doc.getString(fs, k) catch null) |x| return forms.decodeText(a, x);
+            if (doc.getDict(fs, "FS") catch null) |_| return "";
+        },
+        else => {},
+    }
+    return "";
+}
+
+/// The full name of a field (or widget) dictionary: its /T and its
+/// parents', joined by periods; null for a widget without a name of its
+/// own whose parent has none either.
+fn fullName(doc: *Document, a: Allocator, d0: *Dict) !?[]const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    var d = d0;
+    var depth: usize = 0;
+    while (depth < 32) : (depth += 1) {
+        if (doc.getString(d, "T") catch null) |t| try parts.append(a, try forms.decodeText(a, t));
+        d = (doc.getDict(d, "Parent") catch null) orelse break;
+    }
+    if (parts.items.len == 0) return null;
+    std.mem.reverse([]const u8, parts.items);
+    return try std.mem.join(a, ".", parts.items);
+}
+
 // Helpers
+
+/// UTF-16 code units of a text (JavaScript's length).
+fn units16(s: []const u8) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        n += if (len == 4) 2 else 1;
+        i += @min(len, s.len - i);
+    }
+    return n;
+}
+
+/// The byte offset of UTF-16 index `units` in `s` (its end when beyond).
+fn byteAt(s: []const u8, units: usize) usize {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < s.len and n < units) {
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        n += if (len == 4) 2 else 1;
+        i += @min(len, s.len - i);
+    }
+    return i;
+}
+
+/// `value` with the part from `start` to `end` (UTF-16 code units)
+/// replaced by `change`.
+fn merge(a: Allocator, value: []const u8, from: usize, to: usize, change: []const u8) ![]const u8 {
+    const b0 = byteAt(value, from);
+    const b1 = @max(b0, byteAt(value, to));
+    return std.mem.concat(a, u8, &.{ value[0..b0], change, value[b1..] });
+}
+
+/// A small whole-number argument, 0 to max.
+fn smallArg(args: []const HValue, i: usize, max: u8) u8 {
+    const x = number(arg(args, i)) orelse return 0;
+    if (!(x >= 0)) return 0;
+    return @intFromFloat(@min(@trunc(x), @as(f64, @floatFromInt(max))));
+}
+
+/// The button an answer names, when the alert has it.
+/// Answers to the scripts' dialogs from JSON (`pdftools fill --answers`,
+/// the API's `answers`): a number is a button (1 OK, 2 Cancel, 3 No,
+/// 4 Yes), a string the text of a response or a button's name, null a
+/// response cancelled. Null for anything else, or more than max_answers.
+pub fn answersFromJson(a: Allocator, v: std.json.Value) Allocator.Error!?[]const Answer {
+    if (v != .array or v.array.items.len > max_answers) return null;
+    const out = try a.alloc(Answer, v.array.items.len);
+    for (v.array.items, out) |item, *o| o.* = switch (item) {
+        .integer => |n| .{ .button = if (n >= 1 and n <= 4) @intCast(n) else 0 },
+        .float => |f| .{ .button = if (f >= 1 and f <= 4) @intFromFloat(f) else 0 },
+        .string => |t| .{ .text = t },
+        .null => .{ .text = null },
+        else => return null,
+    };
+    return out;
+}
+
+test "answers from JSON" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const v = try std.json.parseFromSliceLeaky(std.json.Value, a, "[4, \"No\", null, 2.0, 9]", .{});
+    const got = (try answersFromJson(a, v)).?;
+    try testing.expectEqual(@as(u8, 4), got[0].button);
+    try testing.expectEqualStrings("No", got[1].text.?);
+    try testing.expectEqual(@as(?[]const u8, null), got[2].text);
+    try testing.expectEqual(@as(u8, 2), got[3].button);
+    try testing.expectEqual(@as(u8, 0), got[4].button);
+    try testing.expectEqual(@as(?u8, 3), buttonAnswer(2, got[1]));
+    try testing.expectEqual(@as(?u8, null), buttonAnswer(0, got[0]));
+    try testing.expect((try answersFromJson(a, try std.json.parseFromSliceLeaky(std.json.Value, a, "[{}]", .{}))) == null);
+    try testing.expect((try answersFromJson(a, .{ .string = "Yes" })) == null);
+}
+
+fn buttonAnswer(buttons: u8, ans: Answer) ?u8 {
+    const b: u8 = switch (ans) {
+        .button => |x| x,
+        .text => |t| blk: {
+            const s = t orelse return null;
+            const names = [_][]const u8{ "", "OK", "Cancel", "No", "Yes" };
+            for (names, 0..) |nm, k| if (k > 0 and std.ascii.eqlIgnoreCase(s, nm)) break :blk @intCast(k);
+            return null;
+        },
+    };
+    const ok = switch (buttons) {
+        0 => b == 1,
+        1 => b == 1 or b == 2,
+        2 => b == 3 or b == 4,
+        else => b >= 2 and b <= 4,
+    };
+    return if (ok) b else null;
+}
+
+fn buttonName(b: u8) []const u8 {
+    return switch (b) {
+        2 => "Cancel",
+        3 => "No",
+        4 => "Yes",
+        else => "OK",
+    };
+}
+
+/// Text for a dialog: valid UTF-8 with line breaks and tabs kept, other
+/// control characters as spaces, cut at max_dialog bytes.
+fn dialogText(a: Allocator, s: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (out.items.len >= max_dialog) {
+            try out.appendSlice(a, "...");
+            break;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
+        if (n == 0 or i + n > s.len or !std.unicode.utf8ValidateSlice(s[i .. i + n])) {
+            try out.appendSlice(a, "\u{fffd}");
+            i += 1;
+            continue;
+        }
+        if (n == 1 and s[i] == '\r') {
+            try out.append(a, '\n');
+            if (i + 1 < s.len and s[i + 1] == '\n') i += 1;
+        } else if (n == 1 and (s[i] < 0x20 or s[i] == 0x7f) and s[i] != '\n' and s[i] != '\t') {
+            try out.append(a, ' ');
+        } else try out.appendSlice(a, s[i .. i + n]);
+        i += n;
+    }
+    return out.items;
+}
+
+fn copyDialog(a: Allocator, d: Dialog) !Dialog {
+    var out = d;
+    out.message = try a.dupe(u8, d.message);
+    out.title = try a.dupe(u8, d.title);
+    out.default = try a.dupe(u8, d.default);
+    out.label = try a.dupe(u8, d.label);
+    return out;
+}
 
 fn eql(x: []const u8, y: []const u8) bool {
     return std.mem.eql(u8, x, y);
@@ -2145,7 +3225,7 @@ fn fieldMethod(name: []const u8) bool {
 }
 
 fn hostMethod(name: []const u8) bool {
-    return eql(name, "alert") or eql(name, "response") or eql(name, "timer") or eql(name, "outside");
+    return eql(name, "alert") or eql(name, "response") or eql(name, "timer") or eql(name, "clearTimer") or eql(name, "outside");
 }
 
 /// A colour array (["RGB", 1, 0, 0]) for colour components: none
@@ -2285,7 +3365,27 @@ const TestField = struct {
     c: ?[]const u8 = null,
     f: ?[]const u8 = null,
     extra: []const u8 = "",
+    /// More /AA entries: the event's key and its JavaScript.
+    events: []const [2][]const u8 = &.{},
+    /// The JavaScript of the widget's action (/A).
+    action: ?[]const u8 = null,
 };
+
+const TestDoc = struct {
+    doc_js: ?[]const u8 = null,
+    co: []const usize = &.{},
+    /// /AA entries of the page and of the catalog.
+    page_events: []const [2][]const u8 = &.{},
+    doc_events: []const [2][]const u8 = &.{},
+};
+
+fn testEvents(w: *std.Io.Writer, list: []const [2][]const u8) !void {
+    for (list) |e| {
+        try w.print(" /{s} << /S /JavaScript /JS ", .{e[0]});
+        try testString(w, e[1]);
+        try w.writeAll(" >>");
+    }
+}
 
 /// A PDF string for test scripts.
 fn testString(w: *std.Io.Writer, s: []const u8) !void {
@@ -2300,6 +3400,12 @@ fn testString(w: *std.Io.Writer, s: []const u8) !void {
 /// A one-page form with `fields` (objects 10 on), the document-level
 /// script `doc_js` and the calculation order `co` (field numbers).
 fn testPdf(gpa: Allocator, fields: []const TestField, doc_js: ?[]const u8, co: []const usize) ![]u8 {
+    return testPdfEx(gpa, fields, .{ .doc_js = doc_js, .co = co });
+}
+
+fn testPdfEx(gpa: Allocator, fields: []const TestField, o: TestDoc) ![]u8 {
+    const doc_js = o.doc_js;
+    const co = o.co;
     var aw: std.Io.Writer.Allocating = .init(gpa);
     errdefer aw.deinit();
     const w = &aw.writer;
@@ -2313,7 +3419,18 @@ fn testPdf(gpa: Allocator, fields: []const TestField, doc_js: ?[]const u8, co: [
         try testString(w, src);
         try w.writeAll(" >>] >> >>");
     }
-    try w.writeAll(" >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Annots [");
+    if (o.doc_events.len > 0) {
+        try w.writeAll(" /AA <<");
+        try testEvents(w, o.doc_events);
+        try w.writeAll(" >>");
+    }
+    try w.writeAll(" >> endobj\n2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300]");
+    if (o.page_events.len > 0) {
+        try w.writeAll(" /AA <<");
+        try testEvents(w, o.page_events);
+        try w.writeAll(" >>");
+    }
+    try w.writeAll(" /Annots [");
     for (fields, 0..) |_, i| try w.print("{d} 0 R ", .{10 + i});
     try w.writeAll("] >> endobj\n4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >> endobj\n");
     for (fields, 0..) |f, i| {
@@ -2326,7 +3443,14 @@ fn testPdf(gpa: Allocator, fields: []const TestField, doc_js: ?[]const u8, co: [
             try testString(w, x);
             try w.writeAll(" >>");
         };
-        try w.writeAll(" >> >> endobj\n");
+        try testEvents(w, f.events);
+        try w.writeAll(" >>");
+        if (f.action) |src| {
+            try w.writeAll(" /A << /S /JavaScript /JS ");
+            try testString(w, src);
+            try w.writeAll(" >>");
+        }
+        try w.writeAll(" >> endobj\n");
     }
     try w.writeAll("trailer << /Root 1 0 R >>\n%%EOF\n");
     return aw.toOwnedSlice();
@@ -2561,4 +3685,275 @@ test "notes text is clean" {
     try testing.expectEqual(@as(?f64, null), numeric("12,5"));
     try testing.expectEqual(@as(?f64, null), numeric("Infinity"));
     try testing.expectEqual(@as(?f64, -3e2), numeric("-3e2"));
+}
+
+/// A document as the editor keeps it: its bytes, from which each event
+/// opens it again, and the scripts' session.
+const TestEditor = struct {
+    gpa: Allocator,
+    bytes: []u8,
+    sess: *Session,
+    doc: ?*Document = null,
+    /// The bytes `doc` was opened from, when they are no longer `bytes`.
+    old: ?[]u8 = null,
+
+    fn init(gpa: Allocator, bytes: []u8, o: SessionOptions) !TestEditor {
+        return .{ .gpa = gpa, .bytes = bytes, .sess = try Session.create(gpa, o) };
+    }
+
+    fn close(t: *TestEditor) void {
+        if (t.doc) |d| d.deinit();
+        t.doc = null;
+        if (t.old) |b| t.gpa.free(b);
+        t.old = null;
+    }
+
+    fn deinit(t: *TestEditor) void {
+        t.close();
+        t.sess.destroy();
+        t.gpa.free(t.bytes);
+    }
+
+    /// Run an event; the document it made stays open (`doc`) until the next.
+    fn event(t: *TestEditor, ev: forms.FormEvent, answers: []const Answer) !Result {
+        t.close();
+        const doc = try Document.open(t.gpa, t.bytes, .{});
+        t.doc = doc;
+        const res = try forms.runEvent(doc, t.gpa, t.sess, ev, .{ .interactive = true, .answers = answers });
+        if (res.ask == null and res.mutated) {
+            const nb = try @import("writer.zig").saveToBytes(doc, t.gpa, .{});
+            t.old = t.bytes;
+            t.bytes = nb;
+        }
+        return res;
+    }
+
+    fn value(t: *TestEditor, name: []const u8) ![]const u8 {
+        return testValue(t.doc.?, name);
+    }
+
+    /// The dictionary of field `name` (its only widget).
+    fn field(t: *TestEditor, name: []const u8) !*obj.Dict {
+        const doc = t.doc.?;
+        const af = (try doc.getDict(try doc.catalog(), "AcroForm")).?;
+        for ((try doc.getArray(af, "Fields")).?.items) |o| {
+            const d = (try doc.resolveDict(o)) orelse continue;
+            if (eql((try doc.getString(d, "T")) orelse "", name)) return d;
+        }
+        return error.TestUnexpectedResult;
+    }
+
+    /// The content of an appearance stream of field `name`: /N, or the
+    /// state `state` of /N.
+    fn appearance(t: *TestEditor, name: []const u8, state: ?[]const u8) ![]const u8 {
+        const doc = t.doc.?;
+        const ap = (try doc.getDict(try t.field(name), "AP")).?;
+        const n = if (state) |st| (try doc.getStream((try doc.getDict(ap, "N")).?, st)).? else (try doc.getStream(ap, "N")).?;
+        return doc.decodeStream(n);
+    }
+};
+
+fn testContains(text: []const u8, part: []const u8) !void {
+    if (std.mem.indexOf(u8, text, part) == null) {
+        std.debug.print("'{s}' is not in:\n{s}\n", .{ part, text });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "a session runs the document's scripts once, and knows the file's name" {
+    const gpa = testing.allocator;
+    const fields = [_]TestField{
+        .{ .name = "a" },
+        .{ .name = "runs" },
+        .{ .name = "file", .c = "event.value = this.documentFileName + \"|\" + this.path + \"|\" + typeof n;" },
+    };
+    const bytes = try testPdfEx(gpa, &fields, .{ .doc_js = "var n = (typeof n == \"number\" ? n : 0) + 1; this.getField(\"runs\").value = n; app.alert(\"Welcome\");" });
+    defer gpa.free(bytes);
+    const sess = try Session.create(gpa, .{ .file_name = "/home/someone/forms/f.pdf" });
+    defer sess.destroy();
+    const values = [_]forms.FieldValue{.{ .name = "a", .value = "1" }};
+    for (0..3) |round| {
+        // Each edit opens the document again from its bytes; the scripts'
+        // context stays. The third has a context made again (as after it
+        // ran out of memory): the document's scripts run in it quietly.
+        if (round == 2) sess.dropContext();
+        const doc = try Document.open(gpa, bytes, .{});
+        defer doc.deinit();
+        const rep = try forms.setValues(doc, gpa, &values, .{ .session = sess, .interactive = true });
+        try testing.expectEqual(@as(usize, if (round == 0) 1 else 0), rep.script.dialogs.len);
+        if (round == 0) try testing.expectEqualStrings("Welcome", rep.script.dialogs[0].message);
+        try testing.expectEqualStrings(if (round == 0) "1" else "", try testValue(doc, "runs"));
+        try testing.expectEqualStrings("f.pdf|/f.pdf|number", try testValue(doc, "file"));
+    }
+}
+
+test "alerts and questions: answered in a fill, asked and replayed in an event" {
+    const gpa = testing.allocator;
+    const fields = [_]TestField{
+        .{ .name = "q", .c = "event.value = app.alert(\"Go?\", 2, 2) + \"/\" + app.response(\"Who?\") + \"/\" + app.alert(\"Done\");" },
+        .{ .name = "who" },
+    };
+    const values = [_]forms.FieldValue{.{ .name = "who", .value = "x" }};
+    {
+        // Not interactive: the first button, no answer; or the answers given.
+        const bytes = try testPdf(gpa, &fields, null, &.{});
+        defer gpa.free(bytes);
+        const doc = try Document.open(gpa, bytes, .{});
+        defer doc.deinit();
+        const rep = try forms.setValues(doc, gpa, &values, .{});
+        try testing.expectEqualStrings("4/null/1", try testValue(doc, "q"));
+        try testing.expect(testHasNote(rep.notes, "message: Go? (answered Yes)"));
+        try testing.expect(testHasNote(rep.notes, "question not answered"));
+        const answers = [_]Answer{ .{ .button = 3 }, .{ .text = "Zed" } };
+        const rep2 = try forms.setValues(doc, gpa, &values, .{ .answers = &answers });
+        try testing.expectEqualStrings("3/Zed/1", try testValue(doc, "q"));
+        try testing.expect(testHasNote(rep2.notes, "message: Go? (answered No)"));
+        try testing.expect(testHasNote(rep2.notes, "question answered: Who?"));
+    }
+    // In the editor, a question stops the run; it is made again with the answers.
+    const buttons = [_]TestField{
+        .{ .name = "who" },
+        .{ .name = "ask", .ft = "/FT /Btn /Ff 65536", .action = "var n = app.response({cQuestion: \"Name?\", cTitle: \"T\", cDefault: \"Bob\"}); app.alert(\"Thanks\"); if (n !== null && app.alert(\"Use \" + n + \"?\", 2, 2) == 4) this.getField(\"who\").value = n;" },
+    };
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &buttons, "app.alert(\"Hi\");", &.{}), .{});
+    defer ed.deinit();
+    const click: forms.FormEvent = .{ .kind = .mouse_up, .field = "ask" };
+    // The first run has the document's scripts: until it is done, they run
+    // again with it, and their alert takes its answer again.
+    var res = try ed.event(click, &.{});
+    try testing.expectEqualStrings("Hi", res.dialogs[0].message);
+    try testing.expectEqual(Dialog.Kind.response, res.ask.?.kind);
+    res = try ed.event(click, &.{ .{ .button = 1 }, .{ .text = null } });
+    try testing.expect(res.ask == null and res.dialogs.len == 1);
+    try testing.expectEqualStrings("Thanks", res.dialogs[0].message);
+    // Now they ran: the next click has its own answers.
+    res = try ed.event(click, &.{});
+    try testing.expectEqual(@as(usize, 0), res.dialogs.len);
+    try testing.expectEqual(Dialog.Kind.response, res.ask.?.kind);
+    try testing.expectEqualStrings("Name?", res.ask.?.message);
+    try testing.expectEqualStrings("Bob", res.ask.?.default);
+    try testing.expect(!res.mutated);
+    res = try ed.event(click, &.{.{ .text = "Ann" }});
+    // The alert before the next question is shown, then it is asked.
+    try testing.expectEqual(@as(usize, 1), res.dialogs.len);
+    try testing.expectEqualStrings("Thanks", res.dialogs[0].message);
+    try testing.expectEqual(@as(u8, 2), res.ask.?.buttons);
+    res = try ed.event(click, &.{ .{ .text = "Ann" }, .{ .button = 1 }, .{ .button = 3 } });
+    try testing.expect(res.ask == null);
+    try testing.expectEqualStrings("", try ed.value("who"));
+    res = try ed.event(click, &.{ .{ .text = "Ann" }, .{ .button = 1 }, .{ .button = 4 } });
+    try testing.expect(res.ask == null and res.mutated);
+    try testing.expectEqualStrings("Ann", try ed.value("who"));
+}
+
+test "events: focus, the mouse, buttons and their actions, pages and saving" {
+    const gpa = testing.allocator;
+    const fields = [_]TestField{
+        .{ .name = "a", .events = &.{ .{ "Fo", "this.getField(\"status\").value = \"in a\";" }, .{ "Bl", "this.getField(\"status\").value = \"out\";" }, .{ "E", "this.getField(\"status\").value = \"over a\";" } } },
+        .{ .name = "status" },
+        .{ .name = "calc", .ft = "/FT /Btn /Ff 65536", .extra = "/MK << /CA (Go) >>", .action = "this.getField(\"a\").value = 6 * 7; this.getField(\"calc\").buttonSetCaption(\"Again\");" },
+        .{ .name = "reset", .ft = "/FT /Btn /Ff 65536", .extra = "/A << /S /ResetForm /Fields [(a)] >>" },
+        .{ .name = "hide", .ft = "/FT /Btn /Ff 65536", .extra = "/A << /S /Hide /T (status) /Next << /S /Named /N /FirstPage >> >>" },
+        .{ .name = "box", .ft = "/FT /Btn /V /Off", .extra = "/MK << /CA (4) >> /AP << /N << /Yes 4 0 R /Off 4 0 R >> >>" },
+        .{ .name = "star", .ft = "/FT /Btn /Ff 65536", .action = "var c = this.getField(\"box\"); c.style = style.st; c.textColor = color.red; this.getField(\"a\").setFocus();" },
+    };
+    var ed = try TestEditor.init(gpa, try testPdfEx(gpa, &fields, .{
+        .page_events = &.{ .{ "O", "this.getField(\"status\").value = \"page \" + this.pageNum;" }, .{ "C", "this.getField(\"status\").value = \"left\";" } },
+        .doc_events = &.{ .{ "WS", "this.getField(\"status\").value = \"saving\";" }, .{ "DS", "app.alert(\"Saved \" + this.documentFileName);" } },
+    }), .{ .file_name = "C:\\forms\\x.pdf" });
+    defer ed.deinit();
+
+    var res = try ed.event(.{ .kind = .focus, .field = "a" }, &.{});
+    try testing.expect(res.mutated);
+    try testing.expectEqualStrings("in a", try ed.value("status"));
+    _ = try ed.event(.{ .kind = .mouse_enter, .field = "a" }, &.{});
+    try testing.expectEqualStrings("over a", try ed.value("status"));
+    _ = try ed.event(.{ .kind = .blur, .field = "a" }, &.{});
+    try testing.expectEqualStrings("out", try ed.value("status"));
+    // An event without a script changes nothing.
+    res = try ed.event(.{ .kind = .mouse_down, .field = "a" }, &.{});
+    try testing.expect(!res.mutated);
+
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "calc" }, &.{});
+    try testing.expectEqualStrings("42", try ed.value("a"));
+    try testing.expectEqualStrings("Again", (try ed.doc.?.getString((try ed.doc.?.getDict(try ed.field("calc"), "MK")).?, "CA")).?);
+    try testContains(try ed.appearance("calc", null), "(Again) Tj");
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "reset" }, &.{});
+    try testing.expectEqualStrings("", try ed.value("a"));
+    res = try ed.event(.{ .kind = .mouse_up, .field = "hide" }, &.{});
+    try testing.expectEqual(@as(?i64, 2), try ed.doc.?.getInt(try ed.field("status"), "F"));
+    try testing.expectEqual(@as(?usize, 0), res.page);
+
+    res = try ed.event(.{ .kind = .mouse_up, .field = "star" }, &.{});
+    try testing.expectEqualStrings("a", res.focus.?);
+    const on = try ed.appearance("box", "Yes");
+    try testContains(on, "(H) Tj");
+    try testContains(on, "1 0 0 rg");
+
+    _ = try ed.event(.{ .kind = .page_open, .page = 0 }, &.{});
+    try testing.expectEqualStrings("page 0", try ed.value("status"));
+    _ = try ed.event(.{ .kind = .page_close, .page = 0 }, &.{});
+    try testing.expectEqualStrings("left", try ed.value("status"));
+    _ = try ed.event(.{ .kind = .will_save }, &.{});
+    try testing.expectEqualStrings("saving", try ed.value("status"));
+    res = try ed.event(.{ .kind = .did_save }, &.{});
+    try testing.expectEqualStrings("Saved x.pdf", res.dialogs[0].message);
+    try testing.expectError(error.FieldNotFound, ed.event(.{ .kind = .focus, .field = "nope" }, &.{}));
+}
+
+test "keystrokes as they are typed" {
+    const gpa = testing.allocator;
+    const fields = [_]TestField{
+        .{ .name = "qty", .k = "AFNumber_Keystroke(0, 0, 0, 0, \"\", true);" },
+        .{ .name = "up", .k = "if (!event.willCommit) event.change = event.change.toUpperCase();" },
+        .{ .name = "bad", .k = "nosuch();" },
+    };
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, null, &.{}), .{});
+    defer ed.deinit();
+    var res = try ed.event(.{ .kind = .keystroke, .field = "qty", .value = "12", .change = "a", .sel_start = 2, .sel_end = 2 }, &.{});
+    try testing.expect(!res.rc);
+    try testing.expectEqualStrings("12", res.value.?);
+    res = try ed.event(.{ .kind = .keystroke, .field = "qty", .value = "12", .change = "3", .sel_start = 2, .sel_end = 2 }, &.{});
+    try testing.expect(res.rc);
+    try testing.expectEqualStrings("123", res.value.?);
+    try testing.expectEqual(@as(usize, 3), res.sel_start);
+    // A paste: what the script refuses of it is left out.
+    res = try ed.event(.{ .kind = .keystroke, .field = "qty", .value = "12", .change = "4x5", .sel_start = 1, .sel_end = 2 }, &.{});
+    try testing.expectEqualStrings("145", res.value.?);
+    try testing.expectEqual(@as(usize, 3), res.sel_start);
+    res = try ed.event(.{ .kind = .keystroke, .field = "up", .value = "\u{e9}b", .change = "c", .sel_start = 2, .sel_end = 2 }, &.{});
+    try testing.expectEqualStrings("\u{e9}bC", res.value.?);
+    try testing.expectEqual(@as(usize, 3), res.sel_start);
+    // A script that fails takes the text as it is.
+    res = try ed.event(.{ .kind = .keystroke, .field = "bad", .value = "", .change = "z", .sel_start = 0, .sel_end = 0 }, &.{});
+    try testing.expectEqualStrings("z", res.value.?);
+    try testing.expect(!res.mutated);
+}
+
+test "timers fire in the editor, within their limits" {
+    const gpa = testing.allocator;
+    const fields = [_]TestField{
+        .{ .name = "n" },
+        .{ .name = "start", .ft = "/FT /Btn /Ff 65536", .action = "ticks = 0; t = app.setInterval(\"ticks++; this.getField('n').value = ticks; if (ticks >= 2) app.clearInterval(t);\", 10);" },
+        .{ .name = "many", .ft = "/FT /Btn /Ff 65536", .action = "for (var i = 0; i < 40; i++) app.setTimeOut(\"1\", 1000);" },
+    };
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, null, &.{}), .{});
+    defer ed.deinit();
+    var res = try ed.event(.{ .kind = .mouse_up, .field = "start" }, &.{});
+    try testing.expectEqual(@as(usize, 1), res.timers.len);
+    const id = res.timers[0].id;
+    try testing.expectEqual(@as(u32, min_interval), res.timers[0].ms);
+    try testing.expect(res.timers[0].repeat);
+    res = try ed.event(.{ .kind = .timer, .timer = id }, &.{});
+    try testing.expectEqualStrings("1", try ed.value("n"));
+    res = try ed.event(.{ .kind = .timer, .timer = id }, &.{});
+    try testing.expectEqualStrings("2", try ed.value("n"));
+    try testing.expectEqualSlices(u32, &.{id}, res.cleared);
+    // A timer no longer set does nothing.
+    res = try ed.event(.{ .kind = .timer, .timer = id }, &.{});
+    try testing.expect(!res.mutated);
+    try testing.expectEqualSlices(u32, &.{id}, res.cleared);
+    res = try ed.event(.{ .kind = .mouse_up, .field = "many" }, &.{});
+    try testing.expectEqual(@as(usize, max_timers), res.timers.len);
+    try testing.expectEqual(@as(usize, max_timers), ed.sess.timers.items.len);
 }
