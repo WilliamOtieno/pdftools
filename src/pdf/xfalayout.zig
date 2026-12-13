@@ -1131,7 +1131,7 @@ pub fn fieldRegions(a: Allocator, n: *const Node, content: Rect) Error!Regions {
         const tb = try layoutText(a, cap.font, cap.para, cap.text, if (side) null else @max(0, content.w - cap.margin.horizontal()));
         size = if (side) tb.w + cap.margin.horizontal() else tb.h + cap.margin.vertical();
     }
-    size = std.math.clamp(size, 0, if (side) content.w else content.h);
+    size = @max(0, @min(size, if (side) content.w else content.h));
     var c = content;
     var wgt = content;
     switch (cap.placement) {
