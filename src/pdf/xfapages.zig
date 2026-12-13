@@ -39,6 +39,7 @@ const lay = @import("xfalayout.zig");
 const xfatext = @import("xfatext.zig");
 const xfafont = @import("xfafont.zig");
 const fontembed = @import("fontembed.zig");
+const xfaproto = @import("xfaproto.zig");
 const sysfonts = @import("sysfonts.zig");
 const barcode = @import("barcode.zig");
 const filters = @import("filters.zig");
@@ -1231,7 +1232,7 @@ const Painter = struct {
         if (P.res.opts.images) |im| if (try im.readFn(im.ctx, P.a, path)) |b| return b;
         const dir = P.res.opts.base_dir orelse return null;
         const io = P.res.opts.io orelse return null;
-        return readContained(io, dir, path, P.a, max_image_text) catch |e| switch (e) {
+        return xfaproto.readUnder(io, dir, path, P.a, max_image_text) catch |e| switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             else => null,
         };
@@ -1588,74 +1589,18 @@ fn namedImage(doc: *Document, href: []const u8) Error!?*object.Stream {
     };
 }
 
-/// The relative path an image href names a local file by: without
-/// "file:", backslashes as "/". Null for URLs, absolute paths, paths
-/// with "..", and empty ones.
+/// The relative path an image href names a local file by, as
+/// xfaproto.resolvePath has fragment paths (percent escapes decoded,
+/// backslashes as "/", "." and ".." resolved; "file:" first is dropped).
+/// Null for URLs, absolute paths, paths that leave the PDF's directory,
+/// and empty ones.
 pub fn localImagePath(a: Allocator, href0: []const u8) Allocator.Error!?[]const u8 {
     var href = std.mem.trim(u8, href0, " \t\r\n");
     if (std.ascii.startsWithIgnoreCase(href, "file:")) href = href[5..];
-    if (!safeRelative(href)) return null;
-    const path = try a.dupe(u8, href);
-    for (path) |*ch| if (ch.* == '\\') {
-        ch.* = '/';
-    };
-    return path;
-}
-
-pub const ReadError = error{ NotFound, TooLarge, Outside } || Allocator.Error;
-
-/// Read file `sub_path` under `dir`, at most `limit` bytes. Only regular
-/// files are read, and only when their real path (links followed, as the
-/// opened file has it) is under the directory's real path: a link that
-/// leads out of the directory gives error.Outside, as does a system that
-/// cannot tell the real path.
-pub fn readContained(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, a: Allocator, limit: usize) ReadError![]u8 {
-    var file = try openContained(io, dir, sub_path, a, limit);
-    defer file.close(io);
-    var buf: [4096]u8 = undefined;
-    var r = file.reader(io, &buf);
-    return r.interface.allocRemaining(a, .limited(limit + 1)) catch |err| switch (err) {
+    return xfaproto.resolvePath(a, "", href) catch |e| switch (e) {
         error.OutOfMemory => error.OutOfMemory,
-        error.StreamTooLong => error.TooLarge,
-        else => error.NotFound,
+        error.Refused => null,
     };
-}
-
-fn openContained(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, a: Allocator, limit: usize) ReadError!std.Io.File {
-    // Checked before opening: opening a FIFO could wait for a writer.
-    const st = dir.statFile(io, sub_path, .{}) catch return error.NotFound;
-    if (st.kind != .file) return error.NotFound;
-    if (st.size > limit) return error.TooLarge;
-    var file = dir.openFile(io, sub_path, .{}) catch return error.NotFound;
-    errdefer file.close(io);
-    const fst = file.stat(io) catch return error.NotFound;
-    if (fst.kind != .file) return error.NotFound;
-    if (fst.size > limit) return error.TooLarge;
-    // On the real path of the file opened: no race with a link changed
-    // in between.
-    const max = std.Io.Dir.max_path_bytes;
-    const buf = try a.alloc(u8, 2 * max);
-    defer a.free(buf);
-    const dir_real = buf[0 .. dir.realPath(io, buf[0..max]) catch return error.Outside];
-    const file_real = buf[max..][0 .. file.realPath(io, buf[max..]) catch return error.Outside];
-    if (!within(dir_real, file_real)) return error.Outside;
-    return file;
-}
-
-/// Is real path `p` under directory `dir` (both absolute, as the system
-/// gives them; case-insensitive on Windows)?
-fn within(dir: []const u8, p: []const u8) bool {
-    const windows = @import("builtin").os.tag == .windows;
-    if (p.len <= dir.len) return false;
-    const head = p[0..dir.len];
-    if (!(if (windows) std.ascii.eqlIgnoreCase(head, dir) else std.mem.eql(u8, head, dir))) return false;
-    const sep = struct {
-        fn is(c: u8) bool {
-            return c == '/' or (windows and c == '\\');
-        }
-    }.is;
-    // "/r" holds "/r/x" but not "/rx"; a root of "/" holds everything.
-    return (dir.len > 0 and sep(dir[dir.len - 1])) or sep(p[dir.len]);
 }
 
 /// Most hrefs missingImages lists.
@@ -1716,7 +1661,7 @@ const Missing = struct {
         const path = (try localImagePath(a, href)) orelse return m.out.append(a, href);
         if (m.opts.images) |im| if (im.hasFn(im.ctx, path)) return;
         if (m.opts.base_dir) |dir| if (m.opts.io) |io| {
-            if (openContained(io, dir, path, a, max_image_text)) |f| {
+            if (xfaproto.openUnder(io, dir, path, a, max_image_text)) |f| {
                 f.close(io);
                 return;
             } else |e| if (e == error.OutOfMemory) return error.OutOfMemory;
@@ -1726,16 +1671,6 @@ const Missing = struct {
 };
 
 /// A path that stays inside the directory it is relative to.
-fn safeRelative(path: []const u8) bool {
-    if (path.len == 0 or path.len > 1024) return false;
-    if (path[0] == '/' or path[0] == '\\') return false;
-    if (std.mem.indexOfScalar(u8, path, ':') != null) return false;
-    if (std.mem.indexOfScalar(u8, path, 0) != null) return false;
-    var it = std.mem.tokenizeAny(u8, path, "/\\");
-    while (it.next()) |seg| if (std.mem.eql(u8, seg, "..")) return false;
-    return true;
-}
-
 // Tests
 
 const testing = std.testing;
@@ -2148,10 +2083,11 @@ test "image files are read under the directory by their real paths" {
     try tmp.dir.writeFile(io, .{ .sub_path = "secret.png", .data = "outside" });
     var dir = try tmp.dir.openDir(io, "pdfdir", .{});
     defer dir.close(io);
-    try testing.expectEqualStrings("PNG!", try readContained(io, dir, "img/logo.png", a, 100));
-    try testing.expectError(error.TooLarge, readContained(io, dir, "img/logo.png", a, 3));
-    try testing.expectError(error.NotFound, readContained(io, dir, "img", a, 100));
-    try testing.expectError(error.NotFound, readContained(io, dir, "none.png", a, 100));
+    const readUnder = xfaproto.readUnder;
+    try testing.expectEqualStrings("PNG!", try readUnder(io, dir, "img/logo.png", a, 100));
+    try testing.expectError(error.TooLarge, readUnder(io, dir, "img/logo.png", a, 3));
+    try testing.expectError(error.NotFound, readUnder(io, dir, "img", a, 100));
+    try testing.expectError(error.NotFound, readUnder(io, dir, "none.png", a, 100));
     // A link inside the directory to a file outside it is not followed
     // out; one to a file inside is.
     const linked = blk: {
@@ -2161,15 +2097,16 @@ test "image files are read under the directory by their real paths" {
         break :blk true;
     };
     if (linked) {
-        try testing.expectError(error.Outside, readContained(io, dir, "out.png", a, 100));
-        try testing.expectError(error.Outside, readContained(io, dir, "up/secret.png", a, 100));
-        try testing.expectEqualStrings("PNG!", try readContained(io, dir, "in.png", a, 100));
+        try testing.expectError(error.Outside, readUnder(io, dir, "out.png", a, 100));
+        try testing.expectError(error.Outside, readUnder(io, dir, "up/secret.png", a, 100));
+        try testing.expectEqualStrings("PNG!", try readUnder(io, dir, "in.png", a, 100));
     }
-    try testing.expect(within("/r", "/r/x"));
-    try testing.expect(!within("/r", "/rx"));
-    try testing.expect(!within("/r", "/r"));
-    try testing.expect(within("/", "/x"));
     try testing.expectEqualStrings("img/logo.png", (try localImagePath(a, " file:img\\logo.png ")).?);
+    try testing.expectEqualStrings("img/my logo.png", (try localImagePath(a, ".\\img/x/../my%20logo.png")).?);
+    try testing.expect(try localImagePath(a, "../logo.png") == null);
+    try testing.expect(try localImagePath(a, "img/../../logo.png") == null);
+    try testing.expect(try localImagePath(a, "C:\\logo.png") == null);
+    try testing.expect(try localImagePath(a, "") == null);
     try testing.expect(try localImagePath(a, "file:///etc/passwd") == null);
     try testing.expect(try localImagePath(a, "http://example.org/a.png") == null);
 }
@@ -2304,14 +2241,6 @@ test "image fields bound to data: drawn from it, its hrefs listed when missing" 
 }
 
 test "image hrefs stay in the PDF's directory and read data: URIs" {
-    try testing.expect(safeRelative("logo.png"));
-    try testing.expect(safeRelative("img/logo.png"));
-    try testing.expect(!safeRelative("../logo.png"));
-    try testing.expect(!safeRelative("img/../../logo.png"));
-    try testing.expect(!safeRelative("/etc/passwd"));
-    try testing.expect(!safeRelative("C:\\logo.png"));
-    try testing.expect(!safeRelative("http://example.org/a.png"));
-    try testing.expect(!safeRelative(""));
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

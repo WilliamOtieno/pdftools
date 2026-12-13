@@ -40,6 +40,26 @@ pub const Images = struct {
         im.base = owned;
     }
 
+    /// The bytes of the image the form names `name` by (an href as
+    /// written, or a path as `xfa.missing_images` lists it), copied with
+    /// `a`: an upload, else the file under the base directory (by its
+    /// real path, pdf.xfaproto.readUnder). Null when neither has it, or
+    /// `name` is not a relative path to a local file.
+    pub fn bytesFor(im: *Images, a: Allocator, io: Io, name: []const u8) Allocator.Error!?[]u8 {
+        const path = (try pdf.xfapages.localImagePath(a, name)) orelse return null;
+        {
+            im.mutex.lockUncancelable(io);
+            defer im.mutex.unlock(io);
+            for (im.uploads.items) |u| if (std.mem.eql(u8, u.path, path)) return try a.dupe(u8, u.bytes);
+        }
+        var dir = im.openBase(io) orelse return null;
+        defer dir.close(io);
+        return pdf.xfaproto.readUnder(io, dir, path, a, max_file_bytes) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => null,
+        };
+    }
+
     /// The base directory, opened (the caller closes it); null when there
     /// is none or it is gone.
     pub fn openBase(im: *const Images, io: Io) ?Io.Dir {
@@ -138,6 +158,22 @@ test "uploaded images: replaced by path, bounded" {
     try std.testing.expect(!f.hasFn(f.ctx, "b.png"));
     const big = try gpa.alloc(u8, max_file_bytes + 1);
     try std.testing.expectError(error.TooLarge, im.put(gpa, io, "big.png", big));
+    // By name: an upload, then the base directory, nothing outside it.
+    const al = arena.allocator();
+    try std.testing.expectEqualStrings("three", (try im.bytesFor(al, io, " .\\logo.png")).?);
+    try std.testing.expect(try im.bytesFor(al, io, "none.png") == null);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pdfs");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pdfs/disk.png", .data = "disk" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside.png", .data = "outside" });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    try im.setBase(gpa, io, try std.fs.path.join(al, &.{ root, "pdfs" }));
+    try std.testing.expectEqualStrings("disk", (try im.bytesFor(al, io, "disk.png")).?);
+    try std.testing.expectEqualStrings("three", (try im.bytesFor(al, io, "logo.png")).?);
+    try std.testing.expect(try im.bytesFor(al, io, "../outside.png") == null);
+    try std.testing.expect(try im.bytesFor(al, io, "http://example.org/disk.png") == null);
     try std.testing.expect(isImage("\x89PNG\r\n\x1a\nrest"));
     try std.testing.expect(isImage("GIF89a..."));
     try std.testing.expect(!isImage("<svg/>"));
