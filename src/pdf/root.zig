@@ -34,6 +34,7 @@ pub const net = @import("net.zig");
 pub const tsp = @import("tsp.zig");
 pub const revocation = @import("revocation.zig");
 pub const signature = @import("signature.zig");
+pub const mdp = @import("mdp.zig");
 pub const sign = @import("sign.zig");
 pub const text = @import("text.zig");
 pub const pagecontent = @import("pagecontent.zig");

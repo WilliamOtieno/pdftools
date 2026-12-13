@@ -32,8 +32,10 @@
 #
 # PDFs (make_pdfs.py): unsigned.pdf has an empty "Approval" signature
 # field; openssl-sha1.pdf is signed by openssl (adbe.pkcs7.sha1); the
-# pyhanko-*.pdf files are signed by pyHanko when the given Python (default
-# python3) has it, e.g. a venv with "pip install pyHanko==0.38.2".
+# pyhanko-*.pdf and mdp-*.pdf files are signed by pyHanko when the given
+# Python (default python3) has it, e.g. a venv with "pip install
+# pyHanko==0.38.2"; the mdp-*.pdf files have changes after a certification
+# or a field lock, allowed or not (listed in make_pdfs.py).
 #
 # make_revocation.sh, run at the end, makes the revocation fixtures
 # (revocation/ and revocation-*.pdf).
