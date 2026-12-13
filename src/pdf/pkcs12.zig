@@ -69,6 +69,8 @@ pub fn parse(a: Allocator, bytes: []const u8, password: ?[]const u8) Error!Conte
     // terminator) for others. OpenSSL before 1.1.0 turned non-ASCII bytes
     // into characters one by one.
     var candidates: std.ArrayList([]const u8) = .empty;
+    // The password's encodings are wiped once the file is open.
+    defer for (candidates.items) |c| if (c.len > 0) std.crypto.secureZero(u8, @constCast(c));
     try candidates.append(a, try pbe.bmpString(a, utf8, false));
     if (password == null) try candidates.append(a, "");
     if (!isAscii(utf8)) try candidates.append(a, try pbe.bmpString(a, utf8, true));
