@@ -90,7 +90,7 @@ pub const Names = struct {
 
     /// Know the functions of a script run in the context (once).
     pub fn script(n: *Names, a: Allocator, s: ast.Script) error{OutOfMemory}!void {
-        if (s.funcs.len < 2) return;
+        if (s.funcs.len < 2 and !s.tagged) return;
         try n.index(a);
         if (n.funcs.contains(s.top)) return;
         try n.codes.append(a, .{ .kind = .script, .text = s.source, .funcs = s.funcs });
@@ -107,6 +107,17 @@ pub const Names = struct {
             if (!gop.found_existing) gop.value_ptr.* = k;
             n.indexed += 1;
         }
+    }
+
+    /// The script of `text` known (run, or parsed again by a restore):
+    /// null when none.
+    pub fn known(n: *Names, a: Allocator, text: []const u8) error{OutOfMemory}!?ast.Script {
+        try n.index(a);
+        const k = n.find(.{ .kind = .script, .text = text }) orelse return null;
+        const c = n.codes.items[k];
+        if (c.funcs.len == 0) return null;
+        // Named with fewer than two functions: for a tagged template.
+        return .{ .top = c.funcs[c.funcs.len - 1], .funcs = c.funcs, .source = c.text, .tagged = c.funcs.len < 2 };
     }
 
     /// The code known that is `c` (null: none).
@@ -166,6 +177,8 @@ pub const Saved = struct {
     elements: []const SElement = &.{},
     /// The promise jobs not run yet, in order.
     jobs: []const SJob = &.{},
+    /// The tagged templates' strings objects kept, by their sites.
+    templates: []const STemplate = &.{},
 
     /// What stopped a save: too many values, too many bytes, or a state
     /// it cannot copy exactly (a generator running, a built-in closure
@@ -193,6 +206,7 @@ pub const Saved = struct {
         out.alls = try c.deep([]const SAll, s.alls);
         out.elements = try c.deep([]const SElement, s.elements);
         out.jobs = try c.deep([]const SJob, s.jobs);
+        out.templates = try c.deep([]const STemplate, s.templates);
         const codes = try a.alloc(SCode, s.codes.len);
         for (s.codes, codes) |x, *y| y.* = if (x.lasting) x else .{ .kind = x.kind, .text = try c.text(x.text), .params = try c.text(x.params) };
         out.codes = codes;
@@ -286,6 +300,11 @@ pub const SJob = union(enum) {
     reaction: struct { r: u32, arg: Slot },
     thenable: struct { promise: u32, thenable: Slot, then: Slot },
 };
+
+/// An entry of the template registry (Interp.templates): the strings
+/// object, and its site by its place (GenNodes) in function `ord` of
+/// `code` (null: in code not known).
+pub const STemplate = struct { object: u32, code: ?u32, ord: u32, at: u32 };
 
 /// A generator: its function as a script function's, and its frames.
 pub const SGen = struct {
@@ -762,6 +781,45 @@ const Saver = struct {
         };
     }
 
+    /// The template registry's entries whose strings objects are kept,
+    /// in the order of the objects, each site found in the functions
+    /// named (a walk of each, as GenNodes numbers a generator's places).
+    fn templates(sv: *Saver) Fail![]const STemplate {
+        const Found = struct { object: u32, code: ?u32 = null, ord: u32 = 0, at: u32 = 0 };
+        var want: std.AutoHashMapUnmanaged(usize, u32) = .empty;
+        var reg = sv.it.templates.iterator();
+        while (reg.next()) |e| if (sv.object_ids.get(e.value_ptr.*)) |k| try want.put(sv.tmp, e.key_ptr.*, k);
+        if (want.count() == 0) return &.{};
+        try sv.charge(want.count());
+        const found = try sv.tmp.alloc(Found, want.count());
+        var n: usize = 0;
+        var fs = sv.names.funcs.iterator();
+        while (fs.next()) |fe| {
+            if (want.count() == 0) break;
+            var w = try GenNodes.of(sv.tmp, fe.key_ptr.*);
+            defer w.nodes.deinit(sv.tmp);
+            defer w.ids.deinit(sv.tmp);
+            for (w.nodes.items, 0..) |node, at| if (want.fetchRemove(node)) |kv| {
+                found[n] = .{ .object = kv.value, .code = fe.value_ptr.code, .ord = fe.value_ptr.ord, .at = @intCast(at) };
+                n += 1;
+            };
+        }
+        var rest = want.iterator();
+        while (rest.next()) |e| {
+            found[n] = .{ .object = e.value_ptr.* };
+            n += 1;
+        }
+        std.mem.sort(Found, found, {}, struct {
+            fn less(_: void, x: Found, y: Found) bool {
+                return x.object < y.object;
+            }
+        }.less);
+        // The codes numbered in that order, as the same state gives it.
+        const out = try sv.a.alloc(STemplate, found.len);
+        for (found, out) |f, *t| t.* = .{ .object = f.object, .code = if (f.code) |c| try sv.code(c) else null, .ord = f.ord, .at = f.at };
+        return out;
+    }
+
     fn genNodes(sv: *Saver, f: *const ast.Func) Fail!*const GenNodes {
         const gop = try sv.gen_nodes.getOrPut(sv.tmp, f);
         if (!gop.found_existing) gop.value_ptr.* = try GenNodes.of(sv.tmp, f);
@@ -1092,6 +1150,7 @@ const Saver = struct {
             if (!try sv.weakPass()) break;
         }
         out.jobs = jobs;
+        out.templates = try sv.templates();
         out.symbols = try sv.a.dupe(SSymbol, sv.symbols.items);
         out.cells = try sv.a.dupe(SCell, sv.cells.items);
         out.colls = try sv.a.dupe(SColl, sv.colls.items);
@@ -1121,7 +1180,7 @@ pub fn save(it: *Interp, names: *Names, serial: u64, a: Allocator, tmp: Allocato
 /// What a restore could not put back: host objects the host no longer has
 /// (plain objects stand for them), and functions whose code is not known
 /// (they throw when called).
-pub const Restore = struct { hosts_gone: usize = 0, functions_gone: usize = 0 };
+pub const Restore = struct { hosts_gone: usize = 0, functions_gone: usize = 0, templates_gone: usize = 0 };
 
 const Restorer = struct {
     it: *Interp,
@@ -1690,6 +1749,18 @@ const Restorer = struct {
         // The iterators over Maps and Sets, which their collections move.
         for (saved.objects, r.objects) |so, o| if (so.data == .coll_iter and o.data == .coll_iter) {
             if (o.data.coll_iter.coll) |c| try c.register(it, &o.data.coll_iter);
+        };
+        // In another context, the sites of the template strings kept.
+        if (!r.same) for (saved.templates) |t| {
+            const f = (try r.func(t.code, t.ord)) orelse {
+                r.out.templates_gone += 1;
+                continue;
+            };
+            const site = (try r.genNodes(f)).node(t.at) orelse {
+                r.out.templates_gone += 1;
+                continue;
+            };
+            try it.templates.put(it.a, site, r.objects[t.object]);
         };
         it.jobs.clearRetainingCapacity();
         it.job_head = 0;

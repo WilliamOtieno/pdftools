@@ -323,7 +323,7 @@ pub fn evalScript(it: *Interp, src: []const u8) Err!Value {
         error.TooDeep => return error.TooDeep,
         error.ScriptError => return it.throwError(.syntax_error, "{s}", .{stripPrefix(d.message)}),
     };
-    try logCode(it, .script, src, "", script.funcs);
+    try logCode(it, .script, src, "", script.funcs, script.tagged);
     const saved = save(it);
     defer restore(it, saved);
     it.this_val = .{ .object = it.global };
@@ -347,7 +347,7 @@ pub fn evalCode(it: *Interp, env0: *Env, src: []const u8, direct: bool) Err!Valu
         error.TooDeep => return error.TooDeep,
         error.ScriptError => return it.throwError(.syntax_error, "{s}", .{stripPrefix(d.message)}),
     };
-    try logCode(it, if (strict) .strict_eval else .eval, src, "", script.funcs);
+    try logCode(it, if (strict) .strict_eval else .eval, src, "", script.funcs, script.tagged);
     const f = script.top;
     const saved = save(it);
     defer restore(it, saved);
@@ -405,9 +405,9 @@ pub fn evalCode(it: *Interp, env0: *Env, src: []const u8, direct: bool) Err!Valu
 
 /// Code parsed in a Context, for it to name the functions (only code
 /// with functions other than its top level).
-pub fn logCode(it: *Interp, kind: ast.Code.Kind, text: []const u8, params: []const u8, funcs: []const *ast.Func) error{OutOfMemory}!void {
+pub fn logCode(it: *Interp, kind: ast.Code.Kind, text: []const u8, params: []const u8, funcs: []const *ast.Func, tagged: bool) error{OutOfMemory}!void {
     const log = it.code_log orelse return;
-    if (funcs.len < 2 and kind != .function and kind != .generator_function) return;
+    if (funcs.len < 2 and !tagged and kind != .function and kind != .generator_function) return;
     try log.append(it.a, .{ .kind = kind, .text = text, .params = params, .funcs = funcs });
 }
 

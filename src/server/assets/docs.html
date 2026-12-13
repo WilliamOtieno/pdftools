@@ -457,7 +457,8 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
             their iterators, the entries of <code>WeakMap</code> and <code>WeakSet</code> whose keys are
             kept, promises (settled or not, with what waits on them and the jobs not run yet), proxies,
             revoked ones too, <code>ArrayBuffer</code>s with their bytes, typed arrays and
-            <code>DataView</code>s, and generators where they stopped) is as it
+            <code>DataView</code>s, generators where they stopped, and the strings objects of tagged
+            templates, which the same template gives again) is as it
             was, with the same objects shared as before; variables and functions defined since are gone,
             and a function defined again is the one of then. Field and document objects are kept as
             references (to the same fields), not copied, with the properties scripts set on them. Timers set since stop, and those stopped since

@@ -249,6 +249,9 @@ pub const Script = struct {
     /// Context names functions by them (snapshot.zig).
     funcs: []const *Func = &.{},
     source: []const u8 = "",
+    /// It has a tagged template, whose strings object a snapshot finds by
+    /// its place in the code (so the code is named with no function in it).
+    tagged: bool = false,
 };
 
 /// Code parsed while scripts run in a Context (eval, the Function

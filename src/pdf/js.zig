@@ -215,6 +215,14 @@ pub const Context = struct {
         return snapshot.restore(ctx.it, &ctx.names, ctx.serial, saved, tmp, hosts);
     }
 
+    /// The script of `text` the context knows already: one run in it, or
+    /// parsed again by a restore for the functions and template strings it
+    /// put back. Run again, its tagged templates give the strings objects
+    /// they gave (null: none known; parse it).
+    pub fn known(ctx: *Context, text: []const u8) error{OutOfMemory}!?Script {
+        return ctx.names.known(ctx.it.a, text);
+    }
+
     /// Run a parsed script in the context's global scope, `this` from the
     /// host; its value and errors as for `run`. An error leaves the
     /// context usable.
@@ -1509,6 +1517,8 @@ const es2015_setup =
     \\function* each(s) { for (var v of s) { let w = v * 10; yield w; } } var ev = each(new Set([1, 2, 3])); ev.next();
     \\function* pat() { var [a, b = yield 'dflt', ...rest] = [1, undefined, 3, 4]; var {x, y = yield 'y'} = {x: 'X'}; return [a, b, rest.join(), x, y].join(); }
     \\var pg = pat(); pg.next(); pg.next('B');
+    \\function tag(s) { return s; } function tpl() { return tag`a${1}b`; } var kept = tpl();
+    \\var tplEval = eval('(function () { return tag`e`; })'), keptEval = tplEval();
 ;
 const es2015_change =
     \\m.clear(); mi.next(); st.add(9); sti.next(); wm.delete(wkey); ws.delete(wkey); so[sym] = 'changed'; delete so[Symbol.iterator];
@@ -1526,7 +1536,8 @@ const es2015_check = [_][]const u8{
     \\ c1.next('hi').value, g2.next().value, g2.next().value, g2.next().value, g3.next(9).value, g4.next(2).value, si.next().value, si.next().done,
     \\ log.join('|')].join(' / ')
     ,
-    \\[onDetached.length, kg.next('f').value, kg2.next().value, fg.next().value, eg.next().value, wk.next().value, ev.next().value, pg.next('Y').value].join(' / ')
+    \\[onDetached.length, kg.next('f').value, kg2.next().value, fg.next().value, eg.next().value, wk.next().value, ev.next().value, pg.next('Y').value,
+    \\ tpl() === kept, Object.isFrozen(kept), kept.raw.join(), tplEval() === keptEval].join(' / ')
     ,
     "settle('again'); log.join('|')",
     // Drained by the run before.
@@ -1535,7 +1546,7 @@ const es2015_check = [_][]const u8{
 const es2015_want = [_][]const u8{
     \\a,1;c,3;d,4 / c:3 / 2,3 / 2 / kept / true / true / symbol / Symbol(mine) / by symbol / true / app / it / 2 / derived>base / 6 / 4 / 3 / 7 / true / true / true / v / 1 / TypeError / 7 / 4660 / 4 / 2 / 8 / 0 / 2 / 20 / 30 / end / 9 / {"key":[1,2,3]} / b / true / got hi
     ,
-    "0 / f4 / base / 42 / 2 / q / 20 / 1,B,3,4,X,Y",
+    "0 / f4 / base / 42 / 2 / q / 20 / 1,B,3,4,X,Y / true / true / a,b / true",
     "got hi|job q",
     "got hi|job q|then again|all again+2",
 };
@@ -1574,6 +1585,8 @@ test "ES2015 objects saved and put back: in place, and in a context made again" 
     var again_arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer again_arena.deinit();
     try testing.expect(!saved.eql(&try t.ctx.save(again_arena.allocator(), tmp.allocator(), .{}, null)));
+    // The strings objects of tagged templates kept, by their sites.
+    try testing.expectEqual(@as(usize, 2), saved.templates.len);
     // In place: the same objects, and what they hold.
     const m = globalObject(&t, "m");
     const coll = m.data.coll;
@@ -1597,9 +1610,40 @@ test "ES2015 objects saved and put back: in place, and in a context made again" 
     _ = try t2.run("var pre = Symbol.for('app'), unrelated = 1; Symbol('one'); Symbol('two');");
     const got = try t2.ctx.restore(&copy, tmp.allocator(), null);
     try testing.expectEqual(@as(usize, 0), got.functions_gone);
+    try testing.expectEqual(@as(usize, 0), got.templates_gone);
     try testing.expectEqual(@as(usize, 1), globalObject(&t2, "wm").data.coll.size);
     try expectES2015(&t2);
     try testing.expectEqualStrings("undefined", (try t2.run("typeof unrelated")).string);
+}
+
+test "a script's template strings: the same object when the script runs again, in a context made again too" {
+    var t: SnapT = undefined;
+    try t.init();
+    defer t.deinit();
+    var tmp: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer tmp.deinit();
+    // No function in it: the code is named for its tagged template.
+    const src = "var again = Object`x${1}y`; if (typeof first == 'undefined') first = again; String(first === again)";
+    var pd: Diag = .{};
+    const script = try parse(t.arena.allocator(), src, &pd);
+    t.budget.begin();
+    try testing.expectEqualStrings("true", (try t.ctx.run(script)).string);
+    const saved = try t.ctx.save(t.arena.allocator(), tmp.allocator(), .{}, null);
+    try testing.expectEqual(@as(usize, 1), saved.templates.len);
+    t.budget.begin();
+    try testing.expectEqualStrings("true", (try t.ctx.run(script)).string);
+
+    var t2: SnapT = undefined;
+    try t2.init();
+    defer t2.deinit();
+    const got = try t2.ctx.restore(&saved, tmp.allocator(), null);
+    try testing.expectEqual(@as(usize, 0), got.templates_gone);
+    // The script as the restore parsed it again: its site gives the object kept.
+    const known = (try t2.ctx.known(src)).?;
+    t2.budget.begin();
+    try testing.expectEqualStrings("true", (try t2.ctx.run(known)).string);
+    // Parsed apart, it is another site, with another object.
+    try testing.expectEqualStrings("false", (try t2.run(src)).string);
 }
 
 test "a state a snapshot cannot copy exactly is not kept, and the variables stay" {

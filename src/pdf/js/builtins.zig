@@ -887,7 +887,7 @@ pub fn dynamicFunction(it: *Interp, c: *const Call, generator: bool) Err!Value {
             return it.throwError(.syntax_error, "{s}", .{if (std.mem.startsWith(u8, msg, p)) msg[p.len..] else msg});
         },
     };
-    try exec.logCode(it, if (generator) .generator_function else .function, body, params.items, funcs);
+    try exec.logCode(it, if (generator) .generator_function else .function, body, params.items, funcs, false);
     const fo = try it.newClosure(f, it.global_env, null);
     if (c.new_target) |nt| fo.proto = try it.protoFromCtor(nt, if (generator) .generator_function_proto else .function_proto);
     return .{ .object = fo };

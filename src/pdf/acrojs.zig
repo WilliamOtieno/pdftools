@@ -1183,6 +1183,11 @@ pub const Runner = struct {
         const ca = s.ctx_arena.allocator();
         // The syntax tree points into its text, which stays with it.
         const key = ca.dupe(u8, code.text) catch return r.noMemory();
+        // One a restore parsed: its template strings are those put back.
+        if (s.ctx) |ctx| if (ctx.known(code.text) catch return r.noMemory()) |known| {
+            s.compiled.put(ca, key, .{ .script = known, .message = "", .line = 0 }) catch return r.noMemory();
+            return known;
+        };
         var d: Diag = .{};
         const script: ?js.Script = js.parse(ca, key, &d) catch |e| switch (e) {
             error.OutOfMemory => return r.noMemory(),
@@ -3534,8 +3539,10 @@ fn widgetArg(args: []const HValue, i: usize, count: usize) ?usize {
 
 /// A note of what a restore of the scripts' objects could not put back.
 fn lostNote(a: Allocator, got: js.Restore) !?[]const u8 {
-    if (got.hosts_gone == 0 and got.functions_gone == 0) return null;
-    return try std.fmt.allocPrint(a, "the form scripts' objects were put back without {d} field object(s) that are gone and {d} function(s) whose script is gone", .{ got.hosts_gone, got.functions_gone });
+    if (got.hosts_gone == 0 and got.functions_gone == 0 and got.templates_gone == 0) return null;
+    const note = try std.fmt.allocPrint(a, "the form scripts' objects were put back without {d} field object(s) that are gone and {d} function(s) whose script is gone", .{ got.hosts_gone, got.functions_gone });
+    if (got.templates_gone == 0) return note;
+    return try std.fmt.allocPrint(a, "{s}, and {d} template strings object(s) no longer tied to their script", .{ note, got.templates_gone });
 }
 
 /// Items of a list box as scripts see them: a string for one item (empty

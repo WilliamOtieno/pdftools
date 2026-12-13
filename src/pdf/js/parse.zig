@@ -104,6 +104,8 @@ pub const Parser = struct {
     cover_init: u32 = 0,
     /// The functions made, in order (Options.name_funcs).
     funcs: ?std.ArrayList(*Func) = null,
+    /// A tagged template was met (Script.tagged).
+    tagged: bool = false,
     /// What the last cover-only construct was.
     cover_msg: []const u8 = "invalid shorthand property initializer",
     /// The constructor about to be parsed is a derived class's.
@@ -1620,6 +1622,7 @@ pub const Parser = struct {
                 .template_full, .template_head => {
                     try p.checkCoverSince(before);
                     const tpl = try p.template(true);
+                    p.tagged = true;
                     e = try p.newExpr(t.line, .{ .tagged = .{ .tag = e, .tpl = tpl } });
                 },
                 else => break,
@@ -1959,7 +1962,7 @@ pub fn parse(a: Allocator, src: []const u8, d: *Diag, opts: Options) Error!ast.S
     const params: Parser.Params = .{ .list = &.{}, .rest = null, .names = &.{}, .simple = true, .length = 0, .line = 1 };
     const f = try p.makeFunc(0, @intCast(src.len), 1, null, .normal, false, params, body.items);
     f.uses_args = fc.uses_args;
-    return .{ .top = f, .funcs = if (p.funcs) |list| list.items else &.{}, .source = src };
+    return .{ .top = f, .funcs = if (p.funcs) |list| list.items else &.{}, .source = src, .tagged = p.tagged };
 }
 
 /// The Function constructor (and GeneratorFunction's): parameters and
