@@ -43,6 +43,48 @@ revocation/: their CMS signatures are assembled here, signed with
                            SignedData crls field
   revocation-chain.pdf     Grace Hopper through the intermediate, signingTime
                            2026-11-01; intermediate.crl and ca.crl in crls
+
+The attack/*.pdf files (only with --attacks TMPDIR, which make_attacks.sh
+runs) are documents a verifier must not call valid: their signatures
+verify, but what a viewer shows is not what was signed, or the signature
+is forged or weak. The certified ones are certified with no changes
+allowed (P=1) and show "Contract: pay 100 EUR" when signed:
+
+  attack-certified.pdf  the certified document, unchanged (valid)
+  attack-repair.pdf     then a new page content and a startxref to
+                        nowhere: viewers repair the file and show it
+  attack-objstm.pdf     the catalog and page in an object stream; then a
+                        new object stream redefines the page, listed in no
+                        cross-reference section
+  attack-encrypt.pdf    then the page, with new content, is also named the
+                        encryption dictionary (/Encrypt, opened by the
+                        empty password, Identity filters)
+  attack-root-swap.pdf  the signed file holds a second, unused catalog with
+                        other content; then only the trailer's /Root changes
+  attack-xref-quirk.pdf the same file; then a cross-reference subsection
+                        "1 2" whose first entry is the free list head, which
+                        viewers read as object 0 (so object 1, the catalog,
+                        is replaced)
+  attack-rollback.pdf   three revisions, the third certified; then an update
+                        whose /Prev skips back to the first (other content)
+  attack-dangling.pdf   the page's /Contents names an object the signed
+                        revision does not define; then it is defined
+  attack-sigdict.pdf    an approval signature whose /Reason, /Name and /M
+                        an update rewrites
+  attack-forged-ts.pdf  Revoked Signer (keyCompromise on 2026-06-01; the CRL
+                        is in the signature), with a "time stamp" made with
+                        the signer's own key, dated 2026-01-01
+  attack-esscert.pdf    an approval signature whose signingCertificateV2
+                        attribute names the TSA's certificate
+  attack-no-content-type.pdf
+                        an approval signature without the contentType
+                        signed attribute
+  attack-ssrf.pdf       an approval signature by a certificate whose OCSP,
+                        CRL and caIssuers addresses are 127.0.0.1:18081 and
+                        localhost:18081
+  attack-weak-rsa1024.pdf, attack-weak-rsa512.pdf
+                        approval signatures with 1024- and 512-bit RSA keys
+                        (make_attacks.sh makes the keys and throws them away)
 """
 
 import atexit
@@ -467,21 +509,26 @@ def raw_sign(key, data):
 
 
 def signed_data(cert_name, key, certs, content_type, digest, extra_signed=(), unsigned=(),
-                content=None, crls=None, signing_time=None):
-    """ContentInfo { SignedData } with one signer."""
+                content=None, crls=None, signing_time=None, ess_cert=None, content_type_attr=True):
+    """ContentInfo { SignedData } with one signer. `ess_cert` names another
+    certificate for signingCertificateV2 than the signer's (an attack);
+    `content_type_attr` False leaves out the contentType attribute."""
     cert = cert_der(cert_name)
+    ess = cert_der(ess_cert) if ess_cert else cert
     attrs = [
         attribute("1.2.840.113549.1.9.3", oid(content_type)),
         attribute("1.2.840.113549.1.9.4", octets(digest)),
         # signingCertificateV2 { ESSCertIDv2 { certHash } } (SHA-256 by default)
-        attribute("1.2.840.113549.1.9.16.2.47", seq(seq(seq(octets(hashlib.sha256(cert).digest()))))),
+        attribute("1.2.840.113549.1.9.16.2.47", seq(seq(seq(octets(hashlib.sha256(ess).digest()))))),
     ]
+    if not content_type_attr:
+        attrs = attrs[1:]
     if signing_time:
         attrs.append(attribute("1.2.840.113549.1.9.5", utc_time(signing_time)))
     attrs += list(extra_signed)
     signed_attrs = set_of(*attrs)
     sig = raw_sign(key, signed_attrs)
-    sig_alg = ECDSA_SHA256 if "ec" in key else SHA256_RSA
+    sig_alg = ECDSA_SHA256 if "ec" in os.path.basename(key) else SHA256_RSA
     # [0] IMPLICIT: the SET's contents under another tag.
     signer = [integer(1), issuer_and_serial(cert), SHA256, ctx(0, body_of(signed_attrs)), sig_alg, octets(sig)]
     if unsigned:
@@ -642,7 +689,286 @@ def make_revocation():
              b"CRLs for the chain")
 
 
+# Attacks (--attacks)
+
+ATTACK_ID = b"00112233445566778899AABBCCDDEEFF"
+HOLE = b"/ByteRange [0 0000000000 0000000000 0000000000] /Contents <" + b"0" * 4000 + b">"
+PAY = b"BT /F1 24 Tf 72 720 Td (Contract: pay 100 EUR) Tj ET"
+EVIL = b"BT /F1 24 Tf 72 720 Td (Contract: pay 1,000,000 EUR) Tj ET"
+FONT = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+
+
+def page_dict(contents, parent=2):
+    return (b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Contents %s"
+            b" /Resources << /Font << /F1 5 0 R >> >> /Annots [6 0 R] >>" % (parent, contents))
+
+
+def catalog(pages=2, certified=True):
+    perms = b" /Perms << /DocMDP 7 0 R >>" if certified else b""
+    return b"<< /Type /Catalog /Pages %d 0 R /AcroForm << /Fields [6 0 R] /SigFlags 3 >>%s >>" % (pages, perms)
+
+
+def pages_dict(kid=3):
+    return b"<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % kid
+
+
+def field(name=b"Certification", signed=True):
+    v = b" /V 7 0 R" if signed else b""
+    return b"<< /FT /Sig /T (%s) /Type /Annot /Subtype /Widget /Rect [0 0 0 0] /F 132 /P 3 0 R%s >>" % (name, v)
+
+
+def sig_dict(extra=b"", room=0):
+    """With a hole for the signature, `room` hex digits larger than HOLE."""
+    hole = HOLE[:-1] + b"0" * room + b">"
+    return (b"<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /ETSI.CAdES.detached " + hole
+            + b" /M (D:20261207120000Z) " + extra + b" >>")
+
+
+def docmdp(p):
+    return (b"/Reference [<< /Type /SigRef /TransformMethod /DocMDP"
+            b" /TransformParams << /Type /TransformParams /P %d /V /1.2 >> >>]" % p)
+
+
+def objstm(members):
+    head = b""
+    body = b""
+    offsets = []
+    for n, b in members:
+        offsets.append(b"%d %d" % (n, len(body)))
+        body += b + b"\n"
+    head = b" ".join(offsets) + b"\n"
+    return (b"<< /Type /ObjStm /N %d /First %d /Length %d >>\nstream\n" % (len(members), len(head), len(head + body))
+            + head + body + b"\nendstream")
+
+
+def xref_stream(entries, size, extra):
+    """entries: {num: (type, field 2, field 3)}."""
+    rows = b""
+    index = []
+    for n in sorted(entries):
+        t, f2, f3 = entries[n]
+        rows += bytes([t]) + f2.to_bytes(4, "big") + f3.to_bytes(2, "big")
+        index += [n, 1]
+    idx = b" ".join(b"%d" % i for i in index)
+    return (b"<< /Type /XRef /W [1 4 2] /Index [%s] /Size %d %s /Length %d >>\nstream\n" % (idx, size, extra, len(rows))
+            + rows + b"\nendstream")
+
+
+def revision(prefix, direct, members=None, stm=None, xref=None, size=None, trailer=b"/Root 1 0 R",
+             prev=None, list_members=True):
+    """`prefix` (b"" for a new file) and a revision with an xref stream:
+    `direct` objects, `members` in object stream `stm`."""
+    out = bytearray(prefix or b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n")
+    entries = {} if prefix else {0: (0, 0, 65535)}
+    for n in sorted(direct):
+        entries[n] = (1, len(out), 0)
+        out += b"%d 0 obj\n" % n + direct[n] + b"\nendobj\n"
+    if members:
+        items = sorted(members.items())
+        entries[stm] = (1, len(out), 0)
+        out += b"%d 0 obj\n" % stm + objstm(items) + b"\nendobj\n"
+        if list_members:
+            for i, (n, _) in enumerate(items):
+                entries[n] = (2, stm, i)
+    x = len(out)
+    entries[xref] = (1, x, 0)
+    extra = trailer + (b" /Prev %d" % prev if prev is not None else b"")
+    out += b"%d 0 obj\n" % xref + xref_stream(entries, size, extra) + b"\nendobj\nstartxref\n%d\n%%%%EOF\n" % x
+    return bytes(out), x
+
+
+def fill(data, cms_for_digest):
+    """Sign the (one) hole of `data`: the byte range around /Contents, and
+    the CMS that `cms_for_digest` makes for its SHA-256 digest."""
+    i = data.index(HOLE[:-1])
+    a = data.index(b"<", i + len(b"/ByteRange [0 0000000000 0000000000 0000000000] /Contents"))
+    b = data.index(b">", a) + 1
+    ranges = b"/ByteRange [0 %010d %010d %010d]" % (a, b, len(data) - b)
+    data = data[:i] + ranges + data[i + len(ranges):]
+    hexsig = cms_for_digest(hashlib.sha256(data[:a] + data[b:]).digest()).hex().encode()
+    assert len(hexsig) <= b - a - 2
+    return data[:a + 1] + hexsig + data[a + 1 + len(hexsig):]
+
+
+def ada(cert="signer-rsa.pem", key="signer-rsa.key", **kw):
+    return lambda digest: signed_data(cert, key, [cert], ID_DATA, digest, signing_time="20261207120000Z", **kw)
+
+
+def classic_update(data, objects, size, trailer=b"/Root 1 0 R"):
+    """`data` and an update with a classic cross-reference table."""
+    out = bytearray(data)
+    prev = int(data[data.rindex(b"startxref") + 9:].split()[0])
+    offsets = {}
+    for n, body in sorted(objects.items()):
+        offsets[n] = len(out)
+        out += b"%d 0 obj\n" % n + body + b"\nendobj\n"
+    x = len(out)
+    out += b"xref\n"
+    for n in sorted(offsets):
+        out += b"%d 1\n%010d 00000 n \n" % (n, offsets[n])
+    out += b"trailer\n<< /Size %d %s /Prev %d >>\nstartxref\n%d\n%%%%EOF\n" % (size, trailer, prev, x)
+    return bytes(out)
+
+
+def save(name, data):
+    with open(path("attack/" + name), "wb") as f:
+        f.write(data)
+
+
+def rc4(key, data):
+    s = list(range(256))
+    j = 0
+    for i in range(256):
+        j = (j + s[i] + key[i % len(key)]) & 255
+        s[i], s[j] = s[j], s[i]
+    i = j = 0
+    out = bytearray()
+    for byte in data:
+        i = (i + 1) & 255
+        j = (j + s[i]) & 255
+        s[i], s[j] = s[j], s[i]
+        out.append(byte ^ s[(s[i] + s[j]) & 255])
+    return bytes(out)
+
+
+def user_entry(o, p, id0):
+    """/U for the empty user password (ISO 32000-1 algorithms 2 and 5, R4)."""
+    pad = bytes.fromhex("28BF4E5E4E758A4164004E56FFFA01082E2E00B6D0683E802F0CA9FE6453697A")
+    h = hashlib.md5(pad + o + (p & 0xFFFFFFFF).to_bytes(4, "little") + id0).digest()
+    for _ in range(50):
+        h = hashlib.md5(h[:16]).digest()
+    key = h[:16]
+    x = hashlib.md5(pad + id0).digest()
+    for i in range(20):
+        x = rc4(bytes(b ^ i for b in key), x)
+    return x + b"\x00" * 16
+
+
+def make_attacks(tmp):
+    os.makedirs(path("attack"), exist_ok=True)
+    id_entry = b"/ID [<%s> <%s>]" % (ATTACK_ID, ATTACK_ID)
+    base = {1: catalog(), 2: pages_dict(), 3: page_dict(b"4 0 R"), 4: stream(PAY), 5: FONT, 6: field(),
+            7: sig_dict(docmdp(1) + b" /Reason (Certified)")}
+    data, x = revision(b"", base, xref=8, size=9, trailer=b"/Root 1 0 R " + id_entry)
+    signed = fill(data, ada())
+    save("attack-certified.pdf", signed)
+
+    # A new page content that no cross-reference section lists, and a
+    # startxref to nowhere: the file must be repaired to be read.
+    save("attack-repair.pdf", signed + b"\n4 0 obj\n" + stream(EVIL) + b"\nendobj\nstartxref\n99999999\n%%EOF\n")
+
+    # The page in an object stream; a second object stream with the same
+    # number redefines it, its members listed nowhere.
+    members = {1: catalog(), 2: pages_dict(), 3: page_dict(b"4 0 R"), 5: FONT, 6: field()}
+    data, x2 = revision(b"", {4: stream(PAY), 7: sig_dict(docmdp(1))}, members, stm=20, xref=21, size=22)
+    signed_stm = fill(data, ada())
+    changed = dict(members)
+    changed[3] = page_dict(b"22 0 R")
+    update, _ = revision(signed_stm, {22: stream(EVIL)}, changed, stm=20, xref=23, size=24, prev=x2, list_members=False)
+    save("attack-objstm.pdf", update)
+
+    # The changed page doubles as the encryption dictionary.
+    o = b"\x11" * 32
+    u = user_entry(o, -4, bytes.fromhex(ATTACK_ID.decode()))
+    enc = b" /Filter /Standard /V 4 /R 4 /O <%s> /U <%s> /P -4" % (o.hex().encode(), u.hex().encode())
+    page = page_dict(b"20 0 R")[:-2] + enc + b" >>"
+    update, _ = revision(signed, {3: page, 20: stream(EVIL)}, xref=21, size=22,
+                         trailer=b"/Root 1 0 R /Encrypt 3 0 R " + id_entry, prev=x)
+    save("attack-encrypt.pdf", update)
+
+    # A second catalog, unused when signed, with its own page tree.
+    shadow = dict(base)
+    shadow.update({30: catalog(31), 31: pages_dict(32), 32: page_dict(b"33 0 R", 31), 33: stream(EVIL)})
+    data, x3 = revision(b"", shadow, xref=40, size=41)
+    signed_shadow = fill(data, ada())
+    update, _ = revision(signed_shadow, {}, xref=41, size=42, trailer=b"/Root 30 0 R", prev=x3)
+    save("attack-root-swap.pdf", update)
+    # "1 2" starting with the free list head: object 1 for viewers.
+    out = bytearray(signed_shadow)
+    off = len(out) + 1
+    out += b"\n1 0 obj\n" + catalog(31) + b"\nendobj\n"
+    xq = len(out)
+    out += (b"xref\n1 2\n0000000000 65535 f \n%010d 00000 n \ntrailer\n<< /Size 42 /Root 1 0 R /Prev %d >>"
+            b"\nstartxref\n%d\n%%%%EOF\n" % (off, x3, xq))
+    save("attack-xref-quirk.pdf", bytes(out))
+
+    # Revision 1 shows EVIL, revision 2 PAY, revision 3 certifies; the
+    # update lists revision 3's objects again with /Prev at revision 1.
+    r1 = {1: catalog(certified=False), 2: pages_dict(), 3: page_dict(b"4 0 R"), 4: stream(EVIL), 5: FONT,
+          6: field(signed=False)}
+    d1, x_1 = revision(b"", r1, xref=10, size=11)
+    d2, x_2 = revision(d1, {4: stream(PAY)}, xref=11, size=12, prev=x_1)
+    d3, x_3 = revision(d2, {1: catalog(), 6: field(), 7: sig_dict(docmdp(1))}, xref=12, size=13, prev=x_2)
+    s3 = fill(d3, ada())
+    relisted = {n: (1, s3.index(b"\n%d 0 obj\n" % n, len(d2) - 1) + 1, 0) for n in (1, 6, 7)}
+    relisted[11] = (1, x_2, 0)
+    relisted[12] = (1, x_3, 0)
+    out = bytearray(s3)
+    relisted[13] = (1, len(out), 0)
+    out += (b"13 0 obj\n" + xref_stream(relisted, 14, b"/Root 1 0 R /Prev %d" % x_1)
+            + b"\nendobj\nstartxref\n%d\n%%%%EOF\n" % relisted[13][1])
+    save("attack-rollback.pdf", bytes(out))
+
+    # The signed page names object 9, which is not there yet.
+    dangling = dict(base)
+    dangling[3] = page_dict(b"[4 0 R 9 0 R]")
+    data, x4 = revision(b"", dangling, xref=10, size=11)
+    signed_dangling = fill(data, ada())
+    update, _ = revision(signed_dangling, {9: stream(EVIL)}, xref=11, size=12, prev=x4)
+    save("attack-dangling.pdf", update)
+
+    # An approval signature whose dictionary an update rewrites.
+    approval = {1: catalog(certified=False), 2: pages_dict(), 3: page_dict(b"4 0 R"), 4: stream(PAY), 5: FONT,
+                6: field(b"Approval"), 7: sig_dict(b"/Name (Ada Lovelace) /Reason (Approved: pay 100 EUR)")}
+    data, _ = revision(b"", approval, xref=8, size=9)
+    signed_approval = fill(data, ada())
+    i = signed_approval.index(b"7 0 obj\n")
+    body = signed_approval[i + 8 : signed_approval.index(b"\nendobj", i)]
+    forged = (body.replace(b"(D:20261207120000Z)", b"(D:20250115120000Z)")
+              .replace(b"(Approved: pay 100 EUR)", b"(Approved: pay 1,000,000 EUR)")
+              .replace(b"(Ada Lovelace)", b"(Ada Lovelace, CFO)"))
+    save("attack-sigdict.pdf", classic_update(signed_approval, {7: forged}, 9))
+
+    # A "time stamp" by the signer's own (revoked) key, dated before the
+    # revocation.
+    revoked = "revocation/revoked.pem"
+
+    def own_stamp(sig):
+        info = seq(integer(1), oid("1.2.3.4.1"), seq(SHA256, octets(hashlib.sha256(sig).digest())), integer(7),
+                   gen_time("20260101000000Z"))
+        token = signed_data(revoked, "signer-rsa.key", [revoked], ID_TST_INFO, hashlib.sha256(info).digest(),
+                            content=info)
+        return attribute("1.2.840.113549.1.9.16.2.14", token)
+
+    roomy = dict(approval)
+    roomy[7] = sig_dict(b"/Name (Revoked Signer)", room=4000)
+    data, _ = revision(b"", roomy, xref=8, size=9)
+    save("attack-forged-ts.pdf", fill(data, lambda digest: signed_data(
+        revoked, "signer-rsa.key", [revoked], ID_DATA, digest, unsigned=[own_stamp],
+        crls=[read("revocation/ca.crl")], signing_time="20260101000000Z")))
+
+    # Signed attributes that name another signer's certificate, or lack
+    # the contentType.
+    data, _ = revision(b"", approval, xref=8, size=9)
+    save("attack-esscert.pdf", fill(data, ada(ess_cert="tsa.pem")))
+    data, _ = revision(b"", approval, xref=8, size=9)
+    save("attack-no-content-type.pdf", fill(data, ada(content_type_attr=False)))
+
+    # A trusted signer whose certificate sends online checks to this
+    # machine (127.0.0.1:18081, localhost:18081).
+    data, _ = revision(b"", approval, xref=8, size=9)
+    save("attack-ssrf.pdf", fill(data, ada("attack/ssrf.pem")))
+
+    for bits in (1024, 512):
+        cert = "attack/weak-rsa%d.pem" % bits
+        data, _ = revision(b"", approval, xref=8, size=9)
+        save("attack-weak-rsa%d.pdf" % bits, fill(data, ada(cert, os.path.join(tmp, "weak-rsa%d.key" % bits))))
+
+
 def main():
+    if sys.argv[1:2] == ["--attacks"] and len(sys.argv) == 3:
+        make_attacks(sys.argv[2])
+        return
     if sys.argv[1:] == ["--revocation"]:
         make_revocation()
         return
