@@ -15,6 +15,7 @@ const ustr = @import("str.zig");
 const exec = @import("exec.zig");
 const builtins = @import("builtins.zig");
 const b_collection = @import("b_collection.zig");
+const b_promise = @import("b_promise.zig");
 
 const Host = sandbox.Host;
 const HRef = sandbox.Ref;
@@ -303,6 +304,8 @@ pub const Func = union(enum) {
         ctor: bool = false,
         /// Data of the function (a bound value).
         data: Value = .undefined,
+        /// State of a built-in closure (a promise's resolve functions).
+        ctx: ?*anyopaque = null,
     },
     bound: struct { target: *Object, this: Value, args: []const Value },
     host: struct { obj: HRef, name: []const u8 },
@@ -329,6 +332,8 @@ pub const Data = union(enum) {
     /// A Map, Set, WeakMap or WeakSet, and an iterator over a Map or Set.
     coll: *b_collection.Coll,
     coll_iter: b_collection.IterState,
+    /// A promise.
+    promise: *b_promise.Promise,
 };
 
 pub const IterKind = enum { keys, values, entries };
@@ -480,7 +485,7 @@ pub const Intrinsic = enum {
     Symbol,
     symbol_proto,
     string_iterator_proto,
-    // Collections
+    // Collections and Promise
     Map,
     map_proto,
     Set,
@@ -491,6 +496,8 @@ pub const Intrinsic = enum {
     weakset_proto,
     map_iterator_proto,
     set_iterator_proto,
+    Promise,
+    promise_proto,
 };
 
 pub fn errorProto(k: ErrorKind) Intrinsic {
@@ -558,6 +565,9 @@ pub const Interp = struct {
     symbols: std.ArrayList(*Symbol) = .empty,
     /// Symbol.for's.
     registry: std.StringHashMapUnmanaged(*Symbol) = .empty,
+    /// The promise jobs to run when the script is done, from `job_head`.
+    jobs: std.ArrayList(b_promise.Job) = .empty,
+    job_head: usize = 0,
 
     pub fn init(a: Allocator, host: Host, budget: *sandbox.Budget, d: *Diag) Err!*Interp {
         const it = try a.create(Interp);

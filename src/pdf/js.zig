@@ -48,6 +48,7 @@ const ast = @import("js/ast.zig");
 const parser = @import("js/parse.zig");
 const interp = @import("js/interp.zig");
 const exec = @import("js/exec.zig");
+const b_promise = @import("js/b_promise.zig");
 const num = @import("js/num.zig");
 const ustr = @import("js/str.zig");
 const b_date = @import("js/b_date.zig");
@@ -128,6 +129,8 @@ fn runChecked(it: *Interp, script: Script) Error!HValue {
 fn runIn(it: *Interp, script: Script) interp.Err!HValue {
     if (it.host.this()) |r| it.this_val = .{ .object = try it.wrap(r) };
     const v = try exec.runScript(it, script);
+    // Then the promise jobs the script queued.
+    try b_promise.drainJobs(it);
     // An object that cannot be made a string (Object.create(null)) is
     // still a value.
     return it.toHost(v) catch |e| switch (e) {
@@ -1181,7 +1184,7 @@ test "classes" {
     try t.expectStr("m", "function* g() { class C { [yield]() { return 'm'; } } return new C(); } var i = g(); i.next(); i.next('x').value.x()");
 }
 
-test "collections" {
+test "collections and promises" {
     var t = T.init();
     defer t.deinit();
     try t.expectStr("4,a,n,z,true,true,false,3", "var m = new Map([[1, 'a'], [2, 'b']]); m.set(NaN, 'n').set(-0, 'z'); " ++
@@ -1199,6 +1202,19 @@ test "collections" {
     try t.expectStr("TypeError,[object Set Iterator],[object WeakSet],x", "var r = []; try { Map(); } catch (e) { r.push(e.name); } " ++
         "r.push(Object.prototype.toString.call(new Set().values()), String(new WeakSet())); new Map().forEach(function () { r.push('no'); }); " ++
         "new Set(['x']).forEach(function (v, k, s) { r.push(v); }); r.join()");
+    // The jobs run when the script is done, in order.
+    try t.expectStr("sync,end,a1,c3,b2", "var log = []; Promise.resolve(1).then(function (x) { log.push('a' + x); return 2; }).then(function (x) { log.push('b' + x); }); " ++
+        "new Promise(function (res) { log.push('sync'); res(3); }).then(function (x) { log.push('c' + x); }); log.push('end'); log");
+    try t.expectStr("x,y", "var log = []; Promise.reject(new Error('x')).catch(function (e) { log.push(e.message); }); " ++
+        "new Promise(function () { throw 'y'; }).then(null, function (e) { log.push(e); }); log");
+    try t.expectStr("r,1+2+3", "var log = []; Promise.all([1, Promise.resolve(2), { then: function (r) { r(3); } }]).then(function (v) { log.push(v.join('+')); }); " ++
+        "Promise.race([new Promise(function () {}), Promise.resolve('r')]).then(function (v) { log.push(v); }); log");
+    try t.expectStr("1,2,3", "var log = []; var p = Promise.resolve(1); p.then(function () { log.push(1); Promise.resolve().then(function () { log.push(3); }); }); " ++
+        "p.then(function () { log.push(2); }); log");
+    // An unhandled rejection is no error; jobs that make jobs forever
+    // stop at the step limit.
+    try t.expectStr("ok", "Promise.reject(1); 'ok'");
+    try t.expectError(error.StepLimit, "", "function f() { Promise.resolve().then(f); } f();");
     try t.expectError(error.StepLimit, "", "var m = new Map(); for (var i = 0; ; i++) { m.set(i, i); m.delete(i); }");
 }
 
