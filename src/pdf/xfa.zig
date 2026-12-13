@@ -2138,6 +2138,9 @@ pub const ViewNode = struct {
     /// scripts: the element holding its XHTML (in the data, or the
     /// template's default).
     rich: ?*const xml.Node = null,
+    /// An image field's data element, when it is bound to one: its image
+    /// is the element's content, or what its href names.
+    image_data: ?*const xml.Node = null,
 };
 
 pub const View = struct {
@@ -2146,15 +2149,6 @@ pub const View = struct {
     root: *ViewNode,
     notes: []const Note = &.{},
 };
-
-/// The template element of the XFA form, its prototypes applied; null
-/// without one. Memory belongs to `a` (an arena).
-pub fn templateRoot(doc: *Document, a: Allocator) Error!?*const xml.Node {
-    if (!try hasXfa(doc)) return null;
-    const f = (try Form.load(doc, a)) orelse return null;
-    const t = f.template orelse return null;
-    return (t.el orelse return null).parent;
-}
 
 pub const ViewOptions = struct {
     /// Run the scripts that run when the form opens (initialize,
@@ -2198,6 +2192,9 @@ fn viewNode(f: *Form, a: Allocator, n: *xfascript.FNode, depth: usize) Error!*Vi
         v.display = try xfascript.displayText(a, n.t, v.value);
         if (!n.loaded or std.mem.eql(u8, n.value, n.original)) v.rich = richValue(n);
     }
+    if (n.t.ui == .image) if (n.inst) |inst| if (inst.data) |d| if (d.el) |el| {
+        v.image_data = el;
+    };
     if (depth < max_depth) {
         var kids: std.ArrayList(*ViewNode) = .empty;
         for (n.children.items) |c| if (!c.detached and c.t.el != null) try kids.append(a, try viewNode(f, a, c, depth + 1));

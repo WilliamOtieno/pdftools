@@ -544,11 +544,14 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           level by the data's length.</p>
         <p id="xfa-images">Images come from the element's content, or from its <code>href</code>: an image
           the PDF holds by that name (<code>/XFAImages</code>), a <code>data:</code> URI, or a file named by a
-          relative path from the PDF's folder; only regular files whose real path (links followed) is inside
+          relative path from the PDF's folder. An image field bound to data shows the data's image instead of
+          its template's: what the data element's <code>href</code> names, else its content (base64 unless
+          <code>xfa:transferEncoding</code> says otherwise; content that cannot be base64, such as
+          <code>logo.png</code>, names a file as an <code>href</code> does); only regular files whose real path (links followed) is inside
           that folder are read, and nothing comes from the network. PNG, JPEG, GIF, BMP and TIFF are read. In
           the editor, a file <code>pdftools serve</code> opened from the command line reads them from its
-          folder. For an uploaded document, the Form tab lists the images it cannot read
-          (<code>xfa.missing_images</code> in the document info), each with an Upload button
+          folder. For an uploaded document, the Form tab lists the images it cannot read, the template's and
+          the data's (<code>xfa.missing_images</code> in the document info), each with an Upload button
           (<code>POST /api/docs/:id/images?name=</code>); they are kept for the session and drawn when its
           pages are printed or rendered. The PDF is not changed, and PDF.js, which draws the form in the
           editor, shows only images the PDF holds.</p>

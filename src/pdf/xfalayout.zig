@@ -576,6 +576,46 @@ pub const Image = struct {
     base64: bool = true,
 };
 
+/// The image of an image field bound to data (xfa.ViewNode.image_data),
+/// in place of its template's; null when the data element is empty.
+pub fn fieldImage(a: Allocator, n: *const Node) Error!?Image {
+    const v = n.view orelse return null;
+    const el = v.image_data orelse return null;
+    const aspect: Aspect = if (n.look) |l| switch (l.content) {
+        .image => |im| im.aspect,
+        else => .fit,
+    } else .fit;
+    return dataImage(a, el, aspect);
+}
+
+/// The image a data element holds (XFA 3.3 "Images" in the data): what
+/// its href names (`href=""`: none), else its content, base64 unless
+/// xfa:transferEncoding says otherwise. Content that cannot be base64
+/// ("logo.png", "file:pic.jpg") names an image as an href does. Null for
+/// an empty element.
+pub fn dataImage(a: Allocator, el: *const xml.Node, aspect: Aspect) Error!?Image {
+    const ct = nonEmpty(el.attrLocal("contentType"));
+    const enc = el.attrLocal("transferEncoding") orelse "base64";
+    const base64 = !eql(enc, "none") and !eql(enc, "cdata");
+    if (nonEmpty(el.attr("href"))) |href| return .{ .data = "", .href = href, .content_type = ct, .base64 = base64, .aspect = aspect };
+    const data = try el.textContent(a);
+    const t = std.mem.trim(u8, data, " \t\r\n");
+    if (t.len == 0) return null;
+    if (base64 and namesFile(t)) return .{ .data = "", .href = t, .content_type = ct, .aspect = aspect };
+    return .{ .data = data, .content_type = ct, .base64 = base64, .aspect = aspect };
+}
+
+/// Text that is not base64 (a character outside its alphabet) and short
+/// enough to be a file name or URI.
+fn namesFile(t: []const u8) bool {
+    if (t.len > 4096) return false;
+    for (t) |c| switch (c) {
+        'A'...'Z', 'a'...'z', '0'...'9', '+', '/', '=', ' ', '\t', '\r', '\n' => {},
+        else => return true,
+    };
+    return false;
+}
+
 /// A barcode field: how its value is drawn as bars.
 pub const Barcode = struct {
     kind: barcode.Kind,

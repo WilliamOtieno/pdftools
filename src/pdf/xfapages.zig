@@ -141,8 +141,9 @@ const Resources = struct {
     opts: Options,
     fonts: [std14.all.len]?Ref = @splat(null),
     emb: fontembed.Embedder,
-    /// Images by the look that holds them (null: not decodable).
-    images: std.AutoHashMapUnmanaged(*const lay.Look, ?image.EmbeddedImage) = .empty,
+    /// Images by what holds them, the look or the data element (null:
+    /// not decodable).
+    images: std.AutoHashMapUnmanaged(usize, ?image.EmbeddedImage) = .empty,
     /// Images by href.
     named: std.StringHashMapUnmanaged(?image.EmbeddedImage) = .empty,
 
@@ -793,7 +794,11 @@ const Painter = struct {
             },
             .image => {
                 if (look.ui_border) |ub| try P.border(ub, wr);
-                if (look.content == .image) try P.picture(look, look.content.image, wr.inset(look.ui_margin), look.para);
+                const inner = wr.inset(look.ui_margin);
+                // The data's image, else the template's.
+                if (try lay.fieldImage(P.a, n)) |img| {
+                    try P.picture(@intFromPtr(n.view.?.image_data.?), img, inner, look.para);
+                } else if (look.content == .image) try P.picture(@intFromPtr(look), look.content.image, inner, look.para);
             },
             .signature => try P.signature(look, wr),
             .barcode => {
@@ -1063,7 +1068,7 @@ const Painter = struct {
             .rect => |rc| try P.border(rc, c),
             .line => |lv| try P.line(lv, c),
             .arc => |ac| try P.arc(ac, c),
-            .image => |img| try P.picture(look, img, c, look.para),
+            .image => |img| try P.picture(@intFromPtr(look), img, c, look.para),
         }
     }
 
@@ -1125,8 +1130,9 @@ const Painter = struct {
     // Images
 
     /// An embedded image in `c`, sized by its aspect.
-    fn picture(P: *Painter, look: *const lay.Look, img: lay.Image, c: Rect, para: lay.Para) Error!void {
-        const emb = (try P.embed(look, img)) orelse return;
+    /// An image in `c`; `key` is what holds it (for the image cache).
+    fn picture(P: *Painter, key: usize, img: lay.Image, c: Rect, para: lay.Para) Error!void {
+        const emb = (try P.embed(key, img)) orelse return;
         const iw = @as(f64, @floatFromInt(emb.width)) * 72 / @max(1, emb.dpi_x);
         const ih = @as(f64, @floatFromInt(emb.height)) * 72 / @max(1, emb.dpi_y);
         if (iw <= 0 or ih <= 0 or c.w <= 0 or c.h <= 0) return;
@@ -1164,7 +1170,7 @@ const Painter = struct {
     }
 
     /// The image of a look, embedded once; null when it cannot be read.
-    fn embed(P: *Painter, look: *const lay.Look, img: lay.Image) Error!?image.EmbeddedImage {
+    fn embed(P: *Painter, key: usize, img: lay.Image) Error!?image.EmbeddedImage {
         if (img.href) |href| {
             const emb = P.res.named.get(href) orelse blk: {
                 const e = try P.embedBytes(try P.hrefBytes(href));
@@ -1174,9 +1180,9 @@ const Painter = struct {
             // An href that names nothing readable falls back to the data.
             if (emb != null) return emb;
         }
-        if (P.res.images.get(look)) |e| return e;
+        if (P.res.images.get(key)) |e| return e;
         const emb = try P.embedBytes(try P.inlineBytes(img));
-        try P.res.images.put(P.a, look, emb);
+        try P.res.images.put(P.a, key, emb);
         return emb;
     }
 
@@ -1653,48 +1659,69 @@ fn within(dir: []const u8, p: []const u8) bool {
 /// Most hrefs missingImages lists.
 pub const max_missing_images = 64;
 
-/// The images the form's template names by href that cannot be drawn
-/// because nothing can be read for them, in document order: relative
-/// paths (as localImagePath gives them) that the PDF does not hold and
-/// that are neither given (opts.images) nor under opts.base_dir; and
-/// hrefs that are not local files (URLs, absolute paths), as written.
+/// The images the form names by href that cannot be drawn because
+/// nothing can be read for them: in its template (draws, fields' default
+/// values), then those of image fields bound to data (the data element's
+/// href, or content that names a file), in document order. Listed are
+/// relative paths (as localImagePath gives them) that the PDF does not
+/// hold and that are neither given (opts.images) nor under opts.base_dir,
+/// and hrefs that are not local files (URLs, absolute paths), as written.
 /// Memory belongs to `a` (an arena).
 pub fn missingImages(doc: *Document, a: Allocator, opts: Options) Error![]const []const u8 {
-    const root = (try xfa.templateRoot(doc, a)) orelse return &.{};
-    var out: std.ArrayList([]const u8) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    const view = (try xfa.formView(doc, a, .{ .scripts = false, .now = opts.now })) orelse return &.{};
+    var m: Missing = .{ .doc = doc, .a = a, .opts = opts };
+    // The template's image elements.
     var stack: std.ArrayList(*const xml.Node) = .empty;
-    try stack.append(a, root);
-    var visited: usize = 0;
+    try stack.append(a, view.template);
     while (stack.pop()) |n| {
-        visited += 1;
-        if (visited > 1_000_000 or out.items.len >= max_missing_images) break;
+        m.visited += 1;
+        if (m.visited > 1_000_000 or m.out.items.len >= max_missing_images) break;
         var i = n.children.items.len;
         while (i > 0) {
             i -= 1;
             const c = n.children.items[i];
             if (c.isElement()) try stack.append(a, c);
         }
-        if (!std.mem.eql(u8, n.localName(), "image")) continue;
-        const href = std.mem.trim(u8, n.attr("href") orelse continue, " \t\r\n");
-        if (href.len == 0 or href.len > 4096 or std.ascii.startsWithIgnoreCase(href, "data:")) continue;
-        if ((try seen.getOrPut(a, href)).found_existing) continue;
-        if (try namedImage(doc, href) != null) continue;
-        const path = (try localImagePath(a, href)) orelse {
-            try out.append(a, href);
-            continue;
-        };
-        if (opts.images) |im| if (im.hasFn(im.ctx, path)) continue;
-        if (opts.base_dir) |dir| if (opts.io) |io| {
+        if (std.mem.eql(u8, n.localName(), "image")) if (n.attr("href")) |href| try m.check(href);
+    }
+    // Image fields' data.
+    try m.data(view.root, 0);
+    return m.out.items;
+}
+
+const Missing = struct {
+    doc: *Document,
+    a: Allocator,
+    opts: Options,
+    out: std.ArrayList([]const u8) = .empty,
+    seen: std.StringHashMapUnmanaged(void) = .empty,
+    visited: usize = 0,
+
+    fn data(m: *Missing, v: *const xfa.ViewNode, depth: usize) Error!void {
+        m.visited += 1;
+        if (depth > 256 or m.visited > 1_000_000 or m.out.items.len >= max_missing_images) return;
+        if (v.image_data) |el| if (try lay.dataImage(m.a, el, .fit)) |img| if (img.href) |href| try m.check(href);
+        for (v.children) |c| try m.data(c, depth + 1);
+    }
+
+    fn check(m: *Missing, href0: []const u8) Error!void {
+        const a = m.a;
+        const href = std.mem.trim(u8, href0, " \t\r\n");
+        if (href.len == 0 or href.len > 4096 or std.ascii.startsWithIgnoreCase(href, "data:")) return;
+        if (m.out.items.len >= max_missing_images) return;
+        if ((try m.seen.getOrPut(a, href)).found_existing) return;
+        if (try namedImage(m.doc, href) != null) return;
+        const path = (try localImagePath(a, href)) orelse return m.out.append(a, href);
+        if (m.opts.images) |im| if (im.hasFn(im.ctx, path)) return;
+        if (m.opts.base_dir) |dir| if (m.opts.io) |io| {
             if (openContained(io, dir, path, a, max_image_text)) |f| {
                 f.close(io);
-                continue;
+                return;
             } else |e| if (e == error.OutOfMemory) return error.OutOfMemory;
         };
-        try out.append(a, path);
+        try m.out.append(a, path);
     }
-    return out.items;
-}
+};
 
 /// A path that stays inside the directory it is relative to.
 fn safeRelative(path: []const u8) bool {
@@ -2192,6 +2219,86 @@ test "missing images: what neither the PDF, the uploads nor the directory has" {
     var b2 = try r2.renderPage(0);
     defer b2.deinit(gpa);
     try testing.expectEqualSlices(u8, b2.data, b1.data);
+}
+
+/// An XFA-only document of an XDP template and datasets.
+fn xdpDoc(gpa: Allocator, template: []const u8, datasets: []const u8) !*Document {
+    const doc = try Document.create(gpa);
+    errdefer doc.deinit();
+    const a = doc.allocator();
+    const page = try Object.newDict(a);
+    try page.dict.put(a, "MediaBox", try Object.rect(a, .{ 0, 0, 612, 792 }));
+    try doc.setPages(&.{try doc.add(page)});
+    const af = try Dict.create(a);
+    try af.put(a, "Fields", try Object.newArray(a, &.{}));
+    const xdp = try std.mem.concat(a, u8, &.{ "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"><template xmlns=\"http://www.xfa.org/schema/xfa-template/3.3/\">", template, "</template>", datasets, "</xdp:xdp>" });
+    try af.put(a, "XFA", .{ .ref = try doc.addStream(null, xdp) });
+    try (try doc.catalog()).put(a, "AcroForm", .{ .dict = af });
+    return doc;
+}
+
+test "image fields bound to data: drawn from it, its hrefs listed when missing" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const png = try std.Io.Dir.cwd().readFileAlloc(io, "tests/fixtures/xfa/layout-fills-image.png", a, .limited(1 << 20));
+    const b64 = try a.alloc(u8, std.base64.standard.Encoder.calcSize(png.len));
+    _ = std.base64.standard.Encoder.encode(b64, png);
+    const template =
+        \\<subform name="form1" layout="tb"><pageSet><pageArea name="P"><contentArea x="0in" y="0in" w="8.5in" h="11in"/>
+        \\<medium stock="letter" short="8.5in" long="11in"/></pageArea></pageSet>
+        \\<field name="Photo" w="1in" h="1in"><ui><imageEdit/></ui></field>
+        \\<field name="Shot" w="1in" h="1in"><ui><imageEdit/></ui></field>
+        \\<field name="Inline" w="1in" h="1in"><ui><imageEdit/></ui></field>
+        \\<field name="Empty" w="1in" h="1in"><ui><imageEdit/></ui><value><image href="default.png"/></value></field>
+        \\</subform>
+    ;
+    const datasets = try std.mem.concat(a, u8, &.{
+        "<xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data><form1>",
+        "<Photo xfa:contentType=\"image/png\" href=\"pic.png\"/><Shot>shot.png</Shot>",
+        "<Inline xfa:contentType=\"image/png\">",
+        b64,
+        "</Inline><Empty/></form1></xfa:data></xfa:datasets>",
+    });
+    const Up = struct {
+        bytes: []const u8,
+        fn read(ctx: *anyopaque, al: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
+            const u: *@This() = @ptrCast(@alignCast(ctx));
+            return if (std.mem.eql(u8, path, "pic.png")) try al.dupe(u8, u.bytes) else null;
+        }
+        fn has(_: *anyopaque, path: []const u8) bool {
+            return std.mem.eql(u8, path, "pic.png");
+        }
+    };
+    var up: Up = .{ .bytes = png };
+    const images: Images = .{ .ctx = &up, .readFn = Up.read, .hasFn = Up.has };
+    for ([_]bool{ false, true }) |uploaded| {
+        const doc = try xdpDoc(gpa, template, datasets);
+        defer doc.deinit();
+        const opts: Options = if (uploaded) .{ .images = &images } else .{};
+        const missing = try missingImages(doc, a, opts);
+        if (uploaded) {
+            try testing.expectEqual(@as(usize, 2), missing.len);
+            try testing.expectEqualStrings("default.png", missing[0]);
+            try testing.expectEqualStrings("shot.png", missing[1]);
+        } else {
+            try testing.expectEqual(@as(usize, 3), missing.len);
+            try testing.expectEqualStrings("default.png", missing[0]);
+            try testing.expectEqualStrings("pic.png", missing[1]);
+            try testing.expectEqualStrings("shot.png", missing[2]);
+        }
+        _ = (try drawForm(doc, gpa, opts)) orelse return error.NoXfa;
+        var r = interp.Renderer.init(gpa, doc, .{});
+        defer r.deinit();
+        var bm = try r.renderPage(0);
+        defer bm.deinit(gpa);
+        // Inline: the data's image; Photo: the upload for its href.
+        try expectPixel(&bm, 36, 180, .{ 0, 128, 255 }, 3);
+        if (uploaded) try expectPixel(&bm, 36, 36, .{ 0, 128, 255 }, 3) else try expectPixel(&bm, 36, 36, .{ 255, 255, 255 }, 3);
+        try expectPixel(&bm, 36, 108, .{ 255, 255, 255 }, 3);
+    }
 }
 
 test "image hrefs stay in the PDF's directory and read data: URIs" {
