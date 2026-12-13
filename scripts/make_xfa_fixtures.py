@@ -1097,11 +1097,14 @@ def events_hybrid():
 # first page onto a "Rest" page; Notes breaks to a new "Rest" page and
 # has a hidden field (no space) and an invisible one (space, not drawn).
 #
-# layout-table.pdf: what PDF.js 6.5 cannot lay out (it fails on table
-# rows, and on draws whose size comes from their text): a table with
-# columnWidths (one -1), a header row of draws, three Row instances, and
-# a total row whose first cell spans two columns; draws and subforms
-# grown to their text, minH, minW and maxW.
+# layout-table.pdf: what PDF.js 6.5 lays out otherwise (a -1 column is
+# "-1px" wide to it, and it gives minH, minW and maxH no effect outside
+# positioned subforms; xfa_layout.mjs gets it past its failure on table
+# rows and text): a table with columnWidths (one -1), a header row of
+# draws, three Row instances, and a total row whose first cell spans two
+# columns; draws and subforms grown to their text, minH, minW and maxW.
+# The unit tests have every box of it worked out by hand; layout-rows.pdf
+# is a table PDF.js lays out as XFA 3.3 has it.
 #
 # layout-draws.pdf: one page of draws (text, rectangle with round corners
 # and a fill, line, arc, PNG image, rich text, a border with two colours)
@@ -1728,6 +1731,307 @@ def layout_fills():
         f.write(solid_png(0, 128, 255))
     print("wrote", os.path.join(OUT, "layout-fills-image.png"))
 
+
+# Pagination and placement fixtures (XFA 3.3 chapters 8 and 9). Sizes are
+# fixed, and multi-line text is set in lines of its own, so that where
+# things go can be worked out by hand.
+#
+# layout-overflow.pdf: an overflow leader (PDF.js handles these): Orders
+# repeats Order 24 times over three pages (one 3in content area each; PDF.js
+# goes to a new page on overflow, not to the next content area); the
+# OrdersHead subform (in a proto) heads each part after the first.
+#
+# layout-leaders.pdf: overflow trailers and leaders, bookends, and the
+# leader and trailer of a break, on a 4in content area. List has an
+# overflow leader and trailer (Foot, used once: occur max 1) and a bookend
+# leader and trailer; Terms breaks to a new page with a leader (Title) and
+# trailer (Sign); its Body inherits Terms' overflow leader; Plain blocks
+# inheritance with leader="".
+#
+# layout-split.pdf: content split over content areas (two columns of 3in
+# a page), each part from a new page: a draw's paragraphs (orphans and
+# widows 2: Story splits after the second line of its second paragraph,
+# not after the third; Story2 after its first paragraph, not after the
+# first line of the second), a multi-line field split by lines, a draw kept whole (draws
+# keep intact by default), a positioned subform split where its children
+# allow, keep intact contentArea and pageArea, lr-tb lines split and kept
+# with keep next, a keep chain in tb, table rows split (keep intact none)
+# and kept whole (the default for rows), and an open border.
+#
+# layout-rotate.pdf: fields and draws turned 90, 180 and 270 degrees in a
+# positioned subform (about their anchor, as PDF.js has them); Flowed (not
+# compared with PDF.js, which flows them unturned) has turned fields in tb
+# and lr-tb flow, a turned subform and rotate="-90".
+#
+# layout-pages.pdf: ordered page areas with minimum occurrences: Cover
+# (min 1), Body (min 3), Back (min 1, no content area); a break to an odd
+# page adds a blank page; blank pages fill the minimums at the end.
+#
+# layout-duplex.pdf: duplexPaginated, XFA 3.3 example 8.27 with a first,
+# a last and a blank page area: Y three times, a break to a new odd page
+# (a blank page first), Z on the last page, and a blank back.
+#
+# layout-rows.pdf: a table PDF.js can lay out (fixed column widths): a
+# header row that is also the table's overflow leader, 14 rows over two
+# pages, a cell spanning two columns, one spanning the rest and an rl-row.
+
+LH10 = '<font typeface="Helvetica" size="10pt"/>'
+
+
+def mfield(name, w, value, h=None, x=None, y=None, extra="", attrs=""):
+    """A multi-line text field with no margins or border: 10pt lines whose
+    bottoms are 10pt, then 12pt apart, from its top."""
+    pos = (' x="%s" y="%s"' % (x, y)) if x is not None else ""
+    size = (' h="%s"' % h) if h is not None else ""
+    return ('<field name="%s" w="%s"%s%s%s><ui><textEdit multiLine="1"><margin/></textEdit></ui>%s'
+            '<para vAlign="top"/>%s<value><text>%s</text></value></field>' % (name, w, size, pos, attrs, LH10, extra, value))
+
+
+def lines(prefix, n):
+    return "\n".join("%s line %d" % (prefix, i) for i in range(1, n + 1))
+
+
+def gap(name, h):
+    return ldraw(name, "3.5in", h, ltext(""), extra=LHELV)
+
+
+def page_areas_2col(name="Page"):
+    return ('<pageArea name="%s" id="%s"><medium stock="letter" short="8.5in" long="11in"/>\n'
+            '<contentArea name="Left" x="0.5in" y="0.5in" w="3.5in" h="3in"/>\n'
+            '<contentArea name="Right" x="4.5in" y="0.5in" w="3.5in" h="3in"/>\n'
+            '</pageArea>\n' % (name, name))
+
+
+def tmpl(body, page_set, root_attrs=' layout="tb"'):
+    return ('<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>\n'
+            '<subform name="form1"%s locale="en_US">\n' % root_attrs + page_set + body + '</subform>\n</template>')
+
+
+def layout_overflow_template():
+    head = ('<subform name="OrdersHead" id="OrdersHead" layout="lr-tb" w="3.5in">'
+            + ldraw("H", "2.5in", "0.25in", ltext("Item"), extra=LHELV + '<border><edge/></border>')
+            + ldraw("H", "1in", "0.25in", ltext("Qty"), extra=LHELV + '<border><edge/></border>')
+            + '</subform>')
+    return tmpl(
+        ldraw("Title", "3.5in", "0.4in", ltext("Orders"), extra='<font typeface="Helvetica" size="14pt" weight="bold"/>') + "\n"
+        '<subform name="Orders" layout="tb" w="3.5in"><overflow leader="#OrdersHead"/>\n'
+        '<subform name="Order" layout="lr-tb" w="3.5in"><occur min="1" max="-1" initial="24"/>'
+        + lfield("Item", "2.5in", "0.3in") + lfield("Qty", "1in", "0.3in") + '</subform>\n'
+        '</subform>\n'
+        '<proto>' + head + '</proto>\n',
+        '<pageSet><pageArea name="Page" id="Page"><medium stock="letter" short="8.5in" long="11in"/>'
+        '<contentArea name="Body" x="0.5in" y="0.5in" w="3.5in" h="3in"/></pageArea></pageSet>\n')
+
+
+def band(name, h, text, extra=""):
+    """A subform holding one draw the width of the page's content area."""
+    return ('<subform name="%s" id="%s" layout="tb" w="7.5in">%s' % (name, name, extra)
+            + ldraw("Text", "7.5in", h, ltext(text), extra=LHELV + '<border><edge/></border>') + '</subform>')
+
+
+def layout_leaders_template():
+    clauses = lambda n: "".join(ldraw("Clause", "7.5in", "0.5in", ltext("Clause %d" % i), extra=LHELV) for i in range(1, n + 1))
+    return tmpl(
+        '<subform name="List" layout="tb" w="7.5in"><overflow leader="#Head" trailer="#Foot"/>'
+        '<bookend leader="#Start" trailer="#End"/>\n'
+        '<subform name="Entry" layout="tb" w="7.5in"><occur min="1" max="-1" initial="10"/>'
+        + lfield("Name", "4in", "0.5in", "Name") + '</subform>\n'
+        '</subform>\n'
+        '<subform name="Terms" layout="tb" w="7.5in"><overflow leader="#Head"/>'
+        '<breakBefore targetType="pageArea" startNew="1" leader="#Title" trailer="#Sign"/>\n'
+        '<subform name="Body" layout="tb" w="7.5in">' + clauses(10) + '</subform>\n'
+        '<subform name="Plain" layout="tb" w="7.5in"><overflow leader=""/>' + clauses(8) + '</subform>\n'
+        '</subform>\n'
+        '<proto>\n'
+        + band("Head", "0.3in", "Continued from the page before") + "\n"
+        + band("Foot", "0.25in", "Continued on the next page", '<occur max="1"/>') + "\n"
+        + band("Start", "0.3in", "Start of the list") + "\n"
+        + band("End", "0.3in", "End of the list") + "\n"
+        + band("Title", "0.5in", "Terms and conditions") + "\n"
+        + band("Sign", "0.4in", "Signed") + "\n"
+        + '</proto>\n',
+        '<pageSet><pageArea name="Page" id="Page"><medium stock="letter" short="8.5in" long="11in"/>'
+        '<contentArea name="Body" x="0.5in" y="0.5in" w="7.5in" h="4in"/></pageArea></pageSet>\n')
+
+
+STORY = ("The layout processor splits text between its lines, at the bottom of a line. Orphan and widow controls "
+         "ask for a number of a paragraph's lines above and below the split, and a paragraph moves on when it "
+         "cannot have them.\n"
+         "This second paragraph has four lines here, so it may split after its second line, but not after its "
+         "first or third, with two lines of it wanted on each side of the split. It goes on long enough for that.")
+
+
+def story(name):
+    """A draw of two paragraphs of four lines that may split (orphans and
+    widows 2)."""
+    return ('<draw name="%s" w="3.5in">%s<para orphans="2" widows="2"/><keep intact="none"/><value>%s</value></draw>'
+            % (name, LH10, ltext(STORY)))
+
+
+def section(name, body, attrs=' layout="tb" w="3.5in"', first=False):
+    brk = '' if first else '<breakBefore targetType="pageArea" startNew="1"/>'
+    return '<subform name="%s"%s>%s\n%s</subform>\n' % (name, attrs, brk, body)
+
+
+def layout_split_template():
+    keep_next = '<keep next="contentArea"/>'
+    return tmpl(
+        section("Text", gap("Gap", "1.8in") + story("Story") + gap("Gap2", "130.8pt") + story("Story2"), first=True)
+        + section("Field", gap("Gap", "2in") + mfield("Remarks", "3.5in", lines("Remark", 8))
+                  + gap("Gap2", "2in") + ldraw("Whole", "3.5in", "1.5in", ltext("A draw is kept whole"), extra=LHELV + '<border><edge/></border>'))
+        + section("Panel", '<subform name="Board" layout="position" w="3.5in" h="4in">'
+                  + mfield("A", "3.5in", lines("A", 3), x="0in", y="0in")
+                  + ldraw("Box", "3.5in", "1in", '<rectangle><edge/></rectangle>', x="0in", y="2.5in")
+                  + lfield("C", "3.5in", "0.4in", x="0in", y="3.6in")
+                  + '</subform>')
+        + section("Keep", gap("Gap", "2in")
+                  + '<subform name="Kept" layout="tb" w="3.5in"><keep intact="contentArea"/>' + mfield("K", "3.5in", lines("Kept", 8)) + '</subform>'
+                  + '<subform name="PageKept" layout="tb" w="3.5in"><keep intact="pageArea"/>'
+                  + "".join(lfield("P", "3.5in", "0.5in") for _ in range(8)) + '</subform>')
+        + section("Lines", gap("Gap", "2in")
+                  + '<subform name="Tiles" layout="lr-tb" w="3.5in">'
+                  + lfield("T", "1.75in", "0.5in") + lfield("T", "1.75in", "0.5in")
+                  + mfield("Long", "3.5in", lines("Long", 6))
+                  + lfield("T", "1.75in", "0.5in") + lfield("T", "1.75in", "0.5in")
+                  + '</subform>')
+        + section("Chain", ldraw("Gap", "3.5in", "2.3in", ltext(""), extra=LHELV)
+                  + ldraw("Heading", "3.5in", "0.3in", ltext("Heading kept with what follows"), extra=LHELV + keep_next)
+                  + lfield("Detail", "3.5in", "0.5in", "Detail")
+                  + gap("Gap2", "1.5in")
+                  + '<subform name="Strip" layout="lr-tb" w="3.5in">'
+                  + lfield("S", "1.75in", "0.4in") + lfield("S", "1.75in", "0.4in", extra=keep_next)
+                  + lfield("S", "1.75in", "0.4in") + lfield("S", "1.75in", "0.4in")
+                  + '</subform>')
+        + section("Rows", gap("Gap", "2.5in")
+                  + '<subform name="Grid" layout="table" columnWidths="1.75in 1.75in">'
+                  + '<subform name="Split" layout="row"><keep intact="none"/>'
+                  + mfield("L", "1in", lines("Left", 4)) + mfield("R", "1in", lines("Right", 4)) + '</subform>'
+                  + ldraw("Pad", "3.5in", "2.4in", ltext(""), extra=LHELV)
+                  + '<subform name="Whole" layout="row">'
+                  + mfield("L", "1in", lines("Left", 4)) + mfield("R", "1in", lines("Right", 4)) + '</subform>'
+                  + '</subform>')
+        + section("Open", gap("Gap", "2.5in")
+                  + '<subform name="Framed" layout="tb" w="3.5in"><border break="open"><edge/></border>'
+                  + "".join(lfield("F", "3.5in", "0.5in") for _ in range(3)) + '</subform>'),
+        '<pageSet>\n' + page_areas_2col() + '</pageSet>\n')
+
+
+def layout_rotate_template():
+    def turned(kind, name, x, y, w, h, rot, anchor=None):
+        attrs = ' rotate="%s"' % rot + (' anchorType="%s"' % anchor if anchor else '')
+        if kind == "field":
+            return lfield(name, w, h, x=x, y=y, attrs=attrs)
+        return ldraw(name, w, h, ltext(name), x=x, y=y, extra=LHELV + '<border><edge/></border>', attrs=attrs)
+    return tmpl(
+        '<subform name="Board" layout="position" w="7.5in" h="4in"><border><edge/></border>\n'
+        + turned("field", "F0", "0.5in", "0.5in", "1.5in", "0.3in", "0")
+        + turned("field", "F90", "1in", "2.5in", "1.5in", "0.3in", "90")
+        + turned("field", "F180", "4in", "1in", "1.5in", "0.3in", "180")
+        + turned("field", "F270", "5in", "0.5in", "1.5in", "0.3in", "270")
+        + turned("draw", "D90", "2.5in", "3in", "1in", "0.5in", "90", "middleCenter")
+        + turned("draw", "D180", "4in", "3.5in", "1in", "0.5in", "180", "bottomRight")
+        + turned("draw", "D270", "6.5in", "2in", "1in", "0.5in", "270", "topRight")
+        + '</subform>\n'
+        '<subform name="Flowed" layout="tb" w="7.5in">\n'
+        + lfield("Up", "1.5in", "0.3in", attrs=' rotate="90"')
+        + lfield("Down", "1.5in", "0.3in", attrs=' rotate="-90"')
+        + '<subform name="Row" layout="lr-tb" w="7.5in">'
+        + lfield("A", "1in", "0.3in") + lfield("B", "1in", "0.3in", attrs=' rotate="90"') + lfield("C", "1in", "0.3in")
+        + '</subform>'
+        + '<subform name="Turned" layout="position" w="2in" h="1in" rotate="90"><border><edge/></border>'
+        + lfield("In", "1.5in", "0.3in", x="0.25in", y="0.25in") + '</subform>\n'
+        + '</subform>\n',
+        '<pageSet><pageArea name="Page" id="Page"><medium stock="letter" short="8.5in" long="11in"/>'
+        '<contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>\n',
+        # The root's size does not depend on Flowed.
+        ' layout="tb" w="7.5in" h="10in"')
+
+
+def master(text, y="10.3in"):
+    return ldraw("Mark", "7.5in", "0.3in", ltext(text), x="0.5in", y=y, extra=LHELV)
+
+
+def layout_pages_template():
+    full = lambda name: lfield(name, "7.5in", "9.5in", name)
+    return tmpl(
+        ldraw("Title", "7.5in", "1in", ltext("Cover"), extra='<font typeface="Helvetica" size="24pt"/>') + "\n"
+        '<subform name="Intro" layout="tb" w="7.5in"><breakBefore targetType="pageArea" target="Body"/>'
+        + full("One") + full("Two") + '</subform>\n'
+        '<subform name="Chapter" layout="tb" w="7.5in"><breakBefore targetType="pageOdd" startNew="1"/>'
+        + lfield("Start", "7.5in", "0.5in", "Chapter") + '</subform>\n',
+        '<pageSet>\n'
+        '<pageArea name="Cover" id="Cover"><occur min="1" max="1"/><medium stock="letter" short="8.5in" long="11in"/>'
+        '<contentArea x="0.5in" y="0.5in" w="7.5in" h="9.5in"/>' + master("Cover page") + '</pageArea>\n'
+        '<pageArea name="Body" id="Body"><occur min="3" max="-1"/><medium stock="letter" short="8.5in" long="11in"/>'
+        '<contentArea x="0.5in" y="0.5in" w="7.5in" h="9.5in"/>' + master("Body page") + '</pageArea>\n'
+        '<pageArea name="Back" id="Back"><occur min="1" max="1"/><medium stock="letter" short="8.5in" long="11in"/>'
+        + master("Back cover", "5in") + '</pageArea>\n'
+        '</pageSet>\n')
+
+
+def layout_duplex_template():
+    area = '<contentArea x="0.5in" y="0.5in" w="7.5in" h="3in"/>'
+    pa = lambda name, attrs, text, content=True: (
+        '<pageArea name="%s" id="%s"%s><medium stock="letter" short="8.5in" long="11in"/>%s%s</pageArea>\n'
+        % (name, name, attrs, area if content else "", master(text)))
+    return tmpl(
+        '<subform name="X" layout="tb" w="7.5in">'
+        '<subform name="Y" layout="tb" w="7.5in"><occur min="3" max="-1" initial="3"/>' + lfield("Field", "7.5in", "3in", "Y") + '</subform>'
+        '<breakAfter targetType="pageOdd" startNew="1"/></subform>\n'
+        '<subform name="Z" layout="tb" w="7.5in">' + lfield("Field", "7.5in", "1in", "Z") + '</subform>\n',
+        '<pageSet relation="duplexPaginated">\n'
+        + pa("First", ' pagePosition="first" oddOrEven="odd"', "First page")
+        + pa("Blank", ' blankOrNotBlank="blank"', "This page is left blank", content=False)
+        + pa("Odd", ' pagePosition="rest" oddOrEven="odd"', "Odd page")
+        + pa("Even", ' pagePosition="rest" oddOrEven="even"', "Even page")
+        + pa("Last", ' pagePosition="last"', "Last page")
+        + '</pageSet>\n')
+
+
+def layout_rows_template():
+    cell = lambda name, text: ldraw(name, "1in", "0.3in", ltext(text), extra=LHELV + '<border><edge/></border>')
+    return tmpl(
+        '<subform name="Table" layout="table" columnWidths="1.5in 4in 2in"><overflow leader="Head"/>\n'
+        '<subform name="Head" layout="row">' + cell("H", "Code") + cell("H", "Description") + cell("H", "Amount") + '</subform>\n'
+        '<subform name="Row" layout="row"><occur min="1" max="-1" initial="14"/>'
+        + lfield("Code", "1in", "0.3in") + lfield("Description", "1in", "0.3in") + lfield("Amount", "1in", "0.3in") + '</subform>\n'
+        '<subform name="Note" layout="row">' + cell("Label", "Note") + lfield("Text", "1in", "0.3in", attrs=' colSpan="2"') + '</subform>\n'
+        '<subform name="Wide" layout="row">' + cell("Label", "Wide") + lfield("Rest", "1in", "0.3in", attrs=' colSpan="-1"')
+        + '</subform>\n'
+        '<subform name="Back" layout="rl-row">' + cell("C", "One") + cell("C", "Two") + cell("C", "Three") + '</subform>\n'
+        '</subform>\n',
+        '<pageSet><pageArea name="Page" id="Page"><medium stock="letter" short="8.5in" long="11in"/>'
+        '<contentArea x="0.5in" y="0.5in" w="7.5in" h="3in"/></pageArea></pageSet>\n')
+
+
+def layout_overflow():
+    xfa_only("layout-overflow.pdf", "XFA layout: overflow leaders", [layout_overflow_template()])
+
+
+def layout_leaders():
+    xfa_only("layout-leaders.pdf", "XFA layout: leaders and trailers", [layout_leaders_template()])
+
+
+def layout_split():
+    xfa_only("layout-split.pdf", "XFA layout: content split over content areas", [layout_split_template()])
+
+
+def layout_rotate():
+    xfa_only("layout-rotate.pdf", "XFA layout: rotation", [layout_rotate_template()])
+
+
+def layout_pages():
+    xfa_only("layout-pages.pdf", "XFA layout: page occurrences", [layout_pages_template()])
+
+
+def layout_duplex():
+    xfa_only("layout-duplex.pdf", "XFA layout: duplex pagination", [layout_duplex_template()])
+
+
+def layout_rows():
+    xfa_only("layout-rows.pdf", "XFA layout: table rows over pages", [layout_rows_template()])
+
+
 os.makedirs(OUT, exist_ok=True)
 hybrid()
 dynamic()
@@ -1744,3 +2048,10 @@ layout_draws()
 layout_text()
 layout_barcodes()
 layout_fills()
+layout_overflow()
+layout_leaders()
+layout_split()
+layout_rotate()
+layout_pages()
+layout_duplex()
+layout_rows()

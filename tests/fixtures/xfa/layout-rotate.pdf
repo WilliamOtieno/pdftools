@@ -1,0 +1,85 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 7 0 R /NeedsRendering true >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<<  /Length 241 >>
+stream
+BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL
+(Please wait...) Tj T*
+() Tj T*
+(If this message is not eventually replaced by the proper contents of the document, your PDF) Tj T*
+(viewer may not be able to display this type of document.) Tj T*
+ET
+
+endstream
+endobj
+6 0 obj
+<<  /Length 4661 >>
+stream
+<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/" timeStamp="2024-05-02T09:30:00Z" uuid="6c1f8a6e-3f0b-4a7d-9c42-1d2f3e4a5b6c">
+<config xmlns="http://www.xfa.org/schema/xci/3.1/">
+<agent name="designer">
+   <destination>pdf</destination>
+   <pdf>
+      <fontInfo/>
+   </pdf>
+</agent>
+<present>
+   <pdf>
+      <version>1.7</version>
+      <adobeExtensionLevel>8</adobeExtensionLevel>
+   </pdf>
+   <common/>
+   <xdp>
+      <packets>*</packets>
+   </xdp>
+</present>
+</config>
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" w="7.5in" h="10in" locale="en_US">
+<pageSet><pageArea name="Page" id="Page"><medium stock="letter" short="8.5in" long="11in"/><contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>
+<subform name="Board" layout="position" w="7.5in" h="4in"><border><edge/></border>
+<field name="F0" w="1.5in" h="0.3in" x="0.5in" y="0.5in" rotate="0"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="F90" w="1.5in" h="0.3in" x="1in" y="2.5in" rotate="90"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="F180" w="1.5in" h="0.3in" x="4in" y="1in" rotate="180"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="F270" w="1.5in" h="0.3in" x="5in" y="0.5in" rotate="270"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><draw name="D90" w="1in" h="0.5in" x="2.5in" y="3in" rotate="90" anchorType="middleCenter"><font typeface="Helvetica" size="9pt"/><border><edge/></border><value><text>D90</text></value></draw><draw name="D180" w="1in" h="0.5in" x="4in" y="3.5in" rotate="180" anchorType="bottomRight"><font typeface="Helvetica" size="9pt"/><border><edge/></border><value><text>D180</text></value></draw><draw name="D270" w="1in" h="0.5in" x="6.5in" y="2in" rotate="270" anchorType="topRight"><font typeface="Helvetica" size="9pt"/><border><edge/></border><value><text>D270</text></value></draw></subform>
+<subform name="Flowed" layout="tb" w="7.5in">
+<field name="Up" w="1.5in" h="0.3in" rotate="90"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="Down" w="1.5in" h="0.3in" rotate="-90"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><subform name="Row" layout="lr-tb" w="7.5in"><field name="A" w="1in" h="0.3in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="B" w="1in" h="0.3in" rotate="90"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field><field name="C" w="1in" h="0.3in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field></subform><subform name="Turned" layout="position" w="2in" h="1in" rotate="90"><border><edge/></border><field name="In" w="1.5in" h="0.3in" x="0.25in" y="0.25in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/></field></subform>
+</subform>
+</subform>
+</template>
+</xdp:xdp>
+
+endstream
+endobj
+7 0 obj
+<< /Fields [] /XFA 6 0 R >>
+endobj
+8 0 obj
+<< /Title (XFA layout: rotation) /Producer (pdftools make_xfa_fixtures.py) >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000015 00000 n 
+0000000101 00000 n 
+0000000158 00000 n 
+0000000284 00000 n 
+0000000381 00000 n 
+0000000674 00000 n 
+0000005388 00000 n 
+0000005431 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R /Info 8 0 R >>
+startxref
+5524
+%%EOF

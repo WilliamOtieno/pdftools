@@ -13,6 +13,11 @@ pub const signatures_usage =
     \\  lists every signature field and checks each signature:
     \\    integrity    the signed bytes are unchanged and the signature verifies
     \\    coverage     what the signature covers; incremental updates made after it
+    \\    changes      what those updates changed, against what the signature permits:
+    \\                 a certification (DocMDP) allows no changes, form filling and
+    \\                 signing, or also annotations; a field lock (FieldMDP) forbids
+    \\                 changes to the fields it names. Validation data (DSS), document
+    \\                 time stamps and metadata are always allowed
     \\    certificate  the signer's certificate was valid at the signing time
     \\    trust        the certificate chains to a trusted root (the system's store
     \\                 and --trust files)
@@ -23,8 +28,9 @@ pub const signatures_usage =
     \\               certificates, and missing issuer certificates; this tells the CAs
     \\               which certificates you check. Without it nothing uses the network
     \\  supported: adbe.pkcs7.detached, ETSI.CAdES.detached, adbe.pkcs7.sha1, ETSI.RFC3161
-    \\  exit status 1 when a signature is broken (integrity or byte range failed) or a
-    \\  certificate was revoked before the signing time
+    \\  exit status 1 when a signature is broken (integrity or byte range failed), the
+    \\  document was changed in a way a certification or field lock does not permit,
+    \\  or a certificate was revoked before the signing time
 ;
 
 pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
@@ -77,18 +83,23 @@ pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
     }
     try ctx.stdout.flush();
     var broken: usize = 0;
+    var modified: usize = 0;
     var revoked: usize = 0;
     for (sigs) |*s| {
         broken += @intFromBool(s.broken());
-        revoked += @intFromBool(!s.broken() and s.invalid());
+        modified += @intFromBool(!s.broken() and s.notPermitted());
+        revoked += @intFromBool(!s.broken() and !s.notPermitted() and s.invalid());
     }
-    if (broken > 0 and revoked > 0) return ctx.fail("{d} signature(s) do not match the document, and {d} were made with a revoked certificate", .{ broken, revoked });
-    if (broken > 0) return ctx.fail("{d} signature(s) do not match the document", .{broken});
-    if (revoked > 0) return ctx.fail("{d} signature(s) were made with a certificate revoked before the signing time", .{revoked});
+    var why: std.ArrayList([]const u8) = .empty;
+    if (broken > 0) try why.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{d} not matching the document", .{broken}));
+    if (modified > 0) try why.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{d} invalidated by later changes their certification or field lock does not permit", .{modified}));
+    if (revoked > 0) try why.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{d} made with a certificate revoked before the signing time", .{revoked}));
+    if (why.items.len > 0) return ctx.fail("{d} signature(s) are not valid: {s}", .{ broken + modified + revoked, try std.mem.join(ctx.arena, "; ", why.items) });
 }
 
 pub const sign_usage =
-    \\usage: pdftools sign <in.pdf> --cert cert.pem --key key.pem [-o out.pdf] [--chain ca.pem]...
+    \\usage: pdftools sign <in.pdf> --key key.pem|id.p12 [--cert cert.pem] [-o out.pdf] [--chain ca.pem]...
+    \\         [--key-password-env NAME | --key-password-file FILE]
     \\         [--field NAME] [--page N] [--rect 'x y w h'] [--image sig.png]
     \\         [--name NAME] [--reason TEXT] [--location TEXT] [--contact TEXT] [--password PW]
     \\         [--tsa URL [--tsa-user USER --tsa-password PW]] [--ltv]
@@ -102,10 +113,16 @@ pub const sign_usage =
     \\             corner, in points (or with a unit: 2cm, 1in); without it the field is invisible
     \\  --image    PNG, JPEG, GIF, BMP or TIFF shown in the field instead of the signer's name and the date
     \\  --name     signer name to show and store (default: the certificate's common name)
+    \\  --key      the private key: RSA 2048-4096 bits or EC P-256/P-384, as PEM or DER
+    \\             (PKCS #1, SEC1 or PKCS #8), password-protected PEM (ENCRYPTED PRIVATE
+    \\             KEY, or Proc-Type: 4,ENCRYPTED with AES-128/256-CBC or DES-EDE3-CBC)
+    \\             or a PKCS #12 file (.p12, .pfx), whose certificates are used too
     \\  --cert     the signer's certificate, optionally followed by the chain (PEM or DER);
-    \\             --chain adds more certificates
-    \\  --key      unencrypted PEM private key: RSA 2048-4096 bits (PKCS #1 or #8) or
-    \\             EC P-256/P-384 (SEC1 or PKCS #8)
+    \\             needed unless the --key file holds it; --chain adds more certificates
+    \\  --key-password-env NAME, --key-password-file FILE
+    \\             the key's password, from an environment variable or the first line of
+    \\             a file; without them an encrypted key's password is asked for when
+    \\             stdin is a terminal (a key with an empty password needs none)
     \\  --tsa      an RFC 3161 time-stamping authority (http: or https: URL): the signature
     \\             gets a trusted time stamp (PAdES baseline T). The TSA sees a digest of the
     \\             signature, nothing of the document; two requests are made (the first
@@ -124,6 +141,8 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var output: []const u8 = "-";
     var cert_path: ?[]const u8 = null;
     var key_path: ?[]const u8 = null;
+    var key_pw_env: ?[]const u8 = null;
+    var key_pw_file: ?[]const u8 = null;
     var chain_paths: std.ArrayList([]const u8) = .empty;
     var image_path: ?[]const u8 = null;
     var page: ?usize = null;
@@ -141,6 +160,10 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
             cert_path = try a.value(ctx, f);
         } else if (common.eql(f, "--key")) {
             key_path = try a.value(ctx, f);
+        } else if (common.eql(f, "--key-password-env")) {
+            key_pw_env = try a.value(ctx, f);
+        } else if (common.eql(f, "--key-password-file")) {
+            key_pw_file = try a.value(ctx, f);
         } else if (common.eql(f, "--chain")) {
             try chain_paths.append(ctx.arena, try a.value(ctx, f));
         } else if (common.eql(f, "--field")) {
@@ -168,13 +191,27 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
         } else return ctx.fail("unknown option '{s}'\n{s}", .{ f, sign_usage });
     }
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{sign_usage});
-    const cert_file = cert_path orelse return ctx.fail("--cert is required\n{s}", .{sign_usage});
     const key_file = key_path orelse return ctx.fail("--key is required\n{s}", .{sign_usage});
     opts.page = page;
 
-    // Certificates: the first of --cert signs, the rest are the chain.
+    var key_password: ?[]const u8 = null;
+    if (key_pw_env != null and key_pw_file != null) return ctx.fail("give --key-password-env or --key-password-file, not both", .{});
+    if (key_pw_env) |name| key_password = try common.passwordFromEnv(ctx, name);
+    if (key_pw_file) |p| key_password = try common.passwordFromFile(ctx, p);
+    const bundle = try loadKey(ctx, key_file, try ctx.readInput(key_file), key_password);
+
+    // Certificates: the first of --cert signs, the rest are the chain;
+    // without --cert, those of the key file (PKCS #12 or PEM).
     var certs: std.ArrayList([]const u8) = .empty;
-    for ([_][]const []const u8{ &.{cert_file}, chain_paths.items }) |paths| for (paths) |p| {
+    if (cert_path == null) {
+        if (bundle.certs.len == 0) return ctx.fail("--cert is required: '{s}' holds no certificate\n{s}", .{ key_file, sign_usage });
+        for (bundle.certs) |c| {
+            _ = pdf.x509.Certificate.parse(c) catch return ctx.fail("'{s}' holds a certificate that cannot be parsed", .{key_file});
+            try certs.append(ctx.arena, c);
+        }
+    }
+    const cert_paths: []const []const u8 = if (cert_path) |c| try ctx.arena.dupe([]const u8, &.{c}) else &.{};
+    for ([_][]const []const u8{ cert_paths, chain_paths.items }) |paths| for (paths) |p| {
         const text = try ctx.readInput(p);
         const blocks = pdf.der.pemBlocks(ctx.arena, text) catch return ctx.fail("cannot read the certificates in '{s}'", .{p});
         var any = false;
@@ -186,18 +223,10 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
         }
         if (!any) return ctx.fail("no certificate in '{s}'", .{p});
     };
+    const cert_file = cert_path orelse key_file;
     opts.cert = certs.items[0];
     opts.chain = certs.items[1..];
-
-    const key = pdf.keys.parse(ctx.arena, try ctx.readInput(key_file)) catch |err| return switch (err) {
-        error.EncryptedKey => ctx.fail("'{s}' is encrypted; decrypt it first, e.g. openssl pkey -in {s} -out plain-key.pem", .{ key_file, key_file }),
-        error.Pkcs12NotSupported => ctx.fail("'{s}' is a PKCS #12 file, which is not supported; extract the key and certificates with openssl pkcs12 -in {s} -nodes -out signer.pem and pass that file to both --cert and --key", .{ key_file, key_file }),
-        error.UnsupportedKey => ctx.fail("'{s}': unsupported key type (RSA and EC P-256/P-384 keys are supported)", .{key_file}),
-        error.KeyTooSmall => ctx.fail("'{s}': RSA keys must have at least 2048 bits", .{key_file}),
-        error.KeyTooLarge => ctx.fail("'{s}': RSA keys may have at most 4096 bits", .{key_file}),
-        error.InvalidKey => ctx.fail("no private key in '{s}'", .{key_file}),
-        else => |e| e,
-    };
+    const key = bundle.key;
     opts.key = &key;
     if (image_path) |p| opts.image = try ctx.readInput(p);
     opts.time = std.Io.Timestamp.now(ctx.io, .real).toSeconds();
@@ -239,6 +268,27 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
         }
     }
     try ctx.writeOutput(output, signed.bytes);
+}
+
+/// The private key and certificates of `path` (contents `text`). When it
+/// is encrypted and no password was given, asks for one on a terminal.
+fn loadKey(ctx: *Ctx, path: []const u8, text: []const u8, password: ?[]const u8) anyerror!pdf.keys.Bundle {
+    return pdf.keys.load(ctx.arena, text, password) catch |err| switch (err) {
+        error.PasswordRequired => {
+            const prompt = try std.fmt.allocPrint(ctx.arena, "Password for '{s}': ", .{path});
+            if (try common.promptPassword(ctx, prompt)) |pw| return loadKey(ctx, path, text, pw);
+            return ctx.fail("'{s}' is encrypted: give its password with --key-password-env NAME or --key-password-file FILE, or run in a terminal to be asked for it", .{path});
+        },
+        error.WrongPassword => ctx.fail("wrong password for '{s}'", .{path}),
+        error.MacMismatch => ctx.fail("'{s}': the password is right but the file's integrity check (MAC) fails; it is damaged or was altered", .{path}),
+        error.UnsupportedEncryption => ctx.fail("'{s}' is encrypted with an algorithm or PKCS #12 mode that is not supported", .{path}),
+        error.TooManyIterations => ctx.fail("'{s}' asks for more key-derivation work than allowed ({d} iterations)", .{ path, pdf.pbe.max_iterations }),
+        error.UnsupportedKey => ctx.fail("'{s}': unsupported key type (RSA and EC P-256/P-384 keys are supported)", .{path}),
+        error.KeyTooSmall => ctx.fail("'{s}': RSA keys must have at least 2048 bits", .{path}),
+        error.KeyTooLarge => ctx.fail("'{s}': RSA keys may have at most 4096 bits", .{path}),
+        error.InvalidKey => ctx.fail("no private key in '{s}'", .{path}),
+        error.OutOfMemory => error.OutOfMemory,
+    };
 }
 
 /// The signed file with the validation data of field `field` in its DSS,

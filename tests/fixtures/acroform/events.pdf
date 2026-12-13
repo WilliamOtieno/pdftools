@@ -1,0 +1,370 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 52 0 R /Names << /JavaScript << /Names [(init) 53 0 R] >> >> /AA << /WS << /S /JavaScript /JS (this.getField\("saved"\).value = "Saved on " + util.printd\("yyyy-mm-dd HH:MM", new Date\(\)\);) >> /DS << /S /JavaScript /JS (app.alert\("Saved as " + this.documentFileName + " \(" + this.path + "\).", 3\);) >> >> >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Helv 5 0 R >> >> /Contents 50 0 R /Annots [8 0 R 10 0 R 12 0 R 14 0 R 16 0 R 18 0 R 20 0 R 22 0 R 24 0 R 27 0 R 29 0 R 31 0 R 33 0 R 35 0 R 37 0 R 39 0 R] >>
+endobj
+4 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /Helv 5 0 R >> >> /Contents 51 0 R /Annots [41 0 R 43 0 R 45 0 R 47 0 R 49 0 R] /AA << /O << /S /JavaScript /JS (this.getField\("visits"\).value = Number\(this.getField\("visits"\).value\) + 1;\nthis.getField\("later"\).value = "";\napp.setTimeOut\("this.getField\('later'\).value = 'Filled 2 seconds after page 2 opened';", 2000\);) >> /C << /S /JavaScript /JS (this.getField\("left"\).value = "Page " + \(this.pageNum + 1\) + " was left at " + util.printd\("HH:MM:ss", new Date\(\)\);) >> >> >>
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /Helv >>
+endobj
+6 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /ZapfDingbats /Name /ZaDb >>
+endobj
+7 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 18] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 199 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+8 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (qty) /Rect [160 700 360 718] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /Fo << /S /JavaScript /JS (this.getField\("status"\).value = "Editing the quantity";) >> /Bl << /S /JavaScript /JS (this.getField\("status"\).value = "";) >> /K << /S /JavaScript /JS (AFNumber_Keystroke\(0, 0, 0, 0, "", true\);) >> >>  /AP << /N 7 0 R >> >>
+endobj
+9 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 18] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 199 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+10 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (price) /Rect [160 670 360 688] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /Fo << /S /JavaScript /JS (this.getField\("status"\).value = "Editing the price";) >> /Bl << /S /JavaScript /JS (this.getField\("status"\).value = "";) >> /K << /S /JavaScript /JS (AFNumber_Keystroke\(2, 0, 0, 0, "$", true\);) >> /F << /S /JavaScript /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) >> >>  /AP << /N 9 0 R >> >>
+endobj
+11 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 18] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 199 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+12 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (total) /Rect [160 640 360 658] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /F << /S /JavaScript /JS (AFNumber_Format\(2, 0, 0, 0, "$", true\);) >> >> /Ff 1 /AP << /N 11 0 R >> >>
+endobj
+13 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 18] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 199 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+14 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (status) /Rect [160 610 360 628] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 1 /AP << /N 13 0 R >> >>
+endobj
+15 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 120 22] /Resources << /Font << /Helv 5 0 R >> >> /Length 104 >>
+stream
+q 0.85 g 0 0 120 22 re f 0.4 G 1 w 0.5 0.5 119 21 re S Q
+BT /Helv 10 Tf 0 g 37.5 7 Td (Calculate) Tj ET
+
+endstream
+endobj
+16 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (calc) /Rect [160 580 280 602] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /MK << /CA (Calculate) /BG [0.85] /BC [0.4] >> /BS << /W 1 /S /S >> /H /P /A << /S /JavaScript /JS (var q = this.getField\("qty"\).value, p = this.getField\("price"\).value;\nthis.getField\("total"\).value = q * p;\nvar b = this.getField\("calc"\);\nb.buttonSetCaption\("Recalculate"\);\nb.fillColor = ["RGB", 0.75, 0.9, 0.75];) >> /AA << /E << /S /JavaScript /JS (this.getField\("status"\).value = "Click to calculate the total";) >> /X << /S /JavaScript /JS (this.getField\("status"\).value = "";) >> >> /AP << /N 15 0 R >> >>
+endobj
+17 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 120 22] /Resources << /Font << /Helv 5 0 R >> >> /Length 103 >>
+stream
+q 0.85 g 0 0 120 22 re f 0.4 G 1 w 0.5 0.5 119 21 re S Q
+BT /Helv 10 Tf 0 g 35 7 Td (Reset form) Tj ET
+
+endstream
+endobj
+18 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (reset) /Rect [160 546 280 568] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /MK << /CA (Reset form) /BG [0.85] /BC [0.4] >> /BS << /W 1 /S /S >> /H /P /A << /S /ResetForm >> /AA << /D << /S /JavaScript /JS (this.getField\("status"\).value = "Resetting";) >> >> /AP << /N 17 0 R >> >>
+endobj
+19 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 18] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 199 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+20 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (name) /Rect [160 512 360 530] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g)  /AP << /N 19 0 R >> >>
+endobj
+21 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 120 22] /Resources << /Font << /Helv 5 0 R >> >> /Length 104 >>
+stream
+q 0.85 g 0 0 120 22 re f 0.4 G 1 w 0.5 0.5 119 21 re S Q
+BT /Helv 10 Tf 0 g 37.5 7 Td (Say hello) Tj ET
+
+endstream
+endobj
+22 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (hello) /Rect [160 482 280 504] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /MK << /CA (Say hello) /BG [0.85] /BC [0.4] >> /BS << /W 1 /S /S >> /H /P /A << /S /JavaScript /JS (var n = app.response\({cQuestion: "What is your name?", cTitle: "Hello", cDefault: "World"}\);\nif \(n !== null\) {\n  var r = app.alert\({cMsg: "Put " + n + " into the Name field?", cTitle: "Hello", nIcon: 2, nType: 2}\);\n  if \(r == 4\) this.getField\("name"\).value = n;\n}) >> /AP << /N 21 0 R >> >>
+endobj
+23 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 18] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 199 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+24 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (email) /Rect [160 448 360 466] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /AA << /V << /S /JavaScript /JS (if \(event.value && event.value.indexOf\("@"\) < 0 &&\n    app.alert\("'" + event.value + "' has no @. Keep it?", 2, 2, "Email"\) != 4\) event.rc = false;) >> >>  /AP << /N 23 0 R >> >>
+endobj
+25 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 14 14] /Resources << /Font << /ZaDb 6 0 R >> >> /Length 76 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 13 13 re s
+q BT 0 g /ZaDb 11 Tf 2 2.5 Td (4) Tj ET Q
+
+endstream
+endobj
+26 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 14 14] /Length 34 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 13 13 re s
+
+endstream
+endobj
+27 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Btn /T (agree) /Rect [160 418 174 432] /F 4 /P 3 0 R /DA (/ZaDb 0 Tf 0 g) /V /Off /AS /Off /MK << /CA (4) /BC [0.5] >> /BS << /W 1 >> /AP << /N << /Yes 25 0 R /Off 26 0 R >> >> >>
+endobj
+28 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 120 22] /Resources << /Font << /Helv 5 0 R >> >> /Length 107 >>
+stream
+q 0.85 g 0 0 120 22 re f 0.4 G 1 w 0.5 0.5 119 21 re S Q
+BT /Helv 10 Tf 0 g 25 7 Td (Star check box) Tj ET
+
+endstream
+endobj
+29 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (star) /Rect [160 392 280 414] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /MK << /CA (Star check box) /BG [0.85] /BC [0.4] >> /BS << /W 1 /S /S >> /H /P /A << /S /JavaScript /JS (var c = this.getField\("agree"\);\nc.style = style.st;\nc.strokeColor = color.red;\nc.textColor = color.red;) >> /AP << /N 28 0 R >> >>
+endobj
+30 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 18] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 199 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+31 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (ticks) /Rect [160 358 360 376] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 1 /AP << /N 30 0 R >> >>
+endobj
+32 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 120 22] /Resources << /Font << /Helv 5 0 R >> >> /Length 106 >>
+stream
+q 0.85 g 0 0 120 22 re f 0.4 G 1 w 0.5 0.5 119 21 re S Q
+BT /Helv 10 Tf 0 g 32.5 7 Td (Start clock) Tj ET
+
+endstream
+endobj
+33 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (clock) /Rect [160 328 280 350] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /MK << /CA (Start clock) /BG [0.85] /BC [0.4] >> /BS << /W 1 /S /S >> /H /P /A << /S /JavaScript /JS (if \(!clock\) {\n  ticks = 0;\n  clock = app.setInterval\("ticks++; this.getField\('ticks'\).value = 'tick ' + ticks; if \(ticks >= 5\) { app.clearInterval\(clock\); clock = null; }", 1000\);\n}) >> /AP << /N 32 0 R >> >>
+endobj
+34 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 18] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 199 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+35 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (saved) /Rect [160 294 360 312] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 1 /AP << /N 34 0 R >> >>
+endobj
+36 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 18] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 199 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+37 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (runs) /Rect [160 264 360 282] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /Ff 1 /AP << /N 36 0 R >> >>
+endobj
+38 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 120 22] /Resources << /Font << /Helv 5 0 R >> >> /Length 104 >>
+stream
+q 0.85 g 0 0 120 22 re f 0.4 G 1 w 0.5 0.5 119 21 re S Q
+BT /Helv 10 Tf 0 g 37.5 7 Td (Next page) Tj ET
+
+endstream
+endobj
+39 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (next) /Rect [160 234 280 256] /F 4 /P 3 0 R /DA (/Helv 10 Tf 0 g) /MK << /CA (Next page) /BG [0.85] /BC [0.4] >> /BS << /W 1 /S /S >> /H /P /A << /S /Named /N /NextPage >> /AP << /N 38 0 R >> >>
+endobj
+40 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 18] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 199 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+41 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (visits) /Rect [160 700 360 718] /F 4 /P 4 0 R /DA (/Helv 10 Tf 0 g) /Ff 1 /AP << /N 40 0 R >> >>
+endobj
+42 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 18] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 199 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+43 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (later) /Rect [160 670 360 688] /F 4 /P 4 0 R /DA (/Helv 10 Tf 0 g) /Ff 1 /AP << /N 42 0 R >> >>
+endobj
+44 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 18] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 199 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+45 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (left) /Rect [160 640 360 658] /F 4 /P 4 0 R /DA (/Helv 10 Tf 0 g) /Ff 1 /AP << /N 44 0 R >> >>
+endobj
+46 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 200 18] /Resources << /Font << /Helv 5 0 R >> >> /Length 47 >>
+stream
+0.5 0.5 0.5 RG 0.5 0.5 199 17 re s
+/Tx BMC
+EMC
+
+endstream
+endobj
+47 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Tx /T (file) /Rect [160 610 360 628] /F 4 /P 4 0 R /DA (/Helv 10 Tf 0 g) /AA << /C << /S /JavaScript /JS (event.value = this.documentFileName;) >> >> /Ff 1 /AP << /N 46 0 R >> >>
+endobj
+48 0 obj
+<< /Type /XObject /Subtype /Form /BBox [0 0 120 22] /Resources << /Font << /Helv 5 0 R >> >> /Length 108 >>
+stream
+q 0.85 g 0 0 120 22 re f 0.4 G 1 w 0.5 0.5 119 21 re S Q
+BT /Helv 10 Tf 0 g 27.5 7 Td (Previous page) Tj ET
+
+endstream
+endobj
+49 0 obj
+<< /Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /T (prev) /Rect [160 580 280 602] /F 4 /P 4 0 R /DA (/Helv 10 Tf 0 g) /MK << /CA (Previous page) /BG [0.85] /BC [0.4] >> /BS << /W 1 /S /S >> /H /P /A << /S /Named /N /PrevPage >> /AP << /N 48 0 R >> >>
+endobj
+50 0 obj
+<<  /Length 508 >>
+stream
+BT /Helv 14 Tf 0 g 40 740 Td (Form events, page 1) Tj ET
+BT /Helv 10 Tf 0 g 40 705 Td (Quantity) Tj ET
+BT /Helv 10 Tf 0 g 40 675 Td (Unit price) Tj ET
+BT /Helv 10 Tf 0 g 40 645 Td (Total) Tj ET
+BT /Helv 10 Tf 0 g 40 615 Td (Status) Tj ET
+BT /Helv 10 Tf 0 g 40 517 Td (Name) Tj ET
+BT /Helv 10 Tf 0 g 40 453 Td (Email) Tj ET
+BT /Helv 10 Tf 0 g 40 423 Td (I agree) Tj ET
+BT /Helv 10 Tf 0 g 40 363 Td (Clock) Tj ET
+BT /Helv 10 Tf 0 g 40 299 Td (Saved) Tj ET
+BT /Helv 10 Tf 0 g 40 269 Td (Document scripts) Tj ET
+
+endstream
+endobj
+51 0 obj
+<<  /Length 261 >>
+stream
+BT /Helv 14 Tf 0 g 40 740 Td (Form events, page 2) Tj ET
+BT /Helv 10 Tf 0 g 40 705 Td (Visits to this page) Tj ET
+BT /Helv 10 Tf 0 g 40 675 Td (Two seconds later) Tj ET
+BT /Helv 10 Tf 0 g 40 645 Td (Left at) Tj ET
+BT /Helv 10 Tf 0 g 40 615 Td (File name) Tj ET
+
+endstream
+endobj
+52 0 obj
+<< /Fields [8 0 R 10 0 R 12 0 R 14 0 R 16 0 R 18 0 R 20 0 R 22 0 R 24 0 R 27 0 R 29 0 R 31 0 R 33 0 R 35 0 R 37 0 R 39 0 R 41 0 R 43 0 R 45 0 R 47 0 R 49 0 R] /DR << /Font << /Helv 5 0 R /ZaDb 6 0 R >> >> /DA (/Helv 0 Tf 0 g) >>
+endobj
+53 0 obj
+<< /S /JavaScript /JS (var ticks = 0, clock = null;\nvar runs = \(typeof runs == "number" ? runs : 0\) + 1;\nthis.getField\("runs"\).value = "ran " + runs + " time\(s\)";\napp.alert\("This form runs its scripts in the editor.", 3, 0, "Welcome"\);) >>
+endobj
+54 0 obj
+<< /Title (Form events) /Producer (pdftools make_acroform_js_fixtures.py) >>
+endobj
+xref
+0 55
+0000000000 65535 f 
+0000000015 00000 n 
+0000000384 00000 n 
+0000000447 00000 n 
+0000000697 00000 n 
+0000001285 00000 n 
+0000001394 00000 n 
+0000001479 00000 n 
+0000001666 00000 n 
+0000002056 00000 n 
+0000002243 00000 n 
+0000002706 00000 n 
+0000002894 00000 n 
+0000003133 00000 n 
+0000003321 00000 n 
+0000003479 00000 n 
+0000003725 00000 n 
+0000004392 00000 n 
+0000004637 00000 n 
+0000004984 00000 n 
+0000005172 00000 n 
+0000005323 00000 n 
+0000005569 00000 n 
+0000006113 00000 n 
+0000006301 00000 n 
+0000006648 00000 n 
+0000006864 00000 n 
+0000006997 00000 n 
+0000007231 00000 n 
+0000007480 00000 n 
+0000007859 00000 n 
+0000008047 00000 n 
+0000008204 00000 n 
+0000008452 00000 n 
+0000008915 00000 n 
+0000009103 00000 n 
+0000009260 00000 n 
+0000009448 00000 n 
+0000009604 00000 n 
+0000009850 00000 n 
+0000010117 00000 n 
+0000010305 00000 n 
+0000010463 00000 n 
+0000010651 00000 n 
+0000010808 00000 n 
+0000010996 00000 n 
+0000011152 00000 n 
+0000011340 00000 n 
+0000011573 00000 n 
+0000011823 00000 n 
+0000012094 00000 n 
+0000012655 00000 n 
+0000012969 00000 n 
+0000013214 00000 n 
+0000013481 00000 n 
+trailer
+<< /Size 55 /Root 1 0 R /Info 54 0 R >>
+startxref
+13574
+%%EOF

@@ -2431,7 +2431,7 @@ fn syncAcroForm(doc: *Document, gpa: Allocator, only: ?[]const []const u8) Error
         }
         try values.append(a, fv);
     }
-    const report = forms.setValues(doc, gpa, values.items, .{ .update_xfa = false }) catch |err| return switch (err) {
+    const report = forms.setValues(doc, gpa, values.items, .{ .update_xfa = false, .scripts = false }) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidXfa,
     };

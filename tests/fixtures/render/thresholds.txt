@@ -22,13 +22,29 @@ report          *     *         5         4
 # JPX blank and gets 12-bit palettes and 5-bit samples wrong.
 jpx             3     pdftoppm  -         -
 jpx             4     gs        -         -
+# HTJ2K: gs 10.08 measured 1.27 / 0.11, pdftoppm 1.03 / 0.38.
+jpx             6     *         3         1.5
+# Part 2 codestreams and JPX files (page 7) and JPX colour spaces (page
+# 8): neither reference decodes them (both use OpenJPEG, which reads only
+# Part 1, HTJ2K and the JP2 boxes).
+jpx             7     *         skip      skip
+jpx             8     *         skip      skip
 # JBIG2 images drawn 1:1: gs 10.08 matches almost exactly (mean 0.13),
 # gs 10.06 on the CI runners differs more (1.41 on page 1); pdftoppm
 # smooths the edges.
 jbig2           *     gs        2.5       1.5
 jbig2           *     pdftoppm  6         4
-# Knockout groups: gs implements them, pdftools and poppler don't.
-transparency    5     gs        12        9
+# Knockout groups: poppler doesn't implement them.
+transparency    5     pdftoppm  10        8
+# Transparency groups (scripts/make_transparency_fixtures.py). Against gs
+# most of the difference is the DeviceCMYK conversion (pdftools' model
+# against gs's default CMYK profile); page 5 has a knockout group with the
+# alpha source flag set, which gs ignores. poppler blends every group in
+# RGB and has no knockout or text knockout; page 7 uses CIE, ICC and CMYK
+# group spaces throughout.
+transparency-groups  *  gs        5.5       2
+transparency-groups  *  pdftoppm  7         5
+transparency-groups  7  pdftoppm  13        12
 # pdftoppm ignores /UserUnit.
 pages           6     pdftoppm  skip      skip
 # ICC fixtures (scripts/make_icc_fixtures.py). Page 5: Ghostscript draws

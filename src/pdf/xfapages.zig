@@ -11,7 +11,11 @@
 //! (a character a cell, with the cell dividers), barcodes (barcode.zig),
 //! signature fields (their border and the tag of an unsigned field), and
 //! the text, rectangle, line, arc and image draws. Fields are drawn as
-//! they look, not as form fields.
+//! they look, not as form fields. Turned content is drawn turned (a cm
+//! about its top left corner); a field or draw split over content areas
+//! draws its lines in each part, clipped to it, with its border around
+//! each part unless the border's break is open (then, as for containers,
+//! the part above has no bottom edge and the part below no top edge).
 //!
 //! Text is drawn with the fonts that measured it (xfafont.zig): a font
 //! file the PDF holds is used again, the bundled fonts are embedded as
@@ -235,6 +239,9 @@ const Painter = struct {
     // Text state inside BT ... ET.
     cur_target: ?Target = null,
     cur_color: ?Color = null,
+    /// Drawing a part of a field or draw split over content areas: the
+    /// band of the page it shows (lines of text outside it are left out).
+    shown: ?[2]f64 = null,
 
     fn put(P: *Painter, comptime fmt: []const u8, args: anytype) Error!void {
         P.w.print(fmt, args) catch return error.OutOfMemory;
@@ -550,6 +557,11 @@ const Painter = struct {
         try P.beginText();
         for (b.lines, 0..) |*ln, li| {
             y += if (li < b.above.len) b.above[li] else 0;
+            // A part of a split field or draw: only its own lines.
+            if (P.shown) |band| if (y < band[0] - 0.01 or y + ln.h > band[1] + 0.01) {
+                y += ln.h;
+                continue;
+            };
             const avail = r.w - ln.x - ln.right;
             const pl = xfatext.place(ln, avail);
             const xs = try xfatext.positions(P.a, ln, pl);
@@ -694,13 +706,61 @@ const Painter = struct {
         if (depth > 200) return;
         const n = b.node;
         if (n.presence != .visible) return;
-        const r: Rect = .{ .x = ox + b.x, .y = oy + b.y, .w = b.w, .h = b.h };
+        if (n.rotate == 0) return P.paint(b, .{ .x = ox + b.x, .y = oy + b.y, .w = b.w, .h = b.h }, depth);
+        // Turned: drawn unturned from where its top left corner goes,
+        // turned about that point.
+        const o = lay.turnedOrigin(n.rotate, b.w, b.h);
+        const x = ox + b.x + o[0];
+        const y = P.py(oy + b.y + o[1]);
+        const cs: [2]f64 = switch (n.rotate) {
+            0 => .{ 1, 0 },
+            1 => .{ 0, 1 },
+            2 => .{ -1, 0 },
+            3 => .{ 0, -1 },
+        };
+        try P.op("q");
+        try P.nums(&.{ cs[0], cs[1], -cs[1], cs[0], x - (cs[0] * x - cs[1] * y), y - (cs[1] * x + cs[0] * y) });
+        try P.op("cm");
+        const us = b.size();
+        try P.paint(b, .{ .x = x, .y = oy + b.y + o[1], .w = us[0], .h = us[1] }, depth);
+        try P.op("Q");
+    }
+
+    fn paint(P: *Painter, b: *const lay.Box, r: Rect, depth: usize) Error!void {
+        const n = b.node;
+        const open = if (n.el.child("border")) |be| std.mem.eql(u8, be.attr("break") orelse "", "open") else false;
+        if (b.clip) |cl| {
+            // A part of a field or draw split over content areas: the
+            // whole of it, shown from cl.offset down.
+            try P.op("q");
+            try P.rectPath(.{ .x = r.x - 10_000, .y = r.y, .w = r.w + 20_000, .h = r.h });
+            try P.op("W n");
+            const whole: Rect = .{ .x = r.x, .y = r.y - cl.offset, .w = r.w, .h = cl.full };
+            P.shown = .{ r.y, r.y + r.h };
+            defer P.shown = null;
+            switch (n.kind) {
+                .field => try P.field(n, whole),
+                .draw => try P.draw(n, whole),
+                else => {},
+            }
+            try P.op("Q");
+            // A border closes around each part, unless it is open.
+            if (!open) if (n.look) |look| if (look.border) |bd| try P.border(bd, r);
+            return;
+        }
         switch (n.kind) {
             .field => return P.field(n, r),
             .draw => return P.draw(n, r),
             else => {},
         }
-        if (n.border) |bd| try P.border(bd.*, r);
+        if (n.border) |bd| {
+            var shown = bd.*;
+            if (open) {
+                if (b.above) shown.edges[0].visible = false;
+                if (b.below) shown.edges[2].visible = false;
+            }
+            try P.border(shown, r);
+        }
         for (b.children) |c| try P.box(c, r.x, r.y, depth + 1);
     }
 
@@ -1758,6 +1818,52 @@ test "draws fixture: shapes, image, values and marks" {
     try expectPixel(&bm, 41, 387, .{ 255, 255, 255 }, 2);
     // The button's fill.
     try expectPixel(&bm, 60, 430, .{ 212, 208, 200 }, 2);
+}
+
+/// Whether a pixel near (x, y) is dark.
+fn inkNear(bm: anytype, x: usize, y: usize, r: usize) bool {
+    for (y -| r..y + r + 1) |yy| for (x -| r..x + r + 1) |xx| {
+        if (xx >= bm.width() or yy >= bm.data.len / 4 / bm.width()) continue;
+        const p = bm.data[(yy * bm.width() + xx) * 4 ..][0..3];
+        if (@as(u32, p[0]) + p[1] + p[2] < 3 * 140) return true;
+    };
+    return false;
+}
+
+test "rotate fixture: turned content is drawn turned" {
+    const gpa = testing.allocator;
+    const doc = try drawnFixture("layout-rotate.pdf", .{});
+    defer doc.deinit();
+    var r = interp.Renderer.init(gpa, doc, .{ .scale = 2 });
+    defer r.deinit();
+    var bm = try r.renderPage(0);
+    defer bm.deinit(gpa);
+    // D90 (1 x 0.5in, middleCenter at (216, 252) on the page) turned a
+    // quarter: its border runs down x = 198 and x = 234, from y = 216 to 288.
+    try testing.expect(inkNear(&bm, 396, 500, 2));
+    try testing.expect(inkNear(&bm, 468, 540, 2));
+    // Unturned its top edge would run along y = 234 from x = 180.
+    try testing.expect(!inkNear(&bm, 370, 468, 3));
+}
+
+test "split fixture: each part draws its own lines" {
+    const gpa = testing.allocator;
+    const doc = try drawnFixture("layout-split.pdf", .{});
+    defer doc.deinit();
+    try testing.expectEqual(@as(usize, 13), try doc.pageCount());
+    const t = try pageText(doc, 2);
+    defer gpa.free(t);
+    // Remarks is split after its sixth line: each line drawn once.
+    for ([_][]const u8{ "Remark line 1", "Remark line 6", "Remark line 7", "Remark line 8" }) |want|
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, t, want));
+    const first = try pageText(doc, 0);
+    defer gpa.free(first);
+    // Story2's second paragraph is on the next page.
+    try testing.expect(std.mem.indexOf(u8, first, "This second paragraph") != null);
+    const second = try pageText(doc, 1);
+    defer gpa.free(second);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, second, "This second paragraph"));
+    try testing.expect(std.mem.indexOf(u8, second, "The layout processor splits") == null);
 }
 
 test "hostile forms draw or fail cleanly" {

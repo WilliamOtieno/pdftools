@@ -18,13 +18,13 @@ help:
 	@echo "make optimized  ReleaseSafe build: $(BIN)"
 	@echo "make test       unit tests"
 	@echo "make smoke      end-to-end checks of the optimized build"
-	@echo "make lint       zig fmt, shellcheck, Python syntax, vendored PDF.js, workflows"
+	@echo "make lint       zig fmt, shellcheck, Python syntax, vendored PDF.js, editor scripts, workflows"
 	@echo "make check      test, smoke and lint: what CI requires"
 	@echo "make fmt        format the Zig sources"
 	@echo "make compat     compare with pdftk, Ghostscript and pdftoppm (needs them)"
 	@echo "make release    binaries for every platform in zig-out/release/"
 	@echo "make package    release archives and packages in dist/ (needs nfpm, zip)"
-	@echo "make fuzz       mutation fuzzing: KIND=pdf|content|image|data|pem|jbig2 CASES=N"
+	@echo "make fuzz       mutation fuzzing: KIND=pdf|content|image|data|script|xfa|acrojs|pem|keyfile|jpx|jbig2|revocation CASES=N"
 	@echo "make serve      start the editor: ARGS='file.pdf ...'"
 	@echo "make install    install the optimized build in PREFIX/bin ($(PREFIX))"
 	@echo "make uninstall  remove it again"
@@ -47,6 +47,7 @@ lint:
 	shellcheck scripts/*.sh
 	$(PYTHON) -m py_compile scripts/*.py
 	bash scripts/pdfjs.sh
+	@if command -v node > /dev/null; then node --test scripts/formevents_test.mjs; else echo "node is not installed: editor scripts not tested"; fi
 	@if command -v actionlint > /dev/null; then actionlint; else echo "actionlint is not installed: workflows not checked"; fi
 
 check: test smoke lint
