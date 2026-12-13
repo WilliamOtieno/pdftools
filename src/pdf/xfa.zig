@@ -43,6 +43,7 @@ const obj = @import("object.zig");
 const document = @import("document.zig");
 const forms = @import("forms.zig");
 const xfascript = @import("xfascript.zig");
+const xfastate = @import("xfastate.zig");
 const Document = document.Document;
 const Object = obj.Object;
 const Array = obj.Array;
@@ -153,6 +154,16 @@ fn packetStream(doc: *Document, arr: *const Array, name: []const u8) !?*Stream {
 
 /// Where a new datasets packet goes: before the packets Designer writes
 /// after it, else before the last one (the postamble).
+/// Where a new form packet goes: before the postamble.
+fn formSlot(doc: *Document, arr: *const Array) !usize {
+    var i: usize = 0;
+    while (i + 1 < arr.items.len) : (i += 2) {
+        const n = (try packetName(doc, arr.items[i])) orelse continue;
+        if (std.mem.eql(u8, n, "postamble")) return i;
+    }
+    return if (arr.items.len >= 2) arr.items.len - 2 else arr.items.len;
+}
+
 fn datasetsSlot(doc: *Document, arr: *const Array) !usize {
     var i: usize = 0;
     while (i + 1 < arr.items.len) : (i += 2) {
@@ -533,6 +544,9 @@ pub const Form = struct {
     containers: std.StringHashMapUnmanaged(Container) = .empty,
     /// Instances added to the data by this fill.
     added: usize = 0,
+    /// The form packet (the saved state of the form), and its stream.
+    form_el: ?*xml.Node = null,
+    form_stream: ?*Stream = null,
 
     fn load(doc: *Document, a: Allocator) Error!?*Form {
         const src = (try source(doc)) orelse return null;
@@ -548,6 +562,7 @@ pub const Form = struct {
                 const root = d.root() orelse return error.InvalidXfa;
                 template = root.child("template");
                 f.datasets = root.child("datasets");
+                f.form_el = root.child("form");
             },
             .packets => |arr| {
                 if (try packetStream(doc, arr, "template")) |s| {
@@ -556,6 +571,18 @@ pub const Form = struct {
                         template = if (d.root()) |r| (if (r.is(null, "template")) r else null) else null;
                     } else |err| switch (err) {
                         error.InvalidXml => {},
+                        else => return mapXml(err),
+                    }
+                }
+                if (try packetStream(doc, arr, "form")) |s| {
+                    // A broken form packet only loses the saved state.
+                    f.form_stream = s;
+                    if (xml.parse(a, try doc.decodeStream(s))) |d| {
+                        if (d.root()) |r| if (r.is(null, "form")) {
+                            f.form_el = r;
+                        };
+                    } else |err| switch (err) {
+                        error.InvalidXml, error.TooDeep => {},
                         else => return mapXml(err),
                     }
                 }
@@ -628,6 +655,41 @@ pub const Form = struct {
         if (f.dom) f.root_node = try xfascript.addNode(f.a, null, t, som, null, rec, rec);
         try f.containers.put(f.a, som, .{ .t = t, .scope = rec });
         try f.bindChildren(t, rec, som, 0, f.root_node, f.empty_merge);
+        // The state the form was saved in, before any script runs.
+        if (f.root_node) |root| if (f.form_el) |el| if (xfastate.enabled(t)) try xfastate.restore(f.a, root, el);
+    }
+
+    /// Save the state of the form (its form packet) when it keeps one.
+    fn saveState(f: *Form) Error!void {
+        const t = f.template orelse return;
+        const root = f.root_node orelse return;
+        if (!xfastate.enabled(t)) return;
+        const da = f.doc.allocator();
+        const bytes = try xfastate.write(f.a, root);
+        switch (f.src) {
+            .single => |s| {
+                const xroot = f.xdp.?.root() orelse return error.InvalidXfa;
+                const d = xml.parse(f.a, bytes) catch |err| return mapXml(err);
+                const fresh = d.root().?;
+                if (f.form_el) |old| if (xroot.indexOf(old)) |i| {
+                    xroot.children.items[i] = fresh;
+                    fresh.parent = xroot;
+                } else try xroot.insertChild(f.a, insertionIndex(xroot), fresh) else try xroot.insertChild(f.a, insertionIndex(xroot), fresh);
+                f.form_el = fresh;
+                try s.setDecoded(da, try da.dupe(u8, try f.xdp.?.toBytes(f.a)));
+            },
+            .packets => |arr| {
+                const kept = try da.dupe(u8, bytes);
+                if (f.form_stream) |s| {
+                    try s.setDecoded(da, kept);
+                } else {
+                    const ref = try f.doc.addStream(null, kept);
+                    const at = try formSlot(f.doc, arr);
+                    try arr.insertSlice(da, at, &.{ Object.str("form"), .{ .ref = ref } });
+                    f.form_stream = try packetStream(f.doc, arr, "form");
+                }
+            },
+        }
     }
 
     /// Bind the children of `t` (recursion bounded by max_depth), adding
@@ -1718,6 +1780,7 @@ pub fn fill(doc: *Document, gpa: Allocator, entries: []const Entry, opts: Script
         for (run.changed) |n| if (n.data != null) try changed.append(a, n.som);
         // Merged again by a script: the data is that form's.
         if (run.form) |g| f = g;
+        if (run.state_changed and opts.event != .doc_close) try f.saveState();
     }
     res.notes = try notes.toOwnedSlice(da);
     res.unknown = try unknown.toOwnedSlice(da);
@@ -1757,6 +1820,7 @@ const ScriptRun = struct {
     cancelled: bool = false,
     requests: []const Request = &.{},
     form: ?*Form = null,
+    state_changed: bool = false,
 };
 
 /// Run the scripts of a form bound with its DOM; notes go to the
@@ -1771,7 +1835,7 @@ fn runScripts(f: *Form, gpa: Allocator, a: Allocator, root: *xfascript.FNode, op
     for (r.notes, notes) |n, *o| o.* = .{ .level = n.level, .text = try da.dupe(u8, n.text) };
     const requests = try da.alloc(Request, r.requests.len);
     for (r.requests, requests) |q, *o| o.* = .{ .kind = q.kind, .file = try da.dupe(u8, q.file), .xdp = q.xdp };
-    return .{ .notes = notes, .changed = r.changed, .added = r.added, .removed = r.removed, .clicked = r.clicked, .cancelled = r.cancelled, .requests = requests, .form = r.form };
+    return .{ .notes = notes, .changed = r.changed, .added = r.added, .removed = r.removed, .clicked = r.clicked, .cancelled = r.cancelled, .requests = requests, .form = r.form, .state_changed = r.state_changed };
 }
 
 // Listing
@@ -1784,6 +1848,8 @@ pub fn listFields(doc: *Document, gpa: Allocator) Error![]forms.Field {
     const a = arena.allocator();
     const da = doc.allocator();
     const f = (try Form.load(doc, a)) orelse return &.{};
+    // The form DOM, for the state the form was saved in.
+    f.dom = f.template != null;
     try f.bind();
     var out: std.ArrayList(forms.Field) = .empty;
     // States and options, shared by the instances of a template field.
@@ -1843,7 +1909,19 @@ pub fn listFields(doc: *Document, gpa: Allocator) Error![]forms.Field {
         };
         fld.max_len = t.max_chars;
         fld.values = try dupeAll(da, try f.current(inst));
+        if (inst.node) |n| {
+            if (n.loaded and n.data == null and t.holdsValue()) fld.values = try dupeAll(da, &.{n.value});
+            if (n.items) |items| if (t.ui == .choice) {
+                const opts = try da.alloc(forms.Option, items.display.items.len);
+                for (items.display.items, opts, 0..) |display, *o, i| o.* = .{
+                    .export_value = try da.dupe(u8, if (i < items.save.items.len) items.save.items[i] else display),
+                    .display = try da.dupe(u8, display),
+                };
+                fld.options = opts;
+            };
+        }
         if (fld.values.len > 0) fld.value = fld.values[0];
+        if (stateOf(inst, .access) != null) fld.flags |= forms.ff_read_only;
         if (t.default) |d| fld.default_value = try da.dupe(u8, d);
         try out.append(da, fld);
     }
@@ -1870,8 +1948,14 @@ pub const FormField = struct {
     multiline: bool = false,
     multi_select: bool = false,
     max_len: ?u32 = null,
+    /// Its access (or its subform's) is readOnly, protected or
+    /// nonInteractive.
     read_only: bool = false,
+    /// Not shown: its presence (or its subform's) is hidden, invisible or
+    /// inactive.
     hidden: bool = false,
+    /// visible, hidden, invisible or inactive, as the form shows it now.
+    presence: []const u8 = "visible",
     /// The events it has scripts for (click, change, exit ...): what
     /// filling or clicking it runs.
     events: []const []const u8 = &.{},
@@ -1902,6 +1986,8 @@ pub const max_info_fields = 2000;
 pub fn formInfo(doc: *Document, a: Allocator) Error!?FormInfo {
     if (!try hasXfa(doc)) return null;
     const f = (try Form.load(doc, a)) orelse return null;
+    // The form DOM, for the state the form was saved in.
+    f.dom = f.template != null;
     try f.bind();
     var out: std.ArrayList(FormField) = .empty;
     var more: usize = 0;
@@ -1943,12 +2029,24 @@ pub fn formInfo(doc: *Document, a: Allocator) Error!?FormInfo {
         fld.max_len = t.max_chars;
         if (t.holdsValue()) {
             fld.values = try f.current(inst);
+            if (inst.node) |n| if (n.loaded and n.data == null) {
+                fld.values = try a.dupe([]const u8, &.{n.value});
+            };
             if (fld.values.len > 0) fld.value = fld.values[0];
         }
-        if (t.props) |p| {
-            if (p.presence) |v| fld.hidden = !std.mem.eql(u8, v, "visible");
-            if (p.access) |v| fld.read_only = !std.mem.eql(u8, v, "open");
+        if (inst.node) |n| {
+            if (n.items) |items| {
+                const opts = try a.alloc(forms.Option, items.display.items.len);
+                for (items.display.items, opts, 0..) |display, *o, i| o.* = .{ .export_value = if (i < items.save.items.len) items.save.items[i] else display, .display = display };
+                if (t.ui == .choice) fld.options = opts;
+            }
+            if (n.props.get("caption.value.text.value")) |c| fld.label = c;
         }
+        if (stateOf(inst, .presence)) |v| {
+            fld.presence = v;
+            fld.hidden = true;
+        }
+        fld.read_only = stateOf(inst, .access) != null;
         fld.events = try xfascript.eventNames(a, t);
         try out.append(a, fld);
     }
@@ -1980,10 +2078,18 @@ pub const ViewNode = struct {
     /// The value as shown: formatted with the display picture, or the
     /// text of the chosen list item.
     display: []const u8 = "",
-    /// presence and access when the scripts changed them, else null (the
-    /// template's).
+    /// presence and access when the scripts (or the saved form state)
+    /// changed them, else null (the template's).
     presence: ?[]const u8 = null,
     access: ?[]const u8 = null,
+    /// Presentation properties scripts set, as (path, value): the path
+    /// names template elements and attributes from the node, as in
+    /// "caption.value.text.value" (the caption text),
+    /// "border.fill.color.value", "font.typeface", "para.hAlign" or "w".
+    /// They take the place of what the template has there.
+    props: []const [2][]const u8 = &.{},
+    /// A choice list's items (display texts) when scripts changed them.
+    items: ?[]const []const u8 = null,
 };
 
 pub const View = struct {
@@ -2024,6 +2130,12 @@ pub fn formView(doc: *Document, a: Allocator, opts: ViewOptions) Error!?View {
 fn viewNode(f: *Form, a: Allocator, n: *xfascript.FNode, depth: usize) Error!*ViewNode {
     const v = try a.create(ViewNode);
     v.* = .{ .el = n.t.el.?, .kind = n.t.kind, .som = n.som, .presence = n.presence, .access = n.access };
+    if (n.props.count() > 0) {
+        const list = try a.alloc([2][]const u8, n.props.count());
+        for (n.props.keys(), n.props.values(), list) |k, val, *o| o.* = .{ k, val };
+        v.props = list;
+    }
+    if (n.items) |items| v.items = items.display.items;
     if (n.t.holdsValue() or (n.parent != null and n.parent.?.t.kind == .excl_group)) {
         v.value = try viewValue(f, a, n);
         v.display = try xfascript.displayText(a, n.t, v.value);
@@ -2045,6 +2157,25 @@ fn viewValue(f: *Form, a: Allocator, n: *xfascript.FNode) Error![]const u8 {
     if (n.loaded) return n.value;
     const inst = n.inst orelse return "";
     return std.mem.join(a, "\n", try f.current(inst));
+}
+
+/// The presence of a field when not visible, or its access when not
+/// open, from it or a container it is in (as scripts and the saved form
+/// state left them, else as the template has them).
+fn stateOf(inst: *const Inst, which: enum { presence, access }) ?[]const u8 {
+    const normal = if (which == .presence) "visible" else "open";
+    if (inst.node) |node| {
+        var up: ?*const xfascript.FNode = node;
+        while (up) |m| : (up = m.parent) {
+            const own = if (which == .presence) m.presence else m.access;
+            const tv = if (m.t.props) |p| (if (which == .presence) p.presence else p.access) else null;
+            if (own orelse tv) |v| if (!std.mem.eql(u8, v, normal)) return v;
+        }
+        return null;
+    }
+    const p = inst.t.props orelse return null;
+    const v = (if (which == .presence) p.presence else p.access) orelse return null;
+    return if (std.mem.eql(u8, v, normal)) null else v;
 }
 
 fn dupeAll(a: Allocator, list: []const []const u8) ![]const []const u8 {
@@ -2173,7 +2304,9 @@ pub fn importXml(doc: *Document, gpa: Allocator, bytes: []const u8, opts: Script
                 res.notes = run.notes;
                 res.calculated = run.changed.len;
                 res.requests = run.requests;
-                try (run.form orelse g).save();
+                const h = run.form orelse g;
+                try h.save();
+                if (run.state_changed) try h.saveState();
             }
         }
     }

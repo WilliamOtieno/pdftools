@@ -435,6 +435,10 @@ pub const FNode = struct {
     detached: bool = false,
     /// The items of a choice list once scripts changed them.
     items: ?*Items = null,
+    /// Presentation properties scripts set (or the saved form state
+    /// restored), by path from the node: "caption.value.text.value",
+    /// "border.fill.color.value", "font.typeface", "w" (see propPath).
+    props: std.StringArrayHashMapUnmanaged([]const u8) = .empty,
     /// Why its validation failed (errorText).
     error_text: ?[]const u8 = null,
 
@@ -497,6 +501,23 @@ fn somIndex(som: []const u8) usize {
     if (som.len < 3 or som[som.len - 1] != ']') return 0;
     const open = std.mem.lastIndexOfScalar(u8, som, '[') orelse return 0;
     return std.fmt.parseInt(usize, som[open + 1 .. som.len - 1], 10) catch 0;
+}
+
+/// Most presentation properties set on one node.
+pub const max_props = 64;
+
+/// The path a presentation property is kept under: the shortcuts of
+/// the form DOM (fillColor, borderColor ...) as the template elements
+/// they set; other paths as they are.
+pub fn propPath(path: []const u8) []const u8 {
+    const map = [_][2][]const u8{
+        .{ "fillColor", "border.fill.color.value" }, .{ "borderColor", "border.edge.color.value" },
+        .{ "borderWidth", "border.edge.thickness" }, .{ "fontColor", "font.fill.color.value" },
+        .{ "hAlign", "para.hAlign" },                .{ "vAlign", "para.vAlign" },
+        .{ "toolTip", "assist.toolTip.value" },
+    };
+    for (map) |m| if (eql(path, m[0])) return m[1];
+    return path;
 }
 
 /// How a field shows value `v`: formatted with its display picture, or
@@ -582,6 +603,9 @@ pub const Result = struct {
     removed: usize = 0,
     /// The field to click was found.
     clicked: bool = false,
+    /// Presentation properties, presence, access, list items or values of
+    /// fields bound to no data changed (the form state to save).
+    state_changed: bool = false,
     /// A script set xfa.event.cancelAction in the form event run
     /// (Options.event).
     cancelled: bool = false,
@@ -695,8 +719,9 @@ const Runner = struct {
     /// Nodes with events listening to other nodes, and those events.
     listeners: std.ArrayList(*FNode) = .empty,
     listened: std.EnumSet(Activity) = .empty,
-    /// Presentation properties scripts set, by owner and path.
-    attrs: std.StringHashMapUnmanaged([]const u8) = .empty,
+    /// Presentation properties, presence, access, list items or values
+    /// of fields bound to no data changed: the form state to save.
+    state_dirty: bool = false,
     requests: std.ArrayList(Request) = .empty,
     /// Times the form was merged again (xfa.form.remerge), and the fields
     /// whose values went into the data then.
@@ -759,6 +784,8 @@ const Runner = struct {
         n.value = try r.a.dupe(u8, text);
         r.changed = true;
         r.dirty = true;
+        // A value the data does not keep is part of the form state.
+        if (n.data == null and !r.saved) r.state_dirty = true;
     }
 
     /// Count bytes kept for the rest of the fill against max_value_bytes.
@@ -1382,6 +1409,7 @@ const Runner = struct {
         res.added = r.added;
         res.removed = r.removed;
         res.requests = r.requests.items;
+        res.state_changed = r.state_dirty;
         if (r.remerges > 0) res.form = r.f;
         return res;
     }
@@ -1894,14 +1922,11 @@ const Runner = struct {
         return .{ .ptr = p, .kind = ref_prop };
     }
 
-    fn attrKey(r: *Runner, a: Allocator, owner: *const FNode, path: []const u8) sandbox.Error![]const u8 {
-        _ = r;
-        return std.fmt.allocPrint(a, "{x}:{s}", .{ @intFromPtr(owner), path });
-    }
-
     /// The text of a presentation property.
-    fn attr(r: *Runner, owner: *FNode, path: []const u8) sandbox.Error![]const u8 {
-        if (r.attrs.get(try r.attrKey(r.tmp, owner, path))) |v| return v;
+    fn attr(r: *Runner, owner: *FNode, path0: []const u8) sandbox.Error![]const u8 {
+        _ = r;
+        const path = propPath(path0);
+        if (owner.props.get(path)) |v| return v;
         if (eql(path, "assist.toolTip.value")) return owner.t.tooltip orelse "";
         if (eql(path, "caption.value.text.value")) return owner.t.caption orelse "";
         if (std.mem.endsWith(u8, path, "presence") or eql(path, "relevant")) return if (eql(path, "relevant")) "" else "visible";
@@ -1923,7 +1948,9 @@ const Runner = struct {
             else => return r.fail("a property takes text"),
         };
         try r.account(text.len + path.len + 32);
-        try r.attrs.put(r.a, try r.attrKey(r.a, owner, path), try r.a.dupe(u8, text));
+        if (owner.props.count() >= max_props) return r.fail("too many properties set on one node");
+        try owner.props.put(r.a, try r.a.dupe(u8, propPath(path)), try r.a.dupe(u8, text));
+        r.state_dirty = true;
     }
 
     /// Steps under a presentation property that are objects, not text.
@@ -1965,6 +1992,7 @@ const Runner = struct {
     }
 
     fn itemsOf(r: *Runner, n: *FNode) sandbox.Error!*Items {
+        r.state_dirty = true;
         if (n.items) |it| return it;
         const it = try r.a.create(Items);
         it.* = .{};
@@ -2130,6 +2158,7 @@ const Runner = struct {
                 try r.account(s.len);
                 const kept = try r.a.dupe(u8, s);
                 if (eql(name, "presence")) n.presence = kept else n.access = kept;
+                r.state_dirty = true;
                 return true;
             }
             if (eql(name, "mandatory")) {
@@ -3701,7 +3730,8 @@ test "list items, presentation properties and resetData" {
     try expectValue(&t, "L", "3");
     try expectValue(&t, "M", "q");
     try expectValue(&t, "Info", "3:2:Three:2");
-    try expectValue(&t, "Styled", "Hi255,0,0hiddenTip1,2,3");
+    // fillColor is border.fill.color.value.
+    try expectValue(&t, "Styled", "Hi1,2,3hiddenTip1,2,3");
     try expectValue(&t, "R", "def");
 }
 
@@ -3867,4 +3897,50 @@ test "xfa.form.remerge merges the form with its data again" {
     , &.{}, .{ .click = "form1.Loop" });
     defer u.deinit();
     try testing.expect(u.hasNote("merged with its data again too many times"));
+}
+
+test "the form state is saved with restoreState auto and restored on open" {
+    const gpa = testing.allocator;
+    const template =
+        \\<subform name="form1" restoreState="auto">
+        \\ <field name="Note"><bind match="none"/></field>
+        \\ <field name="Secret"/>
+        \\ <field name="L"><ui><choiceList/></ui><items><text>a</text></items></field>
+        \\ <field name="Go"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">
+        \\  Secret.presence = "hidden"; Note.rawValue = "unbound"; Secret.caption.value.text.value = "Changed";
+        \\  Secret.fillColor = "0,0,255"; L.addItem("b"); Note.access = "readOnly";
+        \\ </script></event></field>
+        \\ <field name="Seen"><event activity="initialize"><script contentType="application/x-javascript">
+        \\  this.rawValue = Secret.presence + "/" + Note.rawValue + "/" + Secret.caption.value.text.value + "/" + Secret.fillColor + "/" + L.length;
+        \\ </script></event></field>
+        \\</subform>
+    ;
+    const doc = try testDoc(gpa, template);
+    defer doc.deinit();
+    _ = try xfa.fill(doc, gpa, &.{}, .{ .click = "form1.Go" });
+    // Opened again: the state is back before the scripts run.
+    const res = try xfa.fill(doc, gpa, &.{}, .{});
+    _ = res;
+    const data = try xfa.exportXml(doc, gpa, true);
+    defer gpa.free(data);
+    try testing.expect(std.mem.indexOf(u8, data, "<Seen>hidden/unbound/Changed/0,0,255/2</Seen>") != null);
+    try testing.expect(std.mem.indexOf(u8, data, "<form xmlns=\"http://www.xfa.org/schema/xfa-form/2.8/\">") != null);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const info = (try xfa.formInfo(doc, arena.allocator())).?;
+    for (info.fields) |f| {
+        if (std.mem.eql(u8, f.name, "form1[0].Secret[0]")) try testing.expect(f.hidden);
+        if (std.mem.eql(u8, f.name, "form1[0].Note[0]")) {
+            try testing.expect(f.read_only);
+            try testing.expectEqualStrings("unbound", f.value);
+        }
+    }
+
+    // Without restoreState, nothing is kept.
+    const plain = try testDoc(gpa, "<subform name=\"form1\"><field name=\"A\"/><field name=\"Go\"><ui><button/></ui><event activity=\"click\"><script contentType=\"application/x-javascript\">A.presence = \"hidden\"</script></event></field></subform>");
+    defer plain.deinit();
+    _ = try xfa.fill(plain, gpa, &.{}, .{ .click = "form1.Go" });
+    const xdp = try xfa.exportXml(plain, gpa, true);
+    defer gpa.free(xdp);
+    try testing.expect(std.mem.indexOf(u8, xdp, "xfa-form/2.8") == null);
 }
