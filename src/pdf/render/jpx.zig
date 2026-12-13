@@ -89,6 +89,7 @@
 //! entropy decoding work by a budget that grows with the input size.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const htj2k = @import("htj2k.zig");
 const jpxcolour = @import("jpxcolour.zig");
@@ -210,6 +211,13 @@ pub fn info(bytes: []const u8) Error!Info {
 
 /// Decodes a JPEG 2000 image. The result owns `data`; free it with deinit.
 pub fn decode(gpa: Allocator, bytes: []const u8, opts: Options) Error!Image {
+    return decodeBudget(gpa, bytes, opts, (1 << 28) + 1024 * @as(u64, bytes.len));
+}
+
+/// The work charged by the last decode, for the tests.
+var last_work: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {};
+
+fn decodeBudget(gpa: Allocator, bytes: []const u8, opts: Options, budget: u64) Error!Image {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -217,7 +225,10 @@ pub fn decode(gpa: Allocator, bytes: []const u8, opts: Options) Error!Image {
     if (file.codestream.len > std.math.maxInt(u32)) return error.ImageTooLarge;
     var d: Decoder = .{ .gpa = gpa, .arena = arena, .bytes = file.codestream, .opts = opts };
     defer d.deinit();
-    d.budget = (1 << 28) + 1024 * @as(u64, bytes.len);
+    defer if (builtin.is_test) {
+        last_work = d.work;
+    };
+    d.budget = budget;
     try d.readMainHeader();
     try d.readTileParts();
     try d.setup();
@@ -1451,6 +1462,9 @@ const max_precincts = 1 << 20;
 /// few bytes of a crafted file could ask for gigabytes.
 const max_blocks = 1 << 21;
 const max_chunks = 1 << 22;
+/// Work charged for each code-block a packet header visits: walking its
+/// inclusion tag tree costs as much as decoding a few dozen samples.
+const header_block_cost = 16;
 
 // Decoder
 
@@ -2850,27 +2864,56 @@ const Tile = struct {
             single[0] = .{ .rs = 0, .cs = 0, .lye = t.cod.layers, .re = 33, .ce = @intCast(t.comps.len), .order = t.cod.order };
             progs = &single;
         }
+        // Resolution and component pairs that have precincts, resolution
+        // first: the layer loops visit only these, so components and
+        // resolutions without precincts (subsampled away, or beyond the
+        // decomposition levels) cost nothing per layer.
+        const gpa = t.d.gpa;
+        var pairs: std.ArrayList(Pair) = .empty;
+        defer pairs.deinit(gpa);
         for (progs) |pg| {
             const lye = @min(pg.lye, t.cod.layers);
             const ce = @min(pg.ce, t.comps.len);
             const re = @min(pg.re, 33);
             if (pg.cs >= ce or pg.rs >= re or lye == 0) continue;
-            switch (pg.order) {
-                0 => for (0..lye) |l| {
-                    for (pg.rs..re) |r| for (pg.cs..ce) |c| try t.allPrecincts(@intCast(l), c, r);
-                },
-                1 => for (pg.rs..re) |r| {
-                    for (0..lye) |l| for (pg.cs..ce) |c| try t.allPrecincts(@intCast(l), c, r);
-                },
-                else => try t.byPosition(pg, lye, ce, re),
+            t.d.work += @as(u64, re - pg.rs) * (ce - pg.cs);
+            if (t.d.work > t.d.budget) return error.Stop;
+            if (pg.order > 1) {
+                try t.byPosition(pg, lye, ce, re);
+                continue;
+            }
+            pairs.clearRetainingCapacity();
+            for (pg.rs..re) |r| for (pg.cs..ce) |c| {
+                const tc = &t.comps[c];
+                if (r < tc.nres and tc.res[r].prec.len > 0) try pairs.append(gpa, .{ .r = @intCast(r), .c = @intCast(c) });
+            };
+            if (pg.order == 0) {
+                if (pairs.items.len > 0) for (0..lye) |l| {
+                    for (pairs.items) |pr| try t.allPrecincts(@intCast(l), pr.c, pr.r);
+                };
+                continue;
+            }
+            var i: usize = 0;
+            while (i < pairs.items.len) {
+                var j = i + 1;
+                while (j < pairs.items.len and pairs.items[j].r == pairs.items[i].r) j += 1;
+                for (0..lye) |l| for (pairs.items[i..j]) |pr| try t.allPrecincts(@intCast(l), pr.c, pr.r);
+                i = j;
             }
         }
     }
 
+    const Pair = struct { r: u8, c: u16 };
+
     fn allPrecincts(t: *Tile, l: u16, c: usize, r: usize) Stop!void {
         const tc = &t.comps[c];
         if (r >= tc.nres) return;
-        for (0..tc.res[r].prec.len) |p| try t.packet(l, c, r, p);
+        // Charged even for precincts whose packet of this layer was read
+        // already (by an earlier POC entry), which packet() skips.
+        const n = tc.res[r].prec.len;
+        t.d.work += n;
+        if (t.d.work > t.d.budget) return error.Stop;
+        for (0..n) |p| try t.packet(l, c, r, p);
     }
 
     const Entry = struct { y: u64, x: u64, c: u16, r: u8, p: u32 };
@@ -2970,6 +3013,10 @@ const Tile = struct {
     fn header(t: *Tile, br: *Bits, tc: *const TileComp, prec: *Precinct, l: u16) Stop!void {
         const cblk = tc.style.cblk;
         const ht = cblk & style_ht != 0;
+        // Every code-block of the precinct is visited, however short the
+        // packet: a one-byte packet per layer must not visit them for free.
+        for (prec.bands) |*pb| t.d.work += @as(u64, pb.nx) * pb.ny * header_block_cost;
+        if (t.d.work > t.d.budget) return error.Stop;
         for (prec.bands) |*pb| {
             const mb0: u32 = @as(u32, pb.quant.mb) + tc.roi;
             for (0..pb.ny) |j| for (0..pb.nx) |i| {
@@ -4614,6 +4661,15 @@ fn int(v: f64) i64 {
     return std.math.lossyCast(i64, @round(v));
 }
 
+/// @divFloor for the integer component transforms, whose array values a
+/// file can drive to any i64: a zero divisor gives 0 and minInt / -1
+/// wraps, instead of trapping.
+fn divFloorWrap(n: i64, m: i64) i64 {
+    if (m == 0) return 0;
+    if (m == -1) return 0 -% n;
+    return @divFloor(n, m);
+}
+
 /// Part 1's RCT or ICT (G.2, G.3) on f64 samples.
 fn part1Mct(c: []?Samples, reversible: bool) void {
     const y = c[0] orelse return;
@@ -4723,7 +4779,8 @@ fn arrayMct(d: *const Decoder, a: Allocator, h: *const TileHeader, cl: *const Co
                     for (0..n) |i| {
                         if (i != col) sum +%= int(at(t, l * n + i)) *% pv[i];
                     }
-                    const fl = @divFloor(2 *% sum +% td, 2 *% td);
+                    // 2 td wraps to 0 for td = minInt.
+                    const fl = divFloorWrap(2 *% sum +% td, 2 *% td);
                     if (l < n) {
                         pv[col] = pv[col] -% fl;
                     } else {
@@ -4754,7 +4811,7 @@ fn arrayMct(d: *const Decoder, a: Allocator, h: *const TileHeader, cl: *const Co
                 const tjj = int(at(t, row + j));
                 var sum: i64 = @divFloor(tjj, 2);
                 for (0..j) |i| sum +%= int(at(t, row + i)) *% int(wv[i]);
-                const v = (if (tjj != 0) @divFloor(sum, tjj) else 0) +% y;
+                const v = divFloorWrap(sum, tjj) +% y;
                 wv[j] = @floatFromInt(v);
             }
         }
@@ -4825,7 +4882,8 @@ fn nonLinear(n: *const Nlt, v: f64, by: Depth, bz: Depth) f64 {
         },
         2, 4 => {
             // K-6 to K-9.
-            const ynorm = std.math.clamp((if (by.signed) v + ly / 2 else v) / (ly - 1), n.dmin, n.dmax);
+            // parseNlt keeps dmin < dmax; @min and @max cannot trap anyway.
+            const ynorm = @max(n.dmin, @min((if (by.signed) v + ly / 2 else v) / (ly - 1), n.dmax));
             const pts = n.lut.len;
             const delta = (n.dmax - n.dmin) / @as(f64, @floatFromInt(pts - 1));
             const kf = @floor((ynorm - n.dmin) / delta);
@@ -5998,6 +6056,138 @@ test "garbage input never crashes" {
             i.deinit(gpa);
         } else |_| {}
     }
+}
+
+/// `src` (a codestream) with the main header's marker segments passed
+/// through `edit`, which returns the segment to keep (marker and length
+/// included).
+fn editMainHeader(gpa: Allocator, src: []const u8, edit: *const fn (Allocator, []const u8) anyerror![]const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    try out.appendSlice(gpa, src[0..2]);
+    var pos: usize = 2;
+    while (src[pos + 1] != 0x90) {
+        const seg = src[pos..][0 .. 2 + be16(src, pos + 2)];
+        try out.appendSlice(gpa, try edit(arena_state.allocator(), seg));
+        pos += seg.len;
+    }
+    try out.appendSlice(gpa, src[pos..]);
+    return out.toOwnedSlice(gpa);
+}
+
+/// An MCT marker segment with an array of f32 or i16 values.
+fn testMct(a: Allocator, imct: u16, comptime T: type, values: []const T) ![]const u8 {
+    var body: std.ArrayList(u8) = .empty;
+    try body.appendSlice(a, &.{ 0xFF, 0x74, 0, 0, 0, 0 });
+    std.mem.writeInt(u16, try body.addManyAsArray(a, 2), imct, .big);
+    try body.appendSlice(a, &.{ 0, 0 });
+    const U = if (T == f32) u32 else u16;
+    for (values) |v| std.mem.writeInt(U, try body.addManyAsArray(a, @sizeOf(T)), @bitCast(v), .big);
+    std.mem.writeInt(u16, body.items[2..4], @intCast(body.items.len - 2), .big);
+    return body.items;
+}
+
+test "component transform arrays at the limits of i64" {
+    try testing.expectEqual(0, divFloorWrap(7, 0));
+    try testing.expectEqual(std.math.minInt(i64), divFloorWrap(std.math.minInt(i64), -1));
+    try testing.expectEqual(-4, divFloorWrap(7, -2));
+    try testing.expectEqual(3, divFloorWrap(7, 2));
+
+    const gpa = testing.allocator;
+    var dir = try openFixtureDir();
+    defer dir.close(testing.io);
+    // Decorrelation values that int() makes minInt: 2 td wrapped to 0, a
+    // division by zero.
+    const mct = try readFixture(dir, "p2_mct.j2k");
+    defer gpa.free(mct);
+    const div0 = try editMainHeader(gpa, mct, struct {
+        fn f(a: Allocator, seg: []const u8) anyerror![]const u8 {
+            if (seg[1] != 0x74 or be16(seg, 6) & 0xFF != 1) return seg;
+            return testMct(a, 0x0800 | 0x0100 | 1, f32, &@as([12]f32, @splat(-1e19)));
+        }
+    }.f);
+    defer gpa.free(div0);
+    // A dependency transform with maxInt and -1 in its array, a missing
+    // first input and an offset of -1: minInt / -1.
+    const dep = try readFixture(dir, "p2_dep.j2k");
+    defer gpa.free(dep);
+    const minint = try editMainHeader(gpa, dep, struct {
+        fn f(a: Allocator, seg: []const u8) anyerror![]const u8 {
+            if (seg[1] == 0x74) {
+                if (be16(seg, 6) & 0xFF == 3) return testMct(a, 0x0800 | 3, f32, &.{ 1e19, -1, 1, 1, 1 });
+                return testMct(a, 0x0200 | 4, i16, &.{ -1, 0, 0 });
+            }
+            if (seg[1] != 0x75) return seg;
+            const copy = try a.dupe(u8, seg);
+            const i = std.mem.indexOf(u8, copy, "\x00\x03\x00\x01\x02").?;
+            copy[i + 2] = 99;
+            return copy;
+        }
+    }.f);
+    defer gpa.free(minint);
+    for ([_][]const u8{ div0, minint }) |bytes| {
+        var img = try decode(gpa, bytes, .{});
+        img.deinit(gpa);
+    }
+}
+
+/// A codestream of one 8-bit component: SIZ, COD (`layers`, no
+/// decomposition levels, 4x4 code-blocks), QCD, then one tile-part whose
+/// packet data is `packets` bytes of 0x80.
+fn testLayers(gpa: Allocator, w: u32, h: u32, layers: u16, packets: usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, "\xFF\x4F\xFF\x51\x00\x29\x00\x00");
+    for ([_]u32{ w, h, 0, 0, w, h, 0, 0 }) |v| std.mem.writeInt(u32, try out.addManyAsArray(gpa, 4), v, .big);
+    try out.appendSlice(gpa, "\x00\x01\x07\x01\x01");
+    try out.appendSlice(gpa, &.{ 0xFF, 0x52, 0, 12, 0, 0, @intCast(layers >> 8), @intCast(layers & 0xFF), 0, 0, 0, 0, 0, 1 });
+    try out.appendSlice(gpa, "\xFF\x5C\x00\x04\x40\x40");
+    try out.appendSlice(gpa, "\xFF\x90\x00\x0A\x00\x00\x00\x00\x00\x00\x00\x01\xFF\x93");
+    try out.appendNTimes(gpa, 0x80, packets);
+    try out.appendSlice(gpa, "\xFF\xD9");
+    return out.toOwnedSlice(gpa);
+}
+
+test "packet headers pay for every code-block they visit" {
+    const gpa = testing.allocator;
+    // 65535 layers of one-byte packets over a precinct of 64 x 64
+    // code-blocks: each packet visited all 4096 for one unit of work.
+    const bytes = try testLayers(gpa, 256, 256, 65535, 65535);
+    defer gpa.free(bytes);
+    const budget = 1 << 22;
+    var img = try decodeBudget(gpa, bytes, .{}, budget);
+    img.deinit(gpa);
+    // Stopped by the budget, some 64 packets in.
+    try testing.expect(last_work > budget);
+}
+
+test "progressions over components without precincts" {
+    const gpa = testing.allocator;
+    // 300 components sub-sampled so that the first tile has no sample of
+    // any, and 32 POC entries over 65535 layers, 33 resolutions and all
+    // components: 2 * 10^10 empty iterations.
+    var cs: std.ArrayList(u8) = .empty;
+    defer cs.deinit(gpa);
+    const nc = 300;
+    try cs.appendSlice(gpa, "\xFF\x4F\xFF\x51");
+    std.mem.writeInt(u16, try cs.addManyAsArray(gpa, 2), 38 + 3 * nc, .big);
+    try cs.appendSlice(gpa, "\x00\x00");
+    for ([_]u32{ 256, 1, 1, 0, 254, 1, 1, 0 }) |v| std.mem.writeInt(u32, try cs.addManyAsArray(gpa, 4), v, .big);
+    std.mem.writeInt(u16, try cs.addManyAsArray(gpa, 2), nc, .big);
+    for (0..nc) |_| try cs.appendSlice(gpa, &.{ 7, 255, 1 });
+    try cs.appendSlice(gpa, "\xFF\x52\x00\x0C\x00\x00\xFF\xFF\x00\x00\x04\x04\x00\x01");
+    try cs.appendSlice(gpa, "\xFF\x5C\x00\x04\x40\x40");
+    try cs.appendSlice(gpa, &.{ 0xFF, 0x5F, 0x01, 0x22 });
+    for (0..32) |_| try cs.appendSlice(gpa, &.{ 0, 0, 0, 0xFF, 0xFF, 33, 0, 0, 0 });
+    try cs.appendSlice(gpa, "\xFF\x90\x00\x0A\x00\x00\x00\x00\x00\x0E\x00\x01\xFF\x93\xFF\xD9");
+    if (decode(gpa, cs.items, .{})) |img| {
+        var i = img;
+        i.deinit(gpa);
+    } else |err| try testing.expectEqual(error.InvalidJpx, err);
+    // The pairs of resolutions and components were scanned once per entry.
+    try testing.expect(last_work >= 32 * 33 * nc and last_work < 1 << 20);
 }
 
 test {

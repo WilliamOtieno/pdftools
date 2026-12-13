@@ -7,6 +7,16 @@ const flate = std.compress.flate;
 const obj = @import("object.zig");
 
 pub const Error = error{ UnsupportedFilter, CorruptStream } || Allocator.Error;
+/// Internally, output past a limit is told apart from other damage (it
+/// cost the work of making the limit's bytes); callers see CorruptStream.
+const LimitError = Error || error{TooLong};
+
+fn publicError(err: LimitError) Error {
+    return switch (err) {
+        error.TooLong => error.CorruptStream,
+        else => |e| e,
+    };
+}
 
 pub const Filter = enum {
     flate,
@@ -62,30 +72,59 @@ pub const DecodeResult = struct {
 /// Apply `specs` in order. Stops at the first image codec and reports the
 /// filters left over, so callers can still get at e.g. raw JPEG bytes.
 pub fn decodeChain(alloc: Allocator, data: []const u8, specs: []const Spec) Error!DecodeResult {
-    const limit = chainLimit(data.len);
+    var spent: usize = 0;
+    return decodeChainMetered(alloc, data, specs, std.math.maxInt(usize), &spent);
+}
+
+/// decodeChain, failing as corrupt once the stages together produce more
+/// than `max_total` bytes (a caller's budget) as well as past
+/// `chainLimit`. Adds what the stages produced to `spent`, also when they
+/// fail (intermediate results too: an arena keeps them).
+pub fn decodeChainMetered(alloc: Allocator, data: []const u8, specs: []const Spec, max_total: usize, spent: *usize) Error!DecodeResult {
+    var stages: usize = 0;
+    for (specs) |s| {
+        if (s.filter.isImageCodec()) break;
+        if (s.filter != .crypt) stages += 1;
+    }
+    const limit = chainLimit(data.len, stages);
+    var left = max_total;
     var cur = data;
     for (specs, 0..) |s, i| {
         if (s.filter.isImageCodec()) return .{ .data = cur, .remaining = specs[i..] };
-        cur = try decodeOneLimited(alloc, cur, s, limit);
+        const stage_limit = @min(limit, left);
+        const out = decodeOneLimited(alloc, cur, s, stage_limit) catch |err| {
+            if (err == error.TooLong) spent.* +|= stage_limit;
+            return publicError(err);
+        };
+        if (out.ptr != cur.ptr) {
+            spent.* +|= out.len;
+            // The ASCII filters only shrink their input: past a budget
+            // they are cut off here.
+            if (out.len > stage_limit) return error.CorruptStream;
+            left -= out.len;
+        }
+        cur = out;
     }
     return .{ .data = cur, .remaining = &.{} };
 }
 
-/// The most a filter chain may produce from `len` encoded bytes. A single
-/// Flate stage cannot expand more than 1032:1 nor LZW 4096:1, so only a
-/// decompression bomb (such as Flate applied twice) gets past this.
-pub fn chainLimit(len: usize) usize {
-    return @max(1 << 20, len *| 4096);
+/// The most a chain of `stages` filters may produce from `len` encoded
+/// bytes. A single Flate stage cannot expand more than 1032:1 nor LZW
+/// 4096:1, so only a decompression bomb (such as Flate applied twice) gets
+/// past this. One stage may always make 1 MiB; a chain may not, or a
+/// hundred bytes of Flate applied twice would make a megabyte.
+pub fn chainLimit(len: usize, stages: usize) usize {
+    return if (stages <= 1) @max(1 << 20, len *| 4096) else len *| 4096;
 }
 
 pub fn decodeOne(alloc: Allocator, data: []const u8, s: Spec) Error![]const u8 {
-    return decodeOneLimited(alloc, data, s, std.math.maxInt(usize));
+    return decodeOneLimited(alloc, data, s, std.math.maxInt(usize)) catch |err| publicError(err);
 }
 
-/// Decode one filter; output beyond `limit` bytes fails as corrupt.
-fn decodeOneLimited(alloc: Allocator, data: []const u8, s: Spec, limit: usize) Error![]const u8 {
+/// Decode one filter; output beyond `limit` bytes fails as TooLong.
+fn decodeOneLimited(alloc: Allocator, data: []const u8, s: Spec, limit: usize) LimitError![]const u8 {
     const out = switch (s.filter) {
-        .flate => try flateDecodeLimited(alloc, data, limit),
+        .flate => try flateInner(alloc, data, limit),
         .lzw => try lzwDecodeLimited(alloc, data, earlyChange(s.parms), limit),
         .ascii_hex => try asciiHexDecode(alloc, data),
         .ascii85 => try ascii85Decode(alloc, data),
@@ -112,6 +151,10 @@ pub fn flateDecode(alloc: Allocator, data: []const u8) Error![]u8 {
 
 /// flateDecode, failing as corrupt past `limit` bytes of output.
 pub fn flateDecodeLimited(alloc: Allocator, data: []const u8, limit: usize) Error![]u8 {
+    return flateInner(alloc, data, limit) catch |err| publicError(err);
+}
+
+fn flateInner(alloc: Allocator, data: []const u8, limit: usize) LimitError![]u8 {
     const zlib_try = try inflate(alloc, data, .zlib, limit);
     if (zlib_try.ok or zlib_try.out.len > 0) return zlib_try.out;
     alloc.free(zlib_try.out);
@@ -124,7 +167,7 @@ pub fn flateDecodeLimited(alloc: Allocator, data: []const u8, limit: usize) Erro
 
 const InflateResult = struct { out: []u8, ok: bool };
 
-fn inflate(alloc: Allocator, data: []const u8, container: flate.Container, limit: usize) Error!InflateResult {
+fn inflate(alloc: Allocator, data: []const u8, container: flate.Container, limit: usize) LimitError!InflateResult {
     var aw: std.Io.Writer.Allocating = try .initCapacity(alloc, @min(limit, @max(64, data.len * 3)));
     errdefer aw.deinit();
     var in: std.Io.Reader = .fixed(data);
@@ -140,7 +183,7 @@ fn inflate(alloc: Allocator, data: []const u8, container: flate.Container, limit
                 break;
             },
         };
-    } else return error.CorruptStream;
+    } else return error.TooLong;
     return .{ .out = try aw.toOwnedSlice(), .ok = ok };
 }
 
@@ -169,11 +212,21 @@ pub fn applyPredictor(alloc: Allocator, data: []const u8, parms: *const obj.Dict
     if (predictor <= 1) return data;
     const colors: usize = @intCast(std.math.clamp(parms.getInt("Colors") orelse 1, 1, 32));
     const bpc: usize = @intCast(std.math.clamp(parms.getInt("BitsPerComponent") orelse 8, 1, 16));
+    // TIFF differencing is defined for the depths PDF allows only; other
+    // depths (samples across byte boundaries) mean no predictor.
+    if (predictor == 2 and !validDepth(bpc)) return data;
     const columns: usize = @intCast(std.math.clamp(parms.getInt("Columns") orelse 1, 1, 1 << 24));
     // A row longer than all the data would be zero padding only: cap it, so
     // a hostile /Columns cannot turn a few bytes into gigabytes.
     const max_columns = data.len * 8 / (colors * bpc) + 1;
     return unpredict(alloc, data, predictor, colors, bpc, @min(columns, max_columns));
+}
+
+fn validDepth(bpc: usize) bool {
+    return switch (bpc) {
+        1, 2, 4, 8, 16 => true,
+        else => false,
+    };
 }
 
 pub fn unpredict(alloc: Allocator, data: []const u8, predictor: i64, colors: usize, bpc: usize, columns: usize) Error![]u8 {
@@ -182,6 +235,7 @@ pub fn unpredict(alloc: Allocator, data: []const u8, predictor: i64, colors: usi
     if (predictor == 2) {
         // TIFF predictor 2: horizontal differencing.
         const out = try alloc.dupe(u8, data);
+        if (!validDepth(bpc)) return out;
         var row: usize = 0;
         while (row * row_len < out.len) : (row += 1) {
             const start = row * row_len;
@@ -283,10 +337,10 @@ fn paeth(a: i16, b: i16, c: i16) u8 {
 // LZW
 
 pub fn lzwDecode(alloc: Allocator, data: []const u8, early_change: bool) Error![]u8 {
-    return lzwDecodeLimited(alloc, data, early_change, std.math.maxInt(usize));
+    return lzwDecodeLimited(alloc, data, early_change, std.math.maxInt(usize)) catch |err| publicError(err);
 }
 
-fn lzwDecodeLimited(alloc: Allocator, data: []const u8, early_change: bool, limit: usize) Error![]u8 {
+fn lzwDecodeLimited(alloc: Allocator, data: []const u8, early_change: bool, limit: usize) LimitError![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     // Dictionary entries are (prefix index, last byte, length) to avoid copies.
@@ -340,7 +394,7 @@ fn lzwDecodeLimited(alloc: Allocator, data: []const u8, early_change: bool, limi
         }
         try out.appendSlice(alloc, scratch[0..len]);
         if (extra) |e| try out.append(alloc, e);
-        if (out.items.len > limit) return error.CorruptStream;
+        if (out.items.len > limit) return error.TooLong;
 
         if (prev) |p| {
             if (next_code < 4096) {
@@ -434,15 +488,15 @@ pub fn ascii85Decode(alloc: Allocator, data_in: []const u8) Error![]u8 {
 }
 
 pub fn runLengthDecode(alloc: Allocator, data: []const u8) Error![]u8 {
-    return runLengthDecodeLimited(alloc, data, std.math.maxInt(usize));
+    return runLengthDecodeLimited(alloc, data, std.math.maxInt(usize)) catch |err| publicError(err);
 }
 
-fn runLengthDecodeLimited(alloc: Allocator, data: []const u8, limit: usize) Error![]u8 {
+fn runLengthDecodeLimited(alloc: Allocator, data: []const u8, limit: usize) LimitError![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var i: usize = 0;
     while (i < data.len) {
-        if (out.items.len > limit) return error.CorruptStream;
+        if (out.items.len > limit) return error.TooLong;
         const len = data[i];
         i += 1;
         if (len == 128) break;
@@ -541,6 +595,53 @@ test "predictor rows are capped by the data size" {
     const out = try applyPredictor(a, &in, &parms);
     defer a.free(out);
     try std.testing.expect(out.len < 1024);
+}
+
+test "TIFF predictor with a depth PDF does not allow" {
+    const a = std.testing.allocator;
+    const data = [_]u8{ 0xff, 0x13, 0x57, 0x9b, 0xdf, 0x02 };
+    for ([_]usize{ 3, 5, 6, 7, 9, 12, 15 }) |bpc| {
+        // Used to underflow computing the bit shift of a sample.
+        const out = try unpredict(a, &data, 2, 1, bpc, 4);
+        defer a.free(out);
+        try std.testing.expectEqualSlices(u8, &data, out);
+        var parms: obj.Dict = .{};
+        defer parms.entries.deinit(a);
+        try parms.put(a, "Predictor", obj.Object.int(2));
+        try parms.put(a, "BitsPerComponent", obj.Object.int(@as(i64, @intCast(bpc))));
+        try parms.put(a, "Columns", obj.Object.int(3));
+        try std.testing.expectEqual(@as([]const u8, &data), try applyPredictor(a, &data, &parms));
+    }
+    // Allowed depths still difference.
+    const out = try unpredict(a, &[_]u8{ 0x11, 0x11 }, 2, 1, 4, 4);
+    defer a.free(out);
+    try std.testing.expectEqualSlices(u8, &.{ 0x12, 0x34 }, out);
+}
+
+test "a chain of stages has no 1 MiB floor" {
+    const a = std.testing.allocator;
+    const zeros = try a.alloc(u8, 1 << 20);
+    defer a.free(zeros);
+    @memset(zeros, 0);
+    const once = try flateEncode(a, zeros, .best);
+    defer a.free(once);
+    const twice = try flateEncode(a, once, .best);
+    defer a.free(twice);
+    try std.testing.expect(twice.len < 200);
+    var arena: std.heap.ArenaAllocator = .init(a);
+    defer arena.deinit();
+    const specs = [_]Spec{ .{ .filter = .flate }, .{ .filter = .flate } };
+    // A few dozen bytes may not make a megabyte through two stages...
+    try std.testing.expectError(error.CorruptStream, decodeChain(arena.allocator(), twice, &specs));
+    // ...but one stage keeps the floor.
+    try std.testing.expectEqual(zeros.len, (try decodeChain(arena.allocator(), once, specs[0..1])).data.len);
+    // A caller's budget counts every stage, failed ones too.
+    var spent: usize = 0;
+    try std.testing.expectError(error.CorruptStream, decodeChainMetered(arena.allocator(), once, specs[0..1], 1000, &spent));
+    try std.testing.expectEqual(@as(usize, 1000), spent);
+    spent = 0;
+    _ = try decodeChainMetered(arena.allocator(), once, specs[0..1], 2 << 20, &spent);
+    try std.testing.expectEqual(@as(usize, 1 << 20), spent);
 }
 
 test "png predictor up" {

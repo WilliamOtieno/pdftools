@@ -27,9 +27,9 @@ pub const Rgb = [3]f32;
 
 pub const Triangle = struct {
     p: [3]geom.Point,
-    /// Colour components per vertex (or the parametric value in [0] when
-    /// the shading has a /Function).
-    c: [3][color.max_components]f32,
+    /// Where the vertices' colour values start in `Shading.comps`: three
+    /// vertices of `Shading.vertexComponents()` values (see `vertex`).
+    c: u32,
 };
 
 pub const Shading = struct {
@@ -52,6 +52,8 @@ pub const Shading = struct {
     domain4: [4]f64 = .{ 0, 1, 0, 1 },
     inv_matrix: geom.Matrix = .identity,
     triangles: []Triangle = &.{},
+    /// Colour values of the triangles' vertices.
+    comps: []f32 = &.{},
 
     /// Colour at a point in shading space, or null where the shading
     /// paints nothing.
@@ -149,6 +151,18 @@ pub const Shading = struct {
     pub fn vertexComponents(sh: *const Shading) usize {
         return if (sh.func != null) 1 else sh.cs.n;
     }
+
+    /// The colour components of vertex `k` of a mesh triangle (or the
+    /// parametric value when the shading has a /Function).
+    pub fn vertex(sh: *const Shading, t: *const Triangle, k: usize) []const f32 {
+        const n = sh.vertexComponents();
+        return sh.comps[t.c + k * n ..][0..n];
+    }
+
+    /// Memory one mesh triangle takes.
+    pub fn triangleBytes(sh: *const Shading) usize {
+        return @sizeOf(Triangle) + 3 * sh.vertexComponents() * @sizeOf(f32);
+    }
 };
 
 /// Parametric value s in [0, 1] (extended) of the radial shading at (x, y):
@@ -201,8 +215,10 @@ fn nums(doc: *Document, d: *const Dict, key: []const u8, out: []f64) Error!bool 
 }
 
 /// Load a shading dictionary or stream; colours are converted with the
-/// rendering intent `intent`.
-pub fn load(ctx: color.Ctx, o: Object, resources: ?*const Dict, intent: color.Intent) Error!*Shading {
+/// rendering intent `intent`. Mesh triangles take at most `mesh_bytes`
+/// bytes (when given), which is reduced by what they take: the rest of the
+/// mesh is left out.
+pub fn load(ctx: color.Ctx, o: Object, resources: ?*const Dict, intent: color.Intent, mesh_bytes: ?*usize) Error!*Shading {
     const doc = ctx.doc;
     const arena = ctx.arena;
     const v = try doc.resolve(o);
@@ -214,7 +230,7 @@ pub fn load(ctx: color.Ctx, o: Object, resources: ?*const Dict, intent: color.In
     const sh = try arena.create(Shading);
     sh.* = .{ .kind = .axial, .cs = cs, .intent = intent };
     if (d.get("Function")) |fo| {
-        sh.func = function.load(doc, arena, fo) catch |err| switch (err) {
+        sh.func = function.loadCached(doc, arena, fo, ctx.funcs) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidShading,
         };
@@ -263,7 +279,12 @@ pub fn load(ctx: color.Ctx, o: Object, resources: ?*const Dict, intent: color.In
             sh.kind = .mesh;
             const s = v.asStream() orelse return error.InvalidShading;
             const data = doc.decodeStream(s) catch return error.InvalidShading;
-            sh.triangles = try loadMesh(doc, arena, sh, d, @intCast(stype), data);
+            var mesh: Mesh = .{ .gpa = doc.gpa, .sh = sh, .bytes_left = if (mesh_bytes) |b| b.* else std.math.maxInt(usize) };
+            defer mesh.deinit();
+            try loadMesh(doc, arena, &mesh, d, @intCast(stype), data);
+            if (mesh_bytes) |b| b.* = mesh.bytes_left;
+            sh.triangles = try arena.dupe(Triangle, mesh.tris.items);
+            sh.comps = try arena.dupe(f32, mesh.comps.items);
         },
         else => return error.InvalidShading,
     }
@@ -343,8 +364,39 @@ const Vertex = struct {
     c: [color.max_components]f32,
 };
 
-fn loadMesh(doc: *Document, arena: Allocator, sh: *Shading, d: *const Dict, stype: u32, data: []const u8) Error![]Triangle {
-    const ncomp = sh.vertexComponents();
+/// Triangles being read, and their vertex colours (copied to the arena
+/// once complete: growing them there would leave copies behind).
+const Mesh = struct {
+    gpa: Allocator,
+    sh: *const Shading,
+    tris: std.ArrayList(Triangle) = .empty,
+    comps: std.ArrayList(f32) = .empty,
+    bytes_left: usize,
+
+    fn deinit(m: *Mesh) void {
+        m.tris.deinit(m.gpa);
+        m.comps.deinit(m.gpa);
+    }
+
+    /// Add a triangle; false once the mesh is full (max_triangles or the
+    /// memory allowed).
+    fn add(m: *Mesh, v: [3]Vertex) Allocator.Error!bool {
+        const cost = m.sh.triangleBytes();
+        if (m.tris.items.len >= max_triangles or m.bytes_left < cost) return false;
+        m.bytes_left -= cost;
+        const n = m.sh.vertexComponents();
+        try m.tris.append(m.gpa, .{ .p = .{ v[0].p, v[1].p, v[2].p }, .c = @intCast(m.comps.items.len) });
+        for (v) |vx| try m.comps.appendSlice(m.gpa, vx.c[0..n]);
+        return true;
+    }
+
+    fn full(m: *const Mesh) bool {
+        return m.tris.items.len >= max_triangles or m.bytes_left < m.sh.triangleBytes();
+    }
+};
+
+fn loadMesh(doc: *Document, arena: Allocator, mesh: *Mesh, d: *const Dict, stype: u32, data: []const u8) Error!void {
+    const ncomp = mesh.sh.vertexComponents();
     const bpcoord: u32 = @intCast(std.math.clamp((try doc.getInt(d, "BitsPerCoordinate")) orelse 0, 0, 32));
     const bpcomp: u32 = @intCast(std.math.clamp((try doc.getInt(d, "BitsPerComponent")) orelse 0, 0, 16));
     const bpflag: u32 = @intCast(std.math.clamp((try doc.getInt(d, "BitsPerFlag")) orelse 8, 0, 8));
@@ -354,13 +406,12 @@ fn loadMesh(doc: *Document, arena: Allocator, sh: *Shading, d: *const Dict, styp
     for (dec_arr.items, 0..) |it, i| decode[i] = (try doc.resolve(it)).asNumber() orelse 0;
     if (decode.len < 4 + 2 * ncomp) return error.InvalidShading;
     const mp: MeshParams = .{ .bpcoord = bpcoord, .bpcomp = bpcomp, .bpflag = bpflag, .decode = decode, .ncomp = ncomp };
-    var tris: std.ArrayList(Triangle) = .empty;
     var r: BitReader = .{ .data = data };
     switch (stype) {
         4 => {
             var verts: [3]Vertex = undefined;
             var have: usize = 0;
-            while (tris.items.len < max_triangles) {
+            while (!mesh.full()) {
                 const flag = r.read(bpflag) orelse break;
                 var vx: Vertex = undefined;
                 vx.p.x = mp.readCoord(&r, 0) orelse break;
@@ -370,13 +421,13 @@ fn loadMesh(doc: *Document, arena: Allocator, sh: *Shading, d: *const Dict, styp
                 if (have == 3 and flag != 0) {
                     // Continue a strip (flag 1: vb vc new) or fan (flag 2: va vc new).
                     verts = if (flag == 1) .{ verts[1], verts[2], vx } else .{ verts[0], verts[2], vx };
-                    try tris.append(arena, tri(verts));
+                    _ = try mesh.add(verts);
                     continue;
                 }
                 if (have == 3) have = 0;
                 verts[have] = vx;
                 have += 1;
-                if (have == 3) try tris.append(arena, tri(verts));
+                if (have == 3) _ = try mesh.add(verts);
             }
         },
         5 => {
@@ -385,7 +436,7 @@ fn loadMesh(doc: *Document, arena: Allocator, sh: *Shading, d: *const Dict, styp
             const per_row: usize = @intCast(per_row_i);
             var prev: std.ArrayList(Vertex) = .empty;
             var cur: std.ArrayList(Vertex) = .empty;
-            outer: while (tris.items.len < max_triangles) {
+            outer: while (!mesh.full()) {
                 cur.clearRetainingCapacity();
                 for (0..per_row) |_| {
                     var vx: Vertex = undefined;
@@ -396,8 +447,8 @@ fn loadMesh(doc: *Document, arena: Allocator, sh: *Shading, d: *const Dict, styp
                 }
                 if (prev.items.len == per_row) {
                     for (0..per_row - 1) |i| {
-                        try tris.append(arena, tri(.{ prev.items[i], prev.items[i + 1], cur.items[i] }));
-                        try tris.append(arena, tri(.{ prev.items[i + 1], cur.items[i + 1], cur.items[i] }));
+                        if (!try mesh.add(.{ prev.items[i], prev.items[i + 1], cur.items[i] })) break :outer;
+                        if (!try mesh.add(.{ prev.items[i + 1], cur.items[i + 1], cur.items[i] })) break :outer;
                     }
                 }
                 std.mem.swap(std.ArrayList(Vertex), &prev, &cur);
@@ -408,7 +459,7 @@ fn loadMesh(doc: *Document, arena: Allocator, sh: *Shading, d: *const Dict, styp
             var prev_pts: [16]geom.Point = undefined;
             var prev_cols: [4][color.max_components]f32 = undefined;
             var have_prev = false;
-            while (tris.items.len < max_triangles) {
+            while (!mesh.full()) {
                 const flag = r.read(bpflag) orelse break;
                 var pts: [16]geom.Point = undefined;
                 var cols: [4][color.max_components]f32 = undefined;
@@ -463,21 +514,16 @@ fn loadMesh(doc: *Document, arena: Allocator, sh: *Shading, d: *const Dict, styp
                 prev_pts = pts;
                 prev_cols = cols;
                 have_prev = true;
-                try patchTriangles(arena, &tris, pts, cols, stype == 7, ncomp);
+                try patchTriangles(mesh, pts, cols, stype == 7, ncomp);
             }
         },
         else => {},
     }
-    return tris.toOwnedSlice(arena);
-}
-
-fn tri(v: [3]Vertex) Triangle {
-    return .{ .p = .{ v[0].p, v[1].p, v[2].p }, .c = .{ v[0].c, v[1].c, v[2].c } };
 }
 
 /// Subdivide a Coons (12 points) or tensor (16 points) patch into a grid
 /// of triangles. Colours are bilinear over the corners c00, c03, c33, c30.
-fn patchTriangles(arena: Allocator, tris: *std.ArrayList(Triangle), pts: [16]geom.Point, cols: [4][color.max_components]f32, tensor: bool, ncomp: usize) Error!void {
+fn patchTriangles(mesh: *Mesh, pts: [16]geom.Point, cols: [4][color.max_components]f32, tensor: bool, ncomp: usize) Error!void {
     // Control net P[i][j], i along u (0..3), j along v.
     var p: [4][4]geom.Point = undefined;
     p[0][0] = pts[0];
@@ -539,8 +585,8 @@ fn patchTriangles(arena: Allocator, tris: *std.ArrayList(Triangle), pts: [16]geo
         }
     }
     for (0..n) |ui| for (0..n) |vi| {
-        try tris.append(arena, tri(.{ grid[ui][vi], grid[ui + 1][vi], grid[ui][vi + 1] }));
-        try tris.append(arena, tri(.{ grid[ui + 1][vi], grid[ui + 1][vi + 1], grid[ui][vi + 1] }));
+        if (!try mesh.add(.{ grid[ui][vi], grid[ui + 1][vi], grid[ui][vi + 1] })) return;
+        if (!try mesh.add(.{ grid[ui + 1][vi], grid[ui + 1][vi + 1], grid[ui][vi + 1] })) return;
     };
 }
 
@@ -561,4 +607,40 @@ test "radial parameter" {
     // Circles of radius 1 centred at (10s, 0): the largest s covering the point.
     try t.expectApproxEqAbs(0.5 + @sqrt(0.75) / 10.0, radialParam(c2, .{ false, false }, 5, 0.5).?, 1e-9);
     try t.expect(radialParam(c2, .{ false, false }, 5, 3) == null);
+}
+
+test "mesh triangles take the memory they are given at most" {
+    const gpa = std.testing.allocator;
+    // A free-form mesh: a triangle, then strip vertices (4 bytes each).
+    var data: std.ArrayList(u8) = .empty;
+    defer data.deinit(gpa);
+    try data.appendSlice(gpa, &.{ 0, 0, 0, 0, 0, 255, 0, 128, 0, 0, 255, 255 });
+    for (0..10_000) |_| try data.appendSlice(gpa, &.{ 1, 255, 255, 0 });
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "%PDF-1.7\n");
+    const off1 = buf.items.len;
+    try buf.appendSlice(gpa, "1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n");
+    const off2 = buf.items.len;
+    try buf.appendSlice(gpa, "2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n");
+    const off3 = buf.items.len;
+    try buf.print(gpa, "3 0 obj\n<</ShadingType 4/ColorSpace/DeviceGray/BitsPerCoordinate 8/BitsPerComponent 8/BitsPerFlag 8/Decode[0 200 0 200 0 1]/Length {d}>>\nstream\n", .{data.items.len});
+    try buf.appendSlice(gpa, data.items);
+    try buf.appendSlice(gpa, "\nendstream\nendobj\n");
+    const xref = buf.items.len;
+    try buf.print(gpa, "xref\n0 4\n0000000000 65535 f \n{d:0>10} 00000 n \n{d:0>10} 00000 n \n{d:0>10} 00000 n \ntrailer\n<</Size 4/Root 1 0 R>>\nstartxref\n{d}\n%%EOF\n", .{ off1, off2, off3, xref });
+    const doc = try Document.open(gpa, buf.items, .{});
+    defer doc.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const ctx: color.Ctx = .{ .doc = doc, .arena = arena.allocator() };
+    const all = try load(ctx, .{ .ref = .{ .num = 3 } }, null, .relative, null);
+    try std.testing.expectEqual(@as(usize, 10_001), all.triangles.len);
+    // One colour value per vertex is kept, not max_components of them.
+    try std.testing.expectEqual(@as(usize, 3 * 10_001), all.comps.len);
+    try std.testing.expectEqual(@as(f32, 1), all.vertex(&all.triangles[0], 2)[0]);
+    var left: usize = 100 * all.triangleBytes() + 5;
+    const some = try load(ctx, .{ .ref = .{ .num = 3 } }, null, .relative, &left);
+    try std.testing.expectEqual(@as(usize, 100), some.triangles.len);
+    try std.testing.expectEqual(@as(usize, 5), left);
 }

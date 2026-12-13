@@ -315,6 +315,10 @@ fn skipSubBlocks(b: []const u8, start: usize) usize {
     return b.len;
 }
 
+/// Pixels of a GIF's logical screen that its first frame may leave
+/// uncovered (16 MiB of indexes).
+const max_gif_margin: u64 = 1 << 24;
+
 fn decodeGif(a: Allocator, b: []const u8) Error!Decoded {
     if (b.len < 13) return error.InvalidImage;
     var sw: u32 = le16(b, 6).?;
@@ -383,11 +387,19 @@ fn decodeGif(a: Allocator, b: []const u8) Error!Decoded {
                 const npix = @as(usize, fw) * fh;
                 if (npix > max_pixels) return error.ImageTooLarge;
                 if (npix > b.len * 11000 + (1 << 20)) return error.InvalidImage;
+                // The screen around the frame is one colour, which takes no
+                // data: a screen far larger than the frame is cut down to it.
+                var at: [2]u32 = .{ fx, fy };
+                if (@as(u64, sw) * sh > npix + max_gif_margin) {
+                    sw = fw;
+                    sh = fh;
+                    at = .{ 0, 0 };
+                }
                 const frame = try a.alloc(u8, npix);
                 // Pixels the data stops short of are transparent (or entry 0).
                 @memset(frame, transparent orelse 0);
                 _ = lzwDecode(lzw.items, frame, .{ .min_bits = @intCast(min_bits), .lsb_first = true, .early_change = false });
-                return gifRaster(a, frame, .{ .x = fx, .y = fy, .w = fw, .h = fh, .interlaced = fflags & 0x40 != 0 }, sw, sh, table, transparent, bg);
+                return gifRaster(a, frame, .{ .x = at[0], .y = at[1], .w = fw, .h = fh, .interlaced = fflags & 0x40 != 0 }, sw, sh, table, transparent, bg);
             },
             0x3B => break,
             else => break,
@@ -572,15 +584,18 @@ fn decodeBmp(a: Allocator, b: []const u8) Error!Decoded {
             pal[i * 3 + 1] = e[1];
             pal[i * 3 + 2] = e[0];
         }
+        // The data must be able to fill the image before it is allocated.
+        const rle = comp == 1 or comp == 2;
+        const stride = (wz * bpp + 31) / 32 * 4;
+        const last = (wz * bpp + 7) / 8;
+        if (rle) {
+            if (wz * hz > pixels.len * 16_000 + (1 << 20)) return error.InvalidImage;
+        } else if (pixels.len < stride * (hz - 1) + last) return error.InvalidImage;
         const idx = try a.alloc(u8, wz * hz);
         @memset(idx, 0);
-        if (comp == 1 or comp == 2) {
-            if (wz * hz > pixels.len * 16_000 + (1 << 20)) return error.InvalidImage;
+        if (rle) {
             bmpRle(pixels, idx, wz, hz, comp == 2);
         } else {
-            const stride = (wz * bpp + 31) / 32 * 4;
-            const last = (wz * bpp + 7) / 8;
-            if (pixels.len < stride * (hz - 1) + last) return error.InvalidImage;
             const bits: u8 = @intCast(bpp);
             for (0..hz) |r| {
                 const row = pixels[r * stride ..][0..last];
@@ -1012,6 +1027,10 @@ fn copyBits(dst: []u8, at: usize, src: []const u8, n: usize) void {
     }
 }
 
+/// Bytes of strips or tiles a TIFF may have decoded beyond 16 times its
+/// size, when they overlap.
+const max_chunk_reads: u64 = 64 << 20;
+
 fn decodeTiff(a: Allocator, b: []const u8) Error!Decoded {
     var t: Tiff = .{ .b = b, .endian = if (b[0] == 'I') .little else .big, .big = false };
     const version = t.int(u16, 2).?;
@@ -1095,6 +1114,12 @@ fn decodeTiff(a: Allocator, b: []const u8) Error!Decoded {
         c.* = b[@intCast(off)..][0..@intCast(@min(len, b.len - off))];
         total += c.len;
     }
+    // Chunks may share bytes (all of them may point at the same data).
+    // Each is decoded on its own, so what they add up to is read, and
+    // bounded; but the data they hold together, which the expansion
+    // checks below count, is no more than the file.
+    if (total > @as(u64, b.len) * 16 + max_chunk_reads) return error.InvalidImage;
+    total = @min(total, b.len);
     // FillOrder 2 reverses the bits of each byte, except (as in libtiff)
     // of JPEG data.
     if (l.fill_reversed and compression != .jpeg) for (chunks) |*c| {
@@ -1276,8 +1301,11 @@ fn adobeRgb(a: Allocator, jpg: []const u8) Error!?[]const u8 {
 
 fn jpegChunk(a: Allocator, data: []const u8, tables: ?[]const u8, photometric: u64, color: usize, l: Layout, dst: []u8, full_row: usize, x0: usize, y0: usize, cw: usize, rows: usize) Error!void {
     const merged = try mergeTables(a, tables, data);
-    // A strip or tile's JPEG is no larger than the strip or tile.
-    var im = jpeg.decode(a, merged, .{ .max_pixels = @max(1, @as(u64, l.cw) * l.ch), .color_transform = if (photometric == 2) 0 else if (photometric == 6) 1 else null }) catch |e| switch (e) {
+    // A strip or tile's JPEG is no larger than the strip or tile, nor than
+    // its data can fill (as for the whole image, maxRatio).
+    const fill = (@as(u64, data.len) *| maxRatio(.jpeg)) / @max(1, l.spp) + (1 << 20);
+    const max_px = @max(1, @min(@as(u64, l.cw) * l.ch, fill));
+    var im = jpeg.decode(a, merged, .{ .max_pixels = max_px, .color_transform = if (photometric == 2) 0 else if (photometric == 6) 1 else null }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return,
     };
@@ -1444,8 +1472,9 @@ fn tiffPalette(a: Allocator, t: *const Tiff, bps: u8) Error![]const u8 {
     const f = t.fields.get(Tag.color_map) orelse return error.InvalidImage;
     if (f.count < n * 3) return error.InvalidImage;
     for (0..n) |i| for (0..3) |c| {
+        // The values are SHORTs; a file may store them as LONG or LONG8.
         const v = t.valueOf(f, c * n + i) orelse 0;
-        pal[i * 3 + c] = @intCast(v >> 8);
+        pal[i * 3 + c] = @intCast(@min(v, 0xFFFF) >> 8);
     };
     return pal;
 }
@@ -1589,6 +1618,211 @@ test "frames and tiles larger than their data are rejected before allocating" {
         "\x45\x01\x04\x00\x01\x00\x00\x00\x0a\x00\x00\x00";
     @memcpy(tif[0..head.len], head);
     try testing.expectError(error.InvalidImage, decode(a, &tif));
+}
+
+/// For tests: an allocator that refuses any single allocation over `max`
+/// bytes, to check that a decoder rejects a file before allocating what
+/// its header asks for.
+pub const TestRefuseBig = struct {
+    child: Allocator,
+    max: usize,
+
+    pub fn allocator(r: *TestRefuseBig) Allocator {
+        return .{ .ptr = r, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const r: *TestRefuseBig = @ptrCast(@alignCast(ctx));
+        if (len > r.max) return null;
+        return r.child.rawAlloc(len, al, ra);
+    }
+
+    fn resize(ctx: *anyopaque, mem: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const r: *TestRefuseBig = @ptrCast(@alignCast(ctx));
+        return new_len <= r.max and r.child.rawResize(mem, al, new_len, ra);
+    }
+
+    fn remap(ctx: *anyopaque, mem: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const r: *TestRefuseBig = @ptrCast(@alignCast(ctx));
+        if (new_len > r.max) return null;
+        return r.child.rawRemap(mem, al, new_len, ra);
+    }
+
+    fn free(ctx: *anyopaque, mem: []u8, al: std.mem.Alignment, ra: usize) void {
+        const r: *TestRefuseBig = @ptrCast(@alignCast(ctx));
+        r.child.rawFree(mem, al, ra);
+    }
+};
+
+const TestEntry = struct { tag: u16, typ: u16, count: u32, value: u32 = 0, data: []const u8 = &.{} };
+
+/// A little-endian TIFF: `pixels` at offset 8, then IFD0 with `entries`
+/// (in tag order), then the values of the entries that give `data`.
+fn testTiff(a: Allocator, pixels: []const u8, entries: []const TestEntry) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const put = struct {
+        fn f(al: Allocator, o: *std.ArrayList(u8), comptime T: type, v: T) !void {
+            var buf: [@sizeOf(T)]u8 = undefined;
+            std.mem.writeInt(T, &buf, v, .little);
+            try o.appendSlice(al, &buf);
+        }
+    }.f;
+    const ifd: u32 = @intCast(8 + pixels.len + pixels.len % 2);
+    try out.appendSlice(a, "II*\x00");
+    try put(a, &out, u32, ifd);
+    try out.appendSlice(a, pixels);
+    if (pixels.len % 2 != 0) try out.append(a, 0);
+    try put(a, &out, u16, @intCast(entries.len));
+    var extra: u32 = @intCast(ifd + 2 + 12 * entries.len + 4);
+    for (entries) |e| {
+        try put(a, &out, u16, e.tag);
+        try put(a, &out, u16, e.typ);
+        try put(a, &out, u32, e.count);
+        if (e.data.len > 0) {
+            try put(a, &out, u32, extra);
+            extra += @intCast(e.data.len);
+        } else try put(a, &out, u32, e.value);
+    }
+    try put(a, &out, u32, 0);
+    for (entries) |e| try out.appendSlice(a, e.data);
+    return out.toOwnedSlice(a);
+}
+
+test "TIFF ColorMap stored as LONG or LONG8" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A 2x1 8-bit palette image whose ColorMap holds values past 16 bits
+    // (the @intCast of the high byte used to panic).
+    for ([_]u16{ 4, 16 }) |typ| {
+        const size: usize = if (typ == 4) 4 else 8;
+        const map = try a.alloc(u8, 768 * size);
+        @memset(map, 0);
+        const put = struct {
+            fn f(m: []u8, sz: usize, i: usize, v: u64) void {
+                if (sz == 4) std.mem.writeInt(u32, m[i * 4 ..][0..4], @intCast(v), .little) else std.mem.writeInt(u64, m[i * 8 ..][0..8], v, .little);
+            }
+        }.f;
+        put(map, size, 0, 0x12345678); // red of entry 0
+        put(map, size, 1, 0xFFFF); // red of entry 1
+        put(map, size, 512 + 1, 0x8000); // blue of entry 1
+        const tif = try testTiff(a, "\x00\x01", &.{
+            .{ .tag = Tag.width, .typ = 3, .count = 1, .value = 2 },
+            .{ .tag = Tag.height, .typ = 3, .count = 1, .value = 1 },
+            .{ .tag = Tag.bits, .typ = 3, .count = 1, .value = 8 },
+            .{ .tag = Tag.compression, .typ = 3, .count = 1, .value = 1 },
+            .{ .tag = Tag.photometric, .typ = 3, .count = 1, .value = 3 },
+            .{ .tag = Tag.strip_offsets, .typ = 4, .count = 1, .value = 8 },
+            .{ .tag = Tag.samples, .typ = 3, .count = 1, .value = 1 },
+            .{ .tag = Tag.rows_per_strip, .typ = 3, .count = 1, .value = 1 },
+            .{ .tag = Tag.strip_counts, .typ = 4, .count = 1, .value = 2 },
+            .{ .tag = Tag.color_map, .typ = typ, .count = 768, .data = map },
+        });
+        const r = (try decode(a, tif)).image.raster;
+        try testing.expectEqual(Space.indexed, r.space);
+        try testing.expectEqualSlices(u8, &.{ 0xFF, 0, 0, 0xFF, 0, 0x80 }, r.palette[0..6]);
+    }
+}
+
+test "overlapping TIFF strips count once" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `strips` Deflate strips of 16384 one-byte pixels, all pointing at the
+    // same `blob` bytes. Added up they could expand to the image, but the
+    // file cannot: the header is bogus.
+    const cases = [_]struct { strips: u32, blob: usize }{
+        // 8 MiB of pixels from a 6 KiB file (it used to be decoded).
+        .{ .strips = 512, .blob = 2048 },
+        // 4096 strips reading 17000 bytes each: 70 MB of reads.
+        .{ .strips = 4096, .blob = 17000 },
+    };
+    for (cases) |c| {
+        const blob = try a.alloc(u8, c.blob);
+        @memset(blob, 0);
+        const offsets = try a.alloc(u8, c.strips * 4);
+        const counts = try a.alloc(u8, c.strips * 4);
+        for (0..c.strips) |i| {
+            std.mem.writeInt(u32, offsets[i * 4 ..][0..4], 8, .little);
+            std.mem.writeInt(u32, counts[i * 4 ..][0..4], @intCast(c.blob), .little);
+        }
+        const tif = try testTiff(a, blob, &.{
+            .{ .tag = Tag.width, .typ = 4, .count = 1, .value = 16384 },
+            .{ .tag = Tag.height, .typ = 4, .count = 1, .value = c.strips },
+            .{ .tag = Tag.bits, .typ = 3, .count = 1, .value = 8 },
+            .{ .tag = Tag.compression, .typ = 3, .count = 1, .value = 8 },
+            .{ .tag = Tag.photometric, .typ = 3, .count = 1, .value = 1 },
+            .{ .tag = Tag.strip_offsets, .typ = 4, .count = c.strips, .data = offsets },
+            .{ .tag = Tag.samples, .typ = 3, .count = 1, .value = 1 },
+            .{ .tag = Tag.rows_per_strip, .typ = 3, .count = 1, .value = 1 },
+            .{ .tag = Tag.strip_counts, .typ = 4, .count = c.strips, .data = counts },
+        });
+        try testing.expectError(error.InvalidImage, decode(a, tif));
+    }
+}
+
+test "headers the data cannot fill are rejected before allocating" {
+    var refuse: TestRefuseBig = .{ .child = testing.allocator, .max = 1 << 20 };
+    var arena: std.heap.ArenaAllocator = .init(refuse.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A 16384x16384 8-bit BMP with its palette and no pixels: it used to
+    // allocate 256 MiB of indexes first.
+    var bmp: [14 + 40 + 1024]u8 = @splat(0);
+    @memcpy(bmp[0..2], "BM");
+    std.mem.writeInt(u32, bmp[10..14], bmp.len, .little);
+    std.mem.writeInt(u32, bmp[14..18], 40, .little);
+    std.mem.writeInt(i32, bmp[18..22], 16384, .little);
+    std.mem.writeInt(i32, bmp[22..26], 16384, .little);
+    std.mem.writeInt(u16, bmp[26..28], 1, .little);
+    std.mem.writeInt(u16, bmp[28..30], 8, .little);
+    try testing.expectError(error.InvalidImage, decode(a, &bmp));
+    // The same as BI_RLE8 with two bytes of data.
+    var rle: [bmp.len + 2]u8 = undefined;
+    @memcpy(rle[0..bmp.len], &bmp);
+    rle[bmp.len] = 0;
+    rle[bmp.len + 1] = 1;
+    std.mem.writeInt(u32, rle[30..34], 1, .little);
+    try testing.expectError(error.InvalidImage, decode(a, &rle));
+
+    // A GIF whose 1x1 frame sits on a 16000x16000 screen (with enough
+    // file to pass the data check): the screen is cut down to the frame.
+    var gif: std.ArrayList(u8) = .empty;
+    try gif.appendSlice(a, "GIF89a\x80\x3e\x80\x3e\x80\x00\x00" ++ "\x00\x00\x00\xff\xff\xff");
+    try gif.appendSlice(a, "\x21\xfe");
+    for (0..100) |_| {
+        try gif.append(a, 255);
+        try gif.appendNTimes(a, 'x', 255);
+    }
+    try gif.append(a, 0);
+    try gif.appendSlice(a, ",\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x4c\x01\x00;");
+    const r = (try decode(a, gif.items)).image.raster;
+    try testing.expectEqual(@as(u32, 1), r.width);
+    try testing.expectEqual(@as(u32, 1), r.height);
+}
+
+test "a TIFF's JPEG tile is no larger than its data can fill" {
+    var refuse: TestRefuseBig = .{ .child = testing.allocator, .max = 16 << 20 };
+    var arena: std.heap.ArenaAllocator = .init(refuse.allocator());
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A 1x1 image in a 65535x4096 tile whose JPEG (a frame header and no
+    // data) declares the whole tile: 256 MiB were allocated for it.
+    const jpg = "\xff\xd8\xff\xc0\x00\x0b\x08\x10\x00\xff\xff\x01\x01\x11\x00\xff\xd9";
+    const tif = try testTiff(a, jpg, &.{
+        .{ .tag = Tag.width, .typ = 3, .count = 1, .value = 1 },
+        .{ .tag = Tag.height, .typ = 3, .count = 1, .value = 1 },
+        .{ .tag = Tag.bits, .typ = 3, .count = 1, .value = 8 },
+        .{ .tag = Tag.compression, .typ = 3, .count = 1, .value = 7 },
+        .{ .tag = Tag.photometric, .typ = 3, .count = 1, .value = 1 },
+        .{ .tag = Tag.samples, .typ = 3, .count = 1, .value = 1 },
+        .{ .tag = Tag.tile_width, .typ = 4, .count = 1, .value = 65535 },
+        .{ .tag = Tag.tile_length, .typ = 4, .count = 1, .value = 4096 },
+        .{ .tag = Tag.tile_offsets, .typ = 4, .count = 1, .value = 8 },
+        .{ .tag = Tag.tile_counts, .typ = 4, .count = 1, .value = jpg.len },
+    });
+    const r = (try decode(a, tif)).image.raster;
+    try testing.expectEqual(@as(u32, 1), r.width);
 }
 
 const fixture_dir = "tests/fixtures/images/raster";

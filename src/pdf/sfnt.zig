@@ -95,7 +95,8 @@ pub const Cmap = struct {
                     } else if (code > end) {
                         lo = mid + 1;
                     } else {
-                        const gid = (be32(d, g + 8) orelse return 0) + (code - start);
+                        // A u32 sum could overflow: glyph ids past 0xFFFF are unmapped.
+                        const gid = @as(u64, be32(d, g + 8) orelse return 0) + (code - start);
                         return std.math.cast(u16, gid) orelse 0;
                     }
                 }
@@ -163,10 +164,14 @@ pub const Cmap = struct {
                     if (end < start or end > 0x10FFFF) continue;
                     if (end - start >= budget) return;
                     budget -= end - start + 1;
+                    // Glyph ids past 0xFFFF are unmapped (and their u32 sum
+                    // could overflow).
+                    if (gid > 0xFFFF) continue;
                     var code = start;
                     while (code <= end) : (code += 1) {
-                        const v = gid + (code - start);
-                        if (v != 0 and v <= 0xFFFF) f(ctx, code, @intCast(v));
+                        const v = @as(u64, gid) + (code - start);
+                        if (v > 0xFFFF) break;
+                        if (v != 0) f(ctx, code, @intCast(v));
                     }
                 }
             },
@@ -431,6 +436,29 @@ test "overlapping format 4 segments" {
     const map = (try glyphUnicode(a, font)).?;
     defer a.free(map);
     try testing.expectEqual(@as(u21, 'A'), map['A']);
+}
+
+test "format 12 glyph ids near the 32-bit limit" {
+    const a = testing.allocator;
+    // U+0041-0043 -> glyph 0xFFFFFFFF (+1, +2 overflow a u32), and
+    // U+0100-0102 -> glyph 0xFFFE (+2 is past 0xFFFF).
+    const f12 = [_]u8{
+        0, 12, 0, 0, 0, 0, 0, 40, 0, 0, 0, 0, 0, 0, 0, 2, //
+        0, 0, 0, 0x41, 0, 0, 0, 0x43, 0xFF, 0xFF, 0xFF, 0xFF, //
+        0, 0, 1, 0,    0, 0, 1, 2,    0,    0,    0xFF, 0xFE,
+    };
+    const font = try testFont(a, &.{.{ 3, 10, &f12 }});
+    defer a.free(font);
+    const c = Cmap.find(table(font, "cmap").?, 3, 10).?;
+    try testing.expectEqual(@as(u16, 0), c.glyph(0x42));
+    try testing.expectEqual(@as(u16, 0), c.glyph(0x43));
+    try testing.expectEqual(@as(u16, 0xFFFF), c.glyph(0x101));
+    try testing.expectEqual(@as(u16, 0), c.glyph(0x102));
+    const map = (try glyphUnicode(a, font)).?;
+    defer a.free(map);
+    try testing.expectEqual(@as(usize, 0x10000), map.len);
+    try testing.expectEqual(@as(u21, 0x100), map[0xFFFE]);
+    try testing.expectEqual(@as(u21, 0x101), map[0xFFFF]);
 }
 
 test "CFF ROS" {

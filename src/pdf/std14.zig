@@ -25,9 +25,10 @@ pub const Metrics = struct {
         return m == &symbol or m == &zapfdingbats;
     }
 
-    /// Width of `bytes` (already encoded) in 1/1000 em.
-    pub fn textWidth(m: *const Metrics, bytes: []const u8) u32 {
-        var total: u32 = 0;
+    /// Width of `bytes` (already encoded) in 1/1000 em; a u64, as a u32
+    /// sum overflows past a few million characters.
+    pub fn textWidth(m: *const Metrics, bytes: []const u8) u64 {
+        var total: u64 = 0;
         for (bytes) |b| total += m.widths[b];
         return total;
     }
@@ -640,7 +641,7 @@ test "std14 lookup and widths" {
     try std.testing.expect(lookup("ZaDb") == &zapfdingbats);
     try std.testing.expect(lookup("Wingdings-Regular") == null);
     try std.testing.expectEqual(@as(i16, 718), helvetica.ascent);
-    try std.testing.expectEqual(@as(u32, 667 + 556), helvetica.textWidth("Ab"));
+    try std.testing.expectEqual(@as(u64, 667 + 556), helvetica.textWidth("Ab"));
 }
 
 test "encodeWinAnsi" {

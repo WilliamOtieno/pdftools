@@ -196,7 +196,7 @@ fn decodeImpl(ctx: Ctx, d: *const Dict, raw: []const u8, target: [2]f64, depth: 
             },
             .ccitt => {
                 const p = codec.parms;
-                var params: ccitt.Params = .{ .columns = width, .rows = height };
+                var params: ccitt.Params = .{ .columns = width, .rows = height, .max_pixels = ctx.max_pixels };
                 if (p) |pd| {
                     if (pd.getInt("K")) |k| params.k = @intCast(std.math.clamp(k, -1, 1 << 20));
                     if (pd.getInt("Columns")) |c| params.columns = @intCast(std.math.clamp(c, 1, 1 << 20));
@@ -209,7 +209,8 @@ fn decodeImpl(ctx: Ctx, d: *const Dict, raw: []const u8, target: [2]f64, depth: 
                 if (params.rows == 0) params.rows = height;
                 const out = ccitt.decode(ctx.gpa, data, params) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    else => return error.InvalidImage,
+                    error.ImageTooLarge => return error.ImageTooLarge,
+                    error.InvalidData => return error.InvalidImage,
                 };
                 owned = out.data;
                 if (params.columns != width) {
