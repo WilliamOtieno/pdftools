@@ -17,6 +17,10 @@ hybrid=$fx/xfa/hybrid.pdf
 dynamic=$fx/xfa/dynamic.pdf
 scripted=$fx/xfa/scripted.pdf
 scripted_hybrid=$fx/xfa/scripted-hybrid.pdf
+invoice=$fx/acroform/invoice.pdf
+formats=$fx/acroform/formats.pdf
+calc_order=$fx/acroform/order.pdf
+events=$fx/acroform/events.pdf
 sign=$fx/sign
 # Fixture keys are stored as "TESTING KEY" PEM blocks (tests/fixtures/sign/make.sh).
 testkey() { sed 's/TESTING KEY-----/PRIVATE KEY-----/' "$sign/$1" > "$out/$1" && echo "$out/$1"; }
@@ -122,6 +126,56 @@ printf '{"form1[0].Page1[0].Qty1[0]": "2", "form1[0].Page1[0].Price1[0]": "10.25
 "$bin" fill "$scripted_hybrid" "$out/hyb.json" -o "$out/scripted_hybrid.pdf" 2> /dev/null
 total=$("$bin" fields "$out/scripted_hybrid.pdf" | tr -d '\r' | awk '/^FieldName: form1\[0\].Page1\[0\].Total\[0\]$/ { f = 1 } f && /^FieldValue:/ { print; exit }')
 expect "fill (hybrid XFA scripts)" "FieldValue: 25" "$total"
+
+# AcroForm JavaScript: calculations in /CO order, formats, keystroke and
+# validate scripts, and the actions that are never performed.
+printf '{"qty1": "3", "price1": "12.5", "qty2": "2", "price2": "1,000.25"}' > "$out/invoice.json"
+"$bin" fill "$invoice" "$out/invoice.json" -o "$out/invoice_filled.pdf" 2> "$out/invoice.err"
+invoice_fields=$("$bin" fields "$out/invoice_filled.pdf" | tr -d '\r')
+grep -q 'FieldValue: 2364.08' <<< "$invoice_fields" || fail "fill: AcroForm total not calculated"
+grep -q 'FieldValue: 1000.25' <<< "$invoice_fields" || fail "fill: AcroForm keystroke script did not read the price"
+"$bin" flatten "$out/invoice_filled.pdf" -o "$out/invoice_flat.pdf"
+grep -qF "Total \$2,364.08" <<< "$("$bin" text "$out/invoice_flat.pdf")" || fail "fill: AcroForm format not drawn"
+grep -q 'scripts set 5 field(s)' "$out/invoice.err" || fail "fill: AcroForm script notes missing"
+echo "ok   fill (AcroForm calculations and formats)"
+
+printf '{"a": "5"}' > "$out/calc_order.json"
+"$bin" fill "$calc_order" "$out/calc_order.json" -o "$out/calc_order.pdf" 2> /dev/null
+expect "fill (AcroForm calculation order)" "5 11 10 110" "$("$bin" fields "$out/calc_order.pdf" | tr -d '\r' | sed -n 's/^FieldValue: //p' | tr '\n' ' ' | sed 's/ $//')"
+"$bin" fill "$calc_order" "$out/calc_order.json" --no-scripts -o "$out/calc_order_plain.pdf" 2> "$out/calc_order_plain.err"
+expect "fill --no-scripts (AcroForm)" "5" "$("$bin" fields "$out/calc_order_plain.pdf" | tr -d '\r' | sed -n 's/^FieldValue: //p' | tr '\n' ' ' | sed 's/ $//')"
+[ ! -s "$out/calc_order_plain.err" ] || fail "fill --no-scripts: AcroForm notes printed"
+
+printf '{"date": "3/5/2024", "phone": "5551234567", "rate": "0.075", "age": "130", "code": "abc", "agree": true}' > "$out/formats.json"
+"$bin" fill "$formats" "$out/formats.json" -o "$out/formats_filled.pdf" 2> "$out/formats.err"
+grep -q "warning: age: '130' was rejected by its validate script (Invalid value: must be greater than or equal to 0 and less than or equal to 120.)" "$out/formats.err" || fail "fill: AcroForm validate rejection not reported"
+grep -q "warning: code: 'abc' was rejected by its keystroke script (Use capital letters only.)" "$out/formats.err" || fail "fill: AcroForm keystroke rejection not reported"
+grep -q "submitForm (https://example.com/submit) was not performed" "$out/formats.err" || fail "fill: submitForm not reported"
+"$bin" flatten "$out/formats_filled.pdf" -o "$out/formats_flat.pdf"
+formats_text=$("$bin" text "$out/formats_flat.pdf" | tr -d '\r')
+grep -q '(555) 123-4567' <<< "$formats_text" || fail "fill: AFSpecial_Format not drawn"
+grep -q 'Rate 7.5%' <<< "$formats_text" || fail "fill: AFPercent_Format not drawn"
+grep -q 'Agreement agreed' <<< "$formats_text" || fail "fill: check box mouse-up script not run"
+if grep -q 'FieldValue: 130' <<< "$("$bin" fields "$out/formats_filled.pdf")"; then fail "fill: rejected value set"; fi
+echo "ok   fill (AcroForm keystroke and validate scripts)"
+
+"$bin" "$calc_order" fill_form "$out/calc_order.json" output "$out/calc_order_pdftk.pdf"
+expect "pdftk fill_form (AcroForm scripts)" "5 11 10 110" "$("$bin" fields "$out/calc_order_pdftk.pdf" | tr -d '\r' | sed -n 's/^FieldValue: //p' | tr '\n' ' ' | sed 's/ $//')"
+
+# A fill is not interactive: an alert's answer is its first button (Yes),
+# or the one --answers gives; scripts see the file's name, not its folder.
+mkdir -p "$out/forms dir"
+cp "$events" "$out/forms dir/My Form.pdf"
+printf '{"email": "bob"}' > "$out/events.json"
+"$bin" fill "$out/forms dir/My Form.pdf" "$out/events.json" -o "$out/events_yes.pdf" 2> "$out/events_yes.err"
+grep -q "Keep it? (answered Yes)" "$out/events_yes.err" || fail "fill: alert not answered Yes"
+events_fields=$("$bin" fields "$out/events_yes.pdf" | tr -d '\r')
+grep -q '^FieldValue: bob$' <<< "$events_fields" || fail "fill: value kept with Yes not set"
+grep -q '^FieldValue: My Form.pdf$' <<< "$events_fields" || fail "fill: documentFileName is not the file's name"
+"$bin" fill "$events" "$out/events.json" --answers '["No"]' -o "$out/events_no.pdf" 2> "$out/events_no.err"
+grep -qF "rejected by its validate script ('bob' has no @. Keep it? (answered No))" "$out/events_no.err" || fail "fill --answers: No not taken"
+if grep -q '^FieldValue: bob$' <<< "$("$bin" fields "$out/events_no.pdf" | tr -d '\r')"; then fail "fill --answers: rejected value set"; fi
+echo "ok   fill (AcroForm alerts, --answers, file name)"
 
 # Signatures (made by pyHanko); a changed byte breaks one.
 "$bin" signatures "$sign/pyhanko-two.pdf" --trust "$sign/ca.pem" | tr -d '\r' > "$out/sigs.txt"
@@ -464,6 +518,63 @@ grep -q 'scripts set' <<< "$resp" || fail "serve fill: no script notes"
 curl -sf "$url/api/docs/$id/pdf" -o "$out/served_scripted.pdf"
 grep -q '<Total>10</Total>' <<< "$("$bin" xfa export "$out/served_scripted.pdf")" || fail "serve fill: XFA scripts not run"
 echo "ok   serve fill (XFA scripts)"
+
+# The editor's fill op runs AcroForm JavaScript: a rejected value, then a
+# value that is calculated on, and the same without scripts.
+id=$(curl -sf --data-binary "@$invoice" "$url/api/docs?name=invoice.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: invoice upload returned no id"
+resp=$(curl -sf -H 'Content-Type: application/json' -d '{"op":"fill","values":{"qty1":"lots"}}' "$url/api/docs/$id/ops")
+grep -q "qty1: 'lots' was rejected by its keystroke script" <<< "$resp" || fail "serve fill: AcroForm rejection not in notes"
+resp=$(curl -sf -H 'Content-Type: application/json' -d '{"op":"fill","values":{"qty1":"4","price1":"2.5"}}' "$url/api/docs/$id/ops")
+grep -q 'scripts set' <<< "$resp" || fail "serve fill: no AcroForm script notes"
+curl -sf "$url/api/docs/$id/pdf" -o "$out/served_invoice.pdf"
+grep -q 'FieldValue: 11.6$' <<< "$("$bin" fields "$out/served_invoice.pdf" | tr -d '\r')" || fail "serve fill: AcroForm total not calculated"
+curl -sf -H 'Content-Type: application/json' -d '{"op":"fill","values":{"qty2":"1"},"scripts":false}' "$url/api/docs/$id/ops" > /dev/null
+curl -sf "$url/api/docs/$id/pdf" -o "$out/served_invoice2.pdf"
+grep -q 'FieldValue: 11.6$' <<< "$("$bin" fields "$out/served_invoice2.pdf" | tr -d '\r')" || fail "serve fill: scripts ran with scripts false"
+echo "ok   serve fill (AcroForm scripts)"
+
+# Form events in the editor: the document's scripts once a session, a
+# keystroke refused, a button's action, a question asked then answered,
+# a timer, saving, and a fill that asks.
+id=$(curl -sf --data-binary "@$events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: events upload returned no id"
+event() { curl -sf -H "$json" -d "$1" "$url/api/docs/$id/events"; }
+event_fields() { curl -sf "$url/api/docs/$id/pdf" -o "$out/served_events.pdf" && "$bin" fields "$out/served_events.pdf" | tr -d '\r'; }
+grep -q '"dialogs":\[{"kind":"alert","message":"This form runs its scripts in the editor.","title":"Welcome"' <<< "$(event '{"event":"Open"}')" || fail "serve events: no welcome alert on open"
+if grep -q 'Welcome' <<< "$(event '{"event":"Open"}')"; then fail "serve events: the document scripts ran twice"; fi
+grep -q '"event":{"rc":false,"value":"12","selStart":2,"selEnd":2}' <<< "$(event '{"event":"Keystroke","field":"qty","value":"12","change":"a","selStart":2,"selEnd":2}')" || fail "serve events: keystroke not refused"
+grep -q '"event":{"rc":true,"value":"123"' <<< "$(event '{"event":"Keystroke","field":"qty","value":"12","change":"3","selStart":2,"selEnd":2}')" || fail "serve events: keystroke refused"
+curl -sf -H "$json" -d '{"op":"fill","values":{"qty":"3","price":"2.50"}}' "$url/api/docs/$id/ops" > /dev/null
+grep -q '"changed":true' <<< "$(event '{"event":"MouseUp","field":"calc","page":0,"index":4}')" || fail "serve events: button changed nothing"
+grep -q '^FieldValue: 7.5$' <<< "$(event_fields)" || fail "serve events: Calculate did not set the total"
+grep -q '"ask":{"kind":"response","message":"What is your name?","title":"Hello","default":"World"' <<< "$(event '{"event":"MouseUp","field":"hello"}')" || fail "serve events: no question"
+grep -q '"ask":{"kind":"alert","message":"Put Ada into the Name field?"' <<< "$(event '{"event":"MouseUp","field":"hello","answers":["Ada"]}')" || fail "serve events: no second question"
+event '{"event":"MouseUp","field":"hello","answers":["Ada",4]}' > /dev/null
+grep -q '^FieldValue: Ada$' <<< "$(event_fields)" || fail "serve events: the answers were not used"
+grep -q '"timers":\[{"id":1,"ms":1000,"repeat":true}\]' <<< "$(event '{"event":"MouseUp","field":"clock"}')" || fail "serve events: no timer"
+event '{"event":"Timer","timer":1}' > /dev/null
+grep -q '^FieldValue: tick 1$' <<< "$(event_fields)" || fail "serve events: the timer did not run"
+event '{"event":"WillSave"}' > /dev/null
+grep -q '^FieldValue: Saved on ' <<< "$(event_fields)" || fail "serve events: WillSave did not run"
+grep -q '"message":"Saved as events.pdf (/events.pdf)."' <<< "$(event '{"event":"DidSave"}')" || fail "serve events: DidSave alert"
+expect "serve events: unknown field" 404 "$(status -H "$json" -d '{"event":"Focus","field":"nope"}' "$url/api/docs/$id/events")"
+expect "serve events: unknown event" 400 "$(status -H "$json" -d '{"event":"Nope"}' "$url/api/docs/$id/events")"
+resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"interactive":true}' "$url/api/docs/$id/ops")
+grep -q '"ask":{"kind":"alert","message":"'"'"'bob'"'"' has no @. Keep it?"' <<< "$resp" || fail "serve fill: no question"
+resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"interactive":true,"answers":[3]}' "$url/api/docs/$id/ops")
+grep -q "email: 'bob' was rejected by its validate script" <<< "$resp" || fail "serve fill: the answer No was not used"
+echo "ok   serve form events"
+
+# A change the form's scripts make to a signed document is an incremental
+# update: the signature stays valid for what it signed.
+"$bin" sign "$events" --rect '300 20 150 40' --page 1 --cert "$sign/signer-ec.pem" --key "$(testkey signer-ec.key)" -o "$out/events-signed.pdf"
+id=$(curl -sf --data-binary "@$out/events-signed.pdf" "$url/api/docs?name=events-signed.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: signed events upload returned no id"
+event '{"event":"Open"}' > /dev/null
+grep -q '"changed":true' <<< "$(event '{"event":"MouseUp","field":"hello","answers":["Ada",4]}')" || fail "serve events: the signed form did not change"
+grep -q '^FieldValue: Ada$' <<< "$(event_fields)" || fail "serve events: the answers were not used on the signed form"
+expect "serve form events on a signed document" "1 signature field(s), 1 signed, 0 broken" "$("$bin" signatures "$out/served_events.pdf" --trust "$sign/ca.pem" | tr -d '\r' | tail -n 1)"
 
 # The editor's signature report logic, when node is there.
 if command -v node > /dev/null; then

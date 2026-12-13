@@ -24,6 +24,8 @@ pub const max_docs = 256;
 /// Uploaded resources (images, PDFs to insert/stamp) kept for later ops.
 pub const max_blobs = 32;
 pub const max_blob_bytes: usize = 512 * 1024 * 1024;
+/// Memory of a document's script context (made again when it fills up).
+pub const script_memory: usize = 32 * 1024 * 1024;
 
 pub const Snapshot = struct {
     bytes: []u8,
@@ -62,6 +64,13 @@ pub const Session = struct {
     /// empty). The password itself is never kept: an online check asks
     /// for it again.
     opened_needs_password: bool = false,
+    /// The JavaScript context of the form's scripts (made when they first
+    /// run): the document's scripts run once, and what they define stays
+    /// for the events and fills that follow.
+    scripts: ?*pdf.acrojs.Session = null,
+    /// The last change was made by the form's scripts (an event), and the
+    /// next one they make joins its undo step.
+    scripted: bool = false,
     // Guarded by the store mutex:
     refs: u32 = 1,
     removed: bool = false,
@@ -76,6 +85,13 @@ pub const Session = struct {
         const d = try pdf.Document.open(gpa, s.bytes, .{ .borrow = true });
         s.cached = d;
         return d;
+    }
+
+    /// The form scripts' context (caller holds `mutex`).
+    pub fn formScripts(s: *Session, gpa: Allocator) !*pdf.acrojs.Session {
+        if (s.scripts) |x| return x;
+        s.scripts = try pdf.acrojs.Session.create(gpa, .{ .file_name = s.name, .limits = .{ .run_memory = script_memory } });
+        return s.scripts.?;
     }
 
     fn dropCache(s: *Session) void {
@@ -102,6 +118,27 @@ pub const Session = struct {
         for (s.redo.items) |snap| gpa.free(snap.bytes);
         s.redo.clearRetainingCapacity();
         s.trimHistory(gpa);
+        s.scripted = false;
+    }
+
+    /// Install `new_bytes` made by the form's scripts in an event: one
+    /// undo step for the changes scripts make one after the other (focus,
+    /// clicks, timers), so that they do not push the user's edits out of
+    /// the history. Returns the bytes replaced when they are no longer
+    /// kept, for the caller to free once nothing borrows them.
+    pub fn commitScripted(s: *Session, gpa: Allocator, new_bytes: []u8, label: []const u8) !?[]u8 {
+        if (!s.scripted or s.undo.items.len == 0) {
+            try s.commit(gpa, new_bytes, label);
+            s.scripted = true;
+            return null;
+        }
+        s.dropCache();
+        const old = s.bytes;
+        s.bytes = new_bytes;
+        s.version += 1;
+        for (s.redo.items) |snap| gpa.free(snap.bytes);
+        s.redo.clearRetainingCapacity();
+        return old;
     }
 
     pub fn undoStep(s: *Session, gpa: Allocator) !bool {
@@ -109,6 +146,7 @@ pub const Session = struct {
         try s.redo.ensureUnusedCapacity(gpa, 1);
         const snap = s.undo.pop().?;
         s.dropCache();
+        s.scripted = false;
         s.redo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine, .rewritten = s.rewritten });
         s.bytes = snap.bytes;
         s.pristine = snap.pristine;
@@ -122,6 +160,7 @@ pub const Session = struct {
         try s.undo.ensureUnusedCapacity(gpa, 1);
         const snap = s.redo.pop().?;
         s.dropCache();
+        s.scripted = false;
         s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine, .rewritten = s.rewritten });
         s.bytes = snap.bytes;
         s.pristine = snap.pristine;
@@ -166,6 +205,7 @@ pub const Session = struct {
             std.crypto.secureZero(u8, o);
             gpa.free(o);
         }
+        if (s.scripts) |x| x.destroy();
         gpa.free(s.name);
         gpa.destroy(s);
     }
@@ -441,6 +481,29 @@ test "the rewritten flag follows undo and redo" {
     try std.testing.expect(!s.rewritten and s.pristine);
     try std.testing.expect(try s.redoStep(gpa));
     try std.testing.expect(s.rewritten and !s.pristine);
+}
+
+test "the changes of form scripts make one undo step, and their context goes with the session" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var st: Store = .init(gpa, threaded.io());
+    defer st.deinit();
+
+    const bytes = try pdf.document.buildTestPdf(gpa, 1);
+    const s = try st.open("dir/t.pdf", bytes, "");
+    defer st.release(s);
+    _ = try s.formScripts(gpa);
+    try s.commit(gpa, try gpa.dupe(u8, "edit"), "edit");
+    try std.testing.expectEqual(@as(?[]u8, null), try s.commitScripted(gpa, try gpa.dupe(u8, "focus"), "Form scripts"));
+    gpa.free((try s.commitScripted(gpa, try gpa.dupe(u8, "click"), "Form scripts")).?);
+    try std.testing.expectEqual(@as(usize, 2), s.undo.items.len);
+    try std.testing.expectEqualStrings("click", s.bytes);
+    try std.testing.expect(try s.undoStep(gpa));
+    try std.testing.expectEqualStrings("edit", s.bytes);
+    // After an undo, scripts start a step of their own.
+    try std.testing.expectEqual(@as(?[]u8, null), try s.commitScripted(gpa, try gpa.dupe(u8, "timer"), "Form scripts"));
+    try std.testing.expectEqual(@as(usize, 2), s.undo.items.len);
 }
 
 test "undoing a page content edit restores the original bytes" {

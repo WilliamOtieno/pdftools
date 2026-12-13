@@ -1522,7 +1522,45 @@ pub const Interp = struct {
                 break :blk .{ .object = o };
             },
             .script => |so| .{ .object = try it.scriptObject(so.key, so.text, so.javascript) },
+            .array => |items| blk: {
+                try it.budget.step(items.len / 16);
+                const o = try it.newArray(&.{});
+                try o.items.ensureTotalCapacity(it.a, items.len);
+                for (items) |x| o.items.appendAssumeCapacity(try it.fromHost(x));
+                break :blk .{ .object = o };
+            },
+            .object => |members| blk: {
+                try it.budget.step(members.len / 16);
+                const o = try it.newObject(.object);
+                for (members) |m| try it.put(o, m.key, try it.fromHost(m.value));
+                break :blk .{ .object = o };
+            },
         };
+    }
+
+    /// An array or plain object by value, for hosts that take them; nested
+    /// ones down to a depth of 8 (deeper ones, and cycles, end as
+    /// undefined).
+    fn toHostStructured(it: *Interp, o: *Object, depth: usize) Err!HValue {
+        if (depth >= 8) return .undefined;
+        if (o.class == .array) {
+            try it.budget.step(1 + o.items.items.len / 16);
+            const out = try it.a.alloc(HValue, o.items.items.len);
+            for (o.items.items, out) |x, *y| y.* = try it.elementToHost(x, depth + 1);
+            return .{ .array = out };
+        }
+        try it.budget.step(1 + o.props.items.len / 16);
+        var members: std.ArrayList(sandbox.Member) = .empty;
+        for (o.props.items) |p| if (p.enumerable) {
+            try members.append(it.a, .{ .key = p.key, .value = try it.elementToHost(p.value, depth + 1) });
+        };
+        return .{ .object = members.items };
+    }
+
+    fn elementToHost(it: *Interp, v: Value, depth: usize) Err!HValue {
+        if (v == .object and (v.object.class == .array or v.object.class == .object) and v.object.fun == null)
+            return it.toHostStructured(v.object, depth);
+        return it.toHost(v);
     }
 
     /// A script object: its source run once (per run) in a scope of its
@@ -1571,6 +1609,7 @@ pub const Interp = struct {
             .object => |o| switch (o.class) {
                 .host => .{ .ref = o.ref.? },
                 .list => .{ .list = o.refs },
+                .array, .object => if (it.host.vt.structured and o.fun == null) try it.toHostStructured(o, 0) else .{ .string = try it.toString(v) },
                 else => if (o.fun) |f| switch (f) {
                     .host => |m| .{ .method = .{ .obj = m.obj, .name = m.name } },
                     else => .{ .string = try it.toString(v) },
@@ -6280,6 +6319,55 @@ pub fn eval(a: Allocator, src: []const u8, host: Host, budget: *sandbox.Budget, 
     return run(a, script, host, budget, d);
 }
 
+/// An interpreter whose global scope outlives one script, for hosts that
+/// run many scripts against one document: Acrobat runs a document's
+/// scripts once, and its field scripts later call the functions and see
+/// the variables they defined. Everything comes from the allocator given
+/// to `init` for as long as the context is used (there is no garbage
+/// collection); the caller starts the budget's run before each `run`.
+pub const Context = struct {
+    it: Interp,
+
+    pub fn init(a: Allocator, host: Host, budget: *sandbox.Budget, d: *Diag) error{OutOfMemory}!*Context {
+        const genv = try a.create(Env);
+        genv.* = .{ .parent = null };
+        const global = try a.create(Object);
+        global.* = .{ .natives = &globals };
+        const ctx = try a.create(Context);
+        ctx.* = .{ .it = .{ .a = a, .host = host, .budget = budget, .d = d, .global_env = genv, .global = global } };
+        return ctx;
+    }
+
+    /// Run a parsed script in the context's global scope, `this` from the
+    /// host; its value and errors as for `run`.
+    pub fn run(ctx: *Context, script: Script) Error!HValue {
+        const it = &ctx.it;
+        it.flow = .normal;
+        it.label = null;
+        it.ret = .undefined;
+        it.thrown = .undefined;
+        it.last = .undefined;
+        it.calls = 0;
+        it.line = 0;
+        const d = it.d;
+        return it.runTop(script) catch |e| switch (e) {
+            error.Throw => {
+                d.message = it.describeThrown();
+                d.line = it.throw_line;
+                return error.ScriptError;
+            },
+            error.ScriptError => {
+                if (d.line == 0) d.line = it.line;
+                return error.ScriptError;
+            },
+            else => |x| {
+                d.line = it.line;
+                return x;
+            },
+        };
+    }
+};
+
 // Tests
 
 const testing = std.testing;
@@ -6748,4 +6836,72 @@ test "host objects" {
     // The value of the script is a host value.
     const r = try js.eval(arena.allocator(), "field", h.host(), &budget, &d);
     try testing.expect(r == .ref);
+}
+
+test "context and structured host values" {
+    // A host that takes arrays and objects: `echo` hands back what it got.
+    const H = struct {
+        d: Diag = .{},
+        got: usize = 0,
+
+        fn host(self: *@This()) Host {
+            return .{ .ctx = self, .vt = &vt };
+        }
+        fn me(ctx: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(ctx));
+        }
+        const vt: Host.VTable = blk: {
+            var t = sandbox.NullHost.vt;
+            t.structured = true;
+            t.now = struct {
+                fn f(_: *anyopaque) i64 {
+                    return 0;
+                }
+            }.f;
+            t.note = struct {
+                fn f(_: *anyopaque, _: []const u8) void {}
+            }.f;
+            t.lookup = struct {
+                fn f(_: *anyopaque, _: Allocator, name: []const u8, _: sandbox.Index) sandbox.Error!?HValue {
+                    const o: *anyopaque = @ptrCast(@constCast(&vt));
+                    if (std.mem.eql(u8, name, "echo")) return .{ .method = .{ .obj = .{ .ptr = o }, .name = "echo" } };
+                    return null;
+                }
+            }.f;
+            t.call = struct {
+                fn f(ctx: *anyopaque, _: Allocator, _: Ref, _: []const u8, args: []const HValue) sandbox.Error!?HValue {
+                    me(ctx).got += 1;
+                    return if (args.len > 0) args[0] else .undefined;
+                }
+            }.f;
+            t.diag = struct {
+                fn f(ctx: *anyopaque) *Diag {
+                    return &me(ctx).d;
+                }
+            }.f;
+            break :blk t;
+        };
+    };
+    var h: H = .{};
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var budget: sandbox.Budget = .{};
+    var d: Diag = .{};
+    const ctx = try Context.init(arena.allocator(), h.host(), &budget, &d);
+    var pd: Diag = .{};
+    budget.begin();
+    _ = try ctx.run(try parse(arena.allocator(), "var n = 1; function inc() { return ++n; }", &pd));
+    budget.begin();
+    const v = try ctx.run(try parse(arena.allocator(), "inc(); inc()", &pd));
+    try testing.expectEqual(@as(f64, 3), v.number);
+    budget.begin();
+    const e = try ctx.run(try parse(arena.allocator(), "var a = [1, ['x', 'y'], {k: 'v'}]; a.push(a); var b = echo(a); " ++
+        "b.length + ':' + b[1][1] + ':' + b[2].k + ':' + (b[3][3] === undefined) + ':' + echo({cMsg: 'hi'}).cMsg", &pd));
+    try testing.expectEqualStrings("4:y:v:false:hi", e.string);
+    // Errors leave the context usable.
+    budget.begin();
+    try testing.expectError(error.ScriptError, ctx.run(try parse(arena.allocator(), "null.x", &pd)));
+    budget.begin();
+    const after = try ctx.run(try parse(arena.allocator(), "inc()", &pd));
+    try testing.expectEqual(@as(f64, 4), after.number);
 }
