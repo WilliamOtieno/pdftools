@@ -30,13 +30,16 @@
 //! reference (the form's, `Fragments.base`, or the fragment file's own),
 //! percent-decoded, with `.` and `..` resolved; URIs (http:, file:,
 //! //host), absolute paths, drives, shares and empty paths are refused,
-//! and a path that leaves the root reaches only uploaded files. A
+//! and a path that leaves the root reaches only uploaded files. `readFile`
+//! also checks the real path of the file it opens (links followed), so a
+//! link under the root to a file outside it is refused (`link_outside`). A
 //! fragment file is an XDP with a template, or a bare template; its
 //! elements are found by id or by a SOM expression from its template, and
 //! its own prototypes, in that file or in others, are applied there
 //! first. At most `max_files` files of `max_file_bytes` each and
 //! `max_total_bytes` in all are read, each once; a file that declares XML
-//! entities is not used. A reference to a file that cannot be used is
+//! entities is refused, by design (entities could grow it without bound
+//! or reach other files). A reference to a file that cannot be used is
 //! left out (the element keeps only what it says itself), and the file
 //! is listed in `Result.missing`.
 //!
@@ -93,9 +96,14 @@ pub const Why = enum {
     invalid,
     /// The form uses more than max_files files.
     too_many,
+    /// The file is a link (or under one) inside the fragment root that
+    /// points outside it.
+    link_outside,
 };
 
-pub const ReadError = error{ NotFound, TooLarge, OutOfMemory };
+/// `Outside`: the file's real path (links followed) is not under the
+/// fragment root's.
+pub const ReadError = error{ NotFound, TooLarge, Outside, OutOfMemory };
 
 /// A fragment file asked of `Fragments.readFn`.
 pub const File = struct {
@@ -390,6 +398,7 @@ const Expander = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NotFound => if (where == null and from.dir != null) .outside else .not_found,
                 error.TooLarge => .too_large,
+                error.Outside => .link_outside,
             });
             return null;
         };
@@ -586,18 +595,53 @@ fn dirOf(p: []const u8) []const u8 {
 
 /// Read fragment file `sub_path` (from resolvePath) under directory
 /// `root`, at most `limit` bytes: a `Fragments.readFn` over a directory.
-/// Only regular files are read.
+/// Only regular files are read, and only when their real path (links
+/// followed, as the opened file has it) is under the root's real path:
+/// a link inside the root that points outside it gives error.Outside, as
+/// does a system that cannot tell the real path.
 pub fn readFile(io: std.Io, root: []const u8, sub_path: []const u8, a: Allocator, limit: usize) ReadError![]const u8 {
     var d = std.Io.Dir.cwd().openDir(io, if (root.len == 0) "." else root, .{}) catch return error.NotFound;
     defer d.close(io);
+    // Checked before opening: opening a FIFO could wait for a writer.
     const st = d.statFile(io, sub_path, .{}) catch return error.NotFound;
     if (st.kind != .file) return error.NotFound;
     if (st.size > limit) return error.TooLarge;
-    return d.readFileAlloc(io, sub_path, a, .limited(limit + 1)) catch |err| switch (err) {
+    var file = d.openFile(io, sub_path, .{}) catch return error.NotFound;
+    defer file.close(io);
+    const fst = file.stat(io) catch return error.NotFound;
+    if (fst.kind != .file) return error.NotFound;
+    if (fst.size > limit) return error.TooLarge;
+    // Containment on the real paths, of the file opened (no race with a
+    // link changed in between).
+    const buf = try a.alloc(u8, 2 * std.Io.Dir.max_path_bytes);
+    defer a.free(buf);
+    const root_real = buf[0 .. d.realPath(io, buf[0..std.Io.Dir.max_path_bytes]) catch return error.Outside];
+    const file_buf = buf[std.Io.Dir.max_path_bytes..];
+    const file_real = file_buf[0 .. file.realPath(io, file_buf) catch return error.Outside];
+    if (!within(root_real, file_real)) return error.Outside;
+    var rbuf: [4096]u8 = undefined;
+    var r = file.reader(io, &rbuf);
+    return r.interface.allocRemaining(a, .limited(limit + 1)) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.StreamTooLong => error.TooLarge,
         else => error.NotFound,
     };
+}
+
+/// Is real path `p` under directory `dir` (both absolute, as the system
+/// gives them; case-insensitive on Windows)?
+pub fn within(dir: []const u8, p: []const u8) bool {
+    const windows = @import("builtin").os.tag == .windows;
+    if (p.len <= dir.len) return false;
+    const head = p[0..dir.len];
+    if (!(if (windows) std.ascii.eqlIgnoreCase(head, dir) else std.mem.eql(u8, head, dir))) return false;
+    const sep = struct {
+        fn is(c: u8) bool {
+            return c == '/' or (windows and c == '\\');
+        }
+    }.is;
+    // "/r" holds "/r/x" but not "/rx"; a root of "/" holds everything.
+    return (dir.len > 0 and sep(dir[dir.len - 1])) or sep(p[dir.len]);
 }
 
 /// Follow the steps of `expr` down from `from`.
@@ -1085,4 +1129,26 @@ test "fragments: read from a directory" {
     try testing.expectError(error.NotFound, readFile(io, root, "sub/dir.xdp", a, 100));
     try testing.expectError(error.NotFound, readFile(io, root, "sub/none.xdp", a, 100));
     try testing.expectError(error.NotFound, readFile(io, "no/such/root", "sub/lib.xdp", a, 100));
+    // Containment is on real paths: a link inside the root to a file
+    // outside it is refused; a link that stays inside is read. (Windows
+    // may not let a test make links: skipped there.)
+    const sub = try std.fs.path.join(a, &.{ root, "sub" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.xdp", .data = "<template/>" });
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/x.xdp", .data = "<template/>" });
+    try tmp.dir.createDirPath(io, "sub/in");
+    if (tmp.dir.symLink(io, "../../secret.xdp", "sub/in/out.xdp", .{})) {
+        try testing.expectError(error.Outside, readFile(io, sub, "in/out.xdp", a, 100));
+        try tmp.dir.symLink(io, "../lib.xdp", "sub/in/ok.xdp", .{});
+        try testing.expectEqualStrings("<template/>", try readFile(io, sub, "in/ok.xdp", a, 100));
+        // A directory link out of the root.
+        try tmp.dir.symLink(io, "../../outside", "sub/in/far", .{ .is_directory = true });
+        try testing.expectError(error.Outside, readFile(io, sub, "in/far/x.xdp", a, 100));
+        // From the directory above, the same file is inside.
+        try testing.expectEqualStrings("<template/>", try readFile(io, root, "sub/in/out.xdp", a, 100));
+    } else |err| if (@import("builtin").os.tag != .windows) return err;
+    try testing.expect(within("/r", "/r/x"));
+    try testing.expect(!within("/r", "/rx"));
+    try testing.expect(!within("/r", "/r"));
+    try testing.expect(within("/", "/x"));
 }

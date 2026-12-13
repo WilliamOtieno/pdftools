@@ -210,6 +210,20 @@ expect "fields (fragments not found warned)" "fragments/lib.xdp fragments/missin
 expect "fields --fragments DIR" "$fragment_fields" "$("$bin" fields "$out/elsewhere/form.pdf" --fragments "$fx/xfa" 2> /dev/null | field_names)"
 expect "fields - --fragments DIR" "$fragment_fields" "$("$bin" fields - --fragments "$fx/xfa" < "$fragments" 2> /dev/null | field_names)"
 grep -q '"path":"form1.Home.Contact.Phone"' <<< "$("$bin" xfa layout "$out/elsewhere/form.pdf" --fragments "$fx/xfa" 2> /dev/null)" || fail "xfa layout --fragments DIR: no fragment field"
+# A link inside the fragment root that points outside it is not followed
+# (checked on real paths); where ln -s makes no links, this is skipped.
+mkdir -p "$out/linked/fragments" "$out/linkout"
+cp "$fragments" "$out/linked/form.pdf"
+cp "$fx/xfa/fragments/lib.xdp" "$out/linkout/lib.xdp"
+mkdir -p "$out/linkout/parts" && cp "$fx/xfa/fragments/parts/contact.xdp" "$out/linkout/parts/contact.xdp"
+if ln -s "../../linkout/lib.xdp" "$out/linked/fragments/lib.xdp" 2> /dev/null && [ -L "$out/linked/fragments/lib.xdp" ] &&
+	ln -s "../../linkout/parts" "$out/linked/fragments/parts" 2> /dev/null; then
+	expect "fields (link out of the fragment root)" "form1[0].Name[0] form1[0].Extra[0].Note[0]" "$("$bin" fields "$out/linked/form.pdf" 2> "$out/linked.err" | field_names)"
+	grep -q "XFA fragment 'fragments/lib.xdp' is a link under .* to a file outside it" "$out/linked.err" || fail "fields: no note for a link out of the fragment root"
+	expect "fields --fragments (link inside the root)" "$fragment_fields" "$("$bin" fields "$out/linked/form.pdf" --fragments "$out" 2> /dev/null | field_names)"
+else
+	echo "skip fields (link out of the fragment root): no symbolic links here"
+fi
 
 # XFA-only forms are laid out from their template: render and flatten
 # draw the form's pages instead of its "Please wait..." page.

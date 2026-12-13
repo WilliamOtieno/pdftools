@@ -178,6 +178,7 @@ const FragmentFiles = struct {
             .too_large => ctx.warn("XFA fragment '{s}' is too large (fragment files may have 8 MiB each, 32 MiB in all), so the part of the form it holds is left out", .{shown}),
             .invalid => ctx.warn("XFA fragment '{s}' is not an XFA template (an XDP with a template, or a template), so the part of the form it holds is left out", .{shown}),
             .too_many => ctx.warn("XFA fragment '{s}' was not read: the form uses more than {d} fragment files, so the part of the form it holds is left out", .{ shown, pdf.xfaproto.max_files }),
+            .link_outside => ctx.warn("XFA fragment '{s}' is a link under '{s}' to a file outside it: links may not leave the fragment root, so the part of the form it holds is left out", .{ shown, where }),
         }
     }
 };

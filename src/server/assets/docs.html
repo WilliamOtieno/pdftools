@@ -603,12 +603,15 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           the path is relative to the file that holds the reference (the PDF's directory for the form, the
           fragment's own directory for the references in a fragment), and must stay under the fragment root,
           the PDF's directory unless <code>--fragments DIR</code> names another one (a form in
-          <code>DIR/app/</code> may then use <code>../Fragments/lib.xdp</code>). URLs, absolute paths, drive
+          <code>DIR/app/</code> may then use <code>../Fragments/lib.xdp</code>). That is checked on the
+          real paths, links followed: a link under the root to a file or directory outside it is not followed,
+          with a note saying so, and a link that stays under the root is. URLs, absolute paths, drive
           letters and network shares are never read. A fragment file is an XDP document with a
           <code>template</code>, or a bare <code>template</code>; the element is found by its
           <code>id</code> or by the SOM expression from that template, and its own prototypes, in the same
           file or in further files, apply. A form reads at most 64 fragment files, of 8 MiB each and 32 MiB in
-          all, each once; files that declare XML entities are not used, and references that go round in a
+          all, each once. Files that declare XML entities are refused, by design: entities would let a
+          fragment grow without bound or reach other files. References that go round in a
           circle are left out. A file that cannot be read leaves the element with only what it says itself:
           the commands that read the form (<code>fields</code>, <code>fill</code>, <code>flatten</code>,
           <code>xfa</code>, <code>render</code>) warn once for each such file, and the document info lists
