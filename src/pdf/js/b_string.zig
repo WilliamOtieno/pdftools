@@ -143,7 +143,7 @@ fn searchArg(it: *Interp, c: *const Call) Err![]const u8 {
 
 /// The byte offset of code unit `pos` (clamped to the string).
 fn offsetOf(it: *Interp, s: []const u8, pos: f64) Err!usize {
-    const len = it.unitLength(s);
+    const len = try it.unitLength(s);
     const p: usize = if (pos <= 0) 0 else if (pos >= @as(f64, @floatFromInt(len))) len else @intFromFloat(pos);
     return (try it.unitOffset(s, p)) orelse s.len;
 }
@@ -262,7 +262,7 @@ fn indexOf(it: *Interp, c: *const Call) Err!Value {
     const s = try thisStr(it, c);
     const needle = try it.toString(c.arg(0));
     const pos = try it.toInteger(c.arg(1));
-    const len = it.unitLength(s);
+    const len = try it.unitLength(s);
     const start = clampPos(pos, len);
     try it.step((s.len + needle.len) / 64 + 1);
     if (needle.len == 0) return Value.num(@floatFromInt(start));
@@ -274,11 +274,11 @@ fn lastIndexOf(it: *Interp, c: *const Call) Err!Value {
     const s = try thisStr(it, c);
     const needle = try it.toString(c.arg(0));
     const n = try it.toNumber(c.arg(1));
-    const len = it.unitLength(s);
+    const len = try it.unitLength(s);
     const pos: f64 = if (std.math.isNan(n)) std.math.inf(f64) else num.toInteger(n);
     const start = clampPos(pos, len);
     try it.step((s.len + needle.len) / 64 + 1);
-    const nlen = it.unitLength(needle);
+    const nlen = try it.unitLength(needle);
     if (nlen > len) return Value.num(-1);
     const at = ustr.lastIndexOf(s, needle, @min(start, len - nlen)) orelse return Value.num(-1);
     return Value.num(@floatFromInt(at));
@@ -350,7 +350,7 @@ fn relPos(it: *Interp, v: Value, len: usize, default: usize) Err!usize {
 
 fn slice(it: *Interp, c: *const Call) Err!Value {
     const s = try thisStr(it, c);
-    const len = it.unitLength(s);
+    const len = try it.unitLength(s);
     const from = try relPos(it, c.arg(0), len, 0);
     const to = try relPos(it, c.arg(1), len, len);
     return Value.str(try it.unitSlice(s, from, to));
@@ -358,7 +358,7 @@ fn slice(it: *Interp, c: *const Call) Err!Value {
 
 fn substring(it: *Interp, c: *const Call) Err!Value {
     const s = try thisStr(it, c);
-    const len = it.unitLength(s);
+    const len = try it.unitLength(s);
     const a = clampPos(try it.toInteger(c.arg(0)), len);
     const b = if (c.arg(1) == .undefined) len else clampPos(try it.toInteger(c.arg(1)), len);
     return Value.str(try it.unitSlice(s, @min(a, b), @max(a, b)));
@@ -366,7 +366,7 @@ fn substring(it: *Interp, c: *const Call) Err!Value {
 
 fn substr(it: *Interp, c: *const Call) Err!Value {
     const s = try thisStr(it, c);
-    const len = it.unitLength(s);
+    const len = try it.unitLength(s);
     const start = try relPos(it, c.arg(0), len, 0);
     const l: f64 = if (c.arg(1) == .undefined) std.math.inf(f64) else try it.toInteger(c.arg(1));
     const n = @min(@max(l, 0), @as(f64, @floatFromInt(len - start)));
