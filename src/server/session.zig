@@ -33,6 +33,14 @@ pub const Snapshot = struct {
     label: []const u8,
     /// The snapshot holds the document as it was opened.
     pristine: bool = false,
+    /// The form scripts' state when the document was this (their
+    /// variables and timers): undo and redo take them back to it.
+    scripts: ?*pdf.acrojs.State = null,
+
+    fn free(snap: Snapshot, gpa: Allocator) void {
+        gpa.free(snap.bytes);
+        if (snap.scripts) |st| st.release();
+    }
 };
 
 pub const Session = struct {
@@ -57,6 +65,12 @@ pub const Session = struct {
     /// The last change was made by the form's scripts (an event), and the
     /// next one they make joins its undo step.
     scripted: bool = false,
+    /// The form scripts' state before a request ran them (beginScripts):
+    /// the undo step a commit makes keeps it.
+    before: ?*pdf.acrojs.State = null,
+    /// After undoStep or redoStep: the form scripts' state of the
+    /// revision now current, for the caller to restore (restoreScripts).
+    moved: ?*pdf.acrojs.State = null,
     // Guarded by the store mutex:
     refs: u32 = 1,
     removed: bool = false,
@@ -80,6 +94,40 @@ pub const Session = struct {
         return s.scripts.?;
     }
 
+    /// A request is to run the form's scripts: their state now is what the
+    /// document's undo step keeps if the request changes it.
+    pub fn beginScripts(s: *Session) void {
+        s.endScripts();
+        if (s.scripts) |x| s.before = x.current();
+    }
+
+    /// The request is done (whether it committed or not).
+    pub fn endScripts(s: *Session) void {
+        if (s.before) |st| st.release();
+        s.before = null;
+    }
+
+    /// The scripts' state for an undo step of the document as it is now.
+    fn takeScripts(s: *Session) ?*pdf.acrojs.State {
+        if (s.before) |st| {
+            s.before = null;
+            return st;
+        }
+        return if (s.scripts) |x| x.current() else null;
+    }
+
+    /// After an undo or redo, take the form scripts back to the state of
+    /// the revision now current: the timers to set and clear, in `a`.
+    pub fn restoreScripts(s: *Session, a: Allocator) !pdf.acrojs.Restored {
+        const st = s.moved orelse return .{};
+        defer {
+            st.release();
+            s.moved = null;
+        }
+        const x = s.scripts orelse return .{};
+        return x.restore(st, a);
+    }
+
     fn dropCache(s: *Session) void {
         if (s.cached) |d| d.deinit();
         s.cached = null;
@@ -90,11 +138,11 @@ pub const Session = struct {
     pub fn commit(s: *Session, gpa: Allocator, new_bytes: []u8, label: []const u8) !void {
         try s.undo.ensureUnusedCapacity(gpa, 1);
         s.dropCache();
-        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = label, .pristine = s.pristine });
+        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = label, .pristine = s.pristine, .scripts = s.takeScripts() });
         s.bytes = new_bytes;
         s.pristine = false;
         s.version += 1;
-        for (s.redo.items) |snap| gpa.free(snap.bytes);
+        for (s.redo.items) |snap| snap.free(gpa);
         s.redo.clearRetainingCapacity();
         s.trimHistory(gpa);
         s.scripted = false;
@@ -115,7 +163,7 @@ pub const Session = struct {
         const old = s.bytes;
         s.bytes = new_bytes;
         s.version += 1;
-        for (s.redo.items) |snap| gpa.free(snap.bytes);
+        for (s.redo.items) |snap| snap.free(gpa);
         s.redo.clearRetainingCapacity();
         return old;
     }
@@ -126,10 +174,11 @@ pub const Session = struct {
         const snap = s.undo.pop().?;
         s.dropCache();
         s.scripted = false;
-        s.redo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine });
+        s.redo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine, .scripts = if (s.scripts) |x| x.current() else null });
         s.bytes = snap.bytes;
         s.pristine = snap.pristine;
         s.version += 1;
+        s.setMoved(snap.scripts);
         return true;
     }
 
@@ -139,11 +188,17 @@ pub const Session = struct {
         const snap = s.redo.pop().?;
         s.dropCache();
         s.scripted = false;
-        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine });
+        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine, .scripts = if (s.scripts) |x| x.current() else null });
         s.bytes = snap.bytes;
         s.pristine = snap.pristine;
         s.version += 1;
+        s.setMoved(snap.scripts);
         return true;
+    }
+
+    fn setMoved(s: *Session, st: ?*pdf.acrojs.State) void {
+        if (s.moved) |old| old.release();
+        s.moved = st;
     }
 
     pub fn undoLabel(s: *const Session) ?[]const u8 {
@@ -166,14 +221,16 @@ pub const Session = struct {
     fn trimHistory(s: *Session, gpa: Allocator) void {
         while (s.undo.items.len > 0 and (s.undo.items.len > max_undo or s.historyBytes() > max_history_bytes)) {
             const old = s.undo.orderedRemove(0);
-            gpa.free(old.bytes);
+            old.free(gpa);
         }
     }
 
     fn destroy(s: *Session, gpa: Allocator) void {
         s.dropCache();
-        for (s.undo.items) |snap| gpa.free(snap.bytes);
-        for (s.redo.items) |snap| gpa.free(snap.bytes);
+        for (s.undo.items) |snap| snap.free(gpa);
+        for (s.redo.items) |snap| snap.free(gpa);
+        s.endScripts();
+        s.setMoved(null);
         s.undo.deinit(gpa);
         s.redo.deinit(gpa);
         gpa.free(s.bytes);

@@ -680,13 +680,29 @@ fn download(x: *Exchange, sess: *Session, req_in: ?DownloadReq) !void {
 // Undo / redo
 
 fn undoRedo(x: *Exchange, sess: *Session, undo: bool) !void {
+    // The form's scripts go back to the revision too: their timers.
+    var script: ScriptOut = .{};
     const changed = blk: {
         sess.mutex.lockUncancelable(x.io());
         defer sess.mutex.unlock(x.io());
-        break :blk if (undo) try sess.undoStep(x.gpa()) else try sess.redoStep(x.gpa());
+        const moved = if (undo) try sess.undoStep(x.gpa()) else try sess.redoStep(x.gpa());
+        if (moved) {
+            const r = try sess.restoreScripts(x.arena);
+            try script.timers.appendSlice(x.arena, r.timers);
+            try script.cleared.appendSlice(x.arena, r.cleared);
+        }
+        break :blk moved;
     };
     if (!changed) return x.sendError(.conflict, if (undo) "NothingToUndo" else "NothingToRedo", if (undo) "nothing to undo" else "nothing to redo");
-    return sendInfo(x, sess, .ok, .{});
+    return sendInfo(x, sess, .ok, .{ .script = &script });
+}
+
+/// A request that ran the form's scripts changed nothing: their state goes
+/// back to what it was before it.
+fn rollbackScripts(sess: *Session, a: Allocator) void {
+    const st = sess.before orelse return;
+    const scripts = sess.scripts orelse return;
+    _ = scripts.restore(st, a) catch {};
 }
 
 // Text, attachments, blobs
@@ -1118,9 +1134,14 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
         defer doc.deinit();
         var c: ApplyCtx = .{ .x = x, .doc = doc, .sess = sess, .docs = docs, .interactive = interactive, .answers = answers };
         defer c.deinit();
+        // The scripts' state the undo step keeps, and that a request which
+        // keeps nothing goes back to.
+        sess.beginScripts();
+        defer sess.endScripts();
 
         for (ops.items, 0..) |op, i| {
             applyOne(&c, op) catch |err| {
+                rollbackScripts(sess, arena);
                 if (err == error.NeedsAnswer) {
                     // Nothing is kept: the editor asks, then sends the ops again.
                     const o = try JsonOut.create(arena);
@@ -1153,8 +1174,10 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
             };
         }
 
-        const out = pdf.writer.saveToBytes(doc, gpa, .{}) catch |err|
+        const out = pdf.writer.saveToBytes(doc, gpa, .{}) catch |err| {
+            rollbackScripts(sess, arena);
             return x.sendError(.internal_server_error, @errorName(err), "cannot serialize the edited document");
+        };
         const label = if (ops.items.len == 1) opLabel(ops.items[0].op) else blk: {
             const first = opLabel(ops.items[0].op);
             var same = true;
@@ -1163,6 +1186,7 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
         };
         sess.commit(gpa, out, label) catch |err| {
             gpa.free(out);
+            rollbackScripts(sess, arena);
             return err;
         };
         // Written while the ApplyCtx (and the scripts' output) lives.
@@ -1219,6 +1243,8 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
         return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
     defer doc.deinit();
     const scripts = try sess.formScripts(gpa);
+    sess.beginScripts();
+    defer sess.endScripts();
     var ev: pdf.forms.FormEvent = .{
         .kind = kind,
         .field = req.field,
@@ -1248,10 +1274,13 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
 
     var changed = false;
     if (res.ask == null and res.mutated) {
-        const bytes = pdf.writer.saveToBytes(doc, gpa, .{}) catch |err|
+        const bytes = pdf.writer.saveToBytes(doc, gpa, .{}) catch |err| {
+            rollbackScripts(sess, arena);
             return x.sendError(.internal_server_error, @errorName(err), "cannot serialize the edited document");
+        };
         replaced = sess.commitScripted(gpa, bytes, "Form scripts") catch |err| {
             gpa.free(bytes);
+            rollbackScripts(sess, arena);
             return err;
         };
         changed = true;

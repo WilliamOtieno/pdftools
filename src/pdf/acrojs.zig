@@ -45,7 +45,11 @@
 //! fills that follow; a fill without one makes its own. A context's memory
 //! is capped (Limits.run_memory): when it fills up, a new one is made and
 //! the document's scripts run again in it quietly (what they would change,
-//! say or ask is dropped).
+//! say or ask is dropped), then the data their variables held is put back.
+//! That data (a State: js.Saved, the timers, this.calculate) is kept after
+//! each run; the editor keeps it with each revision of the document, and
+//! undo and redo take the scripts back to it (Session.restore). A run
+//! dropped at a question leaves the data as it was.
 //!
 //! Scripts see the Acrobat objects forms use: the document (`this`), its
 //! fields, `event`, app, util, console, color, display and the other
@@ -424,6 +428,52 @@ const Where = union(enum) {
 
 const TimerEntry = struct { id: u32, ms: u32, repeat: bool, script: []u8 };
 
+/// A context's state, kept with a revision of the document so that undo
+/// and redo take the scripts back to it (Session.restore): the data of
+/// the scripts' variables (js.Saved: functions and host objects stay as
+/// they are), the timers set and this.calculate. Shared: retain, release.
+pub const State = struct {
+    gpa: Allocator,
+    refs: u32 = 1,
+    arena: std.heap.ArenaAllocator,
+    saved: js.Saved = .{},
+    timers: []const TimerEntry = &.{},
+    next_timer: u32 = 1,
+    calc_enabled: bool = true,
+
+    pub fn retain(st: *State) *State {
+        st.refs += 1;
+        return st;
+    }
+
+    pub fn release(st: *State) void {
+        st.refs -= 1;
+        if (st.refs > 0) return;
+        st.arena.deinit();
+        st.gpa.destroy(st);
+    }
+
+    fn same(x: *const State, y: *const State) bool {
+        if (x.next_timer != y.next_timer or x.calc_enabled != y.calc_enabled or x.timers.len != y.timers.len) return false;
+        for (x.timers, y.timers) |t, u| {
+            if (t.id != u.id or t.ms != u.ms or t.repeat != u.repeat or !eql(t.script, u.script)) return false;
+        }
+        return x.saved.eql(y.saved);
+    }
+
+    fn hasTimer(st: *const State, id: u32) bool {
+        for (st.timers) |t| if (t.id == id) return true;
+        return false;
+    }
+};
+
+/// What a restore changed of the timers: those to set again (the client
+/// schedules them) and those gone.
+pub const Restored = struct {
+    timers: []const Timer = &.{},
+    cleared: []const u32 = &.{},
+};
+
 /// What format scripts showed for a field: its last few values and their
 /// text.
 const Shown = struct {
@@ -468,6 +518,10 @@ pub const Session = struct {
     /// The text format scripts show for fields (the editor shows it in a
     /// field that does not have the focus), by field name.
     shown: std.StringHashMapUnmanaged(Shown) = .empty,
+    /// The context's state as the last run left it (or a restore): what
+    /// a context made again gets back, what a dropped run's changes go
+    /// back to, and what undo keeps with a revision (current).
+    state: ?*State = null,
 
     pub fn create(gpa: Allocator, o: SessionOptions) !*Session {
         const s = try gpa.create(Session);
@@ -478,6 +532,7 @@ pub const Session = struct {
 
     pub fn destroy(s: *Session) void {
         s.dropContext();
+        if (s.state) |st| st.release();
         for (s.timers.items) |t| s.gpa.free(t.script);
         s.timers.deinit(s.gpa);
         var it = s.shown.iterator();
@@ -491,6 +546,61 @@ pub const Session = struct {
         s.shown.deinit(s.gpa);
         s.gpa.free(s.file_name);
         s.gpa.destroy(s);
+    }
+
+    /// The scripts' state now, for the caller to keep with the document as
+    /// it is (release it): null before they first ran.
+    pub fn current(s: *Session) ?*State {
+        return if (s.state) |st| st.retain() else null;
+    }
+
+    /// Take the scripts back to `st` (undo, redo to the revision it was
+    /// kept with): their variables' data, their timers (those set since
+    /// are cleared, those cleared since set again) and this.calculate.
+    /// The timers to set and clear are in `a`.
+    pub fn restore(s: *Session, st: *State, a: Allocator) Allocator.Error!Restored {
+        var set: std.ArrayList(Timer) = .empty;
+        var cleared: std.ArrayList(u32) = .empty;
+        for (s.timers.items) |t| if (!st.hasTimer(t.id)) try cleared.append(a, t.id);
+        for (st.timers) |t| if (s.findTimer(t.id) == null) try set.append(a, .{ .id = t.id, .ms = t.ms, .repeat = t.repeat });
+        var timers: std.ArrayList(TimerEntry) = try .initCapacity(s.gpa, st.timers.len);
+        errdefer {
+            for (timers.items) |t| s.gpa.free(t.script);
+            timers.deinit(s.gpa);
+        }
+        for (st.timers) |t| timers.appendAssumeCapacity(.{ .id = t.id, .ms = t.ms, .repeat = t.repeat, .script = try s.gpa.dupe(u8, t.script) });
+        for (s.timers.items) |t| s.gpa.free(t.script);
+        s.timers.deinit(s.gpa);
+        s.timers = timers;
+        s.next_timer = @max(s.next_timer, st.next_timer);
+        s.calc_enabled = st.calc_enabled;
+        // A context that cannot take it back is made again, and gets it then.
+        if (s.ctx) |ctx| ctx.restore(&st.saved) catch s.dropContext();
+        const keep = st.retain();
+        if (s.state) |old| old.release();
+        s.state = keep;
+        return .{ .timers = set.items, .cleared = cleared.items };
+    }
+
+    /// Keep the context's state as a run left it (unless it is the same).
+    fn keepState(s: *Session) Allocator.Error!void {
+        const ctx = s.ctx orelse return;
+        const st = try s.gpa.create(State);
+        st.* = .{ .gpa = s.gpa, .arena = .init(s.gpa), .next_timer = s.next_timer, .calc_enabled = s.calc_enabled };
+        errdefer st.release();
+        const a = st.arena.allocator();
+        st.saved = try ctx.save(a, .{});
+        const timers = try a.alloc(TimerEntry, s.timers.items.len);
+        for (s.timers.items, timers) |t, *o| o.* = .{ .id = t.id, .ms = t.ms, .repeat = t.repeat, .script = try a.dupe(u8, t.script) };
+        st.timers = timers;
+        if (s.state) |old| {
+            if (old.same(st)) {
+                st.release();
+                return;
+            }
+            old.release();
+        }
+        s.state = st;
     }
 
     /// The timers set, in the order they were.
@@ -895,6 +1005,12 @@ pub const Runner = struct {
             return null;
         }
         s.started = true;
+        // Made again: the data the scripts had.
+        if (!r.opened) if (s.state) |st| s.ctx.?.restore(&st.saved) catch {
+            s.dropContext();
+            try r.halt("no memory for the scripts");
+            return null;
+        };
         return s.ctx;
     }
 
@@ -1512,13 +1628,17 @@ pub const Runner = struct {
             if (r.opened) {
                 s.dropContext();
                 s.started = false;
-            }
+            } else if (s.ctx) |ctx| if (s.state) |st| {
+                // What the dropped run changed of the scripts' data goes.
+                ctx.restore(&st.saved) catch s.dropContext();
+            };
             for (r.timers_set.items) |t| s.removeTimer(t.id);
             r.timers_set.clearRetainingCapacity();
             r.timers_cleared.clearRetainingCapacity();
         } else {
             for (r.timers_cleared.items) |id| s.removeTimer(id);
             for (formatted.items) |f| try s.setShown(r.form.name(f.i), f.raw, f.text);
+            if (!r.own_session) s.keepState() catch {};
         }
 
         var changed_fields: std.ArrayList(usize) = .empty;
@@ -4169,4 +4289,50 @@ test "a first event that is not Open: the document's scripts run first, the answ
     r2 = try ed2.event(.{ .kind = .open }, &.{ .{ .text = "X1" }, .{ .button = 3 } });
     try testing.expect(r2.ask == null);
     try testing.expectEqualStrings("X1/3", try ed2.value("doc"));
+}
+
+test "the scripts' state: kept with revisions, put back by undo, after a dropped run and in a new context" {
+    const gpa = testing.allocator;
+    const fields = [_]TestField{
+        .{ .name = "counted" },
+        .{ .name = "count", .ft = "/FT /Btn /Ff 65536", .action = "count++; this.getField(\"counted\").value = \"clicked \" + count;" },
+        .{ .name = "ask", .ft = "/FT /Btn /Ff 65536", .action = "count += 10; if (app.response(\"Sure?\") !== null) this.getField(\"counted\").value = \"asked \" + count;" },
+        .{ .name = "clock", .ft = "/FT /Btn /Ff 65536", .action = "t = app.setInterval(\"1\", 1000);" },
+    };
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, "var count = 0;", &.{}), .{});
+    defer ed.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try ed.event(.{ .kind = .open }, &.{});
+    const at0 = ed.sess.current().?;
+    defer at0.release();
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
+    try testing.expectEqualStrings("clicked 1", try ed.value("counted"));
+    const at1 = ed.sess.current().?;
+    defer at1.release();
+    // A run dropped at a question leaves no trace.
+    var res = try ed.event(.{ .kind = .mouse_up, .field = "ask" }, &.{});
+    try testing.expect(res.ask != null);
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "ask" }, &.{.{ .text = "y" }});
+    try testing.expectEqualStrings("asked 11", try ed.value("counted"));
+    // Back to the first click: count is 1 again, and the timer set since goes.
+    res = try ed.event(.{ .kind = .mouse_up, .field = "clock" }, &.{});
+    try testing.expectEqual(@as(usize, 1), res.timers.len);
+    const at2 = ed.sess.current().?;
+    defer at2.release();
+    var r = try ed.sess.restore(at1, a);
+    try testing.expectEqualSlices(u32, &.{res.timers[0].id}, r.cleared);
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
+    try testing.expectEqualStrings("clicked 2", try ed.value("counted"));
+    // Forward again (redo): count 11 and the timer.
+    r = try ed.sess.restore(at2, a);
+    try testing.expectEqual(@as(usize, 1), r.timers.len);
+    // A context made again gets the data back.
+    ed.sess.dropContext();
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
+    try testing.expectEqualStrings("clicked 12", try ed.value("counted"));
+    _ = try ed.sess.restore(at0, a);
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
+    try testing.expectEqualStrings("clicked 1", try ed.value("counted"));
 }

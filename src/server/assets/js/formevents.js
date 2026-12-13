@@ -343,6 +343,15 @@ export class FormEvents {
     if (actions(i).includes('O')) this.fire('PageOpen', { page: i });
   }
 
+  /** Undo or redo moved the document to another revision: the scripts'
+   *  timers follow it (those set since are cleared, those cleared since
+   *  set again). */
+  moved(info) {
+    if (info?.id && info.id !== this.docId) return;
+    this.timers.clear(info?.script?.cleared);
+    this.timers.set(info?.script?.timers);
+  }
+
   /** WillSave, DidSave, WillClose, WillPrint, DidPrint: resolves once the scripts ran. */
   docEvent(name) {
     if (!this.docId || !this.app.info?.formScripts?.actions?.includes(DOC_ACTIONS[name])) return Promise.resolve(null);

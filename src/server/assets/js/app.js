@@ -222,6 +222,7 @@ class App {
         const info = await api.undo(this.docId);
         this.tools.selected = null;
         await this.load(this.docId, { keepScroll: true, info });
+        this.formEvents.moved(info);
         this.status(`Undid: ${info.redoLabel || 'edit'}`);
       } catch (err) {
         this.error(err);
@@ -237,6 +238,7 @@ class App {
         const info = await api.redo(this.docId);
         this.tools.selected = null;
         await this.load(this.docId, { keepScroll: true, info });
+        this.formEvents.moved(info);
         this.status(`Redid: ${info.undoLabel || 'edit'}`);
       } catch (err) {
         this.error(err);
