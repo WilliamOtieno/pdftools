@@ -233,7 +233,10 @@ JS_TOKENS = [b"get x() { return this.x; }", b"set x(v) { this.x = v; }", b"Objec
              b"[].concat.apply([], new Array(65536))", b"Function.prototype.apply.call(Math.max, null, Array(1e5))",
              b"Date.parse(\"+275760-09-13T00:00:00Z\")", b"new Date(8.64e15 + 1).toISOString()", b"(1e21).toFixed(100)",
              b"(0.000001).toPrecision(100)", b"(-0).toString(36)", b"Number.MAX_SAFE_INTEGER", b"\"\\u03a3\".toLowerCase()",
-             b"util.printf(\"%,0.100f\", 1e300)", b"console.println(", b"app.alert(", b"globalThis"]
+             b"util.printf(\"%,0.100f\", 1e300)", b"console.println(", b"app.alert(", b"globalThis",
+             b"/[\\u{1F600}-\\u{1F64F}]+/giu", b"/(?:)/uy", b"/\\u{110000}/u", b"/(.+)\\1/iu.exec(\"\\u212a\\u212ak\")",
+             b"[1, , 3].entries()", b"for (var [k, v] of [1, 2].entries()) ", b"var i = [].keys(); i.next(); i.next()",
+             b"\"o\\u0308\".localeCompare(\"\\u00f6\")", b"var a = []; a[4294967294] = 1; a.length"]
 
 # AcroForm JavaScript: Acrobat's objects and the AForm functions.
 ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'this.getField("a.0")', b"event.value = ",
