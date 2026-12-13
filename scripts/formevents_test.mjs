@@ -10,7 +10,7 @@ import { dirname, resolve } from 'node:path';
 
 const dir = resolve(dirname(fileURLToPath(import.meta.url)), '../src/server/assets/js');
 const fe = await import(pathToFileURL(`${dir}/formevents.js`).href);
-const { textChange, rebase, Keystrokes, Timers, answerDialogs, FormEvents, MAX_TIMERS, MIN_INTERVAL } = fe;
+const { textChange, rebase, Keystrokes, Selections, pickedItem, Timers, answerDialogs, FormEvents, MAX_TIMERS, MIN_INTERVAL } = fe;
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
@@ -390,4 +390,70 @@ test('keystrokes check the value of a formatted field, not its text', async () =
   assert.deepEqual(calls.at(-1), { event: 'Keystroke', field: 'price', page: 0, index: 1, value: '2.5', selStart: 3, selEnd: 3, change: 'x', answers: [] });
   input.blur();
   assert.equal(input.value, '$2.50');
+});
+
+test('combo and list boxes: a selection is a keystroke with the export value; a refused one goes back', async () => {
+  const sent = [];
+  const sel = new Selections(async (k) => (sent.push(k), { rc: k.change !== 'Green' }), 'R');
+  const select = { value: 'G', options: [{ value: 'R', text: 'Red' }, { value: 'G', text: 'Green' }, { value: 'B', text: 'Blue' }] };
+  await sel.changed(select);
+  assert.equal(select.value, 'R', 'refused: the selection goes back');
+  assert.deepEqual(sent[0], { value: 'Red', change: 'Green', changeEx: 'G', selStart: 0, selEnd: 3 });
+  select.value = 'B';
+  await sel.changed(select);
+  assert.equal(select.value, 'B');
+  assert.equal(sel.accepted, 'B');
+  assert.deepEqual(sent[1], { value: 'Red', change: 'Blue', changeEx: 'B', selStart: 0, selEnd: 3 });
+
+  // Bound: the input event (before change, which fills the field after idle).
+  const { fe, app, calls } = editor([{ event: { rc: false } }]);
+  fe.docId = 'd1';
+  const on = {};
+  const list = { tagName: 'SELECT', value: 'R', options: select.options, addEventListener: (t, f) => (on[t] = f) };
+  fe.bind(list, { field: 'color', page: 1, index: 6, kind: 'list', events: ['K'] });
+  list.value = 'G';
+  on.input();
+  await fe.idle(list);
+  await app.chain;
+  assert.equal(list.value, 'R');
+  assert.deepEqual(calls[0], { event: 'Keystroke', field: 'color', page: 1, index: 6, value: 'Red', change: 'Green', changeEx: 'G', selStart: 0, selEnd: 3, answers: [] });
+});
+
+test('an editable combo box: typing is checked as typed; an item picked from its list is one keystroke', async () => {
+  const options = [{ value: 'Small', dataset: { export: 'S' } }, { value: 'Large', dataset: { export: 'L' } }];
+  const input = new FakeInput('Sm');
+  input.list = { options };
+  assert.equal(pickedItem(input, { inputType: 'insertText' }), null, 'typed');
+  input.value = 'Large';
+  assert.deepEqual(pickedItem(input, { inputType: 'insertReplacementText' }), { change: 'Large', changeEx: 'L' });
+  input.value = 'Lar';
+  assert.equal(pickedItem(input, {}), null, 'no such item');
+
+  const { fe, app, calls } = editor([{ event: { rc: true, value: 'Sma', selStart: 3, selEnd: 3 } }, { event: { rc: true, value: 'Large', selStart: 5, selEnd: 5 } }]);
+  fe.docId = 'd1';
+  const combo = new FakeInput('Sm');
+  combo.list = { options };
+  fe.bind(combo, { field: 'size', page: 1, index: 5, kind: 'combo', events: ['K'] });
+  combo.value = 'Sma';
+  combo.emit('input');
+  await fe.idle(combo);
+  combo.value = 'Large';
+  for (const f of combo.on.input) f({ inputType: 'insertReplacementText' });
+  await fe.idle(combo);
+  await app.chain;
+  assert.deepEqual(calls.map(({ value, change, changeEx, selStart, selEnd }) => ({ value, change, changeEx, selStart, selEnd })), [
+    { value: 'Sm', change: 'a', changeEx: undefined, selStart: 2, selEnd: 2 },
+    { value: 'Sma', change: 'Large', changeEx: 'L', selStart: 0, selEnd: 3 },
+  ]);
+  assert.equal(combo.value, 'Large');
+});
+
+test('print: WillPrint and DidPrint when the document has them; what WillPrint changes is in before printing', async () => {
+  const { fe, calls, loads } = editor([{ changed: true, info: { version: 4 } }], { formScripts: { open: true, actions: ['WP', 'DP'] } });
+  fe.docId = 'd1';
+  await fe.docEvent('WillPrint');
+  assert.deepEqual(loads, [4], 'the document WillPrint changed is the one printed');
+  await fe.docEvent('DidPrint');
+  await fe.docEvent('WillSave');
+  assert.deepEqual(calls.map((c) => c.event), ['WillPrint', 'DidPrint']);
 });

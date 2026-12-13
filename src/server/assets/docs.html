@@ -405,7 +405,13 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
             what the scripts reported. As you type in a text field, its keystroke script sees each change
             (<code>event.willCommit</code> false, with <code>event.change</code>, <code>selStart</code> and
             <code>selEnd</code>), and what it refuses, such as a letter in a number field, is taken out
-            again; text typed while a check is under way is kept.</li>
+            again; text typed while a check is under way is kept. A combo box that can be typed into
+            does the same, and shows its list as you type; an item picked from the list of a combo box
+            or list box is one keystroke, with the item's text in <code>event.change</code> and its
+            export value in <code>event.changeEx</code>, and the selection goes back when the script
+            refuses it. Then the value is committed: its keystroke script with
+            <code>event.willCommit</code> true, its validate script, the calculations and its format
+            script run.</li>
           <li>Focus and blur scripts run when a field gets and loses the focus, and the mouse enter, exit,
             down and up scripts with the mouse. Push buttons can be clicked: their action runs, whether
             JavaScript, a form reset (<code>ResetForm</code>), hiding fields (<code>Hide</code>) or going to
@@ -413,8 +419,8 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
             <code>LastPage</code>).</li>
           <li>A page's open and close scripts run as you move from page to page, the document's
             <code>WillSave</code> and <code>DidSave</code> scripts around a download, and
-            <code>WillClose</code> when you close it. The editor does not print, so
-            <code>WillPrint</code> and <code>DidPrint</code> run only when sent to the API.</li>
+            <code>WillClose</code> when you close it, and <code>WillPrint</code> and <code>DidPrint</code>
+            around printing (<b>More ▸ Print…</b>: what <code>WillPrint</code> changes is printed).</li>
           <li>Alerts are shown with their message, title and buttons, and <code>app.response</code> asks its
             question, with its title, label and default answer; the script gets the button you press or
             the text you give, as in Acrobat. (A script stopped at a question is run again from the
@@ -815,6 +821,10 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>value</code>, <code>change</code>, <code>selStart</code>,
               <code>selEnd</code></td><td>a keystroke: the text before it, what is typed or pasted, and the
               part of the text it replaces (in UTF-16 code units, as in the browser)</td></tr>
+            <tr><td><code>changeEx</code></td><td>a keystroke that picks an item from a combo box's or list
+              box's list: the item's export value (<code>change</code> is its text, and
+              <code>selStart</code>, <code>selEnd</code> the whole text before it); the script sees it as
+              <code>event.changeEx</code></td></tr>
             <tr><td><code>timer</code></td><td>the id of the timer that fired</td></tr>
             <tr><td><code>answers</code></td><td>answers to the dialogs, as for a fill</td></tr>
             <tr><td><code>version</code></td><td>optional: 409 <code>VersionConflict</code> when the

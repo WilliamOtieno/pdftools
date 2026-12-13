@@ -407,6 +407,23 @@ grep -q '^FieldValue: tick 1$' <<< "$(event_fields)" || fail "serve events: the 
 event '{"event":"WillSave"}' > /dev/null
 grep -q '^FieldValue: Saved on ' <<< "$(event_fields)" || fail "serve events: WillSave did not run"
 grep -q '"message":"Saved as events.pdf (/events.pdf)."' <<< "$(event '{"event":"DidSave"}')" || fail "serve events: DidSave alert"
+# Printing (More > Print in the editor): the WillPrint and DidPrint scripts.
+grep -q '"formScripts":{"open":true,"actions":\["WS","DS","WP","DP"\]}' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve events: no print actions in the info"
+event '{"event":"WillPrint"}' > /dev/null
+grep -q '^FieldValue: Print 1 started$' <<< "$(event_fields)" || fail "serve events: WillPrint did not run"
+event '{"event":"DidPrint"}' > /dev/null
+grep -q '^FieldValue: Printed 1 time(s)$' <<< "$(event_fields)" || fail "serve events: DidPrint did not run"
+# Combo and list boxes: keystrokes typed, and items picked from the list
+# (their export value is event.changeEx); the commit validates and formats.
+grep -q '"event":{"rc":false' <<< "$(event '{"event":"Keystroke","field":"size","value":"Sm","change":"1","selStart":2,"selEnd":2}')" || fail "serve events: a digit typed into the combo box was taken"
+resp=$(event '{"event":"Keystroke","field":"color","value":"","change":"Green","changeEx":"G","selStart":0,"selEnd":0}')
+grep -q '"event":{"rc":false' <<< "$resp" || fail "serve events: the list box took Green"
+grep -q '"message":"Green is sold out."' <<< "$resp" || fail "serve events: no alert for Green"
+event '{"event":"Keystroke","field":"color","value":"","change":"Blue","changeEx":"B","selStart":0,"selEnd":0}' > /dev/null
+grep -q '^FieldValue: Colour picked: Blue (B)$' <<< "$(event_fields)" || fail "serve events: the item picked was not seen with its export value"
+resp=$(curl -sf -H "$json" -d '{"op":"fill","values":{"size":"Huge"}}' "$url/api/docs/$id/ops")
+grep -q "size: 'Huge' was rejected by its validate script" <<< "$resp" || fail "serve fill: the combo box's validate script did not run"
+grep -qF '"size":"Size: Medium"' <<< "$(curl -sf -H "$json" -d '{"op":"fill","values":{"size":"Medium"}}' "$url/api/docs/$id/ops")" || fail "serve fill: the combo box's format script did not run"
 expect "serve events: unknown field" 404 "$(status -H "$json" -d '{"event":"Focus","field":"nope"}' "$url/api/docs/$id/events")"
 expect "serve events: unknown event" 400 "$(status -H "$json" -d '{"event":"Nope"}' "$url/api/docs/$id/events")"
 resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"interactive":true}' "$url/api/docs/$id/ops")
