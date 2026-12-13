@@ -912,10 +912,16 @@ pub const Document = struct {
     }
 
     fn parseXrefStream(doc: *Document, offset: usize) Error!*Dict {
+        return doc.parseXrefStreamInto(offset, null);
+    }
+
+    /// With a `sink`, the entries are put there instead of being defined.
+    fn parseXrefStreamInto(doc: *Document, offset: usize, sink: ?*XrefSink) Error!*Dict {
         const a = doc.allocator();
         var p = Parser.initAt(a, doc.data, offset);
         p.length_resolver = doc.lengthResolver();
         const io = try p.parseIndirect();
+        if (sink) |sk| sk.end = p.lex.pos;
         const s = io.object.asStream() orelse return error.InvalidXref;
         const d = s.dict;
         const w_arr = (d.get("W") orelse return error.InvalidXref).asArray() orelse return error.InvalidXref;
@@ -961,7 +967,9 @@ pub const Document = struct {
                     else => .free, // unknown types are treated as null objects
                 };
                 const gen: u16 = if (f1 == 1) @intCast(@min(f3, 65535)) else 0;
-                try doc.defineEntry(@intCast(num), gen, entry);
+                if (sink) |sk| {
+                    try sk.entries.append(doc.gpa, .{ .num = @intCast(num), .gen = gen, .entry = entry });
+                } else try doc.defineEntry(@intCast(num), gen, entry);
             }
         }
         return d;
@@ -971,6 +979,79 @@ pub const Document = struct {
         var v: u64 = 0;
         for (bytes) |b| v = (v << 8) | b;
         return v;
+    }
+
+    // Cross-reference sections as written, for signature verification:
+    // signature.zig checks that the updates after a signed revision continue
+    // it. They are read by the parsers `loadXref` uses, so with the same
+    // quirks, recording the entries instead of defining them.
+
+    const XrefSink = struct { entries: std.ArrayList(PendingEntry) = .empty, end: usize = 0 };
+
+    pub const SectionEntry = PendingEntry;
+
+    pub const XrefSection = struct {
+        /// The offset the startxref or /Prev gives, and where the section
+        /// is in `data`: the "xref" keyword through the trailer
+        /// dictionary, or the xref stream object.
+        offset: u64,
+        start: u64,
+        end: u64,
+        trailer: *Dict,
+        /// Its entries in the order listed (free ones too), objects
+        /// numbered beyond what the file can hold left out.
+        entries: []const SectionEntry,
+        /// A hybrid file's /XRefStm section, read with this one.
+        xref_stm: ?*const XrefSection = null,
+    };
+
+    /// The sections of the startxref and /Prev chain, newest first, as far
+    /// as they can be read. Everything is allocated in `a`.
+    pub fn xrefSections(doc: *Document, a: Allocator) Allocator.Error![]XrefSection {
+        var out: std.ArrayList(XrefSection) = .empty;
+        var offset = doc.findStartXref() orelse return out.items;
+        var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        while (offset < doc.data.len and out.items.len < 4096) {
+            if ((try visited.getOrPut(a, offset)).found_existing) break;
+            const sec = doc.readXrefSection(a, @intCast(offset)) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => break,
+            };
+            try out.append(a, sec);
+            const prev = sec.trailer.getInt("Prev") orelse break;
+            if (prev < 0) break;
+            offset = @intCast(prev);
+        }
+        return out.items;
+    }
+
+    fn readXrefSection(doc: *Document, a: Allocator, offset: usize) Error!XrefSection {
+        var p = Parser.initAt(doc.allocator(), doc.data, offset);
+        p.lex.skipWhitespace();
+        const start = p.lex.pos;
+        if (!std.mem.startsWith(u8, doc.data[start..], "xref")) {
+            var sink: XrefSink = .{};
+            defer sink.entries.deinit(doc.gpa);
+            const trailer = try doc.parseXrefStreamInto(offset, &sink);
+            return .{ .offset = offset, .start = start, .end = sink.end, .trailer = trailer, .entries = try a.dupe(SectionEntry, sink.entries.items) };
+        }
+        p.lex.pos += 4;
+        var pending: std.ArrayList(PendingEntry) = .empty;
+        defer pending.deinit(doc.gpa);
+        const trailer = try doc.parseXrefTable(&p, &pending);
+        var sec: XrefSection = .{ .offset = offset, .start = start, .end = p.lex.pos, .trailer = trailer, .entries = try a.dupe(SectionEntry, pending.items) };
+        if (trailer.getInt("XRefStm")) |xs| if (xs > 0 and xs < doc.data.len) {
+            var sink: XrefSink = .{};
+            defer sink.entries.deinit(doc.gpa);
+            if (doc.parseXrefStreamInto(@intCast(xs), &sink)) |st_trailer| {
+                var sp = Parser.initAt(doc.allocator(), doc.data, @intCast(xs));
+                sp.lex.skipWhitespace();
+                const stm = try a.create(XrefSection);
+                stm.* = .{ .offset = @intCast(xs), .start = sp.lex.pos, .end = sink.end, .trailer = st_trailer, .entries = try a.dupe(SectionEntry, sink.entries.items) };
+                sec.xref_stm = stm;
+            } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
+        };
+        return sec;
     }
 
     // Security

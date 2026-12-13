@@ -963,7 +963,7 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
       <section id="signatures">
         <h2>Digital signatures</h2>
         <p><code>pdftools signatures</code> lists every signature field and checks each signature.</p>
-<pre>pdftools signatures in.pdf [--json] [--trust roots.pem]... [--no-system-trust] [--online] [--password PW]</pre>
+<pre>pdftools signatures in.pdf [--json] [--trust roots.pem]... [--no-system-trust] [--online [--online-private]] [--password PW]</pre>
 <pre>Signature field: Approval (page 1)
   Signed:       yes
   Signer:       Ada Lovelace (Example Ltd)
@@ -984,19 +984,20 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
         <table class="ref">
           <thead><tr><th>Verdict</th><th>Meaning</th></tr></thead>
           <tbody>
-            <tr><td>Integrity</td><td>the bytes in <code>/ByteRange</code> hash to the signed digest and the signature over the signed attributes verifies with the signer's certificate</td></tr>
-            <tr><td>Coverage</td><td>whether the signature covers the whole file; otherwise how many incremental updates were added after it and what kinds of objects they changed (pages, annotations, form fields, further signatures)</td></tr>
+            <tr><td>Integrity</td><td>the bytes in <code>/ByteRange</code> hash to the signed digest and the signature over the signed attributes verifies with the signer's certificate. <code>/ByteRange</code> must be <code>[0 a b c]</code>, two ranges whose gap is exactly the <code>/Contents</code> string. With signed attributes, <code>contentType</code> must be present, and a <code>signingCertificate</code> or <code>signingCertificateV2</code> attribute must name the signer's certificate. Weak algorithms make it a warning: SHA-1 (as the digest, in the signature, or <code>adbe.pkcs7.sha1</code>) and RSA keys of 1024 to 2047 bits. Forgeable ones fail it: MD5, and RSA keys under 1024 bits or with an even or tiny public exponent</td></tr>
+            <tr><td>Coverage</td><td>whether the signature covers the whole file; otherwise how many incremental updates were added after it and what kinds of objects they changed (pages, annotations, form fields, further signatures). Every byte after the signed revision must belong to those updates: objects listed by their cross-reference sections, and sections whose <code>/Prev</code> chain leads back to the signed revision's own. Bytes that no section accounts for, a chain that skips the signed revision or points back into it, fail coverage; so does a file that had to be repaired (its cross-reference data rebuilt), as viewers may then show something else than what was signed (unknown when the signature covers the whole file)</td></tr>
             <tr><td>Changes</td><td>what those updates changed, judged against what the signature permits; see <a href="#modifications">Changes after signing</a>. Failed when the document was changed in a way its certification or field lock does not permit</td></tr>
-            <tr><td>Certificate</td><td>the signer's certificate was valid at the signing time: the time of a verified signature time stamp, else the signed <code>signingTime</code> attribute, else <code>/M</code>, which the signer can set freely</td></tr>
-            <tr><td>Trust</td><td>the certificate chains, through the certificates in the signature, to a root in the system's certificate store or a <code>--trust</code> file. The store is the one the system provides (on Termux the <code>ca-certificates</code> package's, on FreeBSD <code>/etc/ssl/cert.pem</code>, the <code>ca_root_nss</code> bundle or the base system's <code>/etc/ssl/certs</code>). Without any trusted root, trust is unknown and the JSON report's <code>chain</code> lists the certificates as far as the signature's own go</td></tr>
+            <tr><td>Certificate</td><td>the signer's certificate was valid at the signing time: the time of a verified signature time stamp, else the signed <code>signingTime</code> attribute, else <code>/M</code>, which the signer can set freely. A certificate whose key usage allows neither <code>digitalSignature</code> nor <code>nonRepudiation</code> fails. One valid at a claimed time but expired since is a warning, as the signature may have been made after it expired, unless a trusted time stamp backs the time</td></tr>
+            <tr><td>Trust</td><td>the certificate chains, through the certificates in the signature, to a root in the system's certificate store or a <code>--trust</code> file; see <a href="#trust">Trust</a>. The store is the one the system provides (on Termux the <code>ca-certificates</code> package's, on FreeBSD <code>/etc/ssl/cert.pem</code>, the <code>ca_root_nss</code> bundle or the base system's <code>/etc/ssl/certs</code>). Without any trusted root, trust is unknown and the JSON report's <code>chain</code> lists the certificates as far as the signature's own go</td></tr>
             <tr><td>Revocation</td><td>no certificate of the chain was revoked at the signing time, by the CRLs and OCSP responses in the document (and from the CAs with <code>--online</code>); see <a href="#revocation">Revocation</a></td></tr>
             <tr><td>LTV data</td><td>not a verdict: whether the document has a DSS (<code>/DSS</code>) and whether it holds a VRI entry for this signature (keyed by the SHA-1 of its <code>/Contents</code>), as <code>sign --ltv</code> adds; <code>--json</code> gives <code>"ltv": {dss, vri}</code></td></tr>
           </tbody>
         </table>
         <p>Each verdict is <code>ok</code>, <code>warning</code>, <code>failed</code> or <code>unknown</code>, so a
           self-signed signature reads "integrity ok, trust failed". The exit status is 1 when a signature is
-          broken (integrity or the byte range failed), the document was changed in a way its certification or
-          field lock does not permit, or its certificate was revoked before the signing time.
+          broken (integrity, the byte range or coverage failed), the document was changed in a way its
+          certification or field lock does not permit, a certificate was revoked before the signing time (or
+          after a signing time that is not trusted, for a compromised key), or its time stamp failed.
           Supported formats (<code>/SubFilter</code>) are
           <code>adbe.pkcs7.detached</code>, <code>ETSI.CAdES.detached</code>, <code>adbe.pkcs7.sha1</code> and
           document time stamps (<code>ETSI.RFC3161</code>), with RSA (PKCS#1 v1.5 and PSS) and ECDSA (P-256,
@@ -1006,10 +1007,31 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           pages and ISO 8601 times; <code>GET /api/docs/:id/signatures</code> returns the same for a document
           open in the editor, which shows it in its Signatures tab (see <a href="#editor-signatures">Signing
           and checking signatures in the editor</a>).</p>
+        <h3 id="trust">Trust</h3>
+        <p>The chain is built from the signer's certificate through the certificates in the signature, the
+          DSS and (with <code>--online</code>) the caIssuers addresses, to a trusted root, and each link is
+          checked: validity at the signing time, a CA certificate allowed to sign certificates, its signature
+          over the next one. On top of that:</p>
+        <table class="ref">
+          <thead><tr><th>Check</th><th>Rule</th></tr></thead>
+          <tbody>
+            <tr><td>Purpose</td><td>the signer's extended key usage, when it has one, must include document signing: <code>emailProtection</code>, <code>id-kp-documentSigning</code>, Microsoft's document signing (1.3.6.1.4.1.311.10.3.12), Adobe's authentic documents (1.2.840.113583.1.1.5) or <code>anyExtendedKeyUsage</code>. A web server's certificate (<code>serverAuth</code> only) does not vouch for documents, even when it chains to a root of the system's store. An intermediate certificate with an extended key usage limits its certificates the same way. A time-stamping authority needs <code>id-kp-timeStamping</code>, in a critical extension (RFC 3161)</td></tr>
+            <tr><td>Roots</td><td>the system's store is used, but the message says when the chain ends at one of its roots rather than at a <code>--trust</code> one ("a root of the system's certificate store"): those roots are there for web sites. <code>--no-system-trust</code> leaves only the <code>--trust</code> files</td></tr>
+            <tr><td>Extensions</td><td>a critical extension pdftools does not process makes the certificate untrusted. Name constraints of a CA are enforced for DNS names, e-mail addresses and directory names (the subject's and those in the subject alternative names). The path length of intermediates (<code>pathLenConstraint</code>) is enforced; a root's is not, as a root is trusted as it is, which is what other verifiers do too. Certificate policies and policy constraints are not enforced</td></tr>
+            <tr><td>Algorithms</td><td>a certificate whose inner signature algorithm differs from the outer one is refused. Certificates signed with MD5, or by RSA keys under 1024 bits, are not trusted; SHA-1 and RSA keys of 1024 to 2047 bits in the chain make trust a warning</td></tr>
+          </tbody>
+        </table>
         <h3 id="modifications">Changes after signing</h3>
         <p>A signature covers the revision it signed; later incremental updates can change the document
-          without breaking it. pdftools compares the signed revision with the document as it is now, object
-          by object, and sorts each change (the analysis follows pyHanko's):</p>
+          without breaking it. pdftools opens the signed revision on its own and compares it with the
+          document as it is now, object by object, and sorts each change (the analysis follows pyHanko's).
+          Every object number of either is compared as it resolves, whether it is in an object stream or
+          not and whether or not an update lists it, as are the trailer's <code>/Root</code>,
+          <code>/Encrypt</code> and <code>/Info</code>: a replaced catalog or encryption dictionary is a change
+          beyond any permission. Both revisions are read with the same cross-reference rules a viewer uses.
+          The signature's <code>/Name</code>, <code>/Reason</code>, <code>/Location</code>,
+          <code>/ContactInfo</code> and <code>/M</code> are reported from the signed revision; an update that
+          changes them is flagged.</p>
         <table class="ref">
           <thead><tr><th>Kind</th><th>Changes</th></tr></thead>
           <tbody>
@@ -1030,7 +1052,8 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           <code>Exclude</code> and <code>/Fields</code>) forbids changes to the fields it names once the field is
           signed; a changed locked field makes that signature invalid. A PDF 2.0 lock's <code>/P</code> limits
           later changes as a certification does. An approval signature without either permits any change, but
-          changes beyond form filling, signing and annotations are a warning. <code>--json</code> gives
+          changes beyond form filling, signing and annotations are a warning, and the editor does not call
+          such a signature valid: what it shows is not what was signed. <code>--json</code> gives
           <code>"modifications": {status, message, level, permitted, changes: [{level, change, count}],
           notPermitted, lockedFieldsChanged, lock: {action, fields, p}}</code>, with the levels
           <code>validationData</code>, <code>formFilling</code>, <code>annotations</code> and
@@ -1047,7 +1070,32 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           <code>/VRI</code>). With <code>--online</code>, certificates without an answer there are checked with
           the OCSP responder and the HTTP CRL distribution points they name, and missing issuer certificates
           are fetched from their caIssuers address; this tells the CAs which certificates you are checking.
-          Without <code>--online</code> nothing uses the network.</p>
+          When the signing time is not trusted, the CAs are asked even if the document's data says "good",
+          as a later revocation and its reason matter then. Without <code>--online</code> nothing uses the
+          network.</p>
+        <p id="online-addresses">The addresses come from the document and its certificates, that is from
+          whoever made it, so online checks are limited:</p>
+        <ul>
+          <li>OCSP responders and CRLs are asked only about chains that lead to a trusted root; other
+            certificates name addresses anyone could choose. caIssuers addresses are used to complete a
+            chain, under the rules below.</li>
+          <li>Only public hosts are contacted, on the scheme's default port (80, or 443 for a TSA's
+            <code>https:</code>). A host that is, or resolves to, a loopback, private, link-local, shared
+            (100.64.0.0/10), unique-local, unspecified, multicast, broadcast or reserved address is refused,
+            as are IPv6 forms of such IPv4 addresses (mapped, compatible, NAT64, 6to4) and IPv4 addresses
+            written as one number or in octal or hexadecimal. The connection goes to the address that was
+            checked, so a second DNS answer cannot change it.</li>
+          <li>Redirects (for GET only, at most three) are checked the same way, each counting as a request;
+            credentials are never sent on a redirect.</li>
+          <li>A document gets at most 32 requests and 30 seconds in all, and each request at most 10
+            seconds. Requests are never made without a time limit.</li>
+          <li>Failures read "the online check failed for <i>host</i>", whatever the cause, so that a document
+            cannot map the network it is checked in from the report.</li>
+        </ul>
+        <p><code>--online-private</code> (<code>serve --online-private</code> for the editor, and on
+          <code>sign</code> and <code>timestamp</code> for the TSA and <code>--ltv</code>) lifts the address
+          and port rules, for CAs and time-stamping authorities inside your own network. Use it only for
+          documents you trust.</p>
         <table class="ref">
           <thead><tr><th>Data</th><th>Checks</th></tr></thead>
           <tbody>
@@ -1059,7 +1107,13 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           <code>revoked</code> on a date, <code>unknown</code> (data without an answer: stale, unverifiable,
           unknown to the responder) or <code>not checked</code> (no data). A certificate revoked before the
           signing time makes the signature invalid. Revoked after a time-stamped signing time, the signature
-          stays valid; after a claimed time it is a warning, as the signature may have been made later.
+          stays valid. Revoked after a time that is not trusted (claimed by the signer, or a time stamp from
+          an untrusted authority), the signature may have been made later with the key: when the reason is
+          <code>keyCompromise</code>, <code>cACompromise</code>, <code>aACompromise</code>,
+          <code>unspecified</code> or none, the signature is invalid; for other reasons
+          (<code>superseded</code>, <code>cessationOfOperation</code>, …) it is a warning. A document time
+          stamp's own time is its authority's word: it is trusted for the signatures before it, not for
+          itself.
           <code>--json</code> gives <code>"revoked"</code> and <code>"revocation": {status, message, time,
           timeSource, timeTrusted, certificates: [{subject, name, status, method, source, issued, revokedAt,
           reason, note}]}</code> for each signature.</p>
@@ -1113,7 +1167,7 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           <a href="#modifications">Changes after signing</a>).</p>
         <h3 id="timestamps">Time stamps</h3>
 <pre>pdftools sign in.pdf --cert cert.pem --key key.pem --tsa http://tsa.example/ -o signed.pdf
-pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER --tsa-password PW]</pre>
+pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER --tsa-password PW] [--online-private]</pre>
         <p><code>sign --tsa</code> asks an RFC 3161 time-stamping authority to time-stamp the signature and
           stores the token as the <code>signatureTimeStampToken</code> unsigned attribute (PAdES baseline T),
           so that verifiers can trust the signing time. <code>pdftools timestamp</code> adds a document time
@@ -1125,7 +1179,17 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           <code>--tsa-user</code> and <code>--tsa-password</code> are given. The TSA sees the digest only,
           never the document. The answer must be granted, be for that digest and nonce, verify, and be signed
           by a certificate for time stamping. A first request, for a random digest, measures the token so that
-          the space reserved in the file fits it. Requests time out after 10 seconds.</p>
+          the space reserved in the file fits it. Requests time out after 10 seconds. The TSA's address
+          follows the <a href="#online-addresses">online address rules</a> unless
+          <code>--online-private</code> is given; a time-stamp request is never redirected.</p>
+        <p>When checking a signature time stamp, pdftools requires that it verify, be for this signature,
+          carry a <code>signingCertificate(V2)</code> attribute naming the authority's certificate, and be
+          signed by a certificate with the critical <code>id-kp-timeStamping</code> extended key usage
+          that is not the signer's own key (anyone can date their own signature): otherwise the time stamp
+          fails and so does the signature. The authority's certificate is checked for revocation too:
+          revoked before the time stamp, the time stamp fails; revoked after it with a compromised key, its
+          time is not trusted. A signing time the signer claims after the time stamp, or more than a day
+          before it, is noted.</p>
         <p><code>sign --ltv</code> then adds validation data for long-term validation (PAdES baseline LT):
           the certificates of the signer's chain, completed from caIssuers addresses, and for each one but
           the root an OCSP response (or else a CRL) fetched from its CA, in the document's DSS with a VRI
@@ -1164,10 +1228,13 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
         <p>A document with signature fields or document time stamps gets a <b>Signatures</b> tab in the
           right-hand panel. It checks the current document as <code>pdftools signatures</code> does, against
           the system's root certificates and those given with <code>serve --trust roots.pem</code>, and shows a summary, then each signature with its verdict and the
-          reasons for it: <b>Valid</b> (intact, by a trusted signer whose certificate was valid),
-          <b>Invalid</b> (changed after signing, changed later in a way its certification or field lock does
-          not permit, a certificate revoked before the signing time, or a certificate not valid then) or <b>Validity unknown</b> (intact, but the signer could not be
-          confirmed, e.g. a root that is not trusted). Each one lists the signer and issuer, the signing time
+          reasons for it: <b>Valid</b> (intact, by a trusted signer whose certificate was valid, with no
+          weak algorithm, and nothing changed since signing beyond what it permits), <b>Invalid</b> (changed
+          after signing, bytes after it that no update accounts for, changed later in a way its
+          certification or field lock does not permit, a certificate revoked before the signing time, a
+          certificate not valid then, or a forged time stamp) or <b>Validity unknown</b> (intact, but the
+          signer could not be confirmed, e.g. a root that is not trusted, a weak algorithm, a repaired file,
+          or changes after signing beyond form filling and comments). Each one lists the signer and issuer, the signing time
           and whether a trusted time stamp backs it, the reason, location and contact, what it covers (the
           whole document, or an earlier revision and the changes made after it, those it does not permit
           first and in red), what a certification allows and which fields a signature locks, the checks with their

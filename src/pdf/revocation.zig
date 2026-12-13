@@ -652,11 +652,18 @@ pub const Online = struct {
     /// Where to keep the responses and CRLs that decide a status, to
     /// embed them (`collect`).
     keep: ?*Collected = null,
+    /// Contact hosts that are not public, and ports other than the
+    /// scheme's (`--online-private`); the URLs come from documents and
+    /// certificates.
+    allow_private: bool = false,
+    /// Time for all of this run's requests, from the first.
+    budget: std.Io.Duration = .fromSeconds(30),
+    deadline: ?std.Io.Timestamp = null,
 
     /// GET `url` (cached). Null when it failed; `last_problem` says why.
     fn get(o: *Online, a: Allocator, url: []const u8, max: usize, accept: []const u8) Allocator.Error!?[]const u8 {
         if (o.cache.get(url)) |hit| {
-            if (hit == null) o.last_problem = "the earlier request failed";
+            if (hit == null) o.last_problem = try failedFor(a, url);
             return hit;
         }
         const body = try o.request(a, .{ .url = url, .max_size = max, .accept = accept });
@@ -664,26 +671,37 @@ pub const Online = struct {
         return body;
     }
 
-    fn request(o: *Online, a: Allocator, req: net.Request) Allocator.Error!?[]const u8 {
+    /// Why a request failed is not told: from refused addresses, closed
+    /// ports, timeouts and status codes, a document could map a network
+    /// it is checked in.
+    fn request(o: *Online, a: Allocator, req_in: net.Request) Allocator.Error!?[]const u8 {
         if (o.requests_left == 0) {
             o.last_problem = "too many requests for one document";
             return null;
         }
+        const now = std.Io.Timestamp.now(o.io, .awake);
+        const deadline = o.deadline orelse now.addDuration(o.budget);
+        o.deadline = deadline;
+        const left = now.durationTo(deadline);
+        if (left.toNanoseconds() <= 0) {
+            o.last_problem = "the time for online checks ran out";
+            return null;
+        }
         o.requests_left -= 1;
+        var req = req_in;
+        req.allow_private = o.allow_private;
+        // Each redirect is a request too.
+        req.max_redirects = @intCast(@min(3, o.requests_left));
+        req.timeout = left;
+        const failed = try failedFor(a, req.url);
         const resp = o.fetcher.fetch(a, req) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            o.last_problem = switch (err) {
-                error.Timeout => "no answer in time",
-                error.ResponseTooLarge => "the response is too large",
-                error.UnsupportedUrl => "unsupported URL",
-                error.BadRedirect => "redirected elsewhere",
-                error.UnsupportedEncoding => "compressed response",
-                else => "the connection failed",
-            };
+            o.last_problem = failed;
             return null;
         };
+        o.requests_left -|= resp.redirects;
         if (resp.status != 200) {
-            o.last_problem = try std.fmt.allocPrint(a, "HTTP status {d}", .{resp.status});
+            o.last_problem = failed;
             return null;
         }
         return resp.body;
@@ -702,6 +720,11 @@ pub const Online = struct {
         return out.items;
     }
 };
+
+/// The one message for any failure of an online request.
+fn failedFor(a: Allocator, url: []const u8) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(a, "the online check failed for {s}", .{net.hostOf(url)});
+}
 
 /// Validation data to embed in a document (PAdES baseline LT): a chain's
 /// certificates and the OCSP responses and CRLs that decided their status.
@@ -806,6 +829,10 @@ pub const Checker = struct {
     /// Public-key operations left for the whole document.
     ops_left: *usize,
     verified: ?*Verified = null,
+    /// Ask the CAs (online) even when the document's data says "good": the
+    /// time checked is not trusted, so a revocation after it, and why,
+    /// matters.
+    fresh: bool = false,
 
     const Found = struct {
         state: State,
@@ -841,9 +868,11 @@ pub const Checker = struct {
         for (c.material.crls.items) |bytes| {
             if (try c.fromCrl(bytes, cert, iss, at, .document, &notes)) |f| best = better(best, f);
         }
-        if (!decided(best)) if (c.online) |o| {
-            if (try c.onlineOcsp(o, cert, iss, at, &notes)) |f| best = better(best, f);
-            if (!decided(best)) if (try c.onlineCrl(o, cert, iss, at, &notes)) |f| {
+        const settled = decided(best) and !(c.fresh and best.?.state == .good);
+        if (!settled) if (c.online) |o| {
+            const ocsp = try c.onlineOcsp(o, cert, iss, at, &notes);
+            if (ocsp) |f| best = better(best, f);
+            if (!decided(ocsp)) if (try c.onlineCrl(o, cert, iss, at, &notes)) |f| {
                 best = better(best, f);
             };
         };
@@ -1126,15 +1155,15 @@ pub const Checker = struct {
                 .accept = "application/ocsp-response",
                 .max_size = o.max_ocsp_size,
             })) orelse {
-                try notes.append(a, try std.fmt.allocPrint(a, "OCSP request to {s} failed: {s}", .{ url, o.last_problem }));
+                try notes.append(a, o.last_problem);
                 continue;
             };
             const r = parseResponse(body) catch {
-                try notes.append(a, try std.fmt.allocPrint(a, "{s} sent a malformed OCSP response", .{url}));
+                try notes.append(a, try failedFor(a, url));
                 continue;
             };
             const basic = r.basic orelse {
-                try notes.append(a, try std.fmt.allocPrint(a, "{s} answered: {s}", .{ url, r.status.text() }));
+                try notes.append(a, try failedFor(a, url));
                 continue;
             };
             if (try c.fromOcsp(basic, cert, issuer, at, .online, &nonce, notes)) |f| {
@@ -1156,7 +1185,7 @@ pub const Checker = struct {
             if (!net.allowedUrl(url, false) or asked == 2) continue;
             asked += 1;
             const body = (try o.get(a, url, o.max_crl_size, "application/pkix-crl")) orelse {
-                try notes.append(a, try std.fmt.allocPrint(a, "CRL download from {s} failed: {s}", .{ url, o.last_problem }));
+                try notes.append(a, o.last_problem);
                 continue;
             };
             // DER, or PEM ("X509 CRL") from some servers.
@@ -1165,6 +1194,10 @@ pub const Checker = struct {
                 const blocks = der.pemBlocks(a, body) catch &.{};
                 if (blocks.len > 0) crl_der = blocks[0].der;
             }
+            _ = Crl.parse(crl_der) catch {
+                try notes.append(a, try failedFor(a, url));
+                continue;
+            };
             if (try c.fromCrl(crl_der, cert, issuer, at, .online, notes)) |f| {
                 if (o.keep) |k| if (decided(f)) try k.add(a, &k.crls, crl_der);
                 return f;

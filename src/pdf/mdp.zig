@@ -23,6 +23,11 @@
 //!                 page tree, the structure of form fields, the catalog,
 //!                 changed signature values, deleted objects, ...
 //!
+//! Every object number of either revision is compared, resolved the way
+//! each revision reads it (objects in object streams included), as are
+//! the trailer's /Root, /Encrypt and /Info: what the cross-reference
+//! sections list does not matter, only what a viewer would show.
+//!
 //! A changed object counts as explained only where the analysis expects
 //! it: an existing object reached from an explained one is not explained
 //! by that (a new appearance stream may not "explain" an edited font that
@@ -113,6 +118,9 @@ pub const Result = struct {
     changes: []const Change = &.{},
     /// Fields the lock given covers that changed.
     locked: []const []const u8 = &.{},
+    /// The objects that are new or changed (not cross-reference or object
+    /// streams), for a summary.
+    objects: []const u32 = &.{},
 
     pub fn level(r: Result) Level {
         var l: Level = .none;
@@ -173,27 +181,32 @@ const max_objects = 100_000;
 /// Objects visited when following references, per analysis.
 const max_visits = 200_000;
 
-/// Compare the signed revision `old` with `new`, the current document;
-/// `changed` lists the objects the later cross-reference sections define.
-/// Also lists the fields that `lock` covers that changed. Everything is
-/// allocated in `a`.
-pub fn analyze(a: Allocator, old: *Document, new: *Document, changed: []const u32, lock: ?Lock) !Result {
+/// Compare the signed revision `old` with `new`, the current document,
+/// object by object. Also lists the fields that `lock` covers that
+/// changed. Everything is allocated in `a`.
+pub fn analyze(a: Allocator, old: *Document, new: *Document, lock: ?Lock) !Result {
     var st: State = .{ .a = a, .old = old, .new = new, .lock = lock };
-    if (changed.len > max_objects) {
-        try st.add(.other, "{d} objects were written", .{changed.len});
-        return st.result();
-    }
-    for (changed) |n| {
-        if (new.encrypt_num) |en| if (en == n) continue;
-        const nv = try new.get(.{ .num = n });
+    const count = @max(old.slots.items.len, new.slots.items.len);
+    var n: u32 = 1;
+    while (n < count) : (n += 1) {
         const ov = try old.get(.{ .num = n });
-        if (nv == .null) continue; // deletions: see `deletions`
+        const nv = try new.get(.{ .num = n });
+        if (ov == .null and nv == .null) continue;
         if (isStructural(nv) and (ov == .null or isStructural(ov))) continue;
+        if (nv == .null) {
+            if (!isStructural(ov) and st.deleted.count() < max_objects) try st.deleted.put(a, n, {});
+            continue;
+        }
         if (ov != .null and same(ov, nv, 0)) continue;
+        if (st.changed.count() == max_objects) {
+            try st.add(.other, "more than {d} objects were written", .{max_objects});
+            return st.result();
+        }
         try st.changed.put(a, n, ov == .null);
     }
-    try st.deletions();
-    if (st.changed.count() == 0 and st.deleted.count() == 0) return st.result();
+    try st.filledReferences();
+    const trailer_same = try st.trailer();
+    if (st.changed.count() == 0 and st.deleted.count() == 0 and trailer_same) return st.result();
     try st.catalog();
     try st.fields();
     try st.acroForm();
@@ -201,6 +214,14 @@ pub fn analyze(a: Allocator, old: *Document, new: *Document, changed: []const u3
     try st.info();
     try st.leftovers();
     return st.result();
+}
+
+/// The keys whose values differ between `a` and `b`, references compared
+/// by number.
+pub fn changedKeys(alloc: Allocator, a: *const Dict, b: *const Dict) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    try diffKeys(alloc, a, b, &out);
+    return out.items;
 }
 
 fn isStructural(o: Object) bool {
@@ -236,7 +257,54 @@ const State = struct {
     visits_left: usize = max_visits,
 
     fn result(st: *State) Result {
-        return .{ .changes = st.changes.items, .locked = st.locked.items };
+        return .{ .changes = st.changes.items, .locked = st.locked.items, .objects = st.changed.keys() };
+    }
+
+    /// New objects that the signed revision already referred to: filling
+    /// in a dangling reference changes what the signed revision shows as
+    /// much as editing an object does, so they count as changed, not new.
+    fn filledReferences(st: *State) !void {
+        var created: NumSet = .empty;
+        defer created.deinit(st.a);
+        for (st.changed.keys(), st.changed.values()) |n, is_new| if (is_new) try created.put(st.a, n, {});
+        if (created.count() == 0) return;
+        // Every object of the signed revision was loaded above.
+        var n: u32 = 1;
+        while (n < st.old.slots.items.len) : (n += 1) {
+            if (st.old.loaded(n)) |v| try st.refsInto(v, &created, 0);
+        }
+        for (st.old.trailer.entries.items) |e| try st.refsInto(e.value, &created, 0);
+    }
+
+    fn refsInto(st: *State, o: Object, set: *const NumSet, depth: usize) Allocator.Error!void {
+        if (depth > 32) return;
+        switch (o) {
+            .ref => |r| if (set.contains(r.num)) try st.changed.put(st.a, r.num, false),
+            .array => |arr| for (arr.items) |item| try st.refsInto(item, set, depth + 1),
+            .dict => |d| for (d.entries.items) |e| try st.refsInto(e.value, set, depth + 1),
+            .stream => |sm| for (sm.dict.entries.items) |e| try st.refsInto(e.value, set, depth + 1),
+            else => {},
+        }
+    }
+
+    /// The trailer entries that say what the document is: a catalog
+    /// swapped for another object, or encryption added, removed or
+    /// pointed elsewhere, changes what every object reads as. Whether
+    /// they are all the same.
+    fn trailer(st: *State) !bool {
+        const t_old = st.old.trailer;
+        const t_new = st.new.trailer;
+        var all_same = true;
+        if (!same(t_old.get("Root") orelse .null, t_new.get("Root") orelse .null, 0)) {
+            all_same = false;
+            try st.add(.other, "the document catalog was replaced (the trailer's /Root)", .{});
+        }
+        if (!same(t_old.get("Encrypt") orelse .null, t_new.get("Encrypt") orelse .null, 0)) {
+            all_same = false;
+            try st.add(.other, "the encryption dictionary changed (the trailer's /Encrypt)", .{});
+        }
+        if (!same(t_old.get("Info") orelse .null, t_new.get("Info") orelse .null, 0)) all_same = false;
+        return all_same;
     }
 
     fn add(st: *State, level: Level, comptime fmt: []const u8, args: anytype) !void {
@@ -342,18 +410,6 @@ const State = struct {
             .dict => |d| for (d.entries.items) |e| try st.roleWalk(e.value, refs_left, before, seen, depth + 1),
             .stream => |s| for (s.dict.entries.items) |e| try st.roleWalk(e.value, refs_left, before, seen, depth + 1),
             else => {},
-        }
-    }
-
-    /// Objects in use in the signed revision that the update freed.
-    fn deletions(st: *State) !void {
-        const os = st.old.slots.items;
-        const ns = st.new.slots.items;
-        for (os, 0..) |slot, i| {
-            if (i == 0 or slot.entry == .free) continue;
-            if (i < ns.len and ns[i].entry != .free) continue;
-            if (st.deleted.count() >= max_objects) break;
-            try st.deleted.put(st.a, @intCast(i), {});
         }
     }
 

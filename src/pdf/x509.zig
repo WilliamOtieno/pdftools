@@ -47,9 +47,42 @@ pub const oids = struct {
     pub const authority_info_access = der.oid("1.3.6.1.5.5.7.1.1");
     pub const ad_ocsp = der.oid("1.3.6.1.5.5.7.48.1");
     pub const ad_ca_issuers = der.oid("1.3.6.1.5.5.7.48.2");
+    pub const kp_server_auth = der.oid("1.3.6.1.5.5.7.3.1");
+    pub const kp_client_auth = der.oid("1.3.6.1.5.5.7.3.2");
+    pub const kp_code_signing = der.oid("1.3.6.1.5.5.7.3.3");
+    pub const kp_email_protection = der.oid("1.3.6.1.5.5.7.3.4");
     pub const kp_time_stamping = der.oid("1.3.6.1.5.5.7.3.8");
     pub const kp_ocsp_signing = der.oid("1.3.6.1.5.5.7.3.9");
+    /// id-kp-documentSigning (RFC 9336).
+    pub const kp_document_signing = der.oid("1.3.6.1.5.5.7.3.36");
+    /// Microsoft's Document Signing purpose.
+    pub const ms_document_signing = der.oid("1.3.6.1.4.1.311.10.3.12");
+    /// Adobe Authentic Documents Trust.
+    pub const adobe_authentic_documents = der.oid("1.2.840.113583.1.1.5");
+    pub const any_ext_key_usage = der.oid("2.5.29.37.0");
     pub const ocsp_nocheck = der.oid("1.3.6.1.5.5.7.48.1.5");
+    pub const subject_alt_name = der.oid("2.5.29.17");
+    pub const issuer_alt_name = der.oid("2.5.29.18");
+    pub const name_constraints = der.oid("2.5.29.30");
+    pub const certificate_policies = der.oid("2.5.29.32");
+    pub const policy_mappings = der.oid("2.5.29.33");
+    pub const policy_constraints = der.oid("2.5.29.36");
+    pub const freshest_crl = der.oid("2.5.29.46");
+    pub const inhibit_any_policy = der.oid("2.5.29.54");
+    pub const subject_info_access = der.oid("1.3.6.1.5.5.7.1.11");
+    pub const qc_statements = der.oid("1.3.6.1.5.5.7.1.3");
+    pub const email_address = der.oid("1.2.840.113549.1.9.1");
+};
+
+/// Extensions this module reads, or knows to leave alone: a certificate
+/// with any other extension marked critical is not used (RFC 5280
+/// 4.2). Certificate policies are recognised but not enforced.
+const known_extensions = [_][]const u8{
+    oids.basic_constraints,       oids.key_usage,        oids.ext_key_usage,         oids.subject_key_id,
+    oids.authority_key_id,        oids.subject_alt_name, oids.issuer_alt_name,       oids.name_constraints,
+    oids.certificate_policies,    oids.policy_mappings,  oids.policy_constraints,    oids.inhibit_any_policy,
+    oids.crl_distribution_points, oids.freshest_crl,     oids.authority_info_access, oids.subject_info_access,
+    oids.ocsp_nocheck,            oids.qc_statements,
 };
 
 // Digests
@@ -174,6 +207,38 @@ pub const PublicKey = union(enum) {
         };
     }
 };
+
+/// How much a signature made with a key and hash can be relied on.
+pub const Strength = struct {
+    level: Level = .ok,
+    /// What makes it weak or broken, e.g. "SHA-1" or "an RSA key of 1024
+    /// bits".
+    reason: []const u8 = "",
+
+    pub const Level = enum { ok, weak, broken };
+};
+
+/// RSA keys under 1024 bits can be factored: their signatures are
+/// forgeable. Keys under 2048 bits and SHA-1 (collisions) are weak.
+pub fn strength(a: Allocator, key: PublicKey, hash: ?HashAlg) Allocator.Error!Strength {
+    if (key == .rsa) {
+        const bits = bitLen(key.rsa.n);
+        if (bits < 1024) return .{ .level = .broken, .reason = try std.fmt.allocPrint(a, "an RSA key of {d} bits", .{bits}) };
+        if (bits < 2048) return .{ .level = .weak, .reason = try std.fmt.allocPrint(a, "an RSA key of {d} bits", .{bits}) };
+    }
+    if (hash == .sha1) return .{ .level = .weak, .reason = "SHA-1" };
+    return .{};
+}
+
+/// The weaker of two assessments.
+pub fn weaker(x: Strength, y: Strength) Strength {
+    return if (@backingInt(y.level) > @backingInt(x.level)) y else x;
+}
+
+/// Bits of an RSA modulus, 0 for other keys.
+pub fn rsaBits(key: PublicKey) usize {
+    return if (key == .rsa) bitLen(key.rsa.n) else 0;
+}
 
 fn bitLen(magnitude: []const u8) usize {
     var m = magnitude;
@@ -335,7 +400,12 @@ const RsaModulus = std.crypto.ff.Modulus(4096);
 /// sig^e mod n as a big-endian string of the modulus length.
 fn rsaPublic(n_bytes: []const u8, e_bytes: []const u8, sig_in: []const u8, buf: *[512]u8) VerifyError![]const u8 {
     if (n_bytes.len > 512) return error.UnsupportedAlgorithm;
-    if (n_bytes.len < 64 or e_bytes.len == 0 or e_bytes.len > 8) return error.InvalidKey;
+    // Keys under 1024 bits can be factored; the public exponent must be
+    // odd and at least 3 (RFC 8017 3.1).
+    if (bitLen(n_bytes) < 1024 or e_bytes.len == 0 or e_bytes.len > 8) return error.InvalidKey;
+    var e: u64 = 0;
+    for (e_bytes) |b| e = (e << 8) | b;
+    if (e < 3 or e % 2 == 0) return error.InvalidKey;
     const n = RsaModulus.fromBytes(n_bytes, .big) catch return error.InvalidKey;
     const k = n_bytes.len;
     // Some signers drop leading zero octets of the signature.
@@ -461,9 +531,16 @@ pub const Certificate = struct {
     authority_info_access: ?[]const u8 = null,
     crl_distribution_points: ?[]const u8 = null,
     ext_key_usage: ?[]const u8 = null,
+    ext_key_usage_critical: bool = false,
     /// id-pkix-ocsp-nocheck: a delegated OCSP responder whose own
     /// revocation is not to be checked.
     ocsp_nocheck: bool = false,
+    /// Values (DER) of subjectAltName and nameConstraints.
+    subject_alt_name: ?[]const u8 = null,
+    name_constraints: ?[]const u8 = null,
+    /// The OID of a critical extension this module does not know: the
+    /// certificate must not be used (RFC 5280 4.2).
+    unknown_critical: ?[]const u8 = null,
 
     pub const key_usage_digital_signature: u16 = 0x8000;
     pub const key_usage_non_repudiation: u16 = 0x4000;
@@ -487,7 +564,11 @@ pub const Certificate = struct {
             version = v0 + 1;
         }
         const serial = try t.expect(der.tag.integer);
-        _ = try t.expect(der.tag.sequence); // signature algorithm, repeated
+        // The signature algorithm, repeated inside the signed part: it
+        // must be the same (RFC 5280 4.1.1.2), or the algorithm the
+        // issuer signed is not the one checked.
+        const inner_alg = try t.expect(der.tag.sequence);
+        if (!std.mem.eql(u8, inner_alg.raw, sig_alg.raw)) return error.InvalidDer;
         const issuer = try t.expect(der.tag.sequence);
         const validity = try t.expect(der.tag.sequence);
         var vr = validity.reader();
@@ -521,8 +602,14 @@ pub const Certificate = struct {
     fn extension(c: *Certificate, ext: Element) Error!void {
         var r = ext.reader();
         const id = try r.expect(der.tag.oid);
-        _ = try r.optional(der.tag.boolean);
+        const critical = if (try r.optional(der.tag.boolean)) |b| b.body.len == 1 and b.body[0] != 0 else false;
         const value = (try r.expect(der.tag.octet_string)).body;
+        if (critical and c.unknown_critical == null) {
+            const known = for (known_extensions) |k| {
+                if (std.mem.eql(u8, id.body, k)) break true;
+            } else false;
+            if (!known) c.unknown_critical = id.body;
+        }
         if (id.isOid(oids.basic_constraints)) {
             var br = (try der.parse(value)).reader();
             c.is_ca = if (try br.optional(der.tag.boolean)) |b| (b.body.len == 1 and b.body[0] != 0) else false;
@@ -543,9 +630,52 @@ pub const Certificate = struct {
             c.crl_distribution_points = value;
         } else if (id.isOid(oids.ext_key_usage)) {
             c.ext_key_usage = value;
+            c.ext_key_usage_critical = critical;
         } else if (id.isOid(oids.ocsp_nocheck)) {
             c.ocsp_nocheck = true;
+        } else if (id.isOid(oids.subject_alt_name)) {
+            c.subject_alt_name = value;
+        } else if (id.isOid(oids.name_constraints)) {
+            c.name_constraints = value;
         }
+    }
+
+    /// Whether the certificate may be used for `purpose` as far as its
+    /// extended key usage tells: a CA's limits what it may issue for.
+    /// Without the extension, any purpose.
+    pub fn allows(c: *const Certificate, purpose: Purpose) bool {
+        if (c.ext_key_usage == null) return true;
+        if (c.hasKeyPurpose(oids.any_ext_key_usage)) return true;
+        return switch (purpose) {
+            .documents => c.hasKeyPurpose(oids.kp_email_protection) or c.hasKeyPurpose(oids.kp_document_signing) or
+                c.hasKeyPurpose(oids.ms_document_signing) or c.hasKeyPurpose(oids.adobe_authentic_documents),
+            .time_stamping => c.hasKeyPurpose(oids.kp_time_stamping),
+            .any => true,
+        };
+    }
+
+    /// The purposes extKeyUsage lists, as text ("TLS server
+    /// authentication, ...").
+    pub fn purposes(c: *const Certificate, a: Allocator) (Error || Allocator.Error)![]const u8 {
+        const v = c.ext_key_usage orelse return "";
+        var r = (try der.parse(v)).reader();
+        var parts: std.ArrayList([]const u8) = .empty;
+        const names = [_]struct { []const u8, []const u8 }{
+            .{ oids.kp_server_auth, "TLS server authentication" },
+            .{ oids.kp_client_auth, "TLS client authentication" },
+            .{ oids.kp_code_signing, "code signing" },
+            .{ oids.kp_email_protection, "e-mail protection" },
+            .{ oids.kp_time_stamping, "time stamping" },
+            .{ oids.kp_ocsp_signing, "OCSP signing" },
+        };
+        while (!r.atEnd()) {
+            const o = try r.expect(der.tag.oid);
+            const text = for (names) |n| {
+                if (std.mem.eql(u8, n[0], o.body)) break n[1];
+            } else try der.formatOid(a, o.body);
+            try parts.append(a, text);
+        }
+        return std.mem.join(a, ", ", parts.items);
     }
 
     /// Whether extKeyUsage lists `purpose` (an id-kp OID). A malformed
@@ -750,27 +880,69 @@ fn nameBody(name: []const u8) []const u8 {
 
 // Trust
 
+/// What a certificate chain is checked for.
+pub const Purpose = enum {
+    /// Signing documents: an extended key usage, in the signer's
+    /// certificate or a CA's, must include e-mail protection, document
+    /// signing (RFC 9336 or Microsoft's), Adobe Authentic Documents or any
+    /// purpose. Certificates for web servers are not for signing.
+    documents,
+    /// RFC 3161 time stamps: the authority's certificate has the critical
+    /// extended key usage id-kp-timeStamping.
+    time_stamping,
+    /// Not checked here (OCSP responders are checked where used).
+    any,
+
+    fn text(p: Purpose) []const u8 {
+        return switch (p) {
+            .documents => "signing documents",
+            .time_stamping => "time stamping",
+            .any => "this purpose",
+        };
+    }
+};
+
 pub const Trust = struct {
     trusted: bool,
     /// Why the chain is (not) trusted.
     message: []const u8,
     /// Subjects from the signer up, as far as the chain could be built.
     chain: []const []const u8,
+    /// Trusted, but through a weak signature in the chain (SHA-1, an RSA
+    /// key under 2048 bits): what.
+    weak: ?[]const u8 = null,
+    /// The trusted root the chain ends at.
+    root: ?Certificate = null,
 };
 
 /// Build a chain from `leaf` through `pool` (certificates that came with
-/// the signature) to a root in `roots`, checking every link's signature
-/// and that every certificate is valid at `at` (Unix seconds).
-pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certificate, roots: *const Bundle, at: i64) (Error || Allocator.Error)!Trust {
+/// the signature) to a root in `roots`, checking every link's signature,
+/// that every certificate is valid at `at` (Unix seconds), the CA
+/// constraints (basicConstraints, keyUsage, path length, name
+/// constraints), unknown critical extensions, weak algorithms, and that
+/// the chain may be used for `purpose`. The root's own path length is not
+/// applied; its name constraints are.
+pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certificate, roots: *const Bundle, at: i64, purpose: Purpose) (Error || Allocator.Error)!Trust {
     var chain: std.ArrayList([]const u8) = .empty;
+    // The certificates from the leaf up, the root last once found.
+    var certs: std.ArrayList(Certificate) = .empty;
     var cur = leaf;
     var depth: usize = 0;
     // Non-self-issued intermediates between the leaf and `cur`.
     var intermediates: u64 = 0;
     const max_issuer_checks = 16;
     var issuer_checks: usize = 0;
+    switch (purpose) {
+        .documents => if (!leaf.allows(.documents))
+            return untrusted(a, &.{try formatName(a, leaf.subject)}, "the certificate is not for signing documents: its extended key usage allows {s}", .{try leaf.purposes(a)}),
+        .time_stamping => if (!leaf.hasKeyPurpose(oids.kp_time_stamping) or !leaf.ext_key_usage_critical)
+            return untrusted(a, &.{try formatName(a, leaf.subject)}, "the certificate is not a time-stamping authority's: it lacks the critical extended key usage id-kp-timeStamping (RFC 3161)", .{}),
+        .any => {},
+    }
     while (depth < 12) : (depth += 1) {
         try chain.append(a, try formatName(a, cur.subject));
+        try certs.append(a, cur.*);
+        if (cur.unknown_critical) |o| return untrusted(a, chain.items, "certificate '{s}' has a critical extension pdftools does not process ({s})", .{ try displayName(a, cur.subject), try der.formatOid(a, o) });
         if (depth > 0) {
             if (!cur.validAt(at)) return untrusted(a, chain.items, "issuer certificate '{s}' was not valid at the signing time", .{try displayName(a, cur.subject)});
             // RFC 5280 6.1.4 (k), (n): an intermediate must be a v3 CA
@@ -781,14 +953,17 @@ pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certi
                 return untrusted(a, chain.items, "issuer certificate '{s}' may not sign certificates", .{try displayName(a, cur.subject)});
             if (cur.path_len) |n| if (intermediates > n)
                 return untrusted(a, chain.items, "issuer certificate '{s}' allows {d} intermediate certificate(s) below it", .{ try displayName(a, cur.subject), n });
+            if (!cur.allows(purpose))
+                return untrusted(a, chain.items, "issuer certificate '{s}' may not issue certificates for {s}: its extended key usage allows {s}", .{ try displayName(a, cur.subject), purpose.text(), try cur.purposes(a) });
             if (!cur.selfIssued()) intermediates += 1;
         }
         // The certificate itself is a trusted root (same name and key).
         if (rootFor(roots, nameBody(cur.subject))) |root| {
-            if (std.mem.eql(u8, root.spki, cur.spki)) return .{ .trusted = true, .message = try std.fmt.allocPrint(a, "trusted root '{s}'", .{try displayName(a, root.subject)}), .chain = chain.items };
+            if (std.mem.eql(u8, root.spki, cur.spki)) return finish(a, &chain, certs.items, root, "trusted root '{s}'");
         }
         // Issued by a trusted root.
         if (rootFor(roots, nameBody(cur.issuer))) |root| {
+            if (try brokenIssuer(a, chain.items, cur, &root)) |t| return t;
             if (cur.signedBy(&root)) {
                 if (!root.validAt(at)) return untrusted(a, chain.items, "root certificate '{s}' was not valid at the signing time", .{try displayName(a, root.subject)});
                 // A pinned end-entity certificate is trusted itself (above),
@@ -796,7 +971,8 @@ pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certi
                 const ku_ok = if (root.key_usage) |ku| ku & Certificate.key_usage_cert_sign != 0 else true;
                 if (!(root.is_ca orelse true) or !ku_ok) return untrusted(a, chain.items, "trusted certificate '{s}' is not a CA certificate", .{try displayName(a, root.subject)});
                 try chain.append(a, try formatName(a, root.subject));
-                return .{ .trusted = true, .message = try std.fmt.allocPrint(a, "chain to trusted root '{s}'", .{try displayName(a, root.subject)}), .chain = chain.items };
+                try certs.append(a, root);
+                return finish(a, &chain, certs.items, root, "chain to trusted root '{s}'");
             }
         }
         if (cur.selfIssued()) {
@@ -809,11 +985,187 @@ pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certi
             // carrying thousands of same-named decoys must not.
             if (issuer_checks == max_issuer_checks) return untrusted(a, chain.items, "too many candidate issuer certificates", .{});
             issuer_checks += 1;
+            if (try brokenIssuer(a, chain.items, cur, c)) |t| return t;
             if (cur.signedBy(c)) break c;
         } else return untrusted(a, chain.items, "issuer '{s}' not found among the signature's certificates or the trusted roots", .{try displayName(a, cur.issuer)});
         cur = next;
     }
     return untrusted(a, chain.items, "certificate chain too long", .{});
+}
+
+/// A link that cannot be relied on whether or not it verifies: `cert`
+/// signed with MD5, or by an RSA key under 1024 bits.
+fn brokenIssuer(a: Allocator, chain: []const []const u8, cert: *const Certificate, issuer: *const Certificate) (Error || Allocator.Error)!?Trust {
+    if (!std.mem.eql(u8, cert.issuer, issuer.subject)) return null;
+    if (isMd5Alg(cert.sig_alg)) return try untrusted(a, chain, "certificate '{s}' is signed with MD5, which is broken", .{try displayName(a, cert.subject)});
+    const st = try strength(a, issuer.public_key, null);
+    if (st.level == .broken) return try untrusted(a, chain, "certificate '{s}' is signed with {s}, which can be broken", .{ try displayName(a, cert.subject), st.reason });
+    return null;
+}
+
+fn isMd5Alg(alg: Element) bool {
+    const o = alg.child(der.tag.oid) catch return false;
+    return o.isOid(der.oid("1.2.840.113549.1.1.4")) or o.isOid(der.oid("1.2.840.113549.1.1.2"));
+}
+
+/// A chain that reached a trusted root: its name constraints, then how
+/// strong its signatures are.
+fn finish(a: Allocator, chain: *std.ArrayList([]const u8), certs: []const Certificate, root: Certificate, comptime fmt: []const u8) (Error || Allocator.Error)!Trust {
+    if (try nameConstraintsViolation(a, certs)) |msg| return untrusted(a, chain.items, "{s}", .{msg});
+    var worst: Strength = .{};
+    var weak_cert: ?*const Certificate = null;
+    if (certs.len >= 2) for (certs[0 .. certs.len - 1], certs[1..]) |*c, *issuer| {
+        const scheme = (schemeFromAlgId(c.sig_alg) catch null) orelse continue;
+        const st = try strength(a, issuer.public_key, scheme.hash());
+        if (@backingInt(st.level) > @backingInt(worst.level)) {
+            worst = st;
+            weak_cert = c;
+        }
+    };
+    return .{
+        .trusted = true,
+        .message = try std.fmt.allocPrint(a, fmt, .{try displayName(a, root.subject)}),
+        .chain = chain.items,
+        .root = root,
+        .weak = if (weak_cert) |c| try std.fmt.allocPrint(a, "certificate '{s}' is signed with {s}, which is weak", .{ try displayName(a, c.subject), worst.reason }) else null,
+    };
+}
+
+// Name constraints (RFC 5280 4.2.1.10): e-mail addresses, DNS names and
+// directory names. Other name forms are not constrained.
+
+const NameKind = enum { email, dns, directory };
+
+/// The first name of `certs` (leaf first, root last) that a CA's name
+/// constraints above it forbid, as a message.
+fn nameConstraintsViolation(a: Allocator, certs: []const Certificate) (Error || Allocator.Error)!?[]const u8 {
+    for (certs, 0..) |*ca, i| {
+        const nc = ca.name_constraints orelse continue;
+        var permitted: ?Element = null;
+        var excluded: ?Element = null;
+        var r = (try der.parse(nc)).reader();
+        if (try r.optional(der.tag.context(0, true))) |p| permitted = p;
+        if (try r.optional(der.tag.context(1, true))) |e| excluded = e;
+        for (certs[0..i], 0..) |*c, j| {
+            // Self-issued CA certificates are exempt, the leaf is not.
+            if (j > 0 and c.selfIssued()) continue;
+            var names: std.ArrayList(Name) = .empty;
+            try subjectNames(a, c, &names);
+            for (names.items) |n| {
+                if (permitted) |p| if (!try permits(p, n)) return try std.fmt.allocPrint(a, "certificate '{s}' has a name ({s}) outside what '{s}' may certify", .{ try displayName(a, c.subject), try n.describe(a), try displayName(a, ca.subject) });
+                if (excluded) |e| if (try matchesAny(e, n)) return try std.fmt.allocPrint(a, "certificate '{s}' has a name ({s}) that '{s}' may not certify", .{ try displayName(a, c.subject), try n.describe(a), try displayName(a, ca.subject) });
+            }
+        }
+    }
+    return null;
+}
+
+const Name = struct {
+    kind: NameKind,
+    /// The address or DNS name, or the Name element.
+    value: []const u8,
+
+    fn describe(n: Name, a: Allocator) (Error || Allocator.Error)![]const u8 {
+        return switch (n.kind) {
+            .email, .dns => n.value,
+            .directory => formatName(a, n.value),
+        };
+    }
+};
+
+/// The subject name, e-mail addresses in it, and the subjectAltName's
+/// e-mail addresses, DNS names and directory names.
+fn subjectNames(a: Allocator, c: *const Certificate, out: *std.ArrayList(Name)) (Error || Allocator.Error)!void {
+    const subj = try der.parse(c.subject);
+    if (subj.body.len > 0) try out.append(a, .{ .kind = .directory, .value = c.subject });
+    var rr = subj.reader();
+    while (!rr.atEnd()) {
+        var rdn = (try rr.expect(der.tag.set)).reader();
+        while (!rdn.atEnd()) {
+            var atv = (try rdn.expect(der.tag.sequence)).reader();
+            const t = try atv.expect(der.tag.oid);
+            const v = try atv.next();
+            if (std.mem.eql(u8, t.body, oids.email_address)) try out.append(a, .{ .kind = .email, .value = v.body });
+        }
+    }
+    const san = c.subject_alt_name orelse return;
+    var r = (try der.parse(san)).reader();
+    while (!r.atEnd()) {
+        const g = try r.next();
+        if (generalName(g)) |n| try out.append(a, n);
+    }
+}
+
+fn generalName(g: Element) ?Name {
+    if (g.tag == der.tag.context(1, false)) return .{ .kind = .email, .value = g.body };
+    if (g.tag == der.tag.context(2, false)) return .{ .kind = .dns, .value = g.body };
+    if (g.tag == der.tag.context(4, true)) {
+        const n = g.child(der.tag.sequence) catch return null;
+        return .{ .kind = .directory, .value = n.raw };
+    }
+    return null;
+}
+
+/// Whether permittedSubtrees allow `n`: true when they hold no subtree of
+/// its kind.
+fn permits(subtrees: Element, n: Name) Error!bool {
+    var any_of_kind = false;
+    var r = subtrees.reader();
+    while (!r.atEnd()) {
+        var st = (try r.expect(der.tag.sequence)).reader();
+        const base = generalName(try st.next()) orelse continue;
+        if (base.kind != n.kind) continue;
+        any_of_kind = true;
+        if (try nameMatches(base, n)) return true;
+    }
+    return !any_of_kind;
+}
+
+fn matchesAny(subtrees: Element, n: Name) Error!bool {
+    var r = subtrees.reader();
+    while (!r.atEnd()) {
+        var st = (try r.expect(der.tag.sequence)).reader();
+        const base = generalName(try st.next()) orelse continue;
+        if (base.kind == n.kind and try nameMatches(base, n)) return true;
+    }
+    return false;
+}
+
+fn nameMatches(base: Name, n: Name) Error!bool {
+    switch (n.kind) {
+        .dns => {
+            const b = std.mem.trimStart(u8, base.value, ".");
+            if (b.len == 0) return true;
+            if (std.ascii.eqlIgnoreCase(n.value, b)) return true;
+            return n.value.len > b.len and n.value[n.value.len - b.len - 1] == '.' and std.ascii.endsWithIgnoreCase(n.value, b);
+        },
+        .email => {
+            const at = std.mem.lastIndexOfScalar(u8, n.value, '@') orelse return false;
+            const host = n.value[at + 1 ..];
+            if (std.mem.indexOfScalar(u8, base.value, '@') != null) {
+                // A mailbox: the local part exactly, the host in any case.
+                const bat = std.mem.lastIndexOfScalar(u8, base.value, '@').?;
+                return std.mem.eql(u8, base.value[0..bat], n.value[0..at]) and std.ascii.eqlIgnoreCase(base.value[bat + 1 ..], host);
+            }
+            if (base.value.len > 0 and base.value[0] == '.') {
+                // Any host in the domain, not the domain itself.
+                return host.len > base.value.len and std.ascii.endsWithIgnoreCase(host, base.value);
+            }
+            return std.ascii.eqlIgnoreCase(host, base.value);
+        },
+        .directory => {
+            // The constraint's RDNs begin the name's.
+            var br = (try der.parse(base.value)).reader();
+            var nr = (try der.parse(n.value)).reader();
+            while (!br.atEnd()) {
+                if (nr.atEnd()) return false;
+                const x = try br.next();
+                const y = try nr.next();
+                if (!std.mem.eql(u8, x.raw, y.raw)) return false;
+            }
+            return true;
+        },
+    }
 }
 
 /// The certificates from `leaf` up through `pool` and `roots`, linked by
@@ -854,7 +1206,7 @@ pub fn buildChain(a: Allocator, leaf: *const Certificate, pool: []const Certific
 }
 
 fn untrusted(a: Allocator, chain: []const []const u8, comptime fmt: []const u8, args: anytype) Allocator.Error!Trust {
-    return .{ .trusted = false, .message = try std.fmt.allocPrint(a, fmt, args), .chain = chain };
+    return .{ .trusted = false, .message = try std.fmt.allocPrint(a, fmt, args), .chain = try a.dupe([]const u8, chain) };
 }
 
 /// Add a trusted certificate to `roots` the way std's Bundle indexes them
@@ -912,11 +1264,15 @@ test "parse certificate and verify its self-signature" {
     try t.expect(c.signedBy(&c));
     try t.expectEqualStrings("2126-11-13 07:50:38 UTC", try der.formatTime(a, c.not_after));
 
-    // A flipped bit in the signed part breaks the signature.
+    // A flipped bit in the signed part (the subject's name) breaks the
+    // signature. (In its signature algorithm, parse refuses it: the inner
+    // and outer ones differ.)
     const copy = try a.dupe(u8, blocks[0].der);
-    copy[40] ^= 1;
+    copy[std.mem.lastIndexOf(u8, copy, "Test Root").?] ^= 1;
     const bad = try Certificate.parse(copy);
     try t.expect(!bad.signedBy(&c));
+    copy[40] ^= 1;
+    try t.expectError(error.InvalidDer, Certificate.parse(copy));
 
     // Truncations never read out of bounds.
     for (0..blocks[0].der.len) |n| _ = Certificate.parse(blocks[0].der[0..n]) catch continue;
@@ -1021,14 +1377,14 @@ test "issuers must be CA certificates within their path length" {
     // Truncated or overlong certificates are refused, not read past.
     try t.expectError(error.InvalidDer, addRoot(t.allocator, &roots, certs[1].der[0 .. certs[1].der.len - 1]));
 
-    const by_v1 = try evaluateTrust(a, &certs[2], &.{certs[1]}, &roots, at);
+    const by_v1 = try evaluateTrust(a, &certs[2], &.{certs[1]}, &roots, at, .documents);
     try t.expect(!by_v1.trusted);
     try t.expect(std.mem.indexOf(u8, by_v1.message, "not a CA") != null);
-    const too_deep = try evaluateTrust(a, &certs[5], &.{ certs[4], certs[3] }, &roots, at);
+    const too_deep = try evaluateTrust(a, &certs[5], &.{ certs[4], certs[3] }, &roots, at, .documents);
     try t.expect(!too_deep.trusted);
     try t.expect(std.mem.indexOf(u8, too_deep.message, "allows 0") != null);
     // The sub-CA itself is within the limit.
-    try t.expect((try evaluateTrust(a, &certs[4], &.{certs[3]}, &roots, at)).trusted);
+    try t.expect((try evaluateTrust(a, &certs[4], &.{certs[3]}, &roots, at, .documents)).trusted);
 
     // Same-named decoys with other keys: each costs a signature check, so
     // only so many are tried.
@@ -1040,8 +1396,8 @@ test "issuers must be CA certificates within their path length" {
         c.* = try Certificate.parse(copy);
     }
     pool[16] = certs[3];
-    try t.expect((try evaluateTrust(a, &certs[4], pool[1..], &roots, at)).trusted);
-    const decoys = try evaluateTrust(a, &certs[4], &pool, &roots, at);
+    try t.expect((try evaluateTrust(a, &certs[4], pool[1..], &roots, at, .documents)).trusted);
+    const decoys = try evaluateTrust(a, &certs[4], &pool, &roots, at, .documents);
     try t.expectEqualStrings("too many candidate issuer certificates", decoys.message);
 
     // Version numbers beyond v3 are rejected, not overflowed.
@@ -1073,4 +1429,44 @@ test "RSA PKCS#1 v1.5 and PSS checks" {
     try pkcs1Encode(&em, .sha256, d);
     try pkcs1Check(&em, .sha256, d);
     try t.expectError(error.BadSignature, pkcs1Check(&em, .sha1, d[0..20]));
+}
+
+test "inner and outer signature algorithms, RSA keys and their strength" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const text = @import("keys.zig").readFixture(a, "ca.pem") orelse return error.SkipZigTest;
+    const good = (try der.pemBlocks(a, text))[0].der;
+    const ca = try Certificate.parse(good);
+    // sha256WithRSAEncryption inside the TBSCertificate (its first
+    // occurrence) made sha384WithRSAEncryption: no longer the outer one.
+    const copy = try a.dupe(u8, good);
+    const sha256_rsa = [_]u8{ 0x06, 0x09, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B };
+    const at = std.mem.indexOf(u8, copy, &sha256_rsa).?;
+    copy[at + sha256_rsa.len - 1] = 0x0C;
+    try t.expectError(error.InvalidDer, Certificate.parse(copy));
+
+    // The public exponent must be odd and at least 3, the modulus at least
+    // 1024 bits.
+    var n: [128]u8 = @splat(0xC5);
+    var buf: [512]u8 = undefined;
+    const sig: [128]u8 = @splat(1);
+    for ([_][]const u8{ &.{1}, &.{2}, &.{ 0x01, 0x00, 0x00 }, &.{} }) |e| {
+        try t.expectError(error.InvalidKey, rsaPublic(&n, e, &sig, &buf));
+    }
+    try t.expectError(error.InvalidKey, rsaPublic(n[0..64], &.{ 0x01, 0x00, 0x01 }, sig[0..64], &buf));
+    n[127] |= 1;
+    _ = try rsaPublic(&n, &.{ 0x01, 0x00, 0x01 }, &sig, &buf);
+
+    try t.expectEqual(Strength.Level.ok, (try strength(a, ca.public_key, .sha256)).level);
+    const sha1 = try strength(a, ca.public_key, .sha1);
+    try t.expectEqual(Strength.Level.weak, sha1.level);
+    try t.expectEqualStrings("SHA-1", sha1.reason);
+    const k1024: PublicKey = .{ .rsa = .{ .n = &n, .e = &.{3} } };
+    try t.expectEqual(Strength.Level.weak, (try strength(a, k1024, .sha256)).level);
+    const k512: PublicKey = .{ .rsa = .{ .n = n[0..64], .e = &.{3} } };
+    const broken = try strength(a, k512, .sha256);
+    try t.expectEqual(Strength.Level.broken, broken.level);
+    try t.expectEqualStrings("an RSA key of 512 bits", broken.reason);
 }

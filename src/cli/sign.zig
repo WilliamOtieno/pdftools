@@ -9,7 +9,7 @@ const signature = pdf.signature;
 
 pub const signatures_usage =
     \\usage: pdftools signatures <in.pdf> [--json] [--trust roots.pem]... [--no-system-trust]
-    \\         [--online] [--password PW]
+    \\         [--online [--online-private]] [--password PW]
     \\  lists every signature field and checks each signature:
     \\    integrity    the signed bytes are unchanged and the signature verifies
     \\    coverage     what the signature covers; incremental updates made after it
@@ -26,11 +26,17 @@ pub const signatures_usage =
     \\                 and OCSP responses in the signature and the document's DSS
     \\  --online     also ask the CAs: OCSP responders and CRLs (http) named in the
     \\               certificates, and missing issuer certificates; this tells the CAs
-    \\               which certificates you check. Without it nothing uses the network
+    \\               which certificates you check. Without it nothing uses the network.
+    \\               The CAs are asked only about chains to a trusted root, only public
+    \\               hosts on the default port are contacted, and redirects are checked
+    \\               the same way; the URLs come from the document
+    \\  --online-private  also contact hosts on loopback, private and other non-public
+    \\               addresses, and other ports (a CA inside your network)
     \\  supported: adbe.pkcs7.detached, ETSI.CAdES.detached, adbe.pkcs7.sha1, ETSI.RFC3161
-    \\  exit status 1 when a signature is broken (integrity or byte range failed), the
-    \\  document was changed in a way a certification or field lock does not permit,
-    \\  or a certificate was revoked before the signing time
+    \\  exit status 1 when a signature is broken (integrity, byte range or coverage
+    \\  failed), the document was changed in a way a certification or field lock does
+    \\  not permit, a certificate was revoked before the signing time (or after an
+    \\  untrusted one, for a compromised key), or its time stamp is forged or void
 ;
 
 pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
@@ -40,11 +46,14 @@ pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var system = true;
     var trust: std.ArrayList([]const u8) = .empty;
     var online = false;
+    var private = false;
     while (try a.nextFlag(ctx.arena)) |f| {
         if (common.eql(f, "--json")) {
             json = true;
         } else if (common.eql(f, "--online")) {
             online = true;
+        } else if (common.eql(f, "--online-private")) {
+            private = true;
         } else if (common.eql(f, "--trust")) {
             try trust.append(ctx.arena, try a.value(ctx, f));
         } else if (common.eql(f, "--no-system-trust")) {
@@ -69,7 +78,7 @@ pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var opts = roots.options();
     opts.now = std.Io.Timestamp.now(ctx.io, .real).toSeconds();
     var http: pdf.net.Http = .{ .gpa = ctx.gpa, .io = ctx.io };
-    var net_state: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = ctx.io };
+    var net_state: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = ctx.io, .allow_private = private };
     if (online) opts.online = &net_state;
     const sigs = signature.verify(doc, ctx.arena, bytes, opts) catch |err| {
         return ctx.fail("cannot read the signatures: {s}", .{@errorName(err)});
@@ -85,16 +94,20 @@ pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var broken: usize = 0;
     var modified: usize = 0;
     var revoked: usize = 0;
+    var stamped: usize = 0;
     for (sigs) |*s| {
         broken += @intFromBool(s.broken());
         modified += @intFromBool(!s.broken() and s.notPermitted());
-        revoked += @intFromBool(!s.broken() and !s.notPermitted() and s.invalid());
+        const other = !s.broken() and !s.notPermitted() and s.invalid();
+        revoked += @intFromBool(other and s.revocation.revoked);
+        stamped += @intFromBool(other and !s.revocation.revoked);
     }
     var why: std.ArrayList([]const u8) = .empty;
     if (broken > 0) try why.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{d} not matching the document", .{broken}));
     if (modified > 0) try why.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{d} invalidated by later changes their certification or field lock does not permit", .{modified}));
-    if (revoked > 0) try why.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{d} made with a certificate revoked before the signing time", .{revoked}));
-    if (why.items.len > 0) return ctx.fail("{d} signature(s) are not valid: {s}", .{ broken + modified + revoked, try std.mem.join(ctx.arena, "; ", why.items) });
+    if (revoked > 0) try why.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{d} made with a certificate revoked before the signing time (or after an untrusted one, its key compromised)", .{revoked}));
+    if (stamped > 0) try why.append(ctx.arena, try std.fmt.allocPrint(ctx.arena, "{d} with a forged or void time stamp", .{stamped}));
+    if (why.items.len > 0) return ctx.fail("{d} signature(s) are not valid: {s}", .{ broken + modified + revoked + stamped, try std.mem.join(ctx.arena, "; ", why.items) });
 }
 
 pub const sign_usage =
@@ -102,7 +115,7 @@ pub const sign_usage =
     \\         [--key-password-env NAME | --key-password-file FILE]
     \\         [--field NAME] [--page N] [--rect 'x y w h'] [--image sig.png]
     \\         [--name NAME] [--reason TEXT] [--location TEXT] [--contact TEXT] [--password PW]
-    \\         [--tsa URL [--tsa-user USER --tsa-password PW]] [--ltv]
+    \\         [--tsa URL [--tsa-user USER --tsa-password PW]] [--ltv] [--online-private]
     \\  adds a PAdES signature (ETSI.CAdES.detached, SHA-256) in an incremental update; the
     \\  original bytes and earlier signatures stay intact. Output defaults to stdout.
     \\  --field    an empty signature field to sign, or the name of a new field; without it the
@@ -131,6 +144,8 @@ pub const sign_usage =
     \\             the CAs' OCSP responders and CRLs (http), to the document's DSS (PAdES
     \\             baseline LT; with --tsa, the time-stamping authority's too); the CAs
     \\             learn which certificates are checked
+    \\  --online-private  the TSA, OCSP responders and CRLs may be on loopback, private
+    \\             and other non-public addresses, and other ports (otherwise refused)
     \\  encrypted input is signed with its encryption kept (--password: user or owner password);
     \\  a document certified with no changes allowed (DocMDP P=1) is refused
 ;
@@ -198,7 +213,11 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     if (key_pw_env != null and key_pw_file != null) return ctx.fail("give --key-password-env or --key-password-file, not both", .{});
     if (key_pw_env) |name| key_password = try common.passwordFromEnv(ctx, name);
     if (key_pw_file) |p| key_password = try common.passwordFromFile(ctx, p);
-    const bundle = try loadKey(ctx, key_file, try ctx.readInput(key_file), key_password);
+    const key_text = try ctx.readInput(key_file);
+    // The key file, its password and the key are wiped when done.
+    defer std.crypto.secureZero(u8, key_text);
+    defer if (key_pw_file != null) if (key_password) |p| std.crypto.secureZero(u8, @constCast(p));
+    const bundle = try loadKey(ctx, key_file, key_text, key_password);
 
     // Certificates: the first of --cert signs, the rest are the chain;
     // without --cert, those of the key file (PKCS #12 or PEM).
@@ -227,12 +246,16 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     opts.cert = certs.items[0];
     opts.chain = certs.items[1..];
     const key = bundle.key;
+    defer key.wipe();
     opts.key = &key;
     if (image_path) |p| opts.image = try ctx.readInput(p);
     opts.time = std.Io.Timestamp.now(ctx.io, .real).toSeconds();
     var http: pdf.net.Http = .{ .gpa = ctx.gpa, .io = ctx.io };
     var client: pdf.tsp.Client = undefined;
-    if (try tsa.client(ctx, &http, &client)) opts.tsa = &client;
+    if (try tsa.client(ctx, &http, &client)) {
+        client.allow_private = tsa.private;
+        opts.tsa = &client;
+    }
 
     const path = a.positional.items[0];
     const bytes = try ctx.readInput(path);
@@ -261,7 +284,7 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     };
     defer ctx.gpa.free(signed.bytes);
     if (ltv) {
-        var online: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = ctx.io };
+        var online: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = ctx.io, .allow_private = tsa.private };
         if (try addLtv(ctx, signed.bytes, signed.field, password, &online, opts.time)) |with_dss| {
             defer ctx.gpa.free(with_dss);
             return ctx.writeOutput(output, with_dss);
@@ -276,7 +299,10 @@ fn loadKey(ctx: *Ctx, path: []const u8, text: []const u8, password: ?[]const u8)
     return pdf.keys.load(ctx.arena, text, password) catch |err| switch (err) {
         error.PasswordRequired => {
             const prompt = try std.fmt.allocPrint(ctx.arena, "Password for '{s}': ", .{path});
-            if (try common.promptPassword(ctx, prompt)) |pw| return loadKey(ctx, path, text, pw);
+            if (try common.promptPassword(ctx, prompt)) |pw| {
+                defer std.crypto.secureZero(u8, @constCast(pw));
+                return loadKey(ctx, path, text, pw);
+            }
             return ctx.fail("'{s}' is encrypted: give its password with --key-password-env NAME or --key-password-file FILE, or run in a terminal to be asked for it", .{path});
         },
         error.WrongPassword => ctx.fail("wrong password for '{s}'", .{path}),
@@ -321,11 +347,12 @@ fn addLtv(ctx: *Ctx, signed: []const u8, field: []const u8, password: ?[]const u
     return out.bytes;
 }
 
-/// --tsa, --tsa-user and --tsa-password.
+/// --tsa, --tsa-user, --tsa-password and --online-private.
 const TsaArgs = struct {
     url: ?[]const u8 = null,
     user: ?[]const u8 = null,
     password: ?[]const u8 = null,
+    private: bool = false,
 
     fn flag(t: *TsaArgs, ctx: *Ctx, a: *Args, f: []const u8) !bool {
         if (common.eql(f, "--tsa")) {
@@ -334,6 +361,8 @@ const TsaArgs = struct {
             t.user = try a.value(ctx, f);
         } else if (common.eql(f, "--tsa-password")) {
             t.password = try a.value(ctx, f);
+        } else if (common.eql(f, "--online-private")) {
+            t.private = true;
         } else return false;
         return true;
     }
@@ -354,12 +383,14 @@ const TsaArgs = struct {
 
 pub const timestamp_usage =
     \\usage: pdftools timestamp <in.pdf> --tsa URL [-o out.pdf] [--field NAME]
-    \\         [--tsa-user USER --tsa-password PW] [--password PW]
+    \\         [--tsa-user USER --tsa-password PW] [--online-private] [--password PW]
     \\  adds a document time stamp (ETSI.RFC3161) from an RFC 3161 time-stamping authority
     \\  (http: or https: URL) in an incremental update: it proves the whole file, signatures
     \\  included, existed at that time. The TSA sees a digest, nothing of the document; two
     \\  requests are made (the first measures the token). Output defaults to stdout.
     \\  --field    name of the new invisible field (default TimestampN)
+    \\  --online-private  the TSA may be on a loopback, private or other non-public
+    \\             address, or another port than its scheme's (otherwise refused)
 ;
 
 pub fn runTimestamp(ctx: *Ctx, args: []const []const u8) anyerror!void {
@@ -384,6 +415,7 @@ pub fn runTimestamp(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var http: pdf.net.Http = .{ .gpa = ctx.gpa, .io = ctx.io };
     var client: pdf.tsp.Client = undefined;
     _ = try tsa.client(ctx, &http, &client);
+    client.allow_private = tsa.private;
 
     const path = a.positional.items[0];
     const bytes = try ctx.readInput(path);

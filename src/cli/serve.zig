@@ -28,6 +28,10 @@ pub const usage =
     \\                    uploaded for it (the Form tab lists the missing ones)
     \\  --trust FILE      also trust these root certificates (PEM or DER) when
     \\                    checking signatures (repeatable), as signatures --trust
+    \\  --online-private  let online signature checks and time-stamping
+    \\                    authorities use loopback, private and other non-public
+    \\                    addresses, and other ports than the default ones
+    \\                    (refused otherwise: the URLs come from the documents)
     \\  --max-upload MB   request body limit in megabytes (default 200)
     \\  --script-memory MB
     \\                    memory the form scripts of all open documents may
@@ -47,6 +51,7 @@ pub const usage =
 pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var opts: server.Options = .{};
     var allow_hosts: std.ArrayList([]const u8) = .empty;
+    var online_private = false;
     var open_browser = false;
     var password: []const u8 = "";
     var trust: std.ArrayList([]const u8) = .empty;
@@ -80,6 +85,8 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             opts.scripts_total = @intFromFloat(mb * 1024 * 1024);
         } else if (eql(flag, "--dev-assets")) {
             opts.assets_dir = try a.value(ctx, flag);
+        } else if (eql(flag, "--online-private")) {
+            online_private = true;
         } else if (eql(flag, "--quiet") or eql(flag, "-q")) {
             opts.log_requests = false;
         } else if (eql(flag, "--no-system-fonts")) {
@@ -97,6 +104,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var srv: server.Server = .init(ctx.gpa, ctx.io, opts);
     defer srv.deinit();
     srv.store.fragments_root = ctx.fragments;
+    srv.store.online_private = online_private;
     if (trust.items.len > 0) {
         // Loaded now, with the system's, so that a bad file stops here.
         var failed: []const u8 = "";
