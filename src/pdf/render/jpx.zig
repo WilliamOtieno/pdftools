@@ -5615,6 +5615,53 @@ test "reduced decoding and the sample limit" {
     try testing.expectError(error.ImageTooLarge, decode(gpa, bytes, .{ .max_pixels = 4 }));
 }
 
+test "ATK marker segments with T.801 Tables G.2 and G.6 decode like Part 1's 5/3 and 9/7" {
+    // The ATK marker segment lists lifting steps in reconstruction order
+    // (s = NLS - 1 first), as OpenJPH 0.33 reads them too. In that order
+    // Table G.2 (reversible 5-3) and Table G.6 (irreversible 9-7) are Part
+    // 1's kernels: OpenJPEG's codestreams, rewritten to name them through
+    // ATK (Rsiz, the COD transform and the marker segment), decode the same.
+    const gpa = testing.allocator;
+    var dir = try openFixtureDir();
+    defer dir.close(testing.io);
+    // Satk: index 2, coefficients i16 or f64, whole-sample symmetric,
+    // reversible or not, symmetric extension; K; NLS; the steps.
+    const g2 = [_]u8{ 0x59, 0x02, 2, 2, 0x00, 0x02, 1, 0x00, 0x01, 1, 0x00, 0x01, 1, 0xFF, 0xFF };
+    var g6: [2 + 8 + 1 + 4 * 9]u8 = undefined;
+    g6[0] = 0x4B;
+    g6[1] = 0x02;
+    std.mem.writeInt(u64, g6[2..10], @bitCast(@as(f64, 1.230174104914001)), .big);
+    g6[10] = 4;
+    for ([_]f64{ 0.443506852043971, 0.882911075530934, -0.052980118572961, -1.586134342059924 }, 0..) |a, i| {
+        g6[11 + 9 * i] = 1;
+        std.mem.writeInt(u64, g6[12 + 9 * i ..][0..8], @bitCast(a), .big);
+    }
+    const Case = struct { file: []const u8, atk: []const u8, tol: u32 };
+    for ([_]Case{ .{ .file = "rev53.j2k", .atk = &g2, .tol = 0 }, .{ .file = "irr97.j2k", .atk = &g6, .tol = 1 } }) |c| {
+        const bytes = try readFixture(dir, c.file);
+        defer gpa.free(bytes);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(gpa);
+        const cod = std.mem.indexOf(u8, bytes, "\xFF\x52").?;
+        const cod_end = cod + 2 + be16(bytes, cod + 2);
+        try out.appendSlice(gpa, bytes[0..cod_end]);
+        // Part 2 with arbitrary and whole-sample symmetric kernels.
+        out.items[6] = 0x80;
+        out.items[7] = 0xC0;
+        out.items[cod + 13] = 2;
+        try out.appendSlice(gpa, &.{ 0xFF, 0x79 });
+        try out.appendSlice(gpa, &.{ 0, @intCast(c.atk.len + 2) });
+        try out.appendSlice(gpa, c.atk);
+        try out.appendSlice(gpa, bytes[cod_end..]);
+        var want = try decode(gpa, bytes, .{});
+        defer want.deinit(gpa);
+        var got = try decode(gpa, out.items, .{});
+        defer got.deinit(gpa);
+        try testing.expectEqual(want.data.len, got.data.len);
+        for (want.data, got.data) |a, b| try testing.expect(@abs(@as(i32, a) - b) <= c.tol);
+    }
+}
+
 test "deep components and damaged styles" {
     const gpa = testing.allocator;
     var dir = try openFixtureDir();
