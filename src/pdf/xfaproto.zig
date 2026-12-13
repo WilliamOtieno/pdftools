@@ -139,6 +139,8 @@ pub const Fragments = struct {
 pub const Result = struct {
     template: *const Node,
     missing: []const []const u8 = &.{},
+    /// Fragment files read and used.
+    read: usize = 0,
 };
 
 /// `template` (the `<template>` element) with its prototypes applied: a
@@ -158,7 +160,7 @@ pub fn expandWith(a: Allocator, template: *const Node, fragments: ?*const Fragme
     try x.trees.append(a, form);
     try x.index(form, copy, 0);
     try x.walk(copy, 0);
-    return .{ .template = copy, .missing = x.missing.items };
+    return .{ .template = copy, .missing = x.missing.items, .read = x.used };
 }
 
 fn usesAny(n: *const Node, depth: usize) bool {
@@ -199,6 +201,8 @@ const Expander = struct {
     files: std.StringHashMapUnmanaged(*Loaded) = .empty,
     /// Files read, and their bytes.
     reads: usize = 0,
+    /// Files read and used.
+    used: usize = 0,
     total: usize = 0,
     /// Prototypes from other files whose elements get their own
     /// prototypes (true once they have), and how many are being expanded.
@@ -414,6 +418,7 @@ const Expander = struct {
         f.top = parsed.top;
         f.root = parsed.root;
         f.failed = false;
+        x.used += 1;
         try indexAll(x.a, f, parsed.element, 0);
         try x.trees.append(x.a, f);
         return f;
@@ -725,6 +730,8 @@ fn dropRefs(n: *Node) void {
         const local = localPart(n.attrs.items[i].name);
         if (std.mem.eql(u8, local, "use") or std.mem.eql(u8, local, "usehref")) {
             _ = n.attrs.orderedRemove(i);
+            // The start tag as written still has it.
+            n.raw = null;
         } else i += 1;
     }
 }

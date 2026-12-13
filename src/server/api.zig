@@ -10,7 +10,9 @@
 //!   DELETE /api/docs/:id                      close (an XFA form's docClose scripts run;
 //!                                             the reply has their `notes`)
 //!   GET    /api/docs/:id/pdf                  current PDF bytes (for PDF.js); ?print=1: to
-//!                                             print (an XFA-only form's pages drawn)
+//!                                             print (an XFA-only form's pages drawn);
+//!                                             ?xfa_view=1: for PDF.js's XFA layer, the
+//!                                             template with its fragment files put in
 //!   GET    /api/docs/:id/download?object_streams=1&name=
 //!   POST   /api/docs/:id/download             JSON {object_streams, name, encrypt:{...}}
 //!   POST   /api/docs/:id/ops                  JSON op, or {"ops":[...], "version":N}; the
@@ -97,7 +99,7 @@ pub fn handle(x: *Exchange) !void {
     };
     const sub = p[2];
     if (n == 3) {
-        if (eql(sub, "pdf")) return if (x.method == .GET or x.method == .HEAD) (if (x.queryFlag("print")) sendPrintPdf(x, sess) else sendPdf(x, sess, false)) else methodNotAllowed(x);
+        if (eql(sub, "pdf")) return if (x.method == .GET or x.method == .HEAD) (if (x.queryFlag("print")) sendPrintPdf(x, sess) else if (x.queryFlag("xfa_view")) sendViewPdf(x, sess) else sendPdf(x, sess, false)) else methodNotAllowed(x);
         if (eql(sub, "download")) return switch (x.method) {
             .GET, .HEAD => download(x, sess, null),
             .POST => downloadPost(x, sess),
@@ -624,6 +626,35 @@ fn sendPdf(x: *Exchange, sess: *Session, attachment: bool) !void {
         .{ .name = "cache-control", .value = "no-store" },
         .{ .name = "x-pdf-version", .value = ver },
         .{ .name = "content-disposition", .value = try contentDisposition(x.arena, if (attachment) "attachment" else "inline", name) },
+    });
+}
+
+/// The PDF for PDF.js's XFA layer: the template packet with what it
+/// takes from fragment files put in (pdf.xfa.inlineFragments), else the
+/// document as it is. Only for viewing: the document is not changed.
+fn sendViewPdf(x: *Exchange, sess: *Session) !void {
+    var ver_buf: [16]u8 = undefined;
+    sess.mutex.lockUncancelable(x.io());
+    const bytes = x.arena.dupe(u8, sess.bytes) catch |err| {
+        sess.mutex.unlock(x.io());
+        return err;
+    };
+    const ver = std.fmt.bufPrint(&ver_buf, "{d}", .{sess.version}) catch "0";
+    const name = try x.arena.dupe(u8, sess.name);
+    sess.mutex.unlock(x.io());
+    var out = bytes;
+    inlined: {
+        const doc = sess.openDoc(x.gpa(), bytes) catch break :inlined;
+        defer doc.deinit();
+        if (!(pdf.xfa.inlineFragments(doc, x.gpa()) catch false)) break :inlined;
+        const saved = pdf.writer.saveToBytes(doc, x.gpa(), .{}) catch break :inlined;
+        defer x.gpa().free(saved);
+        out = try x.arena.dupe(u8, saved);
+    }
+    try x.send(.ok, "application/pdf", out, &.{
+        .{ .name = "cache-control", .value = "no-store" },
+        .{ .name = "x-pdf-version", .value = ver },
+        .{ .name = "content-disposition", .value = try contentDisposition(x.arena, "inline", name) },
     });
 }
 

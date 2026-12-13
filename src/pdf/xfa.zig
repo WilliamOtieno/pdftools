@@ -32,7 +32,9 @@
 //! bound again (xfastate.zig).
 //!
 //! Prototypes (`use`, `usehref`) are applied first (xfaproto.zig), with
-//! template fragments in other files read through doc.xfa_fragments. XML
+//! template fragments in other files read through doc.xfa_fragments
+//! (`inlineFragments` puts them into the template packet of a copy meant
+//! for viewers that read only the PDF, such as PDF.js). XML
 //! attributes of data elements are data values too, as XFA loads them
 //! (`contains="metaData"`): normal binding passes them over, data
 //! references and global fields reach them.
@@ -125,6 +127,65 @@ fn source(doc: *Document) !?Source {
         .array => |arr| if (arr.items.len >= 2) .{ .packets = arr } else null,
         else => null,
     };
+}
+
+/// Put the parts of the template that come from fragment files into the
+/// document's template packet (with its prototypes applied, and `use`
+/// and `usehref` taken out, also those to files that could not be read),
+/// for viewers that read only the PDF, such as PDF.js's XFA layer, which
+/// fails on a usehref to another file. Done on a copy of the document
+/// meant for viewing. false when the template names no fragment files
+/// (the document is left as it was).
+pub fn inlineFragments(doc: *Document, gpa: Allocator) Error!bool {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const da = doc.allocator();
+    const src = (try source(doc)) orelse return false;
+    switch (src) {
+        .single => |s| {
+            const d = xml.parse(a, try doc.decodeStream(s)) catch |err| return mapXml(err);
+            const root = d.root() orelse return false;
+            const t = root.child("template") orelse return false;
+            const res = try xfaproto.expandWith(a, t, doc.xfa_fragments);
+            if (res.read == 0 and res.missing.len == 0) return false;
+            const copy: *xml.Node = @constCast(res.template);
+            try dropUses(copy, 0);
+            const i = root.indexOf(t) orelse return false;
+            root.children.items[i] = copy;
+            copy.parent = root;
+            try s.setDecoded(da, try da.dupe(u8, try d.toBytes(a)));
+        },
+        .packets => |arr| {
+            const s = (try packetStream(doc, arr, "template")) orelse return false;
+            const d = xml.parse(a, try doc.decodeStream(s)) catch |err| return mapXml(err);
+            const t = d.root() orelse return false;
+            const res = try xfaproto.expandWith(a, t, doc.xfa_fragments);
+            if (res.read == 0 and res.missing.len == 0) return false;
+            const copy: *xml.Node = @constCast(res.template);
+            try dropUses(copy, 0);
+            var out: Writer.Allocating = .init(a);
+            xml.writeNode(a, &out.writer, copy) catch return error.OutOfMemory;
+            try s.setDecoded(da, try da.dupe(u8, out.written()));
+        },
+    }
+    return true;
+}
+
+/// Take `use` and `usehref` out of a template whose prototypes have been
+/// applied (bounded by xml.max_depth).
+fn dropUses(n: *xml.Node, depth: usize) Error!void {
+    if (depth > xml.max_depth) return error.TooComplex;
+    if (n.kind != .element) return;
+    var i: usize = 0;
+    while (i < n.attrs.items.len) {
+        const name = n.attrs.items[i].name;
+        if (std.mem.eql(u8, name, "use") or std.mem.eql(u8, name, "usehref")) {
+            _ = n.attrs.orderedRemove(i);
+            n.raw = null;
+        } else i += 1;
+    }
+    for (n.children.items) |c| try dropUses(c, depth + 1);
 }
 
 /// Does the document have an XFA form?
@@ -642,6 +703,8 @@ pub const Form = struct {
     /// Fragment files of the template that could not be read (as written
     /// in usehref).
     missing_fragments: []const []const u8 = &.{},
+    /// Fragment files read.
+    fragments_read: usize = 0,
 
     fn load(doc: *Document, a: Allocator) Error!?*Form {
         const src = (try source(doc)) orelse return null;
@@ -696,6 +759,7 @@ pub const Form = struct {
         if (template) |t| {
             const expanded = try xfaproto.expandWith(a, t, doc.xfa_fragments);
             f.missing_fragments = expanded.missing;
+            f.fragments_read = expanded.read;
             f.template = try buildTemplate(a, expanded.template);
         }
         if (f.datasets) |ds| for (ds.children.items) |c| if (c.is(null, "data")) {
@@ -2660,6 +2724,9 @@ pub const FormInfo = struct {
     /// could not be read, as written in usehref: what the form takes from
     /// them is left out.
     missing_fragments: []const []const u8 = &.{},
+    /// How many fragment files the template took parts from (see
+    /// inlineFragments).
+    fragments_read: usize = 0,
 };
 
 /// Most fields formInfo lists.
@@ -2741,6 +2808,7 @@ pub fn formInfo(doc: *Document, a: Allocator) Error!?FormInfo {
         .more = more,
         .form_events = if (f.template) |t| try xfascript.formEventNames(a, t) else &.{},
         .missing_fragments = f.missing_fragments,
+        .fragments_read = f.fragments_read,
     };
 }
 
@@ -3852,4 +3920,33 @@ test "fragments fixture: the template's parts from fragment files (tests/fixture
     try testing.expectEqual(@as(usize, 1), after.missing_fragments.len);
     try testing.expectEqualStrings("fragments/missing.xdp", after.missing_fragments[0]);
     try testing.expectEqualStrings("Phone", after.fields[3].label);
+    try testing.expectEqual(@as(usize, 2), after.fragments_read);
+
+    // For viewers that read only the PDF: the parts put in, no references
+    // left; the copy needs no fragment files.
+    try testing.expect(try inlineFragments(doc, gpa));
+    const saved = try @import("writer.zig").saveToBytes(doc, gpa, .{});
+    defer gpa.free(saved);
+    const view = try Document.open(gpa, saved, .{});
+    defer view.deinit();
+    try testing.expectEqualStrings("form1[0].Name[0]=Ann;form1[0].Home[0].Street[0]=1 Main Street;form1[0].Home[0].City[0]=;" ++
+        "form1[0].Home[0].Contact[0].Phone[0]=555-0100;form1[0].Home[0].Contact[0].Email[0]=;form1[0].Extra[0].Note[0]=;", try names(a, try listFields(view, gpa)));
+    const xdp = try exportXml(view, gpa, true);
+    defer gpa.free(xdp);
+    try testing.expect(std.mem.indexOf(u8, xdp, "usehref") == null);
+    try testing.expectEqual(@as(usize, 0), (try formInfo(view, a)).?.missing_fragments.len);
+    // No fragment files to read: the references are taken out all the
+    // same, and the form keeps what it says itself.
+    doc.xfa_fragments = null;
+    const lacking = try openFixture(gpa, "fragments.pdf");
+    defer lacking.deinit();
+    try testing.expect(try inlineFragments(lacking, gpa));
+    const xdp2 = try exportXml(lacking, gpa, true);
+    defer gpa.free(xdp2);
+    try testing.expect(std.mem.indexOf(u8, xdp2, "usehref") == null);
+    try testing.expectEqualStrings("form1[0].Name[0]=Ann;form1[0].Extra[0].Note[0]=;", try names(a, try listFields(lacking, gpa)));
+    // A form that names no fragment files is left as it was.
+    const plain = try openFixture(gpa, "merge.pdf");
+    defer plain.deinit();
+    try testing.expect(!try inlineFragments(plain, gpa));
 }

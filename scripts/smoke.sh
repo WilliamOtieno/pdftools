@@ -611,6 +611,21 @@ grep -q '"missing_fragments":\["fragments/missing.xdp"\]' <<< "$resp" || fail "s
 grep -q '"name":"form1\[0\].Home\[0\].Contact\[0\].Phone\[0\]"' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve fragments: no fragment field"
 curl -sf "$url/api/docs/$id/pdf" -o "$out/served_fragments.pdf"
 expect "serve fragments: the PDF unchanged" "$(wc -c < "$fragments")" "$(wc -c < "$out/served_fragments.pdf")"
+# The copy for PDF.js's XFA layer: the fragments' parts put in, and no
+# references to files left (PDF.js fails on those).
+curl -sf "$url/api/docs/$id/pdf?xfa_view=1" -o "$out/view_fragments.pdf"
+expect "serve fragments: view copy has no references" 0 "$("$bin" xfa export "$out/view_fragments.pdf" --xdp | grep -c usehref || true)"
+expect "serve fragments: view copy needs no files" "$fragment_fields" "$("$bin" fields "$out/view_fragments.pdf" 2> /dev/null | field_names)"
+if command -v node > /dev/null; then
+	drawn=$(node scripts/xfahtml.mjs "$out/view_fragments.pdf" 2> /dev/null | tr -d '\r') && status_drawn=0 || status_drawn=$?
+	if [ "$status_drawn" = 2 ]; then
+		echo "skip serve fragments: drawn by PDF.js (${drawn#skip })"
+	else
+		expect "serve fragments: drawn by PDF.js" "Name Street City Phone Email Note" "$(sed -n 's/^field //p' <<< "$drawn" | paste -sd' ' -)"
+	fi
+else
+	echo "skip serve fragments: drawn by PDF.js (node is not installed)"
+fi
 echo "ok   serve XFA fragments"
 
 echo "all smoke tests passed"

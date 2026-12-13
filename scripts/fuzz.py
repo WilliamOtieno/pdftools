@@ -15,7 +15,8 @@ certificates, put in a DSS added to signed fixtures, for signatures
 (offline: --online is never used), --kind script the FormCalc and
 JavaScript in the XFA fixtures' scripts and the activities of their
 events (rewrapped in a valid PDF), for fill (also clicking buttons that
-add and remove subform instances) and xfa import, --kind acrojs the
+add and remove subform instances), xfa import and the editor's copy for
+PDF.js's XFA layer (/pdf?xfa_view=1, fragments put in), --kind acrojs the
 JavaScript of the AcroForm fixtures' field, page and document actions
 (tests/fixtures/acroform), for fill (with and without --answers), pdftk
 fill_form, and the editor's form events (a server is started for each
@@ -130,6 +131,8 @@ KINDS = {
         ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf", "--fragments", "{fragments}"],
         ["fields", "{in}", "--fragments", "{fragments}"],
         ["pdftk", "{in}", "fill_form", "{xfajson}", "output", "{out}/k.pdf", "fragments", "{fragments}"],
+        # The editor's copy for PDF.js's XFA layer, with the fragments put in.
+        ["@view", "{in}", "{fragments}"],
     ]),
     "xfa": (".pdf", [
         ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "5", "--fragments", "{fragments}"],
@@ -795,14 +798,17 @@ def load_seeds(kind, binary, dirs, work):
     return seeds
 
 
-def serve_events(binary, case_path, timeout, max_rss):
+def serve_events(binary, case_path, timeout, max_rss, fragments=None):
     """Start the editor's server, open the case and send it the form events
-    of its fields, pages and document. A finding when the server dies, does
-    not answer in time, or grows above max_rss."""
+    of its fields, pages and document. With `fragments` (a directory, for
+    serve --fragments), fetch the copy of the case for PDF.js's XFA layer
+    instead. A finding when the server dies, does not answer in time, or
+    grows above max_rss."""
     errs = tempfile.TemporaryFile()
-    p = subprocess.Popen([binary, "serve", "--port", "0", "--quiet"], stdin=subprocess.DEVNULL,
+    extra = ["--fragments", fragments] if fragments else []
+    p = subprocess.Popen([binary, "serve", "--port", "0", "--quiet"] + extra, stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=errs)
-    argv = [binary, "@events", case_path]
+    argv = [binary, "@view" if fragments else "@events", case_path] + extra
     start = time.monotonic()
     rng = random.Random(case_path)
 
@@ -815,7 +821,7 @@ def serve_events(binary, case_path, timeout, max_rss):
 
     conn = None
 
-    def call(method, path, body=None, raw=None):
+    def call(method, path, body=None, raw=None, parse=True):
         left = timeout - (time.monotonic() - start)
         if left <= 0:
             raise TimeoutError
@@ -830,6 +836,8 @@ def serve_events(binary, case_path, timeout, max_rss):
         text = r.read()
         if rss_of(p.pid) > max_rss:
             raise MemoryError
+        if not parse:
+            return text if r.status < 300 else None
         return json.loads(text or b"null") if r.status < 300 else None
 
     try:
@@ -843,6 +851,12 @@ def serve_events(binary, case_path, timeout, max_rss):
         if not info:
             return None
         doc = f"/api/docs/{info['id']}"
+        if fragments:
+            call("GET", doc + "/pdf?xfa_view=1", parse=False)
+            call("DELETE", doc)
+            if p.poll() is not None:
+                return finding("crash", f"\nexit {p.returncode}")
+            return None
         timers = set()
 
         def event(body):
@@ -894,6 +908,8 @@ def run_one(args):
     binary, case_path, cmd, timeout, max_rss, fixed = args
     if cmd[0] == "@events":
         return serve_events(binary, case_path, timeout, max_rss)
+    if cmd[0] == "@view":
+        return serve_events(binary, case_path, timeout, max_rss, fixed["fragments"])
     out = tempfile.mkdtemp(prefix="fz")
     argv = [binary]
     for a in cmd:

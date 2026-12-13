@@ -659,9 +659,12 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           document has no directory and reads them under <code>--fragments DIR</code> only. The Form tab lists
           the fragment files the form could not read, each with an Upload button that sends the file with
           <code>POST /api/docs/:id/fragments?name=</code>; the document is then read again with it, for this
-          session (at most 64 files, 8 MiB each, 32 MiB in all), and its PDF bytes do not change. PDF.js's
-          XFA layer draws the form from the PDF's own template, without the fragment files; the Form tab, the
-          rendered pages and printing use them.</p>
+          session (at most 64 files, 8 MiB each, 32 MiB in all), and its PDF bytes do not change. PDF.js reads
+          only the PDF (and cannot lay out a form whose template names another file), so the drawn form of a
+          template that names fragment files comes from a copy made for viewing
+          (<code>GET /api/docs/:id/pdf?xfa_view=1</code>): its template has what the fragment files hold put
+          in, and the references taken out, those to files that could not be read too. Saving and downloading
+          keep the template as it was.</p>
         <p>Scripts run in a sandbox: they see only the form (its fields, subforms and data, SOM names,
           <code>xfa.resolveNode</code>, instance managers, script objects, list items, presentation
           properties), cannot reach files or the network, and each run is limited in steps, call depth,
@@ -920,7 +923,7 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>POST /api/docs?name=&amp;password=</code></td><td>open a PDF sent as the raw request body; replies 201 with the document info (401 for a wrong password; encrypted files are stored decrypted)</td></tr>
             <tr><td><code>GET /api/docs/:id</code></td><td>document info: pages, metadata, outline, attachments, form fields, annotations</td></tr>
             <tr><td><code>DELETE /api/docs/:id</code></td><td>close the document; an XFA form's <code>docClose</code> scripts run first, and <code>{ok, notes}</code> gives what they reported</td></tr>
-            <tr><td><code>GET /api/docs/:id/pdf</code></td><td>the current PDF bytes, inline (header <code>x-pdf-version</code>); with <code>print=1</code>, the PDF to print: an XFA-only form's pages drawn from the form, as <code>pdftools render</code> draws them</td></tr>
+            <tr><td><code>GET /api/docs/:id/pdf</code></td><td>the current PDF bytes, inline (header <code>x-pdf-version</code>); with <code>print=1</code>, the PDF to print: an XFA-only form's pages drawn from the form, as <code>pdftools render</code> draws them; with <code>xfa_view=1</code>, a copy for PDF.js's XFA layer whose template has what its fragment files hold put in (the info's <code>xfa.fragments_read</code> counts the files read)</td></tr>
             <tr><td><code>GET /api/docs/:id/xfa?xdp=1</code></td><td>an XFA form's data (the <code>datasets</code> packet), or with <code>xdp=1</code> the whole form, as <code>pdftools xfa export</code> writes them</td></tr>
             <tr><td><code>POST /api/docs/:id/fragments?name=</code></td><td>a template fragment file of the XFA form, sent as the raw request body, for the <code>usehref</code> references that write <code>name</code> (as <code>xfa.missing_fragments</code> lists it; it also answers for that path from the document's directory). It is kept for the session, in place of one of the same name, and the PDF bytes do not change; replies with the document info. 400 <code>BadName</code> for URLs and absolute paths, 422 <code>NotAFragment</code> for a file that is not an XDP with a template or a template, 413 past 8 MiB a file, 32 MiB or 64 files in all (see <a href="#xfa-prototypes">prototypes</a>)</td></tr>
             <tr><td><code>GET /api/docs/:id/download?object_streams=1&amp;uncompress=1&amp;name=</code></td><td>the PDF as an attachment</td></tr>
