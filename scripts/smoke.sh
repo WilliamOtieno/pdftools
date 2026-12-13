@@ -701,7 +701,7 @@ echo "ok   serve XFA form events, import and export"
 # Images an uploaded XFA form names by file are listed as missing; an
 # upload stands in for one. URLs and absolute paths are never read.
 fills=$fx/xfa/layout-fills.pdf
-id=$(curl -sf --data-binary "@$fills" "$url/api/docs?name=fills.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$fills" "$url/api/docs?name=fills.pdf" | json_str id)
 [ -n "$id" ] || fail "serve: fills upload returned no id"
 grep -q '"missing_images":\["layout-fills-image.png","http://example.org/never-fetched.png"\]' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve: missing images not listed"
 resp=$(curl -sf --data-binary "@$fx/xfa/layout-fills-image.png" "$url/api/docs/$id/images?name=layout-fills-image.png")
@@ -716,7 +716,7 @@ expect "serve images drawn" "$(cksum < "$out/fills.png")" "$(cksum < "$out/serve
 # put in, those of image fields' data too, once they can be read: PDF.js
 # fetches nothing, and draws image fields' images only when embedded.
 views=$fx/xfa/view-images.pdf
-id=$(curl -sf --data-binary "@$views" "$url/api/docs?name=views.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$views" "$url/api/docs?name=views.pdf" | json_str id)
 info=$(curl -sf "$url/api/docs/$id")
 grep -q '"missing_images":\["layout-fills-image.png"\]' <<< "$info" || fail "serve images: data images not listed as missing"
 grep -q '"view_images":true' <<< "$info" || fail "serve images: no view copy asked for"

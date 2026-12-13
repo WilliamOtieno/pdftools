@@ -2,8 +2,8 @@
 // PDF.js the editor serves (src/server/assets/pdfjs), one "field NAME"
 // line each, as the editor's drawn view gets them (allXfaHtml), and an
 // "image NAME" line for each image it draws (NAME: its field or draw's
-// name; "-" for none). Exits 1
-// when PDF.js cannot lay out the form, 2 when this node cannot run PDF.js
+// name; "-" for none). Exits 1 when PDF.js cannot lay out the form, 2
+// when this node cannot run PDF.js
 // (older than 22, or the import fails). Used by scripts/smoke.sh.
 //
 //   node scripts/xfahtml.mjs form.pdf
