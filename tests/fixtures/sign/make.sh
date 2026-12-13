@@ -17,12 +17,25 @@
 # signer-ec.key (SEC1 with EC PARAMETERS), signer-ec-pkcs8.key,
 # signer-p384.key (PKCS #8), self.key (PKCS #1), encrypted.key (PKCS #8
 # encrypted with password "secret") and signer.p12 (PKCS #12, "secret").
+# Password-protected keys, all with password "secret" unless noted:
+#   encrypted-legacy.key    signer-rsa.key, PKCS #8 with PBE-SHA1-3DES
+#   encrypted-rsa-aes128.key  signer-rsa.key, traditional PEM, AES-128-CBC
+#   encrypted-p384-aes256.key signer-p384.key, traditional PEM, AES-256-CBC
+#   encrypted-ec-des3.key   signer-ec.key, traditional PEM, DES-EDE3-CBC
+#   signer-legacy.p12       signer-rsa and ca.pem, -legacy (3DES key, 40-bit
+#                           RC2 certificates, SHA-1 MAC)
+#   signer-ec.p12           signer-ec with its chain, OpenSSL 3 default
+#                           (PBES2 AES-256-CBC, SHA-256 MAC)
+#   signer-pbmac1.p12       signer-ec, PBMAC1 (RFC 9579; OpenSSL 3.4 or later)
+#   signer-nopass.p12       signer-rsa, empty password
 # The keys are stored with "TESTING KEY" PEM labels (see the end).
 #
 # PDFs (make_pdfs.py): unsigned.pdf has an empty "Approval" signature
 # field; openssl-sha1.pdf is signed by openssl (adbe.pkcs7.sha1); the
-# pyhanko-*.pdf files are signed by pyHanko when the given Python (default
-# python3) has it, e.g. a venv with "pip install pyHanko==0.38.2".
+# pyhanko-*.pdf and mdp-*.pdf files are signed by pyHanko when the given
+# Python (default python3) has it, e.g. a venv with "pip install
+# pyHanko==0.38.2"; the mdp-*.pdf files have changes after a certification
+# or a field lock, allowed or not (listed in make_pdfs.py).
 #
 # make_revocation.sh, run at the end, makes the revocation fixtures
 # (revocation/ and revocation-*.pdf).
@@ -99,6 +112,7 @@ issue expired "/CN=Expired Signer/O=pdftools tests" signer-rsa.key ca leaf.ext 1
 
 openssl pkcs8 -topk8 -in signer-ec.key -passout pass:secret -out encrypted.key
 openssl pkcs12 -export -inkey signer-rsa.key -in signer-rsa.pem -passout pass:secret -out signer.p12
+sh make_protected.sh
 
 "${1:-python3}" make_pdfs.py
 

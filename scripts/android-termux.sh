@@ -27,6 +27,16 @@ tar -xf src.tar -C src
 cd src
 pdftools version
 bash scripts/smoke.sh "$PREFIX/bin/pdftools"
+bash scripts/open-test.sh "$PREFIX/bin/pdftools" 8129
+# Termux builds for Android 10 and later start programs through the system
+# linker (termux-exec), which loads only position-independent executables.
+linker=/system/bin/linker64
+[ -e "$linker" ] || linker=/system/bin/linker
+"$linker" "$PREFIX/bin/pdftools" version
+printf '#!%s/bin/sh\nexec %s %s "$@"\n' "$PREFIX" "$linker" "$PREFIX/bin/pdftools" > ~/pdftools-linker
+chmod +x ~/pdftools-linker
+bash scripts/smoke.sh ~/pdftools-linker
+bash scripts/open-test.sh ~/pdftools-linker 8130
 EOF
 # Termux can start more than one login shell; mkdir lets only one run the tests.
 cat > "$work/.bash_profile" <<'EOF'
@@ -35,7 +45,7 @@ if mkdir ~/test.started 2> /dev/null; then
 	echo $? > ~/test.status
 fi
 EOF
-tar -cf "$work/src.tar" scripts/smoke.sh tests/fixtures
+tar -cf "$work/src.tar" scripts/smoke.sh scripts/open-test.sh tests/fixtures
 cp "$deb" "$work/pdftools.deb"
 
 adb install -r "$apk" > /dev/null

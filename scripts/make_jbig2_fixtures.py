@@ -6,12 +6,14 @@ usage: make_jbig2_fixtures.py               regenerate the committed fixtures
 
 Everything is encoded here: an MQ arithmetic encoder (T.88 E.2, as jbig2enc
 writes it), integer and symbol ID coding (A.2, A.3), generic and generic
-refinement region coding (6.2, 6.3, with typical prediction), MMR (T.6,
+refinement region coding (6.2, 6.3, with typical prediction, and the
+extended template of amendment 2), MMR (T.6,
 with the Group 4 encoder of tests/fixtures/images/ccitt/make.py), the
 standard Huffman tables B.1-B.15 and table segments (B.2), symbol
 dictionaries (6.5), text regions (6.4), pattern dictionaries and halftone
-regions (6.6, 6.7). A model of the decoder composes the page from what was
-encoded. Each stream is then decoded with jbig2dec (the decoder in
+regions (6.6, 6.7), colour palettes and coloured regions (amendment 3). A
+model of the decoder composes the page from what was encoded (a coloured
+region as a PDF filter delivers it: one bit per pixel, see colour below). Each stream is then decoded with jbig2dec (the decoder in
 Ghostscript) or, where jbig2dec gets the feature wrong, with poppler's
 pdfimages from a one-image PDF; the result must equal the model's page.
 Missing tools are skipped with a notice. Random content uses fixed seeds,
@@ -46,6 +48,19 @@ unless noted.
                       TPGDON) ending 0xFF 0xAC, then the row count
   generic-unknown-mmr the same with MMR data (with EOFB), 0x00 0x00, row count
   generic-lossless    immediate lossless generic region (39), template 2
+  generic-ext         checked by no decoder (jbig2dec does not implement
+                      it): the extended template (EXTTEMPLATE, 12 AT
+                      pixels) on a halftone screen, TPGDON, the AT pixels
+                      at the screen's period, at the ends of their range
+                      (-128,0) (127,-1) (0,-128), on the fixed pixel
+                      (-1,-1) and two on the same place
+  generic-ext-regions checked by no decoder: the extended template in an
+                      intermediate region (36) refined by a refinement
+                      region, in a lossless region (39) at the nominal
+                      places, and in a region of unknown length whose AT
+                      pixel (-1,-84) is coded 0xFF 0xAC like the end
+                      marker; a template 0 region of unknown length with
+                      the same AT pixel
   page-combine        page default pixel 1 and combination operator
                       overridden; REPLACE, OR, AND, XOR, XNOR regions (one
                       MMR) at offsets, some partly outside the page
@@ -140,6 +155,21 @@ unless noted.
   halftone-refine     checked with poppler (jbig2dec draws intermediate
                       halftone regions on the page): an intermediate
                       halftone region (20) refined by a refinement region
+  colour              checked by no decoder (jbig2dec gives up on coloured
+                      pages, poppler ignores the colour extension): a page
+                      that may hold coloured regions (default pixel 1,
+                      ignored), colour palettes (54), coloured generic
+                      regions (arithmetic and MMR, their colour ID last)
+                      and a coloured arithmetic text region (overlapping
+                      instances, its colour section last) over and under
+                      plain regions. The arithmetic data of the coloured
+                      regions ends without the end marker, as low as a
+                      decoder reading 1 bits past the end allows, so that
+                      a decoder reading the colour ID or section as data
+                      goes wrong. The model: colours are dropped, a
+                      coloured region's 1 pixels go onto the page (its
+                      background is transparent), a coloured text region
+                      draws its instances with REPLACE.
 
 ints.jb2 is raw MQ data (no segments). One IAx context table (512 contexts,
 all starting at index 0, MPS 0) codes the integers
@@ -176,6 +206,7 @@ pdfimages for the checks. Run: python3 scripts/make_jbig2_fixtures.py
 
 import argparse
 import importlib.util
+import math
 import os
 import random
 import shutil
@@ -460,6 +491,21 @@ def noise_picture(w, h, seed):
     return bm
 
 
+def screen_picture(w, h, period, seed):
+    """A clustered-dot halftone screen at 45 degrees of a smooth gray
+    image, with a little noise: what the extended template is for."""
+    rng = random.Random(seed)
+    bm = Bitmap(w, h)
+    for y in range(h):
+        for x in range(w):
+            g = 0.1 + 0.8 * x / w * (0.75 + 0.25 * math.sin(y / 7.0 + seed))
+            u = (x + y) % period - (period - 1) / 2
+            v = (x - y) % period - (period - 1) / 2
+            if (u * u + v * v) / 2 <= g * period * period / 2 / math.pi or rng.random() < 0.01:
+                bm.rows[y][x] = 1
+    return bm
+
+
 def shapes_picture(w, h, seed):
     """Discs, rings and diagonals."""
     rng = random.Random(seed)
@@ -508,15 +554,19 @@ class Contexts:
 class MQ:
     """The MQ encoder of T.88 E.2 (software conventions, as in jbig2enc)."""
 
-    def __init__(self):
+    def __init__(self, log=False):
         self.a = 0x8000
         self.c = 0
         self.ct = 12
         self.bp = -1
         self.b = 0
         self.out = bytearray()
+        # The decisions coded, for short_flush.
+        self.log = [] if log else None
 
     def encode(self, cx, i, d):
+        if self.log is not None:
+            self.log.append((cx, i, d))
         st = cx.i[i]
         qe, nmps, nlps, switch = QE[st]
         if d == cx.mps[i]:
@@ -576,8 +626,9 @@ class MQ:
         self.c &= 0x7FFFF
         self.ct = 8
 
-    def flush(self):
-        """Ends the data: SETBITS, two byte-outs, then 0xFF 0xAC."""
+    def flush(self, marker=True):
+        """Ends the data: SETBITS, two byte-outs, then 0xFF 0xAC. Without
+        the marker a decoder reads 1 bits past the end, as at a marker."""
         tempc = self.c + self.a
         self.c |= 0xFFFF
         if self.c >= tempc:
@@ -587,9 +638,10 @@ class MQ:
         self.c <<= self.ct
         self._byteout()
         self._emit()
-        if self.b != 0xFF:
-            self.out.append(0xFF)
-        self.out.append(0xAC)
+        if marker:
+            if self.b != 0xFF:
+                self.out.append(0xFF)
+            self.out.append(0xAC)
         return bytes(self.out)
 
 
@@ -599,14 +651,62 @@ def mq_self_test():
     rng = random.Random(88)
     for n, p in ((3000, 0.5), (5000, 0.02), (5000, 0.98), (2000, 0.2)):
         bits = [(k % 4, 1 if rng.random() < p else 0) for k in range(n)]
+        for marker in (True, False):
+            mq = MQ()
+            cx = Contexts(4)
+            for i, d in bits:
+                mq.encode(cx, i, d)
+            dec = MQDecoder(mq.flush(marker))
+            cx = Contexts(4)
+            if [dec.decode(cx, i) for i, _ in bits] != [d for _, d in bits]:
+                raise SystemExit("MQ self-test failed (n=%d, p=%r, marker %r)" % (n, p, marker))
+
+
+def decodes_as_coded(mq, data):
+    """Whether the MQ decoder, reading 1 bits past the end of data, makes
+    the decisions mq coded."""
+    dec = MQDecoder(data)
+    fresh = {}
+    for cx, i, d in mq.log:
+        if dec.decode(fresh.setdefault(id(cx), Contexts(len(cx.i))), i) != d:
+            return False
+    return True
+
+
+def short_flush(mq, tail):
+    """The data of mq (made with log=True) ending as low in the final
+    interval as a decoder that reads 1 bits past the end of the data (as at
+    a marker) allows: no end marker, no bytes it can do without, and the
+    last byte as small as it can be. What follows the data, `tail`, then
+    changes the last decisions of a decoder that reads it as data; checks
+    that it does."""
+    data = mq.flush(marker=False)
+    while data and decodes_as_coded(mq, data[:-1]):
+        data = data[:-1]
+    # The smallest last byte (larger ones decode as coded up to a point).
+    lo, hi = 0, data[-1]
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if decodes_as_coded(mq, data[:-1] + bytes([mid])):
+            hi = mid
+        else:
+            lo = mid + 1
+    data = data[:-1] + bytes([hi])
+    assert decodes_as_coded(mq, data) and not decodes_as_coded(mq, data + tail), "the tail changes nothing"
+    return data
+
+
+def ext_self_test():
+    """The extended template with its AT pixels at their nominal places
+    codes exactly as template 0 does (the context bits are the same)."""
+    bm = mixed_picture(70, 40, 5)
+    out = []
+    for ext in (False, True):
         mq = MQ()
-        cx = Contexts(4)
-        for i, d in bits:
-            mq.encode(cx, i, d)
-        dec = MQDecoder(mq.flush())
-        cx = Contexts(4)
-        if [dec.decode(cx, i) for i, _ in bits] != [d for _, d in bits]:
-            raise SystemExit("MQ self-test failed (n=%d, p=%r)" % (n, p))
+        encode_generic(mq, gb_ctx(0), bm, 0, tpgdon=True, ext=ext)
+        out.append(mq.flush())
+    if out[0] != out[1]:
+        raise SystemExit("extended template self-test failed")
 
 
 # --------------------------------------------- integer and symbol-ID coding
@@ -679,12 +779,24 @@ GEN_TEMPLATES = {
 NOMINAL_AT = {0: [(3, -1), (-3, -1), (2, -2), (-2, -2)], 1: [(3, -1)], 2: [(2, -1)], 3: [(2, -1)]}
 SLTP_CX = {0: 0x9B25, 1: 0x0795, 2: 0x00E5, 3: 0x0195}
 
+# The extended template (EXTTEMPLATE, T.88 Amd.2 Figure 3(b)): template 0's
+# sixteen pixels with twelve of them adaptive, by context bit in raster
+# order as for template 0 (so SLTP's context is 0x9B25 here too); k is the
+# AT pixel Ak. With A1-A12 at their nominal places (Table 5) the context
+# is template 0's.
+EXT_TEMPLATE = [(-1, 0), 1, 7, 8, 10, 6, (1, -1), (0, -1), (-1, -1), 3, 12, 9, 5, 2, 4, 11]
+NOMINAL_EXT_AT = [(-2, 0), (0, -2), (-2, -1), (-1, -2), (1, -2), (2, -1), (-3, 0), (-4, 0), (2, -2), (3, -1),
+                  (-2, -2), (-3, -1)]
 
-def template_pixels(template, at):
+
+def template_pixels(template, at, ext=False):
     at = list(at)
-    assert len(at) == len(NOMINAL_AT[template])
     for dx, dy in at:
         assert -128 <= dx <= 127 and -128 <= dy <= 0 and (dy < 0 or dx < 0), (dx, dy)
+    if ext:
+        assert template == 0 and len(at) == 12
+        return [(p if isinstance(p, tuple) else at[p - 1]) + (bit,) for bit, p in enumerate(EXT_TEMPLATE)]
+    assert len(at) == len(NOMINAL_AT[template])
     out = []
     for bit, p in enumerate(GEN_TEMPLATES[template]):
         out.append((at.pop(0) if p is None else p) + (bit,))
@@ -699,14 +811,14 @@ def at_bytes(at):
     return b"".join(struct.pack(">bb", dx, dy) for dx, dy in at)
 
 
-def encode_generic(mq, cx, bm, template, at=None, tpgdon=False, skip=None):
+def encode_generic(mq, cx, bm, template, at=None, tpgdon=False, skip=None, ext=False):
     """Generic region coding (6.2.5); `skip` marks pixels that are not coded
-    (they must be 0)."""
+    (they must be 0); `ext` is the extended template."""
     if at is None:
-        at = NOMINAL_AT[template]
-    if template == 0 and list(at) == NOMINAL_AT[0] and skip is None:
+        at = NOMINAL_EXT_AT if ext else NOMINAL_AT[template]
+    if template == 0 and not ext and list(at) == NOMINAL_AT[0] and skip is None:
         return _encode_generic_t0(mq, cx, bm, tpgdon)
-    pix = template_pixels(template, at)
+    pix = template_pixels(template, at, ext)
     w, h = bm.w, bm.h
     pad = 132
     zero = [0] * (w + 2 * pad)
@@ -1090,16 +1202,32 @@ def segment(number, stype, data, refs=(), page=1, page4=False, unknown_length=Fa
     return bytes(out) + data
 
 
-def region_info(w, h, x=0, y=0, op=OP_OR):
-    return struct.pack(">IIIIB", w, h, x, y, op)
+def region_info(w, h, x=0, y=0, op=OP_OR, colour=False):
+    """The region segment information field; `colour` is COLEXTFLAG (T.88
+    Amd.3 7.4.1.5)."""
+    return struct.pack(">IIIIB", w, h, x, y, op | (8 if colour else 0))
 
 
 def page_info(w, h, default_pixel=0, default_op=OP_OR, override=False, refinements=False,
-              striped=False, max_stripe=0, lossless=True):
+              striped=False, max_stripe=0, lossless=True, coloured=False):
     flags = (1 if lossless else 0) | (2 if refinements else 0) | (default_pixel << 2) \
-        | (default_op << 3) | (0x40 if override else 0)
+        | (default_op << 3) | (0x40 if override else 0) | (0x80 if coloured else 0)
     stripe = (0x8000 | max_stripe) if striped else 0
     return struct.pack(">IIIIBH", w, h, 0, 0, flags, stripe)
+
+
+def palette_data(colours, space=1, complen=1, more_flags=0):
+    """A colour palette segment (T.88 Amd.3 7.4.16): the flags (bit 0: a
+    flags byte follows; bits 1-4: the colour space, 0 RGB, 1 sRGB, 2 Adobe
+    RGB), CPNCOMP, CPCOMPLEN, CPNVALS, then the values."""
+    flags = bytes([(space << 1) | (1 if more_flags else 0)])
+    flags += bytes([1] * (more_flags - 1) + [0]) if more_flags else b""
+    ncomp = len(colours[0])
+    out = flags + struct.pack(">BBI", ncomp, complen, len(colours))
+    for c in colours:
+        assert len(c) == ncomp
+        out += b"".join(v.to_bytes(complen, "big") for v in c)
+    return out
 
 
 class Stream:
@@ -1143,12 +1271,16 @@ class Stream:
                 self.page[self.flags_at] |= 0x20
             elif data[16] & 7 != (self.page[self.flags_at] >> 3) & 3:
                 self.page[self.flags_at] |= 0x40
+            if data[16] & 8:
+                assert self.page[self.flags_at] & 0x80, "a coloured region on a page not marked coloured"
         return n
 
     def page_info(self, w, h, **kw):
         self.add(T_PAGE, page_info(w, h, **kw))
         self.flags_at = len(self.page) - 3
-        self.default_pixel = kw.get("default_pixel", 0)
+        # A page that may hold coloured regions has a transparent
+        # background whatever its default pixel (T.88 Amd.3 7.4.8.5).
+        self.default_pixel = 0 if kw.get("coloured") else kw.get("default_pixel", 0)
         self.model = Bitmap(w, h if h != 0xFFFFFFFF else 0, self.default_pixel)
 
     def grow(self, rows):
@@ -1169,26 +1301,52 @@ class Stream:
 # ------------------------------------------------------ region encoders
 
 
-def generic_data(bm, template=0, at=None, tpgdon=False, mmr=False, eofb=True):
-    """Generic region segment data after the region info: flags, AT, data."""
+def generic_data(bm, template=0, at=None, tpgdon=False, mmr=False, eofb=True, ext=False, tail=None):
+    """Generic region segment data after the region info: flags, AT, data.
+    `ext` sets EXTTEMPLATE (template 0, twelve AT pixels); with `tail`, the
+    bytes after the data, arithmetic data ends short (short_flush)."""
     if mmr:
         return bytes([1]), encode_mmr(bm, eofb)
     if at is None:
-        at = NOMINAL_AT[template]
-    flags = (template << 1) | (8 if tpgdon else 0)
-    mq = MQ()
-    encode_generic(mq, gb_ctx(template), bm, template, at, tpgdon)
-    return bytes([flags]) + at_bytes(at), mq.flush()
+        at = NOMINAL_EXT_AT if ext else NOMINAL_AT[template]
+    flags = (template << 1) | (8 if tpgdon else 0) | (0x10 if ext else 0)
+    mq = MQ(log=tail is not None)
+    encode_generic(mq, gb_ctx(template), bm, template, at, tpgdon, ext=ext)
+    return bytes([flags]) + at_bytes(at), mq.flush() if tail is None else short_flush(mq, tail)
 
 
-def add_generic(st, bm, x=0, y=0, op=OP_OR, stype=T_GENERIC, place=True, striped=False, **kw):
-    head, body = generic_data(bm, **kw)
-    n = st.add(stype, region_info(bm.w, bm.h, x, y, op) + head + body)
+def add_generic(st, bm, x=0, y=0, op=OP_OR, stype=T_GENERIC, place=True, striped=False, colour=None, refs=(),
+                **kw):
+    """A generic region; `colour` is the colour ID of a coloured region
+    (T.88 Amd.3 6.2.7), which ends its data. A coloured region's background
+    is transparent: only its 1 pixels go onto the page."""
+    if colour is not None:
+        if not kw.get("mmr"):
+            kw["tail"] = struct.pack(">I", colour)
+        head, body = generic_data(bm, **kw)
+        body += struct.pack(">I", colour)
+    else:
+        head, body = generic_data(bm, **kw)
+    n = st.add(stype, region_info(bm.w, bm.h, x, y, op, colour is not None) + head + body, refs)
     if stype == T_GENERIC_INTERMEDIATE:
         st.results[n] = bm
     elif place:
-        st.place(bm, x, y, op, striped)
+        st.place(bm, x, y, OP_OR if colour is not None else op, striped)
     return n
+
+
+def add_unknown(st, bm, x=0, y=0, op=OP_OR, **kw):
+    """An immediate generic region of unknown data length (7.2.7): the
+    data ends with the end marker (arithmetic data has it already), then
+    the row count."""
+    head, body = generic_data(bm, **kw)
+    mmr = kw.get("mmr", False)
+    end = b"\x00\x00" if mmr else b""
+    if not mmr:
+        assert body.endswith(b"\xff\xac")
+    st.add(T_GENERIC, region_info(bm.w, bm.h, x, y, op) + head + body + end + struct.pack(">I", bm.h),
+           unknown_length=True)
+    st.place(bm, x, y, op)
 
 
 def add_refinement(st, target, x, y, op, ref_seg=None, template=0, at=None, tpgron=False,
@@ -1222,8 +1380,11 @@ CORNER_BL, CORNER_TL, CORNER_BR, CORNER_TR = 0, 1, 2, 3
 class TextParams:
     def __init__(self, huff=False, refine=False, log2strips=0, refcorner=CORNER_TL,
                  transposed=False, combop=OP_OR, defpixel=0, dsoffset=0, rtemplate=0, rat=None,
-                 tables=None, table_flags=(0, 0, 0, 0, 0, 0, 0, 0), initial_dt=0):
+                 tables=None, table_flags=(0, 0, 0, 0, 0, 0, 0, 0), initial_dt=0, colour=None):
         self.huff = huff
+        # The colour section of a coloured region (T.88 Amd.3 6.4.12):
+        # (colour palette IDs, as T.45 data, which no decoder here reads).
+        self.colour = colour
         self.refine = refine
         self.log2strips = log2strips
         self.refcorner = refcorner
@@ -1411,7 +1572,9 @@ def encode_text(coder, p, syms, strips, sbw, sbh):
             else:
                 assert inst.target is None
             x, y = _location(p, inst.s, t + inst.curt, ib)
-            compose(region, ib, x, y, p.combop)
+            # A coloured region draws its instances with REPLACE (Amd.3
+            # 6.4.2), whatever its SBCOMBOP field.
+            compose(region, ib, x, y, OP_REPLACE if p.colour is not None else p.combop)
             curs = inst.s + post
         coder.ds(None)
     return region
@@ -1460,7 +1623,7 @@ def symid_table(bw, lens):
 def text_region_data(p, syms, strips, sbw, sbh, x=0, y=0, op=OP_OR, symlens=None):
     """Segment data of a text region and the region bitmap."""
     ninst = sum(len(s[1]) for s in strips)
-    head = region_info(sbw, sbh, x, y, op) + p.flags() + struct.pack(">I", ninst)
+    head = region_info(sbw, sbh, x, y, op, p.colour is not None) + p.flags() + struct.pack(">I", ninst)
     if p.huff:
         bw = BitWriter()
         if symlens is None:
@@ -1474,9 +1637,15 @@ def text_region_data(p, syms, strips, sbw, sbh, x=0, y=0, op=OP_OR, symlens=None
         body = bw.getvalue()
         p.used_runcodes = used
     else:
-        mq = MQ()
+        # A coloured region's data ends short, so that its colour section
+        # matters.
+        section = None if p.colour is None else p.colour + struct.pack(">I", len(p.colour) + 4)
+        mq = MQ(log=section is not None)
         region = encode_text(ArithText(mq, ceil_log2(len(syms))), p, syms, strips, sbw, sbh)
-        body = mq.flush()
+        body = mq.flush() if section is None else short_flush(mq, section)
+    if p.colour is not None:
+        # The colour section: the IDs, then its length, itself included.
+        body += p.colour + struct.pack(">I", len(p.colour) + 4)
     return head + body, region
 
 
@@ -1487,7 +1656,8 @@ def add_text(st, p, syms, strips, sbw, sbh, x=0, y=0, op=OP_OR, refs=(), stype=T
     if stype == T_TEXT_INTERMEDIATE:
         st.results[n] = region
     else:
-        st.place(region, x, y, op)
+        # A coloured region's background is transparent (Amd.3 6.4.5).
+        st.place(region, x, y, OP_OR if p.colour is not None else op)
     return n, region
 
 
@@ -1867,13 +2037,7 @@ def generic_mmr_noeofb():
 def unknown_length(bm, mmr):
     st = Stream()
     st.page_info(bm.w, bm.h)
-    head, body = generic_data(bm, template=1, tpgdon=True, mmr=mmr)
-    end = b"\x00\x00" if mmr else b""
-    if not mmr:
-        assert body.endswith(b"\xff\xac")
-    st.add(T_GENERIC, region_info(bm.w, bm.h) + head + body + end + struct.pack(">I", bm.h),
-           unknown_length=True)
-    st.place(bm, 0, 0, OP_OR)
+    add_unknown(st, bm, template=1, tpgdon=True, mmr=mmr)
     return st
 
 
@@ -1890,6 +2054,47 @@ def generic_unknown_mmr():
 @fixture
 def generic_lossless():
     return single(text_picture(70, 30, ["Lossless"], 1), template=2, stype=T_GENERIC_LOSSLESS)
+
+
+@fixture
+def generic_ext():
+    """The extended template (T.88 Amd.2) on a halftone screen, with
+    TPGDON and the twelve AT pixels moved: to the screen's period, to the
+    ends of their range (x -128 and 127, y -128), onto a fixed pixel, and
+    two onto the same place."""
+    st = single(screen_picture(132, 132, 6, 1), template=0, ext=True, tpgdon=True,
+                at=[(-6, 0), (0, -6), (-3, -3), (3, -3), (-6, -6), (6, -6), (-128, 0), (127, -1), (0, -128),
+                    (-1, -1), (-12, 0), (-12, 0)])
+    st.unverified = "jbig2dec does not implement the extended template"
+    return st
+
+
+@fixture
+def generic_ext_regions():
+    """The extended template in the other generic region types: an
+    intermediate region (36), AT pixels moved, refined by an immediate
+    refinement region; an immediate lossless region (39) with the AT pixels
+    at their nominal places; then immediate regions of unknown length
+    whose AT pixel (-1, -84) is coded 0xFF 0xAC, the end marker: one with
+    the extended template, one with template 0 and four AT pixels, and a
+    region after them."""
+    st = Stream()
+    st.unverified = "jbig2dec does not implement the extended template"
+    st.page_info(180, 130)
+    rng = random.Random(3)
+    src = screen_picture(80, 56, 5, 2)
+    n = add_generic(st, src, 2, 2, stype=T_GENERIC_INTERMEDIATE, template=0, ext=True, tpgdon=True,
+                    at=[(-5, 0), (0, -5), (-5, -5), (5, -5), (-2, -1), (2, -1), (-3, 0), (-10, 0), (0, -10),
+                        (3, -2), (-3, -2), (-4, -1)])
+    add_refinement(st, noisy(src, rng, 40), 2, 2, OP_OR, ref_seg=n, template=1)
+    add_generic(st, screen_picture(90, 56, 7, 3), 88, 2, stype=T_GENERIC_LOSSLESS, template=0, ext=True,
+                tpgdon=True)
+    marker_at = [(-1, -84) if k == 3 else a for k, a in enumerate(NOMINAL_EXT_AT)]
+    add_unknown(st, screen_picture(84, 30, 6, 4), 2, 64, template=0, ext=True, tpgdon=True, at=marker_at)
+    add_unknown(st, mixed_picture(84, 30, 5), 92, 64, template=0, tpgdon=True,
+                at=[(3, -1), (-1, -84), (2, -2), (-2, -2)])
+    add_generic(st, text_picture(170, 30, ["After the end markers"], 1, extra=False), 4, 98, OP_XOR, template=2)
+    return st
 
 
 @fixture
@@ -2631,6 +2836,39 @@ def segments_long():
     return st
 
 
+@fixture
+def colour():
+    """The colour extension (T.88 Amd.3) as a PDF filter delivers it (one
+    bit per pixel, colours dropped): a page that may hold coloured
+    segments, its default pixel 1 ignored (transparent); two colour
+    palettes (54: sRGB with a second flags byte, three 1-byte components;
+    RGB with 2-byte components); plain text; over it coloured generic
+    regions (COLEXTFLAG, REPLACE, the colour ID last), arithmetic coded
+    and ending short (short_flush), so that a decoder reading the ID as
+    data goes wrong, and MMR; a coloured text region whose overlapping
+    instances go in with REPLACE (its SBCOMBOP field says OR), ending
+    short, its colour section last (read as data, it spoils the last
+    strip's OOB); the coloured regions' backgrounds transparent; then a
+    plain region XORed over everything."""
+    st = Stream()
+    st.unverified = "jbig2dec gives up on coloured pages, poppler ignores the colour extension"
+    st.page_info(160, 100, default_pixel=1, coloured=True)
+    pal1 = st.add(T_PALETTE, palette_data([(204, 0, 0), (0, 102, 204), (0, 153, 0)], space=1, more_flags=1))
+    pal2 = st.add(T_PALETTE, palette_data([(0x1234, 0x5678, 0x9ABC)], space=0, complen=2))
+    add_generic(st, text_picture(156, 46, ["Colour", "regions"], 2, extra=False), 2, 2)
+    add_generic(st, shapes_picture(90, 56, 71), 50, 10, OP_REPLACE, template=1, tpgdon=True, colour=32,
+                refs=(pal1,))
+    add_generic(st, noise_picture(40, 30, 72), 6, 30, OP_REPLACE, mmr=True, eofb=False, colour=4)
+    d = encode_symdict(DictParams(template=2), [], height_classes(letter_syms("ABOX", 3)))
+    n = add_dict(st, d)
+    syms = d.exported
+    pl = [(k % len(syms), 4 + 9 * k, 4 + (k % 3) * 5) for k in range(10)]
+    tp = TextParams(log2strips=1, colour=bytes([0x00, 0x01, 0x20, 0x21, 0x04]))
+    add_text(st, tp, syms, place_strips(tp, syms, pl), 110, 34, 40, 62, OP_REPLACE, refs=(n, pal1, pal2))
+    add_generic(st, shapes_picture(60, 40, 73), 96, 54, OP_XOR, template=3)
+    return st
+
+
 BAYER4 = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]
 
 
@@ -3169,6 +3407,7 @@ def main():
             print("note: %s not found, skipping its checks" % tool)
     HAVE_JBIG2DEC = HAVE["jbig2dec"]
     mq_self_test()
+    ext_self_test()
     check_standard_tables()
     start = time.time()
     if args.perf:

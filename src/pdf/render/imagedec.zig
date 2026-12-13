@@ -11,7 +11,10 @@
 //! Transparency comes from /ImageMask (stencil masks), colour-key /Mask
 //! arrays, explicit /Mask images and /SMask soft masks (with /Matte).
 //! Images much larger than their size on the page are box-filtered down by
-//! an integer factor while unpacking.
+//! an integer factor while unpacking. Images drawn into a transparency
+//! group that blends in another space than sRGB also get their colours in
+//! that space (`Ctx.native`), so that blending sees the image's own
+//! components.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const document = @import("../document.zig");
@@ -41,11 +44,25 @@ pub const Image = struct {
     interpolate: bool = false,
     /// Every pixel is opaque.
     opaque_: bool = true,
+    /// The alpha comes from a soft mask (/SMask or /SMaskInData): it is
+    /// opacity rather than shape.
+    soft: bool = false,
+    /// With `Ctx.native`: the colours in the target space, as `pixels`
+    /// (gpa-owned).
+    native: ?[][4]u8 = null,
 
     pub fn deinit(img: *Image, gpa: Allocator) void {
         gpa.free(img.pixels);
+        if (img.native) |n| gpa.free(n);
         img.* = undefined;
     }
+};
+
+/// A target colour space for `Image.native`.
+pub const Native = struct {
+    ctx: *const anyopaque,
+    /// Components of `cs` -> the target space (up to 4 components, 0..1).
+    convert: *const fn (ctx: *const anyopaque, cs: *const color.ColorSpace, comps: []const f32) [4]f32,
 };
 
 pub const Ctx = struct {
@@ -61,6 +78,8 @@ pub const Ctx = struct {
     keep: Allocator = undefined,
     /// The graphics state's rendering intent (an image's /Intent wins).
     intent: color.Intent = .relative,
+    /// Also produce the colours in another space (`Image.native`).
+    native: ?Native = null,
 
     fn colorCtx(ctx: Ctx) color.Ctx {
         return .{ .doc = ctx.doc, .arena = ctx.arena, .cms = ctx.cms, .keep = ctx.keep };
@@ -334,6 +353,7 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
     var smask_img: ?Image = null;
     defer if (smask_img) |*m| m.deinit(ctx.gpa);
     var matte: ?[3]f32 = null;
+    var matte_comps: [color.max_components]f32 = @splat(0);
     if (!is_mask and depth == 0) {
         if (d.get("Mask")) |mo| {
             const mv = try doc.resolve(mo);
@@ -361,9 +381,8 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
                 smask_img = img;
                 if (try doc.getArray(s.dict, "Matte")) |ma| {
                     if (ma.items.len >= cs.n) {
-                        var comps: [color.max_components]f32 = undefined;
-                        for (0..cs.n) |k| comps[k] = @floatCast((try doc.resolve(ma.items[k])).asNumber() orelse 0);
-                        matte = cs.toRgbIntent(comps[0..cs.n], intent);
+                        for (0..cs.n) |k| matte_comps[k] = @floatCast((try doc.resolve(ma.items[k])).asNumber() orelse 0);
+                        matte = cs.toRgbIntent(matte_comps[0..cs.n], intent);
                     }
                 }
             } else |err| if (err == error.OutOfMemory) return err;
@@ -396,11 +415,20 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
     defer ctx.gpa.free(acc);
     const row_rgba = try ctx.gpa.alloc(Rgba, w);
     defer ctx.gpa.free(row_rgba);
+    // Colours in the target space.
+    const native_on = ctx.native != null and !is_mask and depth == 0;
+    const native: ?[][4]u8 = if (native_on) try ctx.gpa.alloc([4]u8, @as(usize, ow) * oh) else null;
+    errdefer if (native) |n| ctx.gpa.free(n);
+    const acc_n = try ctx.gpa.alloc([4]u32, if (native_on) ow else 0);
+    defer ctx.gpa.free(acc_n);
+    const row_n = try ctx.gpa.alloc([4]u8, if (native_on) w else 0);
+    defer ctx.gpa.free(row_n);
 
     var oy: u32 = 0;
     var y: u32 = 0;
     while (oy < oh) : (oy += 1) {
         @memset(acc, .{ 0, 0, 0, 0 });
+        @memset(acc_n, .{ 0, 0, 0, 0 });
         var rows_in: u32 = 0;
         while (rows_in < fy and y < h) : ({
             rows_in += 1;
@@ -417,6 +445,13 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
                 a[1] += @as(u32, px[1]) * al;
                 a[2] += @as(u32, px[2]) * al;
                 a[3] += al;
+            }
+            if (native_on) {
+                conv.nativeRow(row, row_n, ctx.native.?);
+                for (row_n, row_rgba, 0..) |nc, px, x| {
+                    const al: u32 = px[3];
+                    for (0..4) |k| acc_n[x / fx][k] += @as(u32, nc[k]) * al;
+                }
             }
         }
         if (rows_in == 0) rows_in = 1;
@@ -435,6 +470,13 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
                 @intCast((a[3] + n / 2) / n),
             };
         }
+        if (native) |nat| for (nat[@as(usize, oy) * ow ..][0..ow], acc_n, acc) |*o, an, a| {
+            if (a[3] == 0) {
+                o.* = .{ 0, 0, 0, 0 };
+                continue;
+            }
+            for (0..4) |k| o[k] = @intCast((an[k] + a[3] / 2) / a[3]);
+        };
     }
 
     var opaque_ = !is_mask and key == null;
@@ -442,13 +484,19 @@ fn finish(ctx: Ctx, d: *const Dict, raw_in: Raw, is_mask: bool, interpolate: boo
         applyAlpha(pixels, ow, oh, m, true);
         opaque_ = false;
     }
+    var soft = false;
     if (smask_img) |m| {
         applyAlpha(pixels, ow, oh, m, false);
         opaque_ = false;
+        soft = true;
         if (matte) |mt| unMatte(pixels, mt);
+        if (matte != null) if (native) |nat| {
+            const mn = ctx.native.?.convert(ctx.native.?.ctx, cs, matte_comps[0..cs.n]);
+            unMatteNative(nat, pixels, mn);
+        };
     }
     if (key != null) opaque_ = false;
-    return .{ .width = ow, .height = oh, .pixels = pixels, .stencil = is_mask, .interpolate = interpolate, .opaque_ = opaque_ };
+    return .{ .width = ow, .height = oh, .pixels = pixels, .stencil = is_mask, .interpolate = interpolate, .opaque_ = opaque_, .soft = soft, .native = native };
 }
 
 /// JPXDecode: the codestream's colour, or /ColorSpace when the dictionary
@@ -646,6 +694,18 @@ fn unMatte(pixels: []Rgba, matte: [3]f32) void {
     }
 }
 
+fn unMatteNative(nat: [][4]u8, pixels: []const Rgba, matte: [4]f32) void {
+    for (nat, pixels) |*p, px| {
+        if (px[3] == 0 or px[3] == 255) continue;
+        const a: f32 = @as(f32, @floatFromInt(px[3])) / 255;
+        for (0..4) |k| {
+            const c: f32 = @as(f32, @floatFromInt(p[k])) / 255;
+            const v = (c - matte[k]) / a + matte[k];
+            p[k] = @intFromFloat(std.math.clamp(v * 255 + 0.5, 0, 255));
+        }
+    }
+}
+
 /// Converts packed sample rows to RGBA.
 const Converter = struct {
     cs: *const color.ColorSpace,
@@ -727,6 +787,29 @@ const Converter = struct {
                 }
                 return v;
             },
+        }
+    }
+
+    /// A row's colours converted to a target space (see `Native`).
+    fn nativeRow(c: *const Converter, row: []const u8, out: [][4]u8, nat: Native) void {
+        const n = c.raw.ncomp;
+        var last: [color.max_components]u32 = undefined;
+        var last_out: [4]u8 = .{ 0, 0, 0, 0 };
+        var have = false;
+        for (out, 0..) |*o, x| {
+            var keyv: [color.max_components]u32 = undefined;
+            for (0..n) |k| keyv[k] = c.sample(row, x * n + k);
+            if (have and std.mem.eql(u32, last[0..n], keyv[0..n])) {
+                o.* = last_out;
+                continue;
+            }
+            var comps: [color.max_components]f32 = undefined;
+            for (0..n) |k| comps[k] = c.lo[k] + @as(f32, @floatFromInt(keyv[k])) * (c.hi[k] - c.lo[k]) / c.max_val;
+            const v = nat.convert(nat.ctx, c.cs, comps[0..n]);
+            for (0..4) |k| o[k] = toByte(v[k]);
+            last = keyv;
+            last_out = o.*;
+            have = true;
         }
     }
 

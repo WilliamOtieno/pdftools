@@ -135,7 +135,8 @@ pub fn srgbEncode(v: f64) f64 {
     return if (c <= 0.0031308) 12.92 * c else 1.055 * std.math.pow(f64, c, 1.0 / 2.4) - 0.055;
 }
 
-fn srgbDecode(v: f64) f64 {
+/// sRGB encoded -> linear light.
+pub fn srgbDecode(v: f64) f64 {
     return if (v <= 0.04045) v / 12.92 else std.math.pow(f64, (v + 0.055) / 1.055, 2.4);
 }
 
@@ -755,8 +756,9 @@ pub const Profile = struct {
         return labToXyz(decodeLab(v, lab_v2));
     }
 
-    /// Lab -> device through B2A0 (for black point detection), or null.
-    fn fromLab(p: *const Profile, lab: [3]f64, out: []f64) bool {
+    /// Lab -> device through B2A0 (black point detection, and colours
+    /// converted into ICC blending spaces), or false without one.
+    pub fn fromLab(p: *const Profile, lab: [3]f64, out: []f64) bool {
         const l = &(p.b2a0 orelse return false);
         var in: [3]f64 = undefined;
         if (p.pcs == .lab) {
@@ -965,7 +967,7 @@ pub const Transform = struct {
     }
 
     /// Normalised device values -> linear sRGB, not clipped to the gamut.
-    fn evalLinear(t: *const Transform, in: []const f32) [3]f64 {
+    pub fn evalLinear(t: *const Transform, in: []const f32) [3]f64 {
         const p = t.profile;
         var v: [max_channels]f64 = undefined;
         for (0..p.n) |k| v[k] = unit(in[k]);
