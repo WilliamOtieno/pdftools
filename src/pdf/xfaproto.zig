@@ -56,12 +56,26 @@ pub const Error = error{TooComplex} || Allocator.Error;
 
 /// Most elements copied from prototypes in one template, beyond its own.
 pub const max_copied = 200_000;
+/// Most bytes of text and attributes (names and values) those copies and
+/// the attributes inherited hold. Copies share the prototype's text in
+/// memory, but a template written out again (xfa.inlineFragments) or
+/// laid out holds each in full: 200,000 copies of an element with 60 KB
+/// of text would be 12 GB written out. Real forms copy far less.
+pub const max_copied_bytes: usize = 64 << 20;
 const max_chain = 32;
 const max_depth = 256;
 /// Most nested applications of prototypes at once (each a prototype of an
-/// element inside the last), and most attributes and children looked at.
+/// element inside the last), and most attributes and children looked at
+/// (also by SOM lookups, which look at the children of each ancestor).
 const max_nesting = 512;
 const max_work = 4_000_000;
+
+/// What the caller's allocator has handed out, and the most it may: the
+/// expansion stops with error.TooComplex past it (xfa.zig's form meter).
+pub const Budget = struct {
+    used: *const usize,
+    max: usize,
+};
 
 // Fragment files.
 
@@ -147,12 +161,13 @@ pub const Result = struct {
 /// copy when it has any, else itself. Memory comes from `a`. Fragments in
 /// other files are left out.
 pub fn expand(a: Allocator, template: *const Node) Error!*const Node {
-    return (try expandWith(a, template, null)).template;
+    return (try expandWith(a, template, null, null)).template;
 }
 
-/// `expand`, with fragment files from `fragments`.
-pub fn expandWith(a: Allocator, template: *const Node, fragments: ?*const Fragments) Error!Result {
-    return expandAs(a, template, fragments, false);
+/// `expand`, with fragment files from `fragments`, within `budget` (what
+/// `a` hands out) when one is given.
+pub fn expandWith(a: Allocator, template: *const Node, fragments: ?*const Fragments, budget: ?Budget) Error!Result {
+    return expandAs(a, template, fragments, false, budget);
 }
 
 /// `expandWith`, for a viewer that reads only the template it is given
@@ -163,12 +178,12 @@ pub fn expandWith(a: Allocator, template: *const Node, fragments: ?*const Fragme
 /// so that the rest of the form is laid out. (pdftools' own layout uses
 /// `expandWith` and measures them.)
 pub fn expandForView(a: Allocator, template: *const Node, fragments: ?*const Fragments) Error!Result {
-    return expandAs(a, template, fragments, true);
+    return expandAs(a, template, fragments, true, null);
 }
 
-fn expandAs(a: Allocator, template: *const Node, fragments: ?*const Fragments, for_view: bool) Error!Result {
+fn expandAs(a: Allocator, template: *const Node, fragments: ?*const Fragments, for_view: bool, budget: ?Budget) Error!Result {
     if (!usesAny(template, 0)) return .{ .template = template };
-    var x: Expander = .{ .a = a, .fragments = fragments, .for_view = for_view };
+    var x: Expander = .{ .a = a, .fragments = fragments, .for_view = for_view, .budget = budget };
     const copy = try x.clone(template, null, 0);
     const form = try a.create(Loaded);
     form.* = .{ .key = "", .dir = if (fragments) |f| f.base else null, .top = copy, .root = copy };
@@ -197,6 +212,9 @@ const Loaded = struct {
     /// Its template element.
     root: ?*Node = null,
     ids: std.StringHashMapUnmanaged(*Node) = .empty,
+    /// The files its references name, by the path as written (trimmed):
+    /// resolved and looked up once each.
+    refs: std.StringHashMapUnmanaged(?*Loaded) = .empty,
     /// The file could not be used.
     failed: bool = false,
 };
@@ -206,10 +224,14 @@ const Expander = struct {
     fragments: ?*const Fragments = null,
     /// expandForView.
     for_view: bool = false,
+    /// The caller's memory limit.
+    budget: ?Budget = null,
     /// Elements whose prototypes are applied (or being applied).
     done: std.AutoHashMapUnmanaged(*const Node, void) = .empty,
     active: std.AutoHashMapUnmanaged(*const Node, void) = .empty,
     copied: usize = 0,
+    /// Bytes of text and attributes copied or inherited (max_copied_bytes).
+    copied_bytes: usize = 0,
     nesting: usize = 0,
     work: usize = 0,
     /// The form, then the fragment files read; and every file asked for
@@ -270,6 +292,7 @@ const Expander = struct {
         x.nesting += 1;
         defer x.nesting -= 1;
         if (x.nesting > max_nesting) return error.TooComplex;
+        try x.checkBudget();
         try x.active.put(x.a, n, {});
         defer _ = x.active.remove(n);
         defer dropRefs(n);
@@ -325,13 +348,15 @@ const Expander = struct {
     /// Give `n` what it lacks of `proto`.
     fn inherit(x: *Expander, n: *Node, proto: *const Node, depth: usize) Error!void {
         if (depth > max_depth) return error.TooComplex;
-        x.work += proto.attrs.items.len * (n.attrs.items.len + 1) + proto.children.items.len * (n.children.items.len + 1);
-        if (x.work > max_work) return error.TooComplex;
+        try x.spend(proto.attrs.items.len * (n.attrs.items.len + 1) + proto.children.items.len * (n.children.items.len + 1));
         n.raw = null;
         for (proto.attrs.items) |at| {
             const local = localPart(at.name);
             if (std.mem.eql(u8, local, "id") or std.mem.eql(u8, local, "use") or std.mem.eql(u8, local, "usehref")) continue;
-            if (n.attr(at.name) == null) try n.attrs.append(x.a, .{ .name = at.name, .value = at.value });
+            if (n.attr(at.name) == null) {
+                try x.copiedBytes(at.name.len + at.value.len);
+                try n.attrs.append(x.a, .{ .name = at.name, .value = at.value });
+            }
         }
         // Text: an element that has none takes the prototype's.
         if (!hasContent(n) and hasContent(proto)) {
@@ -364,9 +389,28 @@ const Expander = struct {
     }
 
     fn copy(x: *Expander, n: *const Node, parent: *Node) Error!*Node {
-        x.copied += count(n, 0);
+        const size = measure(n, 0);
+        x.copied += size.nodes;
         if (x.copied > max_copied) return error.TooComplex;
+        try x.copiedBytes(size.bytes);
+        try x.checkBudget();
         return x.clone(n, parent, 0);
+    }
+
+    fn copiedBytes(x: *Expander, n: usize) Error!void {
+        x.copied_bytes +|= n;
+        if (x.copied_bytes > max_copied_bytes) return error.TooComplex;
+    }
+
+    /// Against max_work: attributes and children looked at.
+    fn spend(x: *Expander, n: usize) Error!void {
+        x.work +|= n;
+        if (x.work > max_work) return error.TooComplex;
+    }
+
+    /// The caller's memory limit.
+    fn checkBudget(x: *const Expander) Error!void {
+        if (x.budget) |b| if (b.used.* > b.max) return error.TooComplex;
     }
 
     /// The file `n` is in: the form, or a fragment file.
@@ -381,12 +425,12 @@ const Expander = struct {
         const file = x.fileOf(n);
         return switch (ref) {
             .id => |id| file.ids.get(id),
-            .som => |expr| x.som(file, n, expr),
+            .som => |expr| try x.som(file, n, expr),
             .file => |r| {
                 const f = (try x.load(file, r.file)) orelse return null;
                 return switch (r.target) {
                     .id => |id| f.ids.get(id),
-                    .som => |expr| fromRoot(f.root.?, expr),
+                    .som => |expr| try x.fromRoot(f.root.?, expr),
                 };
             },
             .external => null,
@@ -395,20 +439,80 @@ const Expander = struct {
 
     /// A template SOM expression: absolute ($template...., xfa.template....)
     /// or found from the ancestors of `n`.
-    fn som(x: *Expander, file: *const Loaded, n: *const Node, expr0: []const u8) ?*Node {
-        _ = x;
+    fn som(x: *Expander, file: *const Loaded, n: *const Node, expr0: []const u8) Error!?*Node {
         var expr = std.mem.trim(u8, expr0, " \t\r\n");
-        if (stripTemplate(&expr)) return path(file.root.?, expr);
+        if (stripTemplate(&expr)) return x.path(file.root.?, expr);
         // From the nearest ancestor where the first step names a child.
         var up = n.parent;
-        while (up) |u| : (up = u.parent) if (path(u, expr)) |hit| return hit;
+        while (up) |u| : (up = u.parent) if (try x.path(u, expr)) |hit| return hit;
         return null;
     }
 
+    /// Follow a SOM expression from the template of a fragment file:
+    /// `$template.` or `xfa.template.` may come first.
+    fn fromRoot(x: *Expander, root: *Node, expr0: []const u8) Error!?*Node {
+        var expr = std.mem.trim(u8, expr0, " \t\r\n");
+        _ = stripTemplate(&expr);
+        if (expr.len == 0) return null;
+        return x.path(root, expr);
+    }
+
+    /// Follow the steps of `expr` down from `from`; the children looked
+    /// at count against max_work (siblings that each look a name up
+    /// among all of them would otherwise take quadratic time).
+    fn path(x: *Expander, from: *Node, expr: []const u8) Error!?*Node {
+        var cur = from;
+        var it = std.mem.splitScalar(u8, expr, '.');
+        var steps: usize = 0;
+        while (it.next()) |step0| {
+            steps += 1;
+            if (steps > max_depth) return null;
+            var step = step0;
+            var want: usize = 0;
+            if (std.mem.indexOfScalar(u8, step, '[')) |b| {
+                const e = std.mem.indexOfScalarPos(u8, step, b, ']') orelse return null;
+                want = std.fmt.parseInt(usize, std.mem.trim(u8, step[b + 1 .. e], " "), 10) catch return null;
+                step = step[0..b];
+            }
+            if (step.len == 0) return null;
+            var seen: usize = 0;
+            var next: ?*Node = null;
+            var looked: usize = 0;
+            for (cur.children.items) |c| {
+                looked += 1;
+                if (c.kind != .element) continue;
+                const hit = if (step[0] == '#') std.mem.eql(u8, c.localName(), step[1..]) else std.mem.eql(u8, c.attr("name") orelse "", step);
+                if (!hit) continue;
+                if (seen == want) {
+                    next = c;
+                    break;
+                }
+                seen += 1;
+            }
+            try x.spend(looked + 1);
+            cur = next orelse return null;
+        }
+        return if (cur == from) null else cur;
+    }
+
     /// The fragment file `written` names from `from`, read and parsed
-    /// once; null (and noted as missing) when it cannot be used.
-    fn load(x: *Expander, from: *const Loaded, written0: []const u8) Error!?*Loaded {
+    /// once; null (and noted as missing) when it cannot be used. Each
+    /// path a file writes is resolved once (copies of an element share
+    /// its usehref).
+    fn load(x: *Expander, from: *Loaded, written0: []const u8) Error!?*Loaded {
         const written = std.mem.trim(u8, written0, " \t\r\n");
+        if (written.len == 0 or written.len > max_path) {
+            try x.miss(written, .refused);
+            return null;
+        }
+        if (from.refs.get(written)) |known| return known;
+        try x.checkBudget();
+        const f = try x.loadNew(from, written);
+        try from.refs.put(x.a, written, f);
+        return f;
+    }
+
+    fn loadNew(x: *Expander, from: *const Loaded, written: []const u8) Error!?*Loaded {
         const where = resolvePath(x.a, from.dir, written) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Refused => {
@@ -537,15 +641,6 @@ pub fn isFragment(a: Allocator, bytes: []const u8) Allocator.Error!bool {
     return (try parseFragment(a, bytes)) != null;
 }
 
-/// Follow a SOM expression from the template of a fragment file:
-/// `$template.` or `xfa.template.` may come first.
-fn fromRoot(root: *Node, expr0: []const u8) ?*Node {
-    var expr = std.mem.trim(u8, expr0, " \t\r\n");
-    _ = stripTemplate(&expr);
-    if (expr.len == 0) return null;
-    return path(root, expr);
-}
-
 /// Take `$template` or `xfa.template` (and the dot after it) off the
 /// front of `expr`; whether there was one.
 fn stripTemplate(expr: *[]const u8) bool {
@@ -661,16 +756,18 @@ pub fn readUnder(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, a: Allocator
     };
 }
 
-/// The file readUnder would read, opened (the caller closes it).
+/// The file readUnder would read, opened (the caller closes it). What is
+/// checked is the file opened, never the path before: a regular file
+/// (opened without waiting, so a FIFO put in its place cannot hang the
+/// open), with one name only (a hard link's real path is the name it was
+/// opened by, whatever other names it has, so a file linked from outside
+/// the directory gives error.Outside), under the directory.
 pub fn openUnder(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, a: Allocator, limit: usize) ReadError!std.Io.File {
-    // Checked before opening: opening a FIFO could wait for a writer.
-    const st = dir.statFile(io, sub_path, .{}) catch return error.NotFound;
-    if (st.kind != .file) return error.NotFound;
-    if (st.size > limit) return error.TooLarge;
-    var file = dir.openFile(io, sub_path, .{}) catch return error.NotFound;
+    var file = try openRegular(io, dir, sub_path);
     errdefer file.close(io);
     const fst = file.stat(io) catch return error.NotFound;
     if (fst.kind != .file) return error.NotFound;
+    if (fst.nlink != 1) return error.Outside;
     if (fst.size > limit) return error.TooLarge;
     // Containment on the real paths, of the file opened (no race with a
     // link changed in between).
@@ -680,6 +777,36 @@ pub fn openUnder(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, a: Allocator
     const dir_real = buf[0 .. dir.realPath(io, buf[0..max]) catch return error.Outside];
     const file_real = buf[max..][0 .. file.realPath(io, buf[max..]) catch return error.Outside];
     if (!within(dir_real, file_real)) return error.Outside;
+    return file;
+}
+
+/// Open `sub_path` under `dir` for reading without blocking on what is
+/// not a regular file: on POSIX systems with O_NONBLOCK (a FIFO opens at
+/// once instead of waiting for a writer), refused when it is not a
+/// regular file, then the flag is cleared. Links are followed (openUnder
+/// checks where they lead). Windows has no FIFOs in directories (named
+/// pipes are not files of a directory); there, and on WASI, the file is
+/// opened as usual and openUnder checks its kind.
+fn openRegular(io: std.Io, dir: std.Io.Dir, sub_path: []const u8) ReadError!std.Io.File {
+    const os = @import("builtin").os.tag;
+    if (os == .windows or os == .wasi) return dir.openFile(io, sub_path, .{}) catch error.NotFound;
+    const posix = std.posix;
+    var flags: posix.O = .{ .ACCMODE = .RDONLY, .NONBLOCK = true };
+    if (@hasField(posix.O, "CLOEXEC")) flags.CLOEXEC = true;
+    if (@hasField(posix.O, "NOCTTY")) flags.NOCTTY = true;
+    if (@hasField(posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+    const fd = posix.openat(dir.handle, sub_path, flags, 0) catch return error.NotFound;
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    errdefer file.close(io);
+    const st = file.stat(io) catch return error.NotFound;
+    if (st.kind != .file) return error.NotFound;
+    // Reads of a regular file never wait; cleared all the same, as the
+    // file's flags say.
+    const got = posix.system.fcntl(fd, posix.F.GETFL, @as(u32, 0));
+    if (posix.errno(got) != .SUCCESS) return error.NotFound;
+    const fl: usize = @intCast(got);
+    const nonblock: usize = 1 << @bitOffsetOf(posix.O, "NONBLOCK");
+    if (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, fl & ~nonblock)) != .SUCCESS) return error.NotFound;
     return file;
 }
 
@@ -697,39 +824,6 @@ pub fn within(dir: []const u8, p: []const u8) bool {
     }.is;
     // "/r" holds "/r/x" but not "/rx"; a root of "/" holds everything.
     return (dir.len > 0 and sep(dir[dir.len - 1])) or sep(p[dir.len]);
-}
-
-/// Follow the steps of `expr` down from `from`.
-fn path(from: *Node, expr: []const u8) ?*Node {
-    var cur = from;
-    var it = std.mem.splitScalar(u8, expr, '.');
-    var steps: usize = 0;
-    while (it.next()) |step0| {
-        steps += 1;
-        if (steps > max_depth) return null;
-        var step = step0;
-        var want: usize = 0;
-        if (std.mem.indexOfScalar(u8, step, '[')) |b| {
-            const e = std.mem.indexOfScalarPos(u8, step, b, ']') orelse return null;
-            want = std.fmt.parseInt(usize, std.mem.trim(u8, step[b + 1 .. e], " "), 10) catch return null;
-            step = step[0..b];
-        }
-        if (step.len == 0) return null;
-        var seen: usize = 0;
-        var next: ?*Node = null;
-        for (cur.children.items) |c| {
-            if (c.kind != .element) continue;
-            const hit = if (step[0] == '#') std.mem.eql(u8, c.localName(), step[1..]) else std.mem.eql(u8, c.attr("name") orelse "", step);
-            if (!hit) continue;
-            if (seen == want) {
-                next = c;
-                break;
-            }
-            seen += 1;
-        }
-        cur = next orelse return null;
-    }
-    return if (cur == from) null else cur;
 }
 
 /// An element named by id or by a SOM expression.
@@ -795,11 +889,20 @@ fn hasContent(n: *const Node) bool {
     return false;
 }
 
-fn count(n: *const Node, depth: usize) usize {
-    if (depth > max_depth) return 1;
-    var total: usize = 1;
-    for (n.children.items) |c| total += count(c, depth + 1);
-    return total;
+/// The elements (and other nodes) of a subtree, and the bytes of its
+/// names, attributes and text.
+const Size = struct { nodes: usize = 0, bytes: usize = 0 };
+
+fn measure(n: *const Node, depth: usize) Size {
+    var size: Size = .{ .nodes = 1, .bytes = if (n.kind == .element) n.name.len else n.text.len };
+    if (depth > max_depth) return size;
+    for (n.attrs.items) |at| size.bytes +|= at.name.len + at.value.len;
+    for (n.children.items) |c| {
+        const s = measure(c, depth + 1);
+        size.nodes +|= s.nodes;
+        size.bytes +|= s.bytes;
+    }
+    return size;
 }
 
 /// Children an element may have many of: containers, content, events,
@@ -1035,7 +1138,7 @@ test "fragments: ids and SOM in other files, nested files, missing files" {
         \\ <field name="NoSuchId" usehref="../frag/lib.xdp#Nope"/>
         \\</subform></template>
     );
-    const res = try expandWith(a, doc.root().?, &fr);
+    const res = try expandWith(a, doc.root().?, &fr, null);
     const t: *Node = @constCast(res.template);
     const form1 = t.child("subform").?;
     const field_a = testChild(form1, "A").?;
@@ -1070,7 +1173,7 @@ test "fragments: ids and SOM in other files, nested files, missing files" {
     try testing.expect(testChild(doc.root().?.child("subform").?, "A").?.attr("w") == null);
 
     // Without fragments, file references are left out and listed.
-    const plain = try expandWith(a, doc.root().?, null);
+    const plain = try expandWith(a, doc.root().?, null, null);
     try testing.expect(testChild(@constCast(plain.template).child("subform").?, "A").?.attr("w") == null);
     try testing.expectEqual(@as(usize, 6), plain.missing.len);
 }
@@ -1101,7 +1204,7 @@ test "expandForView: a field whose prototype cannot be read gets a size" {
     try testing.expect(f.children.items[5].attr("w") == null);
     try testing.expect(f.children.items[7].attr("w") == null);
     // pdftools' own expansion leaves them to be measured.
-    const own = (try expandWith(a, doc.root().?, null)).template;
+    const own = (try expandWith(a, doc.root().?, null, null)).template;
     try testing.expect(own.child("subform").?.children.items[1].attr("w") == null);
 }
 
@@ -1123,7 +1226,7 @@ test "fragments: cycles across files stop" {
         \\ <subform name="Rec" usehref="self.xdp#R"/>
         \\</subform></template>
     );
-    const res = try expandWith(a, doc.root().?, &fr);
+    const res = try expandWith(a, doc.root().?, &fr, null);
     const form1 = @constCast(res.template).child("subform").?;
     const f = testChild(form1, "F").?;
     try testing.expectEqualStrings("1", f.attr("x").?);
@@ -1159,7 +1262,7 @@ test "fragments: bounds on files" {
         var files: TestFiles = .{ .a = a, .files = list.items };
         const fr = files.fragments("");
         const doc = try xml.parse(a, src.items);
-        const res = try expandWith(a, doc.root().?, &fr);
+        const res = try expandWith(a, doc.root().?, &fr, null);
         const form1 = @constCast(res.template).child("subform").?;
         try testing.expectEqualStrings("1in", testChild(form1, "F63").?.attr("w").?);
         try testing.expect(testChild(form1, "F64").?.attr("w") == null);
@@ -1191,7 +1294,7 @@ test "fragments: bounds on files" {
             \\<field name="B3" usehref="b3.xdp#X"/><field name="B4" usehref="b4.xdp#X"/><field name="E" usehref="ent.xdp#X"/>
             \\<field name="OK" usehref="ok.xdp#X"/></subform></template>
         );
-        const res = try expandWith(a, doc.root().?, &fr);
+        const res = try expandWith(a, doc.root().?, &fr, null);
         const form1 = @constCast(res.template).child("subform").?;
         for ([_][]const u8{ "B0", "B1", "B2", "B3", "OK" }) |n| try testing.expectEqualStrings("1in", testChild(form1, n).?.attr("w").?);
         for ([_][]const u8{ "H", "B4", "E" }) |n| try testing.expect(testChild(form1, n).?.attr("w") == null);
@@ -1239,3 +1342,157 @@ test "fragments: read from a directory" {
     try testing.expect(!within("/r", "/r"));
     try testing.expect(within("/", "/x"));
 }
+
+test "fragments: hard links, FIFOs and other files that are not plain files are not read" {
+    const testing = std.testing;
+    const io = testing.io;
+    const builtin = @import("builtin");
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try tmp.dir.createDirPath(io, "root");
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.xdp", .data = "<template/>" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root/ok.xdp", .data = "<template/>" });
+    const root = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path, "root" });
+    try testing.expectEqualStrings("<template/>", try readFile(io, root, "ok.xdp", a, 100));
+    // A hard link under the root to a file outside it: its real path is
+    // the name under the root, so a file with other names is refused.
+    if (tmp.dir.hardLink("secret.xdp", tmp.dir, "root/hard.xdp", io, .{})) {
+        try testing.expectError(error.Outside, readFile(io, root, "hard.xdp", a, 100));
+        // Once it has one name again, it is read.
+        try tmp.dir.deleteFile(io, "secret.xdp");
+        try testing.expectEqualStrings("<template/>", try readFile(io, root, "hard.xdp", a, 100));
+    } else |err| if (builtin.os.tag != .windows) return err;
+    // A FIFO opens at once (no writer is waited for) and is refused.
+    const made = switch (builtin.os.tag) {
+        .linux => blk: {
+            const linux = std.os.linux;
+            break :blk linux.errno(linux.mknodat(tmp.dir.handle, "root/fifo.xdp", linux.S.IFIFO | 0o600, 0)) == .SUCCESS;
+        },
+        .macos => blk: {
+            const mkfifo = struct {
+                extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+            }.mkfifo;
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const real = buf[0..try tmp.dir.realPath(io, &buf)];
+            const p = try std.fmt.allocPrintSentinel(a, "{s}/root/fifo.xdp", .{real}, 0);
+            break :blk mkfifo(p, 0o600) == 0;
+        },
+        else => false,
+    };
+    if (made) {
+        try testing.expectError(error.NotFound, readFile(io, root, "fifo.xdp", a, 100));
+        var dir = try tmp.dir.openDir(io, "root", .{});
+        defer dir.close(io);
+        try testing.expectError(error.NotFound, openUnder(io, dir, "fifo.xdp", a, 100));
+    }
+    // A directory.
+    try tmp.dir.createDirPath(io, "root/dir.xdp");
+    try testing.expectError(error.NotFound, readFile(io, root, "dir.xdp", a, 100));
+}
+
+test "prototypes: copies bounded by their bytes, SOM lookups by the work, the caller's budget" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 20,000 copies of a draw with 4 KB of text: 80 MB written out.
+    {
+        var src: std.ArrayList(u8) = .empty;
+        try src.appendSlice(a, "<template><subform name=\"form1\"><proto><draw id=\"T\" w=\"1in\"><value><text>");
+        try src.appendNTimes(a, 'x', 4096);
+        try src.appendSlice(a, "</text></value></draw></proto>");
+        for (0..20_000) |_| try src.appendSlice(a, "<draw use=\"#T\"/>");
+        try src.appendSlice(a, "</subform></template>");
+        const doc = try xml.parse(a, src.items);
+        try testing.expectError(error.TooComplex, expand(a, doc.root().?));
+        // Under the bound: copied.
+        var few: std.ArrayList(u8) = .empty;
+        try few.appendSlice(a, "<template><subform name=\"form1\"><proto><draw id=\"T\" w=\"1in\"><value><text>");
+        try few.appendNTimes(a, 'x', 4096);
+        try few.appendSlice(a, "</text></value></draw></proto>");
+        for (0..100) |_| try few.appendSlice(a, "<draw use=\"#T\"/>");
+        try few.appendSlice(a, "</subform></template>");
+        const t = try expand(a, (try xml.parse(a, few.items)).root().?);
+        const last = t.child("subform").?.children.items[100];
+        try testing.expectEqual(@as(usize, 4096), (try last.child("value").?.child("text").?.textContent(a)).len);
+    }
+    // 100,000 fields that each look a name up among all of them.
+    {
+        var src: std.ArrayList(u8) = .empty;
+        try src.appendSlice(a, "<template><subform name=\"form1\">");
+        for (0..100_000) |_| try src.appendSlice(a, "<field use=\"nomatch.x\"/>");
+        try src.appendSlice(a, "</subform></template>");
+        const doc = try xml.parse(a, src.items);
+        try testing.expectError(error.TooComplex, expand(a, doc.root().?));
+    }
+    // The caller's memory limit stops it too.
+    {
+        const doc = try xml.parse(a, "<template><subform name=\"form1\"><proto><field id=\"P\" w=\"1in\"/></proto><field use=\"#P\"/></subform></template>");
+        var used: usize = 10;
+        try testing.expectError(error.TooComplex, expandWith(a, doc.root().?, null, .{ .used = &used, .max = 5 }));
+        used = 0;
+        const res = try expandWith(a, doc.root().?, null, .{ .used = &used, .max = 5 });
+        try testing.expectEqualStrings("1in", res.template.child("subform").?.children.items[1].attr("w").?);
+    }
+}
+
+test "fragments: a path written many times is resolved once" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var counting: CountingAllocator = .{ .child = arena.allocator() };
+    const a = counting.allocator();
+    var files: TestFiles = .{ .a = arena.allocator(), .files = &.{.{ "lib.xdp", "<template><subform><field id=\"X\" w=\"1in\"/></subform></template>" }} };
+    const fr = files.fragments("");
+    // 2,000 fields naming the file by a path of 1,000 bytes.
+    var src: std.ArrayList(u8) = .empty;
+    var long: std.ArrayList(u8) = .empty;
+    for (0..499) |_| try long.appendSlice(arena.allocator(), "d/");
+    try long.appendSlice(arena.allocator(), "x.xdp");
+    try src.appendSlice(arena.allocator(), "<template><subform name=\"form1\">");
+    for (0..2000) |_| try src.print(arena.allocator(), "<field usehref=\"{s}#X\"/>", .{long.items});
+    try src.appendSlice(arena.allocator(), "</subform></template>");
+    const doc = try xml.parse(arena.allocator(), src.items);
+    const res = try expandWith(a, doc.root().?, &fr, null);
+    try testing.expectEqual(@as(usize, 1), res.missing.len);
+    // Each resolution would take some 3 KB.
+    try testing.expect(counting.bytes < 2000 * 1000);
+}
+
+/// Counts what an allocator hands out, for the tests.
+const CountingAllocator = struct {
+    child: Allocator,
+    bytes: usize = 0,
+
+    fn allocator(c: *CountingAllocator) Allocator {
+        return .{ .ptr = c, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const c: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        c.bytes += len;
+        return c.child.rawAlloc(len, alignment, ret);
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
+        const c: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        if (!c.child.rawResize(memory, alignment, new_len, ret)) return false;
+        c.bytes += new_len -| memory.len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+        const c: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        const p = c.child.rawRemap(memory, alignment, new_len, ret) orelse return null;
+        c.bytes += new_len -| memory.len;
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const c: *CountingAllocator = @ptrCast(@alignCast(ctx));
+        c.child.rawFree(memory, alignment, ret);
+    }
+};

@@ -166,7 +166,8 @@ pub fn inlineFragments(doc: *Document, gpa: Allocator) Error!bool {
     const src = (try source(doc)) orelse return false;
     switch (src) {
         .single => |s| {
-            const d = xml.parse(a, try doc.decodeStream(s)) catch |err| return mapXml(err);
+            const bytes = try doc.decodeStream(s);
+            const d = xml.parse(a, bytes) catch |err| return mapXml(err);
             const root = d.root() orelse return false;
             const t = root.child("template") orelse return false;
             const res = try xfaproto.expandForView(a, t, doc.xfa_fragments);
@@ -176,22 +177,41 @@ pub fn inlineFragments(doc: *Document, gpa: Allocator) Error!bool {
             const i = root.indexOf(t) orelse return false;
             root.children.items[i] = copy;
             copy.parent = root;
+            try fitsView(a, d.node, bytes.len);
             try s.setDecoded(da, try da.dupe(u8, try d.toBytes(a)));
         },
         .packets => |arr| {
             const s = (try packetStream(doc, arr, "template")) orelse return false;
-            const d = xml.parse(a, try doc.decodeStream(s)) catch |err| return mapXml(err);
+            const bytes = try doc.decodeStream(s);
+            const d = xml.parse(a, bytes) catch |err| return mapXml(err);
             const t = d.root() orelse return false;
             const res = try xfaproto.expandForView(a, t, doc.xfa_fragments);
             if (res.read == 0 and res.missing.len == 0) return false;
             const copy: *xml.Node = @constCast(res.template);
             try dropUses(copy, 0);
+            try fitsView(a, copy, bytes.len);
             var out: Writer.Allocating = .init(a);
             xml.writeNode(a, &out.writer, copy) catch return error.OutOfMemory;
             try s.setDecoded(da, try da.dupe(u8, out.written()));
         },
     }
     return true;
+}
+
+/// Whether `n` written out (the template with its prototypes applied)
+/// stays within what was stored (`stored` bytes) and twice
+/// xfaproto.max_copied_bytes, which the copies' text and attributes
+/// already keep to: escaped characters (`&` as `&amp;`) and tags make
+/// them longer written out. Measured without keeping what is written;
+/// error.TooComplex past it.
+fn fitsView(a: Allocator, n: *const xml.Node, stored: usize) Error!void {
+    var buf: [4096]u8 = undefined;
+    var count: Writer.Discarding = .init(&buf);
+    xml.writeNode(a, &count.writer, n) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.TooComplex,
+    };
+    if (count.fullCount() > stored +| 2 * xfaproto.max_copied_bytes) return error.TooComplex;
 }
 
 /// Reads the image an href names, for inlineImages (null: nothing).
@@ -1072,7 +1092,7 @@ pub const Form = struct {
         // Prototypes (use, usehref) are applied to a copy of the template,
         // with fragment files from where the document says.
         if (template) |t| {
-            const expanded = try xfaproto.expandWith(a, t, doc.xfa_fragments);
+            const expanded = try xfaproto.expandWith(a, t, doc.xfa_fragments, .{ .used = &meter.bytes, .max = max_bytes });
             f.missing_fragments = expanded.missing;
             f.fragments_read = expanded.read;
             f.template = try buildTemplate(a, expanded.template);
@@ -4109,6 +4129,24 @@ test "forms that would take too much memory are refused" {
         defer va.deinit();
         try testing.expectError(error.TooComplex, formView(doc, va.allocator(), .{ .gpa = gpa }));
     }
+}
+
+test "inlineFragments: prototypes copied past their bytes are refused" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 20,000 copies of 8 KB of text: 160 MB written out.
+    var t: std.ArrayList(u8) = .empty;
+    try t.appendSlice(a, "<template><subform name=\"form1\"><proto><draw id=\"T\" w=\"7in\" h=\"0.2in\"><value><text>");
+    try t.appendNTimes(a, 'x', 8192);
+    try t.appendSlice(a, "</text></value></draw></proto><field name=\"F\" usehref=\"missing.xdp#X\"/>");
+    for (0..20_000) |_| try t.appendSlice(a, "<draw use=\"#T\"/>");
+    try t.appendSlice(a, "</subform></template>");
+    const doc = try testDoc(gpa, &.{ .{ "preamble", preamble }, .{ "template", t.items }, .{ "postamble", postamble } });
+    defer doc.deinit();
+    try testing.expectError(error.TooComplex, inlineFragments(doc, gpa));
+    try testing.expectError(error.TooComplex, listFields(doc, gpa));
 }
 
 test "the meter counts what an arena hands out" {
