@@ -697,6 +697,14 @@ fn undoRedo(x: *Exchange, sess: *Session, undo: bool) !void {
     return sendInfo(x, sess, .ok, .{ .script = &script });
 }
 
+/// After a request that may have run the form's scripts (caller holds
+/// `sess.mutex`): the memory of all documents' scripts within the total.
+fn scriptsDone(x: *Exchange, sess: *Session) void {
+    if (sess.scripts == null) return;
+    sess.scriptsRan();
+    x.server.store.trimScripts(sess);
+}
+
 /// A request that ran the form's scripts changed nothing: their state goes
 /// back to what it was before it.
 fn rollbackScripts(sess: *Session, a: Allocator) void {
@@ -1138,6 +1146,7 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
         // keeps nothing goes back to.
         sess.beginScripts();
         defer sess.endScripts();
+        defer scriptsDone(x, sess);
 
         for (ops.items, 0..) |op, i| {
             applyOne(&c, op) catch |err| {
@@ -1245,6 +1254,7 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
     const scripts = try sess.formScripts(gpa);
     sess.beginScripts();
     defer sess.endScripts();
+    defer scriptsDone(x, sess);
     var ev: pdf.forms.FormEvent = .{
         .kind = kind,
         .field = req.field,

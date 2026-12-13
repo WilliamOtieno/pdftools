@@ -26,6 +26,13 @@ pub const max_blobs = 32;
 pub const max_blob_bytes: usize = 512 * 1024 * 1024;
 /// Memory of a document's script context (made again when it fills up).
 pub const script_memory: usize = 32 * 1024 * 1024;
+/// Memory the script contexts of all documents may take at once (Store
+/// scripts_total): past it, those of the documents whose scripts ran
+/// least recently are dropped, and made again when they are needed.
+pub const default_scripts_total: usize = 256 * 1024 * 1024;
+
+/// Counts the requests that ran form scripts (Session.script_used).
+var script_clock: std.atomic.Value(u64) = .init(0);
 
 pub const Snapshot = struct {
     bytes: []u8,
@@ -71,6 +78,10 @@ pub const Session = struct {
     /// After undoStep or redoStep: the form scripts' state of the
     /// revision now current, for the caller to restore (restoreScripts).
     moved: ?*pdf.acrojs.State = null,
+    /// The memory of the form scripts' context, and when they last ran
+    /// (script_clock): for the store's total, read without `mutex`.
+    script_bytes: std.atomic.Value(usize) = .init(0),
+    script_used: std.atomic.Value(u64) = .init(0),
     // Guarded by the store mutex:
     refs: u32 = 1,
     removed: bool = false,
@@ -92,6 +103,14 @@ pub const Session = struct {
         if (s.scripts) |x| return x;
         s.scripts = try pdf.acrojs.Session.create(gpa, .{ .file_name = s.name, .limits = .{ .run_memory = script_memory } });
         return s.scripts.?;
+    }
+
+    /// The form's scripts ran in a request (caller holds `mutex`): their
+    /// memory and the time, for Store.trimScripts.
+    pub fn scriptsRan(s: *Session) void {
+        const x = s.scripts orelse return;
+        s.script_bytes.store(x.memory(), .monotonic);
+        s.script_used.store(script_clock.fetchAdd(1, .monotonic) + 1, .monotonic);
     }
 
     /// A request is to run the form's scripts: their state now is what the
@@ -254,6 +273,8 @@ pub const Store = struct {
     /// Insertion-ordered: listing shows documents in the order they were opened.
     sessions: std.ArrayList(*Session) = .empty,
     blobs: std.ArrayList(*Blob) = .empty,
+    /// Memory the form scripts of all documents may take at once.
+    scripts_total: usize = default_scripts_total,
     /// Trusted roots for signature reports, loaded on first use.
     roots: ?pdf.signature.Roots = null,
     roots_mutex: Io.Mutex = .init,
@@ -359,6 +380,42 @@ pub const Store = struct {
     }
 
     /// Look up a session and take a reference; pair with `release`.
+    /// Keep the memory of all documents' form scripts within
+    /// scripts_total: drop the contexts of the documents whose scripts
+    /// ran least recently (never `keep`'s, nor one in use: their locks
+    /// are only tried). Each is made again when its document needs it,
+    /// with its scripts' variables, and its reply says so. Caller holds
+    /// `keep.mutex` (sessions are locked after the store, never waited for).
+    pub fn trimScripts(st: *Store, keep: *Session) void {
+        st.mutex.lockUncancelable(st.io);
+        defer st.mutex.unlock(st.io);
+        var total: usize = 0;
+        for (st.sessions.items) |s| total += s.script_bytes.load(.monotonic);
+        if (total <= st.scripts_total) return;
+        var others: [max_docs]*Session = undefined;
+        var n: usize = 0;
+        for (st.sessions.items) |s| {
+            if (s == keep or s.script_bytes.load(.monotonic) == 0 or n == others.len) continue;
+            others[n] = s;
+            n += 1;
+        }
+        std.mem.sort(*Session, others[0..n], {}, struct {
+            fn lt(_: void, x: *Session, y: *Session) bool {
+                return x.script_used.load(.monotonic) < y.script_used.load(.monotonic);
+            }
+        }.lt);
+        for (others[0..n]) |s| {
+            if (total <= st.scripts_total) break;
+            if (!s.mutex.tryLock()) continue;
+            defer s.mutex.unlock(st.io);
+            const x = s.scripts orelse continue;
+            total -|= s.script_bytes.load(.monotonic);
+            x.evict();
+            s.script_bytes.store(x.memory(), .monotonic);
+            total += x.memory();
+        }
+    }
+
     pub fn acquire(st: *Store, id: []const u8) ?*Session {
         st.mutex.lockUncancelable(st.io);
         defer st.mutex.unlock(st.io);

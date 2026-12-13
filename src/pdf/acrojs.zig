@@ -522,6 +522,9 @@ pub const Session = struct {
     /// a context made again gets back, what a dropped run's changes go
     /// back to, and what undo keeps with a revision (current).
     state: ?*State = null,
+    /// The context was dropped to save memory (evict): the run that makes
+    /// it again says so.
+    evicted: bool = false,
 
     pub fn create(gpa: Allocator, o: SessionOptions) !*Session {
         const s = try gpa.create(Session);
@@ -546,6 +549,21 @@ pub const Session = struct {
         s.shown.deinit(s.gpa);
         s.gpa.free(s.file_name);
         s.gpa.destroy(s);
+    }
+
+    /// Memory the context takes (0 without one).
+    pub fn memory(s: *const Session) usize {
+        return if (s.ctx != null) s.ctx_limit.used else 0;
+    }
+
+    /// Drop the context to save memory (for other documents' scripts): it
+    /// is made again when the scripts next run, the document's scripts
+    /// quietly, with the data of their variables put back, and that run
+    /// says so in a note.
+    pub fn evict(s: *Session) void {
+        if (s.ctx == null or s.cur != null) return;
+        s.dropContext();
+        s.evicted = true;
     }
 
     /// The scripts' state now, for the caller to keep with the document as
@@ -2984,6 +3002,10 @@ pub fn start(form: *forms.ScriptForm, gpa: Allocator, a: Allocator, req: Request
     if (sess.ctx != null and sess.ctx_limit.used > sess.limits.run_memory / 4 * 3) sess.dropContext();
     // The document's scripts run first.
     if (scripts) _ = try r.context();
+    if (sess.evicted and sess.ctx != null) {
+        sess.evicted = false;
+        try r.note(.info, "the form's scripts were unloaded to save memory for other documents, and loaded again (their variables kept)", .{});
+    }
     return r;
 }
 
@@ -4335,4 +4357,26 @@ test "the scripts' state: kept with revisions, put back by undo, after a dropped
     _ = try ed.sess.restore(at0, a);
     _ = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
     try testing.expectEqualStrings("clicked 1", try ed.value("counted"));
+}
+
+test "a context unloaded to save memory is loaded again with its variables, and says so" {
+    const gpa = testing.allocator;
+    const fields = [_]TestField{
+        .{ .name = "counted" },
+        .{ .name = "count", .ft = "/FT /Btn /Ff 65536", .action = "count++; this.getField(\"counted\").value = \"clicked \" + count;" },
+    };
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, "var count = 0; app.alert(\"Welcome\");", &.{}), .{});
+    defer ed.deinit();
+    var res = try ed.event(.{ .kind = .open }, &.{});
+    try testing.expectEqual(@as(usize, 1), res.dialogs.len);
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
+    try testing.expect(ed.sess.memory() > 0);
+    ed.sess.evict();
+    try testing.expectEqual(@as(usize, 0), ed.sess.memory());
+    res = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
+    try testing.expect(testHasNote(res.notes, "unloaded to save memory"));
+    try testing.expectEqual(@as(usize, 0), res.dialogs.len);
+    try testing.expectEqualStrings("clicked 2", try ed.value("counted"));
+    res = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
+    try testing.expect(!testHasNote(res.notes, "unloaded to save memory"));
 }

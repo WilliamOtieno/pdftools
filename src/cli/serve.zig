@@ -22,6 +22,11 @@ pub const usage =
     \\  --open            open the editor in the default browser
     \\  --password PW     password for the preloaded encrypted files
     \\  --max-upload MB   request body limit in megabytes (default 200)
+    \\  --script-memory MB
+    \\                    memory the form scripts of all open documents may
+    \\                    take (default 256; 32 at most for one document): past
+    \\                    it, the scripts of the documents used least recently
+    \\                    are unloaded, and loaded again when needed
     \\  --quiet           do not log requests
     \\  --dev-assets DIR  serve the UI from DIR (src/server/assets) instead of
     \\                    the embedded copy (for UI development)
@@ -53,6 +58,10 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             const mb = try a.number(ctx, flag);
             if (!(mb >= 1 and mb <= 1 << 20)) return ctx.fail("serve: --max-upload must be between 1 and 1048576 (MB)", .{});
             opts.max_body = @intFromFloat(mb * 1024 * 1024);
+        } else if (eql(flag, "--script-memory")) {
+            const mb = try a.number(ctx, flag);
+            if (!(mb >= 1 and mb <= 1 << 20)) return ctx.fail("serve: --script-memory must be between 1 and 1048576 (MB)", .{});
+            opts.scripts_total = @intFromFloat(mb * 1024 * 1024);
         } else if (eql(flag, "--dev-assets")) {
             opts.assets_dir = try a.value(ctx, flag);
         } else if (eql(flag, "--quiet") or eql(flag, "-q")) {
