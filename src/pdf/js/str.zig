@@ -296,6 +296,27 @@ pub fn lastIndexOf(hay: []const u8, needle: []const u8, from: usize) ?usize {
     }
 }
 
+test "canonical decomposition" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const cases = [_][2][]const u8{
+        .{ "\u{f6}", "o\u{308}" },
+        .{ "a\u{308}\u{323}", "a\u{323}\u{308}" },
+        .{ "\u{d4db}", "\u{1111}\u{1171}\u{11b6}" },
+        .{ "\u{1e69}", "s\u{323}\u{307}" },
+        .{ "\u{2126}", "\u{3a9}" },
+        .{ "abc", "abc" },
+    };
+    for (cases) |c| {
+        const want = try fromUtf8(a, c[1]);
+        try std.testing.expectEqualStrings(want, try nfd(a, try fromUtf8(a, c[0])));
+    }
+    try std.testing.expectEqual(@as(u21, 'k'), simpleFold(0x212A));
+    try std.testing.expectEqual(@as(u21, 0xDF), simpleFold(0x1E9E));
+    try std.testing.expectEqual(@as(u21, 0x130), simpleFold(0x130));
+}
+
 test "cesu-8 round trips" {
     const a = std.testing.allocator;
     const s = try fromUtf8(a, "a\u{1F600}b");
@@ -357,6 +378,106 @@ pub fn mapCase(cp: u21, upper: bool, out: *[3]u21) usize {
     }
     out[0] = findRun(if (upper) &unicode.upper_runs else &unicode.lower_runs, cp) orelse cp;
     return 1;
+}
+
+/// Simple case folding (CaseFolding.txt, C and S), for regular
+/// expressions with the i and u flags.
+pub fn simpleFold(cp: u21) u21 {
+    if (cp < 0x80) return if (cp >= 'A' and cp <= 'Z') cp + 32 else cp;
+    return findRun(&unicode.fold_runs, cp) orelse cp;
+}
+
+/// The characters other than `f` that fold to `f`.
+pub fn foldInverse(f: u21) []const [2]u21 {
+    const t = &unicode.fold_inverse;
+    var lo: usize = 0;
+    var hi: usize = t.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (t[mid][0] < f) lo = mid + 1 else hi = mid;
+    }
+    var end = lo;
+    while (end < t.len and t[end][0] == f) end += 1;
+    return t[lo..end];
+}
+
+/// The canonical combining class of `cp`.
+pub fn combiningClass(cp: u21) u8 {
+    if (cp < 0x300) return 0;
+    const t = &unicode.ccc;
+    var lo: usize = 0;
+    var hi: usize = t.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (cp < t[mid].first) {
+            hi = mid;
+        } else if (cp > t[mid].last) {
+            lo = mid + 1;
+        } else return t[mid].class;
+    }
+    return 0;
+}
+
+/// The full canonical decomposition of `cp`, Hangul syllables aside;
+/// null when it has none.
+fn decomposition(cp: u21) ?[]const u21 {
+    if (cp < 0xC0) return null;
+    const t = &unicode.decomp;
+    var lo: usize = 0;
+    var hi: usize = t.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (cp < t[mid].cp) {
+            hi = mid;
+        } else if (cp > t[mid].cp) {
+            lo = mid + 1;
+        } else return unicode.decomp_data[t[mid].off..][0..t[mid].len];
+    }
+    return null;
+}
+
+/// Normalization Form D of a string (CESU-8): canonical decomposition
+/// and canonical order. Returns `s` itself when nothing changes.
+pub fn nfd(a: Allocator, s: []const u8) ![]const u8 {
+    var cps: std.ArrayList(u21) = .empty;
+    var changed = false;
+    var i: usize = 0;
+    while (i < s.len) {
+        const cp, const n = cpAt(s, i);
+        i += n;
+        if (cp >= 0xAC00 and cp <= 0xD7A3) {
+            // Hangul syllables: L V (T).
+            const k = cp - 0xAC00;
+            try cps.append(a, 0x1100 + k / 588);
+            try cps.append(a, 0x1161 + (k % 588) / 28);
+            if (k % 28 != 0) try cps.append(a, 0x11A7 + k % 28);
+            changed = true;
+        } else if (decomposition(cp)) |d| {
+            try cps.appendSlice(a, d);
+            changed = true;
+        } else try cps.append(a, cp);
+    }
+    // Canonical order: marks in a run of non-zero classes sorted
+    // (stably) by class.
+    const v = cps.items;
+    var j: usize = 1;
+    while (j < v.len) : (j += 1) {
+        const c = combiningClass(v[j]);
+        if (c == 0) continue;
+        var k = j;
+        while (k > 0) {
+            const b = combiningClass(v[k - 1]);
+            if (b <= c) break;
+            std.mem.swap(u21, &v[k - 1], &v[k]);
+            k -= 1;
+            changed = true;
+        }
+    }
+    if (!changed) return s;
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacityPrecise(a, s.len + v.len);
+    for (v) |cp| try appendCp(a, &out, cp);
+    return out.items;
 }
 
 /// The value of hex digits (no sign, no prefix: std.fmt.parseInt takes

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Generate src/pdf/js/unicode.zig: the Unicode tables of the JavaScript
 interpreter (identifier characters, case mapping, Cased and
-Case_Ignorable), from the Unicode database of this Python (unicodedata),
+Case_Ignorable, simple case folding, canonical combining classes and
+decompositions), from the Unicode database of this Python (unicodedata),
 so they follow its Unicode version. Offline: the stable sets the
 database does not expose (Other_ID_Start, Other_ID_Continue,
 Pattern_Syntax, Pattern_White_Space, the word-break classes of
@@ -109,6 +110,47 @@ def canon(cp, upper_runs, upper_multi):
     return u
 
 
+def simple_fold(cp):
+    """Simple case folding (CaseFolding.txt, statuses C and S): the
+    one-character full folding, else a one-character lowercase that
+    status S gives where the full folding has more characters."""
+    c = chr(cp)
+    f = c.casefold()
+    if len(f) == 1:
+        return ord(f)
+    lo = c.lower()
+    if len(lo) == 1:
+        return ord(lo)
+    return cp
+
+
+def is_hangul(cp):
+    return 0xAC00 <= cp <= 0xD7A3
+
+
+def normalization():
+    """Canonical combining classes as ranges, and the full canonical
+    decompositions (NFD) of the characters that have one, Hangul
+    syllables aside (their decomposition is arithmetic)."""
+    ccc = []
+    decomp = []
+    for cp in range(MAX):
+        if 0xD800 <= cp < 0xE000:
+            continue
+        k = unicodedata.combining(chr(cp))
+        if k:
+            if ccc and ccc[-1][1] == cp - 1 and ccc[-1][2] == k:
+                ccc[-1][1] = cp
+            else:
+                ccc.append([cp, cp, k])
+        if is_hangul(cp):
+            continue
+        d = unicodedata.normalize("NFD", chr(cp))
+        if d != chr(cp):
+            decomp.append((cp, [ord(x) for x in d]))
+    return ccc, decomp
+
+
 def main():
     out = sys.stdout
     start, cont = id_sets()
@@ -163,7 +205,60 @@ def main():
     out.write("pub const canon_inverse = [_][2]u16{\n")
     for i in range(0, len(pairs), 8):
         out.write("    " + " ".join(".{ 0x%X, 0x%X }," % p for p in pairs[i:i + 8]) + "\n")
+    out.write("};\n\n")
+
+    # Simple case folding, for regular expressions with the i and u flags.
+    fold = {}
+    for cp in range(MAX):
+        if 0xD800 <= cp < 0xE000:
+            continue
+        f = simple_fold(cp)
+        if f != cp:
+            fold[cp] = f
+    runs = []
+    for cp in sorted(fold):
+        d = fold[cp] - cp
+        if runs:
+            r = runs[-1]
+            stride = cp - r[1]
+            if r[2] == d and (r[3] == stride or (r[0] == r[1] and stride in (1, 2))):
+                r[1] = cp
+                r[3] = stride
+                continue
+        runs.append([cp, cp, d, 1])
+    write_runs("fold_runs", runs)
+    inv = sorted((f, cp) for cp, f in fold.items())
+    out.write("/// (folded, character) for every character whose simple case\n")
+    out.write("/// folding differs from itself, by folded value.\n")
+    out.write("pub const fold_inverse = [_][2]u21{\n")
+    for i in range(0, len(inv), 8):
+        out.write("    " + " ".join(".{ 0x%X, 0x%X }," % p for p in inv[i:i + 8]) + "\n")
+    out.write("};\n\n")
+
+    ccc, decomp = normalization()
+    out.write("pub const Ccc = struct { first: u21, last: u21, class: u8 };\n\n")
+    out.write("/// The canonical combining classes other than 0.\n")
+    out.write("pub const ccc = [_]Ccc{\n")
+    for i in range(0, len(ccc), 4):
+        out.write("    " + " ".join(".{ .first = 0x%X, .last = 0x%X, .class = %d }," % tuple(r) for r in ccc[i:i + 4]) + "\n")
+    out.write("};\n\n")
+    data = []
+    index = []
+    for cp, d in decomp:
+        index.append((cp, len(data), len(d)))
+        data.extend(d)
+    out.write("pub const Decomp = struct { cp: u21, off: u16, len: u8 };\n\n")
+    out.write("/// The full canonical decomposition (NFD) of each character that has\n")
+    out.write("/// one, Hangul syllables aside: decomp_data[off..][0..len].\n")
+    out.write("pub const decomp = [_]Decomp{\n")
+    for i in range(0, len(index), 4):
+        out.write("    " + " ".join(".{ .cp = 0x%X, .off = %d, .len = %d }," % r for r in index[i:i + 4]) + "\n")
+    out.write("};\n\n")
+    out.write("pub const decomp_data = [_]u21{\n")
+    for i in range(0, len(data), 10):
+        out.write("    " + " ".join("0x%X," % x for x in data[i:i + 10]) + "\n")
     out.write("};\n")
+    print("fold %d runs %d, ccc ranges %d, decompositions %d (%d code points)" % (len(fold), len(runs), len(ccc), len(decomp), len(data)), file=sys.stderr)
 
 
 main()

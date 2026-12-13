@@ -129,7 +129,10 @@ fn lastIndexOf(it: *Interp, c: *const Call) Err!Value {
 fn localeCompare(it: *Interp, c: *const Call) Err!Value {
     const s = try thisStr(it, c);
     const t = try it.toString(c.arg(0));
-    return Value.num(switch (std.mem.order(u8, s, t)) {
+    try it.step((s.len + t.len) / 16 + 1);
+    // Canonically equivalent strings are equal (ES5 15.5.4.9): compared
+    // in Normalization Form D, by code unit.
+    return Value.num(switch (std.mem.order(u8, try ustr.nfd(it.a, s), try ustr.nfd(it.a, t))) {
         .lt => -1,
         .eq => 0,
         .gt => 1,
