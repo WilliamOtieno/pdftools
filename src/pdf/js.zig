@@ -515,6 +515,11 @@ const Func = struct {
 /// A parsed script: the top level as a function.
 pub const Script = struct {
     top: *Func,
+    /// All its functions, in the order they come in the source (a
+    /// context's saved state names them by their place).
+    funcs: []const *Func = &.{},
+    /// The text it was parsed from.
+    source: []const u8 = "",
 };
 
 const Parser = struct {
@@ -525,6 +530,8 @@ const Parser = struct {
     d: *Diag,
     /// The function being parsed: its hoisted names.
     scope: *FnScope,
+    /// All functions parsed, in order.
+    all: std.ArrayList(*Func) = .empty,
 
     const FnScope = struct {
         vars: std.ArrayList([]const u8) = .empty,
@@ -863,6 +870,7 @@ const Parser = struct {
             .uses_arguments = scope.uses_arguments,
             .line = line,
         };
+        try p.all.append(p.a, f);
         return f;
     }
 
@@ -1153,7 +1161,7 @@ pub fn parse(a: Allocator, src: []const u8, d: *Diag) (error{ ScriptError, OutOf
         .uses_arguments = false,
         .line = 1,
     };
-    return .{ .top = top };
+    return .{ .top = top, .funcs = p.all.items, .source = src };
 }
 
 // Values
@@ -6327,6 +6335,14 @@ pub fn eval(a: Allocator, src: []const u8, host: Host, budget: *sandbox.Budget, 
 /// collection); the caller starts the budget's run before each `run`.
 pub const Context = struct {
     it: Interp,
+    /// Tells the contexts apart (a save knows the one it was taken in).
+    serial: u64 = 0,
+    /// The scripts run in the context, and where their functions are: a
+    /// save names them, a restore in another context finds them again.
+    scripts: std.ArrayList(Script) = .empty,
+    funcs: std.AutoHashMapUnmanaged(*const Func, FuncAt) = .empty,
+    /// The first script of each source, in `scripts`.
+    sources: std.StringHashMapUnmanaged(u32) = .empty,
 
     pub fn init(a: Allocator, host: Host, budget: *sandbox.Budget, d: *Diag) error{OutOfMemory}!*Context {
         const genv = try a.create(Env);
@@ -6334,25 +6350,47 @@ pub const Context = struct {
         const global = try a.create(Object);
         global.* = .{ .natives = &globals };
         const ctx = try a.create(Context);
-        ctx.* = .{ .it = .{ .a = a, .host = host, .budget = budget, .d = d, .global_env = genv, .global = global } };
+        ctx.* = .{
+            .it = .{ .a = a, .host = host, .budget = budget, .d = d, .global_env = genv, .global = global },
+            .serial = context_serial.fetchAdd(1, .monotonic) + 1,
+        };
         return ctx;
     }
 
-    /// Copy the data the context's scripts keep into `a` (see Saved).
-    pub fn save(ctx: *Context, a: Allocator, limits: Saved.Limits) error{OutOfMemory}!Saved {
-        return saveContext(ctx, a, limits);
+    /// Copy the context's state into `a` (see Saved), within `limits`;
+    /// `tmp` for the work, `hosts` to name host objects for another
+    /// context.
+    pub fn save(ctx: *Context, a: Allocator, tmp: Allocator, limits: Saved.Limits, hosts: ?Hosts) error{OutOfMemory}!Saved {
+        return saveContext(ctx, a, tmp, limits, hosts);
     }
 
-    /// Put back data `save` copied: variables and properties of the global
-    /// object get their values back (new ones, in the context's memory),
-    /// those that are data and came since are dropped.
-    pub fn restore(ctx: *Context, saved: *const Saved) Error!void {
-        return restoreContext(ctx, saved);
+    /// Put back the state `save` copied (nothing when it is not complete):
+    /// in the context it was taken in, its objects get back what they
+    /// held; in another, they are made again. What the scripts made since
+    /// and what is not in it (variables, properties, functions defined
+    /// since) is gone. `tmp` for the work.
+    pub fn restore(ctx: *Context, saved: *const Saved, tmp: Allocator, hosts: ?Hosts) Error!Restore {
+        return restoreContext(ctx, saved, tmp, hosts);
+    }
+
+    /// Know a script's functions (Context.run does it).
+    fn register(ctx: *Context, script: Script) error{OutOfMemory}!void {
+        const a = ctx.it.a;
+        const n: u32 = @intCast(ctx.scripts.items.len);
+        const gop = try ctx.funcs.getOrPut(a, script.top);
+        if (gop.found_existing) return;
+        errdefer _ = ctx.funcs.remove(script.top);
+        gop.value_ptr.* = .{ .script = n, .ord = std.math.maxInt(u32) };
+        try ctx.scripts.append(a, script);
+        for (script.funcs, 0..) |f, ord| try ctx.funcs.put(a, f, .{ .script = n, .ord = @intCast(ord) });
+        const src = try ctx.sources.getOrPut(a, script.source);
+        if (!src.found_existing) src.value_ptr.* = n;
     }
 
     /// Run a parsed script in the context's global scope, `this` from the
     /// host; its value and errors as for `run`.
     pub fn run(ctx: *Context, script: Script) Error!HValue {
+        try ctx.register(script);
         const it = &ctx.it;
         it.flow = .normal;
         it.label = null;
@@ -6380,258 +6418,685 @@ pub const Context = struct {
     }
 };
 
-// Saving and restoring a context's data
+// Saving and restoring a context's state
 
-/// The data a context's scripts keep, copied out of it (`save`): the
-/// values of its global variables and of the global object's own
-/// enumerable properties, where they are data (undefined, null, booleans,
-/// numbers, strings, dates, and arrays and plain objects of them). Other
-/// values (functions, host objects, regular expressions, objects made by
-/// constructors) are not copied: put back (`restore`), they stay as they
-/// are. For hosts that take a context back to an earlier state (undo).
+/// Numbers the contexts made (Context.serial): a save knows the context it
+/// was taken in.
+var context_serial: std.atomic.Value(u64) = .init(0);
+
+/// Where a function is: its script (in Context.scripts) and its place
+/// among the script's functions (Script.funcs; the top level is maxInt).
+const FuncAt = struct { script: u32, ord: u32 };
+
+/// How a host names its objects in another context of its own: the host
+/// objects a save meets are kept as references to them, not copied.
+pub const Hosts = struct {
+    ctx: *anyopaque,
+    /// A name for host object `r` that holds in another context of the
+    /// host (null: none).
+    key: *const fn (ctx: *anyopaque, a: Allocator, r: Ref) error{OutOfMemory}!?[]const u8,
+    /// The host object a name stands for in the context restored to
+    /// (null: gone).
+    ref: *const fn (ctx: *anyopaque, key: []const u8) error{OutOfMemory}!?Ref,
+    /// A script's source as the host keeps it for as long as the saves
+    /// (null: copied), such as a library of its own.
+    lasting: ?*const fn (ctx: *anyopaque, text: []const u8) ?[]const u8 = null,
+};
+
+const proto_count = @backingInt(Proto.uri_error) + 1;
+
+/// A context's state, copied out of it (`Context.save`): the graph of what
+/// its scripts reach from the global scope (the global variables, the
+/// global object, the built-in prototypes, and all they hold): objects and
+/// arrays, objects made by constructors with their prototype links,
+/// functions with the scopes they close over, dates, regular expressions,
+/// errors, boxed values and bound functions, with their aliases and
+/// cycles. Host objects are kept as references, not copied.
+/// `Context.restore` puts it back: in place in the context it was taken in
+/// (objects keep their identity), and as new objects in another context
+/// (one made again), where functions are found again in their scripts'
+/// source. A save is whole or nothing: past `Limits`, `complete` is false
+/// and `over` says which limit; nothing of the graph is kept.
 pub const Saved = struct {
-    /// By name.
-    vars: []const Entry = &.{},
-    props: []const Entry = &.{},
+    /// The context it was taken in (Context.serial).
+    serial: u64 = 0,
+    complete: bool = false,
+    over: ?Over = null,
+    /// The global object first, the prototypes where `protos` says.
+    objects: []const SObject = &.{},
+    /// The global scope first.
+    envs: []const SEnv = &.{},
+    hosts: []const SHost = &.{},
+    /// The source of the scripts the functions come from.
+    sources: []const Source = &.{},
+    protos: [proto_count]u32 = @splat(0),
 
-    pub const Entry = struct { name: []const u8, value: Data, enumerable: bool = true };
-    pub const Data = union(enum) {
-        undefined,
-        null,
-        boolean: bool,
-        number: f64,
-        string: []const u8,
-        date: f64,
-        array: []const Data,
-        object: []const Entry,
-        /// Not copied: left as it is.
-        other,
+    pub const Over = enum { values, bytes };
+    /// Most values (objects, scopes, properties, elements and variables)
+    /// and bytes (of text: strings, names, and the source of the scripts
+    /// whose functions are kept) a save copies.
+    pub const Limits = struct { values: usize = 1 << 16, bytes: usize = 4 << 20 };
+
+    pub const Source = struct {
+        text: []const u8,
+        /// The host's own (Hosts.lasting), not copied.
+        lasting: bool = false,
     };
-    /// Most values and bytes (of strings and property names) one save
-    /// copies, and how deep; past them, values are left as they are.
-    pub const Limits = struct { values: usize = 4096, bytes: usize = 64 * 1024, depth: usize = 32 };
 
-    /// The same data (`a` and `b` saved from the same context).
-    pub fn eql(a: Saved, b: Saved) bool {
-        return entriesEql(a.vars, b.vars) and entriesEql(a.props, b.props);
+    /// A copy in `a` (`tmp` for the work); the texts saved once are copied
+    /// once.
+    pub fn dupe(s: *const Saved, a: Allocator, tmp: Allocator) error{OutOfMemory}!Saved {
+        var c: Copier = .{ .a = a, .tmp = tmp };
+        var out = s.*;
+        const objects = try a.alloc(SObject, s.objects.len);
+        for (s.objects, objects) |so, *o| {
+            o.* = so;
+            o.proto = try c.slot(so.proto);
+            const props = try a.alloc(SProp, so.props.len);
+            for (so.props, props) |p, *q| q.* = .{ .key = try c.text(p.key), .value = try c.slot(p.value), .enumerable = p.enumerable };
+            o.props = props;
+            o.items = try c.slots(so.items);
+            o.prim = try c.slot(so.prim);
+            if (so.fun) |f| o.fun = switch (f) {
+                .script => f,
+                .native => |n| .{ .native = .{ .f = n.f, .len = n.len, .name = try c.text(n.name), .data = try c.slot(n.data) } },
+                .bound => |b| .{ .bound = .{ .target = b.target, .this = try c.slot(b.this), .args = try c.slots(b.args) } },
+                .host => |h| .{ .host = .{ .obj = h.obj, .name = try c.text(h.name) } },
+            };
+            o.refs = try a.dupe(u32, so.refs);
+            if (so.re) |re| o.re = .{ .live = re.live, .source = try c.text(re.source), .flags = try c.text(re.flags) };
+        }
+        out.objects = objects;
+        const envs = try a.alloc(SEnv, s.envs.len);
+        for (s.envs, envs) |se, *e| {
+            e.* = se;
+            const vars = try a.alloc(SBinding, se.vars.len);
+            for (se.vars, vars) |b, *v| v.* = .{ .name = try c.text(b.name), .value = try c.slot(b.value), .kind = b.kind };
+            e.vars = vars;
+        }
+        out.envs = envs;
+        const hosts = try a.alloc(SHost, s.hosts.len);
+        for (s.hosts, hosts) |h, *x| x.* = .{ .ref = h.ref, .key = if (h.key) |k| try c.text(k) else null };
+        out.hosts = hosts;
+        const sources = try a.alloc(Source, s.sources.len);
+        for (s.sources, sources) |src, *x| x.* = if (src.lasting) src else .{ .text = try c.text(src.text) };
+        out.sources = sources;
+        return out;
     }
 
-    fn find(entries: []const Entry, name: []const u8) ?*const Entry {
-        var lo: usize = 0;
-        var hi = entries.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            switch (std.mem.order(u8, entries[mid].name, name)) {
-                .eq => return &entries[mid],
-                .lt => lo = mid + 1,
-                .gt => hi = mid,
-            }
+    /// The same state (saved from the same context): what a restore of
+    /// either makes is the same.
+    pub fn eql(a: *const Saved, b: *const Saved) bool {
+        if (a.serial != b.serial or a.complete != b.complete or a.over != b.over) return false;
+        if (!std.mem.eql(u32, &a.protos, &b.protos)) return false;
+        if (a.objects.len != b.objects.len or a.envs.len != b.envs.len or a.hosts.len != b.hosts.len or a.sources.len != b.sources.len) return false;
+        for (a.hosts, b.hosts) |x, y| if (!x.ref.eql(y.ref)) return false;
+        for (a.sources, b.sources) |x, y| if (!std.mem.eql(u8, x.text, y.text)) return false;
+        for (a.envs, b.envs) |x, y| {
+            if (x.parent != y.parent or x.vars.len != y.vars.len) return false;
+            for (x.vars, y.vars) |p, q| if (p.kind != q.kind or !std.mem.eql(u8, p.name, q.name) or !p.value.eql(q.value)) return false;
         }
-        return null;
+        for (a.objects, b.objects) |x, y| if (!x.eql(&y)) return false;
+        return true;
     }
 };
 
-fn entriesEql(a: []const Saved.Entry, b: []const Saved.Entry) bool {
-    if (a.len != b.len) return false;
-    for (a, b) |x, y| if (x.enumerable != y.enumerable or !std.mem.eql(u8, x.name, y.name) or !dataEql(x.value, y.value)) return false;
+/// A value in a Saved.
+const Slot = union(enum) {
+    undefined,
+    null,
+    boolean: bool,
+    number: f64,
+    string: []const u8,
+    /// In Saved.objects.
+    object: u32,
+    /// The object of a host object, in Saved.hosts.
+    host: u32,
+
+    fn eql(x: Slot, y: Slot) bool {
+        if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+        return switch (x) {
+            .undefined, .null => true,
+            .boolean => |b| b == y.boolean,
+            .number => |n| sameNumber(n, y.number),
+            .string => |t| std.mem.eql(u8, t, y.string),
+            .object => |k| k == y.object,
+            .host => |k| k == y.host,
+        };
+    }
+};
+
+fn sameNumber(x: f64, y: f64) bool {
+    return @as(u64, @bitCast(x)) == @as(u64, @bitCast(y)) or (std.math.isNan(x) and std.math.isNan(y));
+}
+
+const SProp = struct { key: []const u8, value: Slot, enumerable: bool };
+const SBinding = struct { name: []const u8, value: Slot, kind: DeclKind };
+const SHost = struct { ref: Ref, key: ?[]const u8 };
+const SRegex = struct { live: *Regex, source: []const u8, flags: []const u8 };
+
+const SFun = union(enum) {
+    /// `source` and `ord` find `f` in another context (null: its script
+    /// is not known there).
+    script: struct { f: *const Func, source: ?u32, ord: u32, env: u32 },
+    native: struct { f: NativeFn, len: u8, name: []const u8, data: Slot },
+    bound: struct { target: u32, this: Slot, args: []const Slot },
+    host: struct { obj: u32, name: []const u8 },
+
+    fn eql(x: SFun, y: SFun) bool {
+        if (std.meta.activeTag(x) != std.meta.activeTag(y)) return false;
+        return switch (x) {
+            .script => |s| s.f == y.script.f and s.env == y.script.env,
+            .native => |n| n.f == y.native.f and n.len == y.native.len and std.mem.eql(u8, n.name, y.native.name) and n.data.eql(y.native.data),
+            .bound => |b| b.target == y.bound.target and b.this.eql(y.bound.this) and slotsEql(b.args, y.bound.args),
+            .host => |h| h.obj == y.host.obj and std.mem.eql(u8, h.name, y.host.name),
+        };
+    }
+};
+
+fn slotsEql(x: []const Slot, y: []const Slot) bool {
+    if (x.len != y.len) return false;
+    for (x, y) |p, q| if (!p.eql(q)) return false;
     return true;
 }
 
-fn dataEql(a: Saved.Data, b: Saved.Data) bool {
-    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
-    return switch (a) {
-        .undefined, .null, .other => true,
-        .boolean => |x| x == b.boolean,
-        .number => |x| x == b.number or (std.math.isNan(x) and std.math.isNan(b.number)),
-        .date => |x| x == b.date or (std.math.isNan(x) and std.math.isNan(b.date)),
-        .string => |x| std.mem.eql(u8, x, b.string),
-        .array => |x| x.len == b.array.len and for (x, b.array) |p, q| {
-            if (!dataEql(p, q)) break false;
-        } else true,
-        .object => |x| entriesEql(x, b.object),
-    };
-}
+const SObject = struct {
+    /// The object in the context saved.
+    live: *Object,
+    class: Class = .object,
+    proto: Slot = .null,
+    props: []const SProp = &.{},
+    natives: []const Native = &.{},
+    items: []const Slot = &.{},
+    prim: Slot = .undefined,
+    fun: ?SFun = null,
+    /// A list of host objects: in Saved.hosts.
+    refs: []const u32 = &.{},
+    re: ?SRegex = null,
 
-const Saver = struct {
-    it: *Interp,
+    fn eql(x: *const SObject, y: *const SObject) bool {
+        if (x.class != y.class or !x.proto.eql(y.proto) or x.natives.ptr != y.natives.ptr or x.natives.len != y.natives.len) return false;
+        if (x.props.len != y.props.len or !slotsEql(x.items, y.items) or !x.prim.eql(y.prim)) return false;
+        for (x.props, y.props) |p, q| if (p.enumerable != q.enumerable or !std.mem.eql(u8, p.key, q.key) or !p.value.eql(q.value)) return false;
+        if ((x.fun == null) != (y.fun == null) or (x.fun != null and !x.fun.?.eql(y.fun.?))) return false;
+        if (!std.mem.eql(u32, x.refs, y.refs)) return false;
+        if ((x.re == null) != (y.re == null) or (x.re != null and x.re.?.live != y.re.?.live)) return false;
+        return true;
+    }
+};
+
+const SEnv = struct { live: *Env, parent: ?u32 = null, vars: []const SBinding = &.{} };
+
+/// Saved.dupe: texts copied once each.
+const Copier = struct {
     a: Allocator,
-    values: usize,
-    bytes: usize,
-    depth: usize,
+    tmp: Allocator,
+    texts: std.AutoHashMapUnmanaged(struct { usize, usize }, []const u8) = .empty,
 
-    fn text(sv: *Saver, t: []const u8) !?[]const u8 {
-        if (t.len > sv.bytes) return null;
-        sv.bytes -= t.len;
-        return try sv.a.dupe(u8, t);
+    fn text(c: *Copier, t: []const u8) error{OutOfMemory}![]const u8 {
+        if (t.len == 0) return "";
+        const gop = try c.texts.getOrPut(c.tmp, .{ @intFromPtr(t.ptr), t.len });
+        if (!gop.found_existing) gop.value_ptr.* = c.a.dupe(u8, t) catch |e| {
+            _ = c.texts.remove(.{ @intFromPtr(t.ptr), t.len });
+            return e;
+        };
+        return gop.value_ptr.*;
     }
 
-    /// A value whose place was counted.
-    fn data(sv: *Saver, v: Value, depth: usize) error{OutOfMemory}!Saved.Data {
+    fn slot(c: *Copier, s: Slot) error{OutOfMemory}!Slot {
+        return if (s == .string) .{ .string = try c.text(s.string) } else s;
+    }
+
+    fn slots(c: *Copier, ss: []const Slot) error{OutOfMemory}![]const Slot {
+        const out = try c.a.alloc(Slot, ss.len);
+        for (ss, out) |s, *o| o.* = try c.slot(s);
+        return out;
+    }
+};
+
+const Saver = struct {
+    ctx: *Context,
+    /// The copy; `tmp` for the work.
+    a: Allocator,
+    tmp: Allocator,
+    hosts: ?Hosts,
+    values: usize,
+    bytes: usize,
+    over: ?Saved.Over = null,
+    objects: std.ArrayList(SObject) = .empty,
+    envs: std.ArrayList(SEnv) = .empty,
+    host_list: std.ArrayList(SHost) = .empty,
+    sources: std.ArrayList(Saved.Source) = .empty,
+    object_ids: std.AutoHashMapUnmanaged(*Object, u32) = .empty,
+    env_ids: std.AutoHashMapUnmanaged(*Env, u32) = .empty,
+    host_ids: std.AutoHashMapUnmanaged(struct { usize, u8 }, u32) = .empty,
+    source_ids: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+    texts: std.AutoHashMapUnmanaged(struct { usize, usize }, []const u8) = .empty,
+
+    const Fail = error{ OutOfMemory, Over };
+
+    fn charge(sv: *Saver, n: usize) Fail!void {
+        if (n > sv.values) {
+            sv.over = .values;
+            return error.Over;
+        }
+        sv.values -= n;
+    }
+
+    /// A copy of a text (one for each text of the context).
+    fn text(sv: *Saver, t: []const u8) Fail![]const u8 {
+        if (t.len == 0) return "";
+        const gop = try sv.texts.getOrPut(sv.tmp, .{ @intFromPtr(t.ptr), t.len });
+        if (gop.found_existing) return gop.value_ptr.*;
+        errdefer _ = sv.texts.remove(.{ @intFromPtr(t.ptr), t.len });
+        if (t.len > sv.bytes) {
+            sv.over = .bytes;
+            return error.Over;
+        }
+        sv.bytes -= t.len;
+        gop.value_ptr.* = try sv.a.dupe(u8, t);
+        return gop.value_ptr.*;
+    }
+
+    fn slot(sv: *Saver, v: Value) Fail!Slot {
         return switch (v) {
             .undefined => .undefined,
             .null => .null,
             .boolean => |b| .{ .boolean = b },
             .number => |x| .{ .number = x },
-            .string => |t| if (try sv.text(t)) |c| .{ .string = c } else .other,
-            .object => |o| try sv.object(o, depth),
+            .string => |t| .{ .string = try sv.text(t) },
+            .object => |o| try sv.objectSlot(o),
         };
     }
 
-    fn object(sv: *Saver, o: *Object, depth: usize) !Saved.Data {
-        if (depth >= sv.depth or o.fun != null or o.ref != null or o.refs.len > 0 or o.re != null or o.natives.len > 0) return .other;
-        const it = sv.it;
-        switch (o.class) {
-            .date => return if (o.proto != null and o.proto == it.protos[@backingInt(Proto.date)] and o.prim == .number) .{ .date = o.prim.number } else .other,
-            .array => {
-                if (o.props.items.len > 0 or o.proto == null or o.proto != it.protos[@backingInt(Proto.array)]) return .other;
-                const n = o.items.items.len;
-                if (n > sv.values) return .other;
-                sv.values -= n;
-                const items = try sv.a.alloc(Saved.Data, n);
-                for (o.items.items, items) |x, *d| d.* = try sv.data(x, depth + 1);
-                return .{ .array = items };
-            },
-            .object => {
-                if (o.proto == null or o.proto != it.protos[@backingInt(Proto.object)]) return .other;
-                const n = o.props.items.len;
-                if (n > sv.values) return .other;
-                sv.values -= n;
-                const props = try sv.a.alloc(Saved.Entry, n);
-                for (o.props.items, props) |p, *e| {
-                    const name = (try sv.text(p.key)) orelse return .other;
-                    e.* = .{ .name = name, .value = try sv.data(p.value, depth + 1), .enumerable = p.enumerable };
-                }
-                return .{ .object = props };
-            },
-            else => return .other,
-        }
+    fn objectSlot(sv: *Saver, o: *Object) Fail!Slot {
+        if (o.class == .host) if (o.ref) |r| return .{ .host = try sv.host(r) };
+        return .{ .object = try sv.object(o) };
     }
 
-    fn entry(sv: *Saver, name: []const u8, v: Value, enumerable: bool) !?Saved.Entry {
-        if (sv.values == 0) return null;
-        sv.values -= 1;
-        const n = (try sv.text(name)) orelse return null;
-        return .{ .name = n, .value = try sv.data(v, 0), .enumerable = enumerable };
+    fn object(sv: *Saver, o: *Object) Fail!u32 {
+        const gop = try sv.object_ids.getOrPut(sv.tmp, o);
+        if (gop.found_existing) return gop.value_ptr.*;
+        errdefer _ = sv.object_ids.remove(o);
+        try sv.charge(1);
+        const k: u32 = @intCast(sv.objects.items.len);
+        try sv.objects.append(sv.tmp, .{ .live = o });
+        gop.value_ptr.* = k;
+        return k;
+    }
+
+    fn env(sv: *Saver, e: *Env) Fail!u32 {
+        const gop = try sv.env_ids.getOrPut(sv.tmp, e);
+        if (gop.found_existing) return gop.value_ptr.*;
+        errdefer _ = sv.env_ids.remove(e);
+        try sv.charge(1);
+        const k: u32 = @intCast(sv.envs.items.len);
+        try sv.envs.append(sv.tmp, .{ .live = e });
+        gop.value_ptr.* = k;
+        return k;
+    }
+
+    fn host(sv: *Saver, r: Ref) Fail!u32 {
+        const gop = try sv.host_ids.getOrPut(sv.tmp, .{ @intFromPtr(r.ptr), r.kind });
+        if (gop.found_existing) return gop.value_ptr.*;
+        errdefer _ = sv.host_ids.remove(.{ @intFromPtr(r.ptr), r.kind });
+        try sv.charge(1);
+        const key = if (sv.hosts) |h| try h.key(h.ctx, sv.tmp, r) else null;
+        const k: u32 = @intCast(sv.host_list.items.len);
+        try sv.host_list.append(sv.tmp, .{ .ref = r, .key = if (key) |t| try sv.text(t) else null });
+        gop.value_ptr.* = k;
+        return k;
+    }
+
+    fn source(sv: *Saver, script: u32) Fail!u32 {
+        const gop = try sv.source_ids.getOrPut(sv.tmp, script);
+        if (gop.found_existing) return gop.value_ptr.*;
+        errdefer _ = sv.source_ids.remove(script);
+        const k: u32 = @intCast(sv.sources.items.len);
+        const src = sv.ctx.scripts.items[script].source;
+        const lasting = if (sv.hosts) |h| (if (h.lasting) |f| f(h.ctx, src) else null) else null;
+        try sv.sources.append(sv.tmp, if (lasting) |t| .{ .text = t, .lasting = true } else .{ .text = try sv.text(src) });
+        gop.value_ptr.* = k;
+        return k;
+    }
+
+    fn slots(sv: *Saver, vs: []const Value) Fail![]const Slot {
+        try sv.charge(vs.len);
+        const out = try sv.a.alloc(Slot, vs.len);
+        for (vs, out) |v, *s| s.* = try sv.slot(v);
+        return out;
+    }
+
+    /// The object `k` is: what it holds (which numbers what it reaches).
+    fn fill(sv: *Saver, k: usize) Fail!void {
+        const o = sv.objects.items[k].live;
+        var so: SObject = .{ .live = o, .class = o.class, .natives = o.natives };
+        so.proto = if (o.proto) |p| try sv.objectSlot(p) else .null;
+        try sv.charge(o.props.items.len);
+        const props = try sv.a.alloc(SProp, o.props.items.len);
+        for (o.props.items, props) |p, *sp| sp.* = .{ .key = try sv.text(p.key), .value = try sv.slot(p.value), .enumerable = p.enumerable };
+        so.props = props;
+        so.items = try sv.slots(o.items.items);
+        so.prim = try sv.slot(o.prim);
+        if (o.fun) |f| so.fun = switch (f) {
+            .script => |s| blk: {
+                const at = sv.ctx.funcs.get(s.f);
+                break :blk .{ .script = .{
+                    .f = s.f,
+                    .source = if (at) |x| try sv.source(x.script) else null,
+                    .ord = if (at) |x| x.ord else 0,
+                    .env = try sv.env(s.env),
+                } };
+            },
+            .native => |n| .{ .native = .{ .f = n.f, .len = n.len, .name = try sv.text(n.name), .data = try sv.slot(n.data) } },
+            .bound => |b| .{ .bound = .{ .target = try sv.object(b.target), .this = try sv.slot(b.this), .args = try sv.slots(b.args) } },
+            .host => |h| .{ .host = .{ .obj = try sv.host(h.obj), .name = try sv.text(h.name) } },
+        };
+        if (o.class == .list) {
+            try sv.charge(o.refs.len);
+            const refs = try sv.a.alloc(u32, o.refs.len);
+            for (o.refs, refs) |r, *x| x.* = try sv.host(r);
+            so.refs = refs;
+        }
+        if (o.re) |re| so.re = .{ .live = re, .source = try sv.text(re.source), .flags = try sv.text(re.flags) };
+        sv.objects.items[k] = so;
+    }
+
+    fn fillEnv(sv: *Saver, k: usize) Fail!void {
+        const e = sv.envs.items[k].live;
+        var se: SEnv = .{ .live = e };
+        se.parent = if (e.parent) |p| try sv.env(p) else null;
+        try sv.charge(e.vars.items.len);
+        const vars = try sv.a.alloc(SBinding, e.vars.items.len);
+        for (e.vars.items, vars) |b, *sb| sb.* = .{ .name = try sv.text(b.name), .value = try sv.slot(b.value), .kind = b.kind };
+        se.vars = vars;
+        sv.envs.items[k] = se;
+    }
+
+    fn run(sv: *Saver) Fail!Saved {
+        const it = &sv.ctx.it;
+        var out: Saved = .{ .serial = sv.ctx.serial, .complete = true };
+        _ = try sv.object(it.global);
+        _ = try sv.env(it.global_env);
+        for (&out.protos, 0..) |*p, k| p.* = try sv.object(it.proto(@fromBackingInt(@intCast(k))) catch return error.OutOfMemory);
+        var next_object: usize = 0;
+        var next_env: usize = 0;
+        while (next_object < sv.objects.items.len or next_env < sv.envs.items.len) {
+            while (next_object < sv.objects.items.len) : (next_object += 1) try sv.fill(next_object);
+            while (next_env < sv.envs.items.len) : (next_env += 1) try sv.fillEnv(next_env);
+        }
+        out.objects = try sv.a.dupe(SObject, sv.objects.items);
+        out.envs = try sv.a.dupe(SEnv, sv.envs.items);
+        out.hosts = try sv.a.dupe(SHost, sv.host_list.items);
+        out.sources = try sv.a.dupe(Saved.Source, sv.sources.items);
+        return out;
     }
 };
 
-fn byName(_: void, x: Saved.Entry, y: Saved.Entry) bool {
-    return std.mem.order(u8, x.name, y.name) == .lt;
+pub fn saveContext(ctx: *Context, a: Allocator, tmp: Allocator, limits: Saved.Limits, hosts: ?Hosts) error{OutOfMemory}!Saved {
+    var sv: Saver = .{ .ctx = ctx, .a = a, .tmp = tmp, .hosts = hosts, .values = limits.values, .bytes = limits.bytes };
+    return sv.run() catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Over => .{ .serial = ctx.serial, .complete = false, .over = sv.over },
+    };
 }
 
-/// The value saved as `d`, made in the context; `cur` is the value there
-/// now, kept for what was not saved and when it is the same.
-fn putBack(it: *Interp, d: Saved.Data, cur: Value) Err!Value {
-    if (sameData(it, d, cur, 0)) return cur;
-    return switch (d) {
-        .other => cur,
-        .undefined => .undefined,
-        .null => .null,
-        .boolean => |b| .{ .boolean = b },
-        .number => |x| .{ .number = x },
-        .string => |t| .{ .string = try it.a.dupe(u8, t) },
-        .date => |t| .{ .object = try newDate(it, t) },
-        .array => |items| blk: {
-            const o = try it.newArray(&.{});
-            const old: []const Value = if (cur == .object and cur.object.class == .array) cur.object.items.items else &.{};
-            try o.items.ensureTotalCapacity(it.a, items.len);
-            for (items, 0..) |x, k| o.items.appendAssumeCapacity(try putBack(it, x, if (k < old.len) old[k] else .undefined));
-            break :blk .{ .object = o };
-        },
-        .object => |props| blk: {
-            const o = try it.newObject(.object);
-            const old: ?*Object = if (cur == .object and cur.object.class == .object) cur.object else null;
-            for (props) |p| {
-                const was: Value = if (old) |c| (if (c.findProp(p.name)) |q| q.value else .undefined) else .undefined;
-                try o.addProp(it.a, try it.a.dupe(u8, p.name), try putBack(it, p.value, was), p.enumerable);
+/// What a restore could not put back: host objects the host no longer has,
+/// and functions whose script is not known (they throw when called).
+pub const Restore = struct { hosts_gone: usize = 0, functions_gone: usize = 0 };
+
+const Restorer = struct {
+    ctx: *Context,
+    it: *Interp,
+    saved: *const Saved,
+    tmp: Allocator,
+    /// In the context saved: the objects are put back in place.
+    same: bool,
+    objects: []*Object,
+    envs: []*Env,
+    refs: []?Ref,
+    scripts: []?Script,
+    out: Restore = .{},
+
+    /// A value of the copy, in the context; `was` is the value there now
+    /// (its text is kept when it is the same).
+    fn value(r: *Restorer, s: Slot, was: ?Value) Err!Value {
+        return switch (s) {
+            .undefined => .undefined,
+            .null => .null,
+            .boolean => |b| .{ .boolean = b },
+            .number => |x| .{ .number = x },
+            .string => |t| blk: {
+                if (was) |w| if (w == .string and std.mem.eql(u8, w.string, t)) break :blk w;
+                break :blk .{ .string = try r.it.a.dupe(u8, t) };
+            },
+            .object => |k| .{ .object = r.objects[k] },
+            .host => |k| if (r.refs[k]) |ref| .{ .object = try r.it.wrap(ref) } else blk: {
+                r.out.hosts_gone += 1;
+                break :blk .undefined;
+            },
+        };
+    }
+
+    /// `v` is what `s` stands for (in the context saved).
+    fn holds(r: *Restorer, v: Value, s: Slot) bool {
+        return switch (s) {
+            .undefined => v == .undefined,
+            .null => v == .null,
+            .boolean => |b| v == .boolean and v.boolean == b,
+            .number => |x| v == .number and sameNumber(v.number, x),
+            .string => |t| v == .string and std.mem.eql(u8, v.string, t),
+            .object => |k| v == .object and v.object == r.objects[k],
+            .host => |k| v == .object and v.object.class == .host and v.object.ref != null and r.refs[k] != null and v.object.ref.?.eql(r.refs[k].?),
+        };
+    }
+
+    fn holdsAll(r: *Restorer, vs: []const Value, ss: []const Slot) bool {
+        if (vs.len != ss.len) return false;
+        for (vs, ss) |v, s| if (!r.holds(v, s)) return false;
+        return true;
+    }
+
+    fn protoOf(r: *Restorer, s: Slot) Err!?*Object {
+        const v = try r.value(s, null);
+        return if (v == .object) v.object else null;
+    }
+
+    /// Object `o` is as `so` says (nothing to put back).
+    fn unchanged(r: *Restorer, o: *Object, so: *const SObject) bool {
+        if (o.class != so.class or o.natives.ptr != so.natives.ptr or o.natives.len != so.natives.len) return false;
+        if (o.proto) |p| {
+            if (!r.holds(.{ .object = p }, so.proto)) return false;
+        } else if (so.proto != .null) return false;
+        if (o.props.items.len != so.props.len) return false;
+        for (o.props.items, so.props) |p, sp| if (p.enumerable != sp.enumerable or !std.mem.eql(u8, p.key, sp.key) or !r.holds(p.value, sp.value)) return false;
+        if (!r.holdsAll(o.items.items, so.items) or !r.holds(o.prim, so.prim)) return false;
+        if (o.re != (if (so.re) |x| x.live else null)) return false;
+        if (o.class == .list) {
+            if (o.refs.len != so.refs.len) return false;
+            for (o.refs, so.refs) |x, k| if (r.refs[k] == null or !x.eql(r.refs[k].?)) return false;
+        }
+        const f = o.fun orelse return so.fun == null;
+        const sf = so.fun orelse return false;
+        if (!std.mem.eql(u8, @tagName(std.meta.activeTag(f)), @tagName(std.meta.activeTag(sf)))) return false;
+        return switch (f) {
+            .script => |s| s.f == sf.script.f and s.env == r.envs[sf.script.env],
+            .native => |n| n.f == sf.native.f and n.len == sf.native.len and std.mem.eql(u8, n.name, sf.native.name) and r.holds(n.data, sf.native.data),
+            .bound => |b| b.target == r.objects[sf.bound.target] and r.holds(b.this, sf.bound.this) and r.holdsAll(b.args, sf.bound.args),
+            .host => |h| r.refs[sf.host.obj] != null and h.obj.eql(r.refs[sf.host.obj].?) and std.mem.eql(u8, h.name, sf.host.name),
+        };
+    }
+
+    fn putObject(r: *Restorer, k: usize) Err!void {
+        const so = &r.saved.objects[k];
+        const o = r.objects[k];
+        if (r.same and r.unchanged(o, so)) return;
+        const a = r.it.a;
+        const old_props = try r.tmp.dupe(Prop, o.props.items);
+        var old_index: std.StringHashMapUnmanaged(u32) = .empty;
+        if (old_props.len > 8) for (old_props, 0..) |p, i| try old_index.put(r.tmp, p.key, @intCast(i));
+        o.class = so.class;
+        o.proto = try r.protoOf(so.proto);
+        o.natives = so.natives;
+        o.props.clearRetainingCapacity();
+        o.index.clearRetainingCapacity();
+        try o.props.ensureTotalCapacity(a, so.props.len);
+        for (so.props) |sp| {
+            var was: ?Prop = null;
+            if (old_props.len > 8) {
+                if (old_index.get(sp.key)) |i| was = old_props[i];
+            } else for (old_props) |p| if (std.mem.eql(u8, p.key, sp.key)) {
+                was = p;
+                break;
+            };
+            const key = if (was) |w| w.key else try a.dupe(u8, sp.key);
+            try o.addProp(a, key, try r.value(sp.value, if (was) |w| w.value else null), sp.enumerable);
+        }
+        const old_items = try r.tmp.dupe(Value, o.items.items);
+        o.items.clearRetainingCapacity();
+        try o.items.ensureTotalCapacity(a, so.items.len);
+        for (so.items, 0..) |s, i| o.items.appendAssumeCapacity(try r.value(s, if (i < old_items.len) old_items[i] else null));
+        o.prim = try r.value(so.prim, o.prim);
+        o.ref = null;
+        o.refs = &.{};
+        if (so.class == .list) {
+            const refs = try a.alloc(Ref, so.refs.len);
+            var n: usize = 0;
+            for (so.refs) |h| if (r.refs[h]) |ref| {
+                refs[n] = ref;
+                n += 1;
+            } else {
+                r.out.hosts_gone += 1;
+            };
+            o.refs = refs[0..n];
+        }
+        o.re = null;
+        if (so.re) |sr| o.re = if (r.same) sr.live else blk: {
+            var msg: []const u8 = "";
+            break :blk (try compileRegex(a, try a.dupe(u8, sr.source), try a.dupe(u8, sr.flags), &msg)) orelse return error.OutOfMemory;
+        };
+        o.fun = if (so.fun) |sf| switch (sf) {
+            .script => |s| blk: {
+                const f = if (r.same) s.f else (try r.func(s.source, s.ord)) orelse {
+                    r.out.functions_gone += 1;
+                    break :blk Fun{ .native = .{ .f = goneFn, .name = "gone" } };
+                };
+                break :blk Fun{ .script = .{ .f = f, .env = r.envs[s.env] } };
+            },
+            .native => |n| Fun{ .native = .{ .f = n.f, .len = n.len, .name = if (r.same) n.name else try a.dupe(u8, n.name), .data = try r.value(n.data, null) } },
+            .bound => |b| blk: {
+                const args = try a.alloc(Value, b.args.len);
+                for (b.args, args) |s, *v| v.* = try r.value(s, null);
+                break :blk Fun{ .bound = .{ .target = r.objects[b.target], .this = try r.value(b.this, null), .args = args } };
+            },
+            .host => |h| if (r.refs[h.obj]) |ref| Fun{ .host = .{ .obj = ref, .name = try a.dupe(u8, h.name) } } else blk: {
+                r.out.functions_gone += 1;
+                break :blk Fun{ .native = .{ .f = goneFn, .name = "gone" } };
+            },
+        } else null;
+    }
+
+    fn putEnv(r: *Restorer, k: usize) Err!void {
+        const se = &r.saved.envs[k];
+        const e = r.envs[k];
+        const parent = if (se.parent) |p| r.envs[p] else null;
+        if (r.same and e.parent == parent and e.vars.items.len == se.vars.len) same: {
+            for (e.vars.items, se.vars) |b, sb| if (b.kind != sb.kind or !std.mem.eql(u8, b.name, sb.name) or !r.holds(b.value, sb.value)) break :same;
+            return;
+        }
+        const a = r.it.a;
+        const old = try r.tmp.dupe(Binding, e.vars.items);
+        var old_index: std.StringHashMapUnmanaged(u32) = .empty;
+        if (old.len > 8) for (old, 0..) |b, i| try old_index.put(r.tmp, b.name, @intCast(i));
+        e.parent = parent;
+        e.vars.clearRetainingCapacity();
+        try e.vars.ensureTotalCapacity(a, se.vars.len);
+        for (se.vars) |sb| {
+            var was: ?Binding = null;
+            if (old.len > 8) {
+                if (old_index.get(sb.name)) |i| was = old[i];
+            } else for (old) |b| if (std.mem.eql(u8, b.name, sb.name)) {
+                was = b;
+                break;
+            };
+            const name = if (was) |w| w.name else try a.dupe(u8, sb.name);
+            e.vars.appendAssumeCapacity(.{ .name = name, .value = try r.value(sb.value, if (was) |w| w.value else null), .kind = sb.kind });
+        }
+    }
+
+    /// The function `ord` of the script of source `src`, in this context
+    /// (the script is compiled when it is not there yet).
+    fn func(r: *Restorer, src: ?u32, ord: u32) Err!?*const Func {
+        const i = src orelse return null;
+        const script = r.scripts[i] orelse blk: {
+            const text = r.saved.sources[i].text;
+            const s = if (r.ctx.sources.get(text)) |at| r.ctx.scripts.items[at] else s: {
+                var d: Diag = .{};
+                const parsed = parse(r.it.a, try r.it.a.dupe(u8, text), &d) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.ScriptError => return null,
+                };
+                try r.ctx.register(parsed);
+                break :s parsed;
+            };
+            r.scripts[i] = s;
+            break :blk s;
+        };
+        return if (ord < script.funcs.len) script.funcs[ord] else null;
+    }
+
+    fn run(r: *Restorer) Err!void {
+        const it = r.it;
+        const saved = r.saved;
+        for (saved.objects, r.objects, 0..) |so, *o, k| o.* = if (r.same) so.live else if (k == 0) it.global else undefined;
+        if (!r.same) {
+            var is_proto: std.DynamicBitSetUnmanaged = try .initEmpty(r.tmp, saved.objects.len);
+            for (saved.protos, 0..) |k, p| {
+                r.objects[k] = try it.proto(@fromBackingInt(@intCast(p)));
+                is_proto.set(k);
             }
-            break :blk .{ .object = o };
-        },
+            for (r.objects[1..], 1..) |*o, k| if (!is_proto.isSet(k)) {
+                const x = try it.a.create(Object);
+                x.* = .{};
+                o.* = x;
+            };
+        }
+        for (saved.envs, r.envs, 0..) |se, *e, k| e.* = if (r.same) se.live else if (k == 0) it.global_env else blk: {
+            const x = try it.a.create(Env);
+            x.* = .{ .parent = null };
+            break :blk x;
+        };
+        for (0..saved.objects.len) |k| try r.putObject(k);
+        for (0..saved.envs.len) |k| try r.putEnv(k);
+    }
+};
+
+fn goneFn(it: *Interp, _: Call) Err!Value {
+    return it.throwError(.reference_error, "this function was lost: its script is no longer known", .{});
+}
+
+pub fn restoreContext(ctx: *Context, saved: *const Saved, tmp: Allocator, hosts: ?Hosts) Error!Restore {
+    if (!saved.complete or saved.objects.len == 0 or saved.envs.len == 0) return .{};
+    const same = saved.serial == ctx.serial;
+    const refs = try tmp.alloc(?Ref, saved.hosts.len);
+    for (saved.hosts, refs) |h, *x| x.* = if (same) h.ref else if (hosts) |hs| (if (h.key) |key| try hs.ref(hs.ctx, key) else null) else null;
+    var r: Restorer = .{
+        .ctx = ctx,
+        .it = &ctx.it,
+        .saved = saved,
+        .tmp = tmp,
+        .same = same,
+        .objects = try tmp.alloc(*Object, saved.objects.len),
+        .envs = try tmp.alloc(*Env, saved.envs.len),
+        .refs = refs,
+        .scripts = try tmp.alloc(?Script, saved.sources.len),
     };
-}
-
-/// `cur` holds the data `d` (what was not saved counts as the same).
-fn sameData(it: *Interp, d: Saved.Data, cur: Value, depth: usize) bool {
-    if (depth > 64) return false;
-    return switch (d) {
-        .other => true,
-        .undefined => cur == .undefined,
-        .null => cur == .null,
-        .boolean => |b| cur == .boolean and cur.boolean == b,
-        .number => |x| cur == .number and (cur.number == x or (std.math.isNan(x) and std.math.isNan(cur.number))),
-        .string => |t| cur == .string and std.mem.eql(u8, cur.string, t),
-        .date => |t| cur == .object and cur.object.class == .date and cur.object.prim == .number and cur.object.prim.number == t,
-        .array => |items| cur == .object and cur.object.class == .array and cur.object.items.items.len == items.len and for (items, cur.object.items.items) |x, v| {
-            if (!sameData(it, x, v, depth + 1)) break false;
-        } else true,
-        .object => |props| cur == .object and cur.object.class == .object and cur.object.props.items.len == props.len and for (props, cur.object.props.items) |p, q| {
-            if (!std.mem.eql(u8, p.name, q.key) or !sameData(it, p.value, q.value, depth + 1)) break false;
-        } else true,
-    };
-}
-
-/// Whether `v` is data a save copies (else it is kept as it is).
-fn isData(it: *Interp, v: Value) bool {
-    if (v != .object) return true;
-    const o = v.object;
-    if (o.fun != null or o.ref != null or o.refs.len > 0 or o.re != null or o.natives.len > 0 or o.proto == null) return false;
-    return switch (o.class) {
-        .date => o.proto == it.protos[@backingInt(Proto.date)],
-        .array => o.proto == it.protos[@backingInt(Proto.array)],
-        .object => o.proto == it.protos[@backingInt(Proto.object)],
-        else => false,
-    };
-}
-
-pub fn saveContext(ctx: *Context, a: Allocator, limits: Saved.Limits) error{OutOfMemory}!Saved {
-    const it = &ctx.it;
-    var sv: Saver = .{ .it = it, .a = a, .values = limits.values, .bytes = limits.bytes, .depth = limits.depth };
-    var vars: std.ArrayList(Saved.Entry) = .empty;
-    for (it.global_env.vars.items) |b| if (try sv.entry(b.name, b.value, true)) |e| try vars.append(a, e);
-    var props: std.ArrayList(Saved.Entry) = .empty;
-    for (it.global.props.items) |p| if (p.enumerable) if (try sv.entry(p.key, p.value, true)) |e| try props.append(a, e);
-    std.mem.sort(Saved.Entry, vars.items, {}, byName);
-    std.mem.sort(Saved.Entry, props.items, {}, byName);
-    return .{ .vars = vars.items, .props = props.items };
-}
-
-pub fn restoreContext(ctx: *Context, saved: *const Saved) Error!void {
-    const it = &ctx.it;
-    restoreImpl(it, saved) catch |e| return switch (e) {
+    @memset(r.scripts, null);
+    r.run() catch |e| return switch (e) {
         error.Throw => error.ScriptError,
         else => |x| x,
     };
-}
-
-fn restoreImpl(it: *Interp, saved: *const Saved) Err!void {
-    const env = it.global_env;
-    // Variables: their values back; those declared since are undefined
-    // (unless they hold what is not data, a function).
-    for (env.vars.items) |*b| {
-        if (Saved.find(saved.vars, b.name)) |e| {
-            b.value = try putBack(it, e.value, b.value);
-        } else if (isData(it, b.value)) b.value = .undefined;
-    }
-    for (saved.vars) |e| if (env.own(e.name) == null) {
-        try env.vars.append(it.a, .{ .name = try it.a.dupe(u8, e.name), .value = try putBack(it, e.value, .undefined) });
-    };
-    // The global object's properties: those added since (data) go.
-    var i: usize = 0;
-    while (i < it.global.props.items.len) {
-        const p = &it.global.props.items[i];
-        if (p.enumerable) {
-            if (Saved.find(saved.props, p.key)) |e| {
-                p.value = try putBack(it, e.value, p.value);
-            } else if (isData(it, p.value)) {
-                _ = try it.global.removeProp(it.a, p.key);
-                continue;
-            }
-        }
-        i += 1;
-    }
-    for (saved.props) |e| if (it.global.findProp(e.name) == null) {
-        try it.global.addProp(it.a, try it.a.dupe(u8, e.name), try putBack(it, e.value, .undefined), true);
-    };
+    return r.out;
 }
 
 // Tests
@@ -7172,32 +7637,100 @@ test "context and structured host values" {
     try testing.expectEqual(@as(f64, 4), after.number);
 }
 
-test "a context's data saved and put back" {
+test "a context's state saved and put back: in place, and in a context made again" {
+    var nh: sandbox.NullHost = .{};
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer tmp.deinit();
+    var budget: sandbox.Budget = .{};
+    var d: Diag = .{};
+    const ctx = try Context.init(a, nh.host(), &budget, &d);
+    var pd: Diag = .{};
+    budget.begin();
+    _ = try ctx.run(try parse(a,
+        \\var n = 1, s = 'a', when = new Date(5), lib = {a: [1, 'x'], f: function () { return 2; }}; g = 5;
+        \\function inc() { return ++n; }
+        \\function Point(x) { this.x = x; }
+        \\Point.prototype.norm = function () { return this.x * 2; };
+        \\var p = new Point(3);
+        \\var counter = (function () { var c = 0; return function () { return ++c; }; })();
+        \\counter();
+        \\var alias = lib.a; lib.self = lib;
+        \\Array.prototype.sum = function () { var t = 0; for (var i = 0; i < this.length; i++) t += this[i]; return t; };
+        \\var re = /a+/g, twice = function (x) { return 2 * x; }.bind(null, 21), boxed = new Number(4), err = new TypeError('no');
+    , &pd));
+    var saved_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer saved_arena.deinit();
+    const saved = try ctx.save(saved_arena.allocator(), tmp.allocator(), .{}, null);
+    try testing.expect(saved.complete);
+    budget.begin();
+    _ = try ctx.run(try parse(a,
+        \\inc(); s += 'b'; when = 0; lib.a.push(3); lib.k = 1; g = 6; h = 7; var m = 9; p.x = 10;
+        \\Point.prototype.norm = function () { return -1; };
+        \\function later() { return 'later'; }
+        \\counter(); counter();
+        \\inc = function () { return 'redefined'; };
+        \\delete Array.prototype.sum; Array.prototype.extra = 1;
+        \\re.lastIndex = 5; lib.self = null; boxed = 0; err.message = 'yes';
+    , &pd));
+    var again_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer again_arena.deinit();
+    try testing.expect(!saved.eql(&try ctx.save(again_arena.allocator(), tmp.allocator(), .{}, null)));
+    const check =
+        \\[n, s, when.getTime(), lib.a.length, lib.k, g, typeof h, typeof m, lib.f(), inc(), p.x, p.norm(), p instanceof Point,
+        \\ typeof later, counter(), alias === lib.a, lib.self === lib, [1, 2].sum(), typeof [].extra, re.lastIndex, twice(),
+        \\ boxed + 1, err instanceof TypeError, err.message].join()
+    ;
+    const want = "1,a,5,2,,5,undefined,undefined,2,2,3,6,true,undefined,2,true,true,3,undefined,0,42,5,true,no";
+    // In place: as it was, the same objects (identity kept).
+    const p_before = ctx.it.global_env.own("p").?.value.object;
+    _ = try ctx.restore(&saved, tmp.allocator(), null);
+    var after_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer after_arena.deinit();
+    try testing.expect(saved.eql(&try ctx.save(after_arena.allocator(), tmp.allocator(), .{}, null)));
+    try testing.expectEqual(p_before, ctx.it.global_env.own("p").?.value.object);
+    budget.begin();
+    try testing.expectEqualStrings(want, (try ctx.run(try parse(a, check, &pd))).string);
+
+    // In a context made again: the same state, its functions found in
+    // their script's source.
+    var arena2: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena2.deinit();
+    const a2 = arena2.allocator();
+    const ctx2 = try Context.init(a2, nh.host(), &budget, &d);
+    budget.begin();
+    _ = try ctx2.run(try parse(a2, "var n = 100, unrelated = 1;", &pd));
+    const got = try ctx2.restore(&saved, tmp.allocator(), null);
+    try testing.expectEqual(@as(usize, 0), got.functions_gone);
+    budget.begin();
+    try testing.expectEqualStrings("undefined", (try ctx2.run(try parse(a2, "typeof unrelated", &pd))).string);
+    budget.begin();
+    try testing.expectEqualStrings(want, (try ctx2.run(try parse(a2, check, &pd))).string);
+}
+
+test "a context's state is saved within limits, whole or not at all" {
     var nh: sandbox.NullHost = .{};
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var budget: sandbox.Budget = .{};
     var d: Diag = .{};
-    const ctx = try Context.init(a, nh.host(), &budget, &d);
     var pd: Diag = .{};
+    const ctx = try Context.init(a, nh.host(), &budget, &d);
     budget.begin();
-    _ = try ctx.run(try parse(a, "var n = 1, s = 'a', when = new Date(5), lib = {a: [1, 'x'], f: function () { return 2; }}; g = 5; function inc() { return ++n; }", &pd));
-    var saved_arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer saved_arena.deinit();
-    const saved = try ctx.save(saved_arena.allocator(), .{});
+    _ = try ctx.run(try parse(a, "var big = []; for (var i = 0; i < 200; i++) big.push('item ' + i); var x = 1;", &pd));
+    const few = try ctx.save(a, a, .{ .values = 100 }, null);
+    try testing.expect(!few.complete);
+    try testing.expectEqual(Saved.Over.values, few.over.?);
+    const short = try ctx.save(a, a, .{ .bytes = 100 }, null);
+    try testing.expectEqual(Saved.Over.bytes, short.over.?);
+    // Put back, an incomplete save changes nothing.
     budget.begin();
-    _ = try ctx.run(try parse(a, "inc(); s += 'b'; when = 0; lib.a.push(3); lib.k = 1; g = 6; h = 7; var m = 9;", &pd));
-    var again_arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer again_arena.deinit();
-    try testing.expect(!saved.eql(try ctx.save(again_arena.allocator(), .{})));
-    try ctx.restore(&saved);
+    _ = try ctx.run(try parse(a, "x = 2;", &pd));
+    _ = try ctx.restore(&few, a, null);
     budget.begin();
-    const v = try ctx.run(try parse(a, "[n, s, when.getTime(), lib.a.length, lib.k, g, typeof h, typeof m, lib.f(), inc()].join()", &pd));
-    try testing.expectEqualStrings("1,a,5,2,,5,undefined,undefined,2,2", v.string);
-    // Within limits: what is past them stays as it is.
-    var small: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer small.deinit();
-    const few = try ctx.save(small.allocator(), .{ .values = 3 });
-    try testing.expect(few.vars.len <= 3);
+    try testing.expectEqual(@as(f64, 2), (try ctx.run(try parse(a, "x", &pd))).number);
+    try testing.expect((try ctx.save(a, a, .{}, null)).complete);
 }

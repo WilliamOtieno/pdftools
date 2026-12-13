@@ -45,11 +45,13 @@
 //! fills that follow; a fill without one makes its own. A context's memory
 //! is capped (Limits.run_memory): when it fills up, a new one is made and
 //! the document's scripts run again in it quietly (what they would change,
-//! say or ask is dropped), then the data their variables held is put back.
-//! That data (a State: js.Saved, the timers, this.calculate) is kept after
-//! each run; the editor keeps it with each revision of the document, and
-//! undo and redo take the scripts back to it (Session.restore). A run
-//! dropped at a question leaves the data as it was.
+//! say or ask is dropped), then the state of the scripts' objects is put
+//! back. That state (a State: js.Saved, the graph of objects the scripts
+//! reach, kept whole within its limits or not at all; the timers;
+//! this.calculate) is kept after each run; the editor keeps it with each
+//! revision of the document, and undo and redo take the scripts back to it
+//! (Session.restore). A run dropped at a question leaves it as it was.
+//! What could not be kept or put back is said in a note.
 //!
 //! Scripts see the Acrobat objects forms use: the document (`this`), its
 //! fields, `event`, app, util, console, color, display and the other
@@ -446,17 +448,25 @@ const Where = union(enum) {
 const TimerEntry = struct { id: u32, ms: u32, repeat: bool, script: []u8 };
 
 /// A context's state, kept with a revision of the document so that undo
-/// and redo take the scripts back to it (Session.restore): the data of
-/// the scripts' variables (js.Saved: functions and host objects stay as
-/// they are), the timers set and this.calculate. Shared: retain, release.
+/// and redo take the scripts back to it (Session.restore): the scripts'
+/// objects (js.Saved: all they reach from the global scope; host objects
+/// as references), the timers set and this.calculate. Shared: retain,
+/// release.
 pub const State = struct {
     gpa: Allocator,
     refs: u32 = 1,
     arena: std.heap.ArenaAllocator,
+    /// The context's objects (js.Saved: whole, or nothing past its limits),
+    /// in `block`.
     saved: js.Saved = .{},
+    block: ?[]align(16) u8 = null,
     timers: []const TimerEntry = &.{},
     next_timer: u32 = 1,
     calc_enabled: bool = true,
+    /// The memory it takes.
+    bytes: usize = 0,
+    /// When it was kept (state_clock): the oldest are dropped first.
+    serial: u64 = 0,
 
     pub fn retain(st: *State) *State {
         st.refs += 1;
@@ -466,6 +476,7 @@ pub const State = struct {
     pub fn release(st: *State) void {
         st.refs -= 1;
         if (st.refs > 0) return;
+        if (st.block) |b| st.gpa.free(b);
         st.arena.deinit();
         st.gpa.destroy(st);
     }
@@ -475,7 +486,28 @@ pub const State = struct {
         for (x.timers, y.timers) |t, u| {
             if (t.id != u.id or t.ms != u.ms or t.repeat != u.repeat or !eql(t.script, u.script)) return false;
         }
-        return x.saved.eql(y.saved);
+        return x.saved.eql(&y.saved);
+    }
+
+    /// Keep `draft` (a save in `tmp`, which takes up to `bound` bytes) in a
+    /// block of its own, as small as it can be.
+    fn keep(st: *State, draft: *const js.Saved, bound: usize, tmp: Allocator) Allocator.Error!void {
+        if (!draft.complete) {
+            st.saved = draft.*;
+            return;
+        }
+        var measure: std.heap.FixedBufferAllocator = .init(try tmp.alignedAlloc(u8, .@"16", bound + 4096));
+        _ = try draft.dupe(measure.allocator(), tmp);
+        const block = try st.gpa.alignedAlloc(u8, .@"16", measure.end_index);
+        st.block = block;
+        var fba: std.heap.FixedBufferAllocator = .init(block);
+        st.saved = try draft.dupe(fba.allocator(), tmp);
+    }
+
+    /// Why the context's objects were not kept (null: they were).
+    pub fn tooLarge(st: *const State) ?[]const u8 {
+        if (st.saved.complete) return null;
+        return if (st.saved.over == .bytes) state_bytes_text else state_values_text;
     }
 
     fn hasTimer(st: *const State, id: u32) bool {
@@ -484,11 +516,20 @@ pub const State = struct {
     }
 };
 
+/// Counts the states kept (State.serial).
+var state_clock: std.atomic.Value(u64) = .init(0);
+
+/// The limits of a state kept, as notes say them.
+const state_limits: js.Saved.Limits = .{};
+const state_values_text = std.fmt.comptimePrint("more than {d} values", .{state_limits.values});
+const state_bytes_text = std.fmt.comptimePrint("more than {d} MB of text", .{state_limits.bytes >> 20});
+
 /// What a restore changed of the timers: those to set again (the client
-/// schedules them) and those gone.
+/// schedules them) and those gone; and what it could not put back.
 pub const Restored = struct {
     timers: []const Timer = &.{},
     cleared: []const u32 = &.{},
+    notes: []const []const u8 = &.{},
 };
 
 /// What format scripts showed for a field: its last few values and their
@@ -609,12 +650,19 @@ pub const Session = struct {
         s.timers = timers;
         s.next_timer = @max(s.next_timer, st.next_timer);
         s.calc_enabled = st.calc_enabled;
-        // A context that cannot take it back is made again, and gets it then.
-        if (s.ctx) |ctx| ctx.restore(&st.saved) catch s.dropContext();
+        var notes: std.ArrayList([]const u8) = .empty;
+        if (st.tooLarge()) |why| {
+            try notes.append(a, try std.fmt.allocPrint(a, "the form scripts' objects at that point were too large to keep ({s}): their variables were left as they are", .{why}));
+        } else if (s.ctx) |ctx| {
+            // A context that cannot take it back is made again, and gets it then.
+            if (ctx.restore(&st.saved, a, s.hostNames())) |got| {
+                if (try lostNote(a, got)) |n| try notes.append(a, n);
+            } else |_| s.dropContext();
+        }
         const keep = st.retain();
         if (s.state) |old| old.release();
         s.state = keep;
-        return .{ .timers = set.items, .cleared = cleared.items };
+        return .{ .timers = set.items, .cleared = cleared.items, .notes = notes.items };
     }
 
     /// Keep the context's state as a run left it (unless it is the same).
@@ -624,7 +672,11 @@ pub const Session = struct {
         st.* = .{ .gpa = s.gpa, .arena = .init(s.gpa), .next_timer = s.next_timer, .calc_enabled = s.calc_enabled };
         errdefer st.release();
         const a = st.arena.allocator();
-        st.saved = try ctx.save(a, .{});
+        var tmp: std.heap.ArenaAllocator = .init(s.gpa);
+        defer tmp.deinit();
+        const ta = tmp.allocator();
+        const draft = try ctx.save(ta, ta, state_limits, s.hostNames());
+        try st.keep(&draft, tmp.queryCapacity(), ta);
         const timers = try a.alloc(TimerEntry, s.timers.items.len);
         for (s.timers.items, timers) |t, *o| o.* = .{ .id = t.id, .ms = t.ms, .repeat = t.repeat, .script = try a.dupe(u8, t.script) };
         st.timers = timers;
@@ -635,6 +687,8 @@ pub const Session = struct {
             }
             old.release();
         }
+        st.bytes = st.arena.queryCapacity() + if (st.block) |b| b.len else 0;
+        st.serial = state_clock.fetchAdd(1, .monotonic) + 1;
         s.state = st;
     }
 
@@ -684,6 +738,57 @@ pub const Session = struct {
         var k = at;
         while (k > 0) : (k -= 1) e.items[k] = e.items[k - 1];
         e.items[0] = .{ .value = v, .text = t };
+    }
+
+    /// The object of a field, widget or parent field in the context (one
+    /// for each, so identity holds); `a` for a long name's key.
+    fn handle(s: *Session, a: Allocator, kind: u8, name: []const u8, widget: usize) !*Handle {
+        var buf: [256]u8 = undefined;
+        const key = std.fmt.bufPrint(&buf, "{d}:{d}:{s}", .{ kind, widget, name }) catch try std.fmt.allocPrint(a, "{d}:{d}:{s}", .{ kind, widget, name });
+        if (s.handles.get(key)) |h| return h;
+        const ca = s.ctx_arena.allocator();
+        const h = try ca.create(Handle);
+        h.* = .{ .name = try ca.dupe(u8, name), .widget = widget };
+        try s.handles.put(ca, try ca.dupe(u8, key), h);
+        return h;
+    }
+
+    /// How the context's host objects are named for another context (the
+    /// state kept, js.Saved): the document, event and the like by kind,
+    /// fields, widgets and parent fields by kind, widget and name.
+    fn hostNames(s: *Session) js.Hosts {
+        return .{ .ctx = s, .key = hostKey, .ref = hostRef, .lasting = hostLasting };
+    }
+
+    /// The script library is the program's own: a state does not copy it.
+    fn hostLasting(_: *anyopaque, text: []const u8) ?[]const u8 {
+        return if (eql(text, library)) library else null;
+    }
+
+    fn hostKey(ctx: *anyopaque, a: Allocator, r: Ref) Allocator.Error!?[]const u8 {
+        const s: *Session = @ptrCast(@alignCast(ctx));
+        return switch (r.kind) {
+            ref_doc, ref_event, ref_info, ref_host => if (r.ptr == @as(*anyopaque, s)) try std.fmt.allocPrint(a, "{d}", .{r.kind}) else null,
+            ref_field, ref_widget, ref_group => blk: {
+                const h = Runner.handleOf(r);
+                break :blk try std.fmt.allocPrint(a, "{d}:{d}:{s}", .{ r.kind, h.widget, h.name });
+            },
+            else => null,
+        };
+    }
+
+    fn hostRef(ctx: *anyopaque, key: []const u8) Allocator.Error!?Ref {
+        const s: *Session = @ptrCast(@alignCast(ctx));
+        var parts = std.mem.splitScalar(u8, key, ':');
+        const kind = std.fmt.parseInt(u8, parts.first(), 10) catch return null;
+        const widget_text = parts.next() orelse return switch (kind) {
+            ref_doc, ref_event, ref_info, ref_host => .{ .ptr = s, .kind = kind },
+            else => null,
+        };
+        if (kind != ref_field and kind != ref_widget and kind != ref_group or s.ctx == null) return null;
+        const widget = std.fmt.parseInt(usize, widget_text, 10) catch return null;
+        const name = parts.rest();
+        return .{ .ptr = try s.handle(s.ctx_arena.allocator(), kind, name, widget), .kind = kind };
     }
 
     fn dropContext(s: *Session) void {
@@ -1040,13 +1145,26 @@ pub const Runner = struct {
             return null;
         }
         s.started = true;
-        // Made again: the data the scripts had.
-        if (!r.opened) if (s.state) |st| s.ctx.?.restore(&st.saved) catch {
+        // Made again: the objects the scripts had (said as the request's).
+        r.quiet = saved;
+        if (!r.opened) if (s.state) |st| r.putBack(st) catch {
             s.dropContext();
             try r.halt("no memory for the scripts");
             return null;
         };
         return s.ctx;
+    }
+
+    /// A context made again gets the state kept: the scripts' objects, or a
+    /// note when they were too large to keep.
+    fn putBack(r: *Runner, st: *State) !void {
+        const s = r.sess;
+        if (st.tooLarge()) |why| {
+            try r.note(.warning, "the form's scripts were loaded again, but their objects were too large to keep ({s}): their variables are as the document's scripts set them", .{why});
+            return;
+        }
+        const got = try s.ctx.?.restore(&st.saved, r.a, s.hostNames());
+        if (try lostNote(r.a, got)) |n| try r.note(.warning, "{s}", .{n});
     }
 
     /// A script compiled in the context (once in a context), null when it
@@ -1740,7 +1858,11 @@ pub const Runner = struct {
                 s.started = false;
             } else if (s.ctx) |ctx| if (s.state) |st| {
                 // What the dropped run changed of the scripts' data goes.
-                ctx.restore(&st.saved) catch s.dropContext();
+                if (st.tooLarge()) |why| {
+                    try r.note(.warning, "the form scripts' objects were too large to keep ({s}): what the run asked again changed of them stays", .{why});
+                } else if (ctx.restore(&st.saved, r.a, s.hostNames())) |got| {
+                    if (try lostNote(r.a, got)) |n| try r.note(.warning, "{s}", .{n});
+                } else |_| s.dropContext();
             };
             for (r.timers_set.items) |t| s.removeTimer(t.id);
             r.timers_set.clearRetainingCapacity();
@@ -1794,15 +1916,7 @@ pub const Runner = struct {
     /// The object of a field, widget or parent field: one for each in the
     /// context (identity holds), by name.
     fn handle(r: *Runner, kind: u8, name: []const u8, widget: usize) !*Handle {
-        const s = r.sess;
-        var buf: [256]u8 = undefined;
-        const key = std.fmt.bufPrint(&buf, "{d}:{d}:{s}", .{ kind, widget, name }) catch try std.fmt.allocPrint(r.a, "{d}:{d}:{s}", .{ kind, widget, name });
-        if (s.handles.get(key)) |h| return h;
-        const ca = s.ctx_arena.allocator();
-        const h = try ca.create(Handle);
-        h.* = .{ .name = try ca.dupe(u8, name), .widget = widget };
-        try s.handles.put(ca, try ca.dupe(u8, key), h);
-        return h;
+        return r.sess.handle(r.a, kind, name, widget);
     }
 
     fn fieldRef(r: *Runner, i: usize) !Ref {
@@ -3097,7 +3211,8 @@ pub fn start(form: *forms.ScriptForm, gpa: Allocator, a: Allocator, req: Request
     if (scripts) _ = try r.context();
     if (sess.evicted and sess.ctx != null) {
         sess.evicted = false;
-        try r.note(.info, "the form's scripts were unloaded to save memory for other documents, and loaded again (their variables kept)", .{});
+        const kept = if (sess.state) |st| st.saved.complete else true;
+        try r.note(.info, "the form's scripts were unloaded to save memory for other documents, and loaded again{s}", .{if (kept) " (their variables kept)" else ""});
     }
     return r;
 }
@@ -3410,6 +3525,12 @@ fn widgetArg(args: []const HValue, i: usize, count: usize) ?usize {
     const x = number(arg(args, i)) orelse 0;
     if (!(x >= 0 and x < @as(f64, @floatFromInt(count)))) return null;
     return @intFromFloat(x);
+}
+
+/// A note of what a restore of the scripts' objects could not put back.
+fn lostNote(a: Allocator, got: js.Restore) !?[]const u8 {
+    if (got.hosts_gone == 0 and got.functions_gone == 0) return null;
+    return try std.fmt.allocPrint(a, "the form scripts' objects were put back without {d} field object(s) that are gone and {d} function(s) whose script is gone", .{ got.hosts_gone, got.functions_gone });
 }
 
 /// Items of a list box as scripts see them: a string for one item (empty
@@ -4503,6 +4624,69 @@ test "the scripts' state: kept with revisions, put back by undo, after a dropped
     _ = try ed.sess.restore(at0, a);
     _ = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
     try testing.expectEqualStrings("clicked 1", try ed.value("counted"));
+}
+
+test "undo puts back the whole state: objects made by constructors, functions, field objects" {
+    const gpa = testing.allocator;
+    const doc_js =
+        \\function Cart() { this.items = []; }
+        \\Cart.prototype.add = function (x) { this.items.push(x); return this.items.length; };
+        \\var cart = new Cart(), out = this.getField("out");
+        \\function say(x) { out.value = "v1 " + x; }
+    ;
+    const fields = [_]TestField{
+        .{ .name = "out" },
+        .{ .name = "add", .ft = "/FT /Btn /Ff 65536", .action = "say(cart.add('x') + ' ' + (cart instanceof Cart) + ' ' + (typeof later));" },
+        .{ .name = "change", .ft = "/FT /Btn /Ff 65536", .action = "say = function (x) { out.value = 'v2 ' + x; }; later = function () {}; Cart.prototype.add = function () { return -1; };" },
+        .{ .name = "big", .ft = "/FT /Btn /Ff 65536", .action = "huge = []; for (var i = 0; i < 70000; i++) huge.push(i);" },
+    };
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, doc_js, &.{}), .{});
+    defer ed.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try ed.event(.{ .kind = .open }, &.{});
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "add" }, &.{});
+    try testing.expectEqualStrings("v1 1 true undefined", try ed.value("out"));
+    const at1 = ed.sess.current().?;
+    defer at1.release();
+    try testing.expect(at1.saved.complete);
+    try testing.expect(at1.bytes > 0);
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "change" }, &.{});
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "add" }, &.{});
+    try testing.expectEqualStrings("v2 -1 true function", try ed.value("out"));
+    // Undo: the function redefined is the first again, the one defined
+    // since is gone, the object made by the constructor has its items.
+    var r = try ed.sess.restore(at1, a);
+    try testing.expectEqual(@as(usize, 0), r.notes.len);
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "add" }, &.{});
+    try testing.expectEqualStrings("v1 2 true undefined", try ed.value("out"));
+    // In a context made again (the field object in a variable too).
+    ed.sess.evict();
+    _ = try ed.sess.restore(at1, a);
+    const res = try ed.event(.{ .kind = .mouse_up, .field = "add" }, &.{});
+    try testing.expect(!testHasNote(res.notes, "without"));
+    try testing.expectEqualStrings("v1 2 true undefined", try ed.value("out"));
+    // Too large to keep: undo to it says so, and leaves the variables.
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "big" }, &.{});
+    const big = ed.sess.current().?;
+    defer big.release();
+    try testing.expect(!big.saved.complete);
+    try testing.expect(big.tooLarge() != null);
+    _ = try ed.sess.restore(at1, a);
+    r = try ed.sess.restore(big, a);
+    try testing.expectEqual(@as(usize, 1), r.notes.len);
+    try testing.expect(std.mem.indexOf(u8, r.notes[0], "too large to keep (more than 65536 values)") != null);
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "add" }, &.{});
+    try testing.expectEqualStrings("v1 2 true undefined", try ed.value("out"));
+    // A context made again when the state was too large to keep: the
+    // document's scripts set the variables, and the reply says so.
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "big" }, &.{});
+    ed.sess.evict();
+    const again = try ed.event(.{ .kind = .mouse_up, .field = "add" }, &.{});
+    try testing.expect(testHasNote(again.notes, "too large to keep"));
+    try testing.expect(!testHasNote(again.notes, "variables kept"));
+    try testing.expectEqualStrings("v1 1 true undefined", try ed.value("out"));
 }
 
 test "a context unloaded to save memory is loaded again with its variables, and says so" {
