@@ -71,6 +71,16 @@ export function readDataUrl(file) {
   });
 }
 
+/** A base64 data URL's bytes as a Blob of its type. */
+export function dataUrlBlob(dataUrl) {
+  const comma = dataUrl.indexOf(',');
+  const type = /^data:([^;,]+)/.exec(dataUrl)?.[1] || 'application/octet-stream';
+  const bin = atob(dataUrl.slice(comma + 1));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new Blob([bytes], { type });
+}
+
 /** EXIF orientation of a JPEG (1 when it has none). */
 function jpegOrientation(bytes) {
   const d = new DataView(bytes);

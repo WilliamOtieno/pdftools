@@ -62,6 +62,7 @@
         <li><a href="#api">HTTP API</a>
           <ul>
             <li><a href="#api-endpoints">Endpoints</a></li>
+            <li><a href="#api-errors">Errors</a></li>
             <li><a href="#api-ops">Edit operations</a></li>
             <li><a href="#api-opref">Op reference</a></li>
             <li><a href="#api-example">Example</a></li>
@@ -1323,39 +1324,120 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>GET /api/commands</code></td><td>the CLI command table shown on this page</td></tr>
             <tr><td><code>GET /api/ops</code></td><td>the edit operation reference shown on this page</td></tr>
             <tr><td><code>GET /api/docs</code></td><td>open documents: <code>{docs: [{id, name, version, size, pageCount}]}</code></td></tr>
-            <tr><td><code>POST /api/docs?name=&amp;password=</code></td><td>open a PDF sent as the raw request body; replies 201 with the document info (401 for a wrong password; encrypted files are stored decrypted)</td></tr>
+            <tr><td><code>POST /api/docs?name=</code></td><td>open a PDF sent as the raw request body; replies 201 with the document info. The password of an encrypted file goes in the <code>X-PDF-Password</code> header, percent-encoded (401 for a wrong or missing password; 400 <code>PasswordInUrl</code> for a <code>password</code> in the URL, which logs and histories keep); it is used for this request only, in memory cleared afterwards, and encrypted files are stored decrypted. 507 <code>DocumentMemoryFull</code> when the open documents fill their memory (below)</td></tr>
             <tr><td><code>GET /api/docs/:id</code></td><td>document info: pages, metadata, outline, attachments, form fields, annotations, and <code>signatures: {fields, signed, timestamps}</code> (signature fields, signed ones and document time stamps among them)</td></tr>
             <tr><td><code>DELETE /api/docs/:id</code></td><td>close the document; an XFA form's <code>docClose</code> scripts run first, and <code>{ok, notes}</code> gives what they reported</td></tr>
             <tr><td><code>GET /api/docs/:id/pdf</code></td><td>the current PDF bytes, inline (header <code>x-pdf-version</code>); with <code>print=1</code>, the PDF to print: an XFA-only form's pages drawn from the form, as <code>pdftools render</code> draws them; with <code>xfa_view=1</code>, a copy for PDF.js's XFA layer whose template has what its fragment files hold put in (the info's <code>xfa.fragments_read</code> counts the files read), and the images the form names by <code>href</code> (in its template and its image fields' data) as base64 (the info's <code>xfa.view_images</code> says it has some)</td></tr>
             <tr><td><code>GET /api/docs/:id/xfa?xdp=1</code></td><td>an XFA form's data (the <code>datasets</code> packet), or with <code>xdp=1</code> the whole form, as <code>pdftools xfa export</code> writes them</td></tr>
-            <tr><td><code>POST /api/docs/:id/fragments?name=</code></td><td>a template fragment file of the XFA form, sent as the raw request body, for the <code>usehref</code> references that write <code>name</code> (as <code>xfa.missing_fragments</code> lists it; it also answers for that path from the document's directory). It is kept for the session, in place of one of the same name, and the PDF bytes do not change; replies with the document info. 400 <code>BadName</code> for URLs and absolute paths, 422 <code>NotAFragment</code> for a file that is not an XDP with a template or a template, 413 past 8 MiB a file, 32 MiB or 64 files in all (see <a href="#xfa-prototypes">prototypes</a>)</td></tr>
+            <tr><td><code>POST /api/docs/:id/fragments?name=</code></td><td>a template fragment file of the XFA form, sent as the raw request body, for the <code>usehref</code> references that write <code>name</code> (as <code>xfa.missing_fragments</code> lists it; it also answers for that path from the document's directory). It is kept for the session, in place of one of the same name, and the PDF bytes do not change; replies with the document info. 400 <code>BadName</code> for URLs and absolute paths, 422 <code>NotAFragment</code> for a file that is not an XDP with a template or a template, 413 <code>BodyTooLarge</code> past 8 MiB a file and <code>TooManyFragments</code> past 64 files or 32 MiB in all, 507 <code>DocumentMemoryFull</code> (see <a href="#xfa-prototypes">prototypes</a>)</td></tr>
             <tr><td><code>GET /api/docs/:id/download?object_streams=1&amp;uncompress=1&amp;name=</code></td><td>the PDF as an attachment</td></tr>
-            <tr><td><code>POST /api/docs/:id/download</code></td><td>JSON <code>{object_streams, uncompress, name, encrypt: {user_password, owner_password, method (rc4_40, rc4_128, aes_128, aes_256), print, print_high, copy, modify, annotate, fill_forms, assemble, accessibility}}</code></td></tr>
+            <tr><td><code>POST /api/docs/:id/download</code></td><td>JSON <code>{object_streams, uncompress, name, encrypt: {user_password, owner_password, method (rc4_40, rc4_128, aes_128, aes_256), print, print_high, copy, modify, annotate, fill_forms, assemble, accessibility}}</code>, up to 64 KB; the passwords are used for this request only, in memory cleared afterwards</td></tr>
             <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below. Edits of a signed document are appended as an incremental update, so its signatures stay valid; the reply has <code>warnings</code> when the file is damaged and has to be rewritten, when the edit is a change a certification or field lock does not permit (<a href="#modifications">Changes after signing</a>), and when it takes signed fields out of the form</td></tr>
             <tr><td><code>POST /api/docs/:id/events</code></td><td>run the form's scripts for an event (focus, a click, a keystroke, a page, saving); see <a href="#api-events">Form events</a></td></tr>
             <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code>. The form's scripts go back with the document: the reply's <code>script</code> has the timers to set and those cleared (see <a href="#api-events">Form events</a>), and its <code>notes</code> say when the scripts' state of that step was not kept (too large, a state that cannot be copied, or dropped to save memory)</td></tr>
             <tr><td><code>GET /api/docs/:id/text?page=N</code></td><td><code>{page, text}</code>, or <code>{pages: [...]}</code> without <code>page</code></td></tr>
             <tr><td><code>GET /api/docs/:id/content?page=N</code></td><td>what page <code>N</code> (zero-based) draws itself: <code>{page, version, editable, objects: [{id, kind, bbox, lines?}]}</code>. <code>kind</code> is <code>text</code>, <code>path</code>, <code>image</code>, <code>form</code> (a form XObject, edited as a whole), <code>shading</code> or <code>group</code>; <code>lines</code> are <code>{id, text, font, base_font, size, color, origin, dir, bbox, editable, reason?, full_font}</code>. The ids are valid for that <code>version</code> only; see <a href="#editor-content">Editing page content</a></td></tr>
-            <tr><td><code>GET /api/docs/:id/render?page=N&amp;dpi=D</code></td><td>page <code>N</code> (zero-based, default 0) rendered as a PNG at <code>D</code> dpi (default 72, or <code>scale=F</code> for 72&times;F); <code>annots=0</code> leaves out annotations, <code>gray=1</code> gives grayscale. Pages over 50 megapixels get 422 <code>PageTooLarge</code>. The pages of an XFA-only form are its laid out pages, as <code>pdftools render</code> draws them</td></tr>
-            <tr><td><code>GET /api/docs/:id/signatures?online=1</code></td><td>signature fields and their verification, as <code>pdftools signatures --json</code> prints it (<a href="#signatures">Digital signatures</a>), after what it describes: <code>version</code>, <code>edited</code> (not the file as opened), <code>rewritten</code> (an edit rewrote the signed file, so its signatures no longer verify), <code>decrypted</code> (checked on the encrypted file as opened), <code>needs_password</code> (checking that file online needs its password) and <code>online</code>. Trust is checked against the system's root certificates and the <code>serve --trust</code> files, and revocation with the data in the document (at the current time when a signature states none); <code>online=1</code> also asks the CAs, as <code>--online</code> does: network requests from the server. For an encrypted file as opened, <code>POST</code> with <code>online=1</code> and JSON <code>{password}</code> checks it online (422 <code>DocumentPasswordRequired</code> without the password, 422 <code>IncorrectPassword</code>); the password is used for that request only</td></tr>
-            <tr><td><code>POST /api/docs/:id/sign</code></td><td>sign, as <code>pdftools sign</code> does, in a new revision (an undo step). JSON <code>{key, key_password?, cert, chain?, field?, page?, rect?, image?, name?, reason?, location?, contact?, tsa?, tsa_user?, tsa_password?, ltv?, version?}</code>: <code>key</code>, <code>cert</code> and <code>chain</code> are PEM text or base64 of a PEM, DER or PKCS#12 file (<code>cert</code> may be left out when the key file holds it); <code>page</code> is zero-based and <code>rect</code> <code>[x0, y0, x1, y1]</code> for a new visible field; <code>image</code> is the base64 of a PNG or JPEG it shows instead of the text. Replies with the document info, <code>signedField</code>, <code>notes</code> and <code>warnings</code> (a lock the new signature breaks); 422 for an unusable key, image or certificate (<code>KeyPasswordRequired</code>, <code>WrongKeyPassword</code>, <code>KeyFileDamaged</code>, <code>UnsupportedKeyEncryption</code>, <code>KeyTooExpensive</code>, <code>UnsupportedKey</code>, <code>MissingCertificate</code>, <code>InvalidImage</code>, <code>KeyDoesNotMatchCertificate</code>…), 409 for a field signed already, a version conflict or a document certified with no changes allowed, 502 when the time-stamping authority fails. The key and passwords are used for this request only, in memory cleared afterwards, and never logged. Bodies are limited to 8 MB</td></tr>
+            <tr><td><code>GET /api/docs/:id/render?page=N&amp;dpi=D</code></td><td>page <code>N</code> (zero-based, default 0) rendered as a PNG at <code>D</code> dpi (default 72, or <code>scale=F</code> for 72&times;F); <code>annots=0</code> leaves out annotations, <code>gray=1</code> gives grayscale. Pages over 50 megapixels get 422 <code>PageTooLarge</code>. Drawing stops after about 2 seconds' work
+            (more for large pages), after 10 seconds, or once the client closes its connection; the page is then
+            sent as drawn so far. Header <code>x-pdf-warnings</code>, when there is any, lists the renderer's
+            warnings (such as a page drawn in part), joined by <code>; </code>, at most 2 KB. The pages of an XFA-only form are its laid out pages, as <code>pdftools render</code> draws them</td></tr>
+            <tr><td><code>GET /api/docs/:id/signatures?online=1</code></td><td>signature fields and their verification, as <code>pdftools signatures --json</code> prints it (<a href="#signatures">Digital signatures</a>), after what it describes: <code>version</code>, <code>edited</code> (not the file as opened), <code>rewritten</code> (an edit rewrote the signed file, so its signatures no longer verify), <code>decrypted</code> (checked on the encrypted file as opened), <code>needs_password</code> (checking that file online needs its password) and <code>online</code>. Trust is checked against the system's root certificates and the <code>serve --trust</code> files, and revocation with the data in the document (at the current time when a signature states none); <code>online=1</code> also asks the CAs, as <code>--online</code> does: network requests from the server. For an encrypted file as opened, <code>POST</code> with <code>online=1</code> and JSON <code>{password}</code> checks it online (401 <code>DocumentPasswordRequired</code> without the password, 401 <code>IncorrectPassword</code>); the password is used for that request only</td></tr>
+            <tr><td><code>POST /api/docs/:id/sign</code></td><td>sign, as <code>pdftools sign</code> does, in a new revision (an undo step). JSON <code>{key, key_password?, cert, chain?, field?, page?, rect?, image?, name?, reason?, location?, contact?, tsa?, tsa_user?, tsa_password?, ltv?, version?}</code>: <code>key</code>, <code>cert</code> and <code>chain</code> are PEM text or base64 of a PEM, DER or PKCS#12 file (<code>cert</code> may be left out when the key file holds it); <code>page</code> is zero-based and <code>rect</code> <code>[x0, y0, x1, y1]</code> for a new visible field; <code>image</code> is the base64 of a PNG or JPEG it shows instead of the text; <code>tsa_user</code> and <code>tsa_password</code> log in to the TSA (HTTP Basic authentication) over https: only. Replies with the document info, <code>signedField</code>, <code>notes</code> and <code>warnings</code> (a lock the new signature breaks); 400 <code>BadTsaUrl</code> for a <code>tsa</code> that is not an http: or https: URL, 400 <code>BadTsaUser</code> for a user name with ':', a password without a user name, or either without <code>tsa</code>; 422 for an unusable key, image or certificate (<code>KeyPasswordRequired</code>, <code>WrongKeyPassword</code>, <code>KeyFileDamaged</code>, <code>UnsupportedKeyEncryption</code>, <code>KeyTooExpensive</code>, <code>UnsupportedKey</code>, <code>MissingCertificate</code>, <code>InvalidImage</code>, <code>KeyDoesNotMatchCertificate</code>…), 409 for a field signed already, a version conflict or a document certified with no changes allowed, 400 <code>TsaNeedsHttps</code> for <code>tsa_user</code> or <code>tsa_password</code> with a <code>tsa</code> URL that is not https: (HTTP Basic authentication sends them as they are), 502 when the time-stamping authority fails. The key and passwords are used for this request only, in memory cleared afterwards, and never logged. Bodies are limited to 8 MB</td></tr>
             <tr><td><code>GET /api/docs/:id/attachments/:i</code></td><td>the bytes of an embedded file</td></tr>
-            <tr><td><code>POST /api/docs/:id/images?name=</code></td><td>an image the XFA-only form names by a relative path (as <code>xfa.missing_images</code> lists it), sent as the raw request body. It is kept for the session, in place of one of the same name, and drawn when the form's pages are printed or rendered; the PDF bytes do not change. Replies with the document info. 400 <code>BadName</code> for URLs, absolute paths and <code>..</code>, 422 <code>NotAnImage</code> for a file that is not PNG, JPEG, GIF, BMP or TIFF, 413 past 16 MiB an image, 64 MiB or 64 images in all (see <a href="#xfa-images">images</a>)</td></tr>
-            <tr><td><code>POST /api/blobs?name=</code></td><td>upload an image or PDF for later ops; replies <code>{id, size, name}</code> (the 32 most recent uploads are kept)</td></tr>
+            <tr><td><code>POST /api/docs/:id/images?name=</code></td><td>an image the XFA-only form names by a relative path (as <code>xfa.missing_images</code> lists it), sent as the raw request body. It is kept for the session, in place of one of the same name, and drawn when the form's pages are printed or rendered; the PDF bytes do not change. Replies with the document info. 400 <code>BadName</code> for URLs, absolute paths and <code>..</code>, 422 <code>NotAnImage</code> for a file that is not PNG, JPEG, GIF, BMP or TIFF, 413 <code>BodyTooLarge</code> past 16 MiB an image and <code>TooManyImages</code> past 64 images or 64 MiB in all, 507 <code>DocumentMemoryFull</code> (see <a href="#xfa-images">images</a>)</td></tr>
+            <tr><td><code>POST /api/blobs?name=</code></td><td>upload an image or PDF for later ops; replies <code>{id, size, name}</code> (the 32 most recent uploads are kept, up to 512 MB in all)</td></tr>
             <tr><td><code>GET /docs</code></td><td>this page</td></tr>
           </tbody>
         </table>
-        <p>Request bodies are limited by <code>serve --max-upload</code> (200 MB by default; larger bodies get
-          413). Errors are JSON: <code>{"error": "message", "code": "ErrorName", "status": 422}</code>. Requests
-          from other sites or for other host names get 403 (see <a href="#security">Getting started</a>).</p>
-        <p>Limits: up to 512 connections at once (more get 503); a request's headers must arrive within
-          30 seconds, and an idle connection is closed then; a client may not pause for more than 60 seconds
-          while it sends a body (these two timeouts do not apply on Windows yet); up to 256 documents can be
-          open (more get 503 <code>TooManyDocuments</code>); the form scripts of each take up to 32 MB, and
+        <p>Flags in the query (<code>print</code>, <code>xfa_view</code>, <code>xdp</code>, <code>online</code>,
+          <code>gray</code>, <code>object_streams</code>, <code>uncompress</code>) are on when given with any
+          value but <code>0</code>, <code>false</code> or <code>no</code>; <code>annots=0</code> (or
+          <code>false</code>, <code>no</code>) leaves annotations out of a rendered page. Query values are
+          percent-decoded, and names that are not UTF-8 are read with U+FFFD for the bytes that are not.</p>
+        <p>Request bodies are limited by <code>serve --max-upload</code> (200 MB by default) for PDFs
+          (<code>POST /api/docs</code>) and uploads (<code>/api/blobs</code>), and to what each endpoint
+          takes elsewhere: 16 MiB for <code>ops</code> (files go through <code>/api/blobs</code>), 8 MiB for
+          <code>events</code>, 8 MB for <code>sign</code>, 64 KB for <code>download</code>, 16 KB for
+          <code>signatures</code>, and the sizes above for <code>images</code> and <code>fragments</code>.
+          A larger body gets 413 <code>BodyTooLarge</code> before it is read when it has a <code>Content-Length</code>, and as soon as it passes the limit
+          when it is chunked; the connection closes then. The JSON of <code>ops</code> and
+          <code>events</code> may have at most 500,000 values (413 <code>TooManyValues</code>), and a
+          request at most 1,000 ops (413 <code>TooManyOps</code>). Errors are JSON (see
+          <a href="#api-errors">Errors</a>). Requests from other sites or for other host names get 403 (see
+          <a href="#security">Getting started</a>).</p>
+        <p>Limits: up to 512 connections at once (more get 503 <code>TooManyConnections</code>), and 64 from
+          one address when the server
+          listens on a network address (clients on the same machine are not counted); a request's headers
+          must arrive within 30 seconds, and an idle connection is closed then; a client may not pause for
+          more than 60 seconds while it sends a body or takes a reply, and after those 60 seconds a body or
+          a reply must have averaged 64 KB a second (a body that comes too slowly gets 408
+          <code>RequestTimeout</code>; a reply that goes too slowly closes the connection); request bodies
+          in memory, with what the JSON of <code>ops</code> and <code>events</code> is parsed into, take up
+          to 512 MB in all, and a request that does not fit gets 503 <code>ServerBusy</code> with
+          <code>Retry-After</code> (a request is always taken when no other holds any of it); <code>Expect</code> other than <code>100-continue</code> gets 417. Up to 256
+          documents can be open (more get 503 <code>TooManyDocuments</code>), and together they keep up to
+          2 GB: their bytes, the states undo and redo keep, and the images and fragment files uploaded for
+          them. Past it, an edit first drops the oldest undo steps of its document, and opening a document,
+          an upload for one or an edit that still does not fit gets 507 <code>DocumentMemoryFull</code>.
+          The form scripts of each document take up to 32 MB, and
           of all up to 256 MB with the states undo keeps for them (<code>serve --script-memory</code>),
           past which the oldest states undo keeps are dropped first (the undo or redo reply that comes to
           their step has a note), then the scripts of the documents used least recently are unloaded and
           loaded again when needed (the reply that loads them has a note).</p>
+
+        <h3 id="api-errors">Errors</h3>
+        <p>Every error reply is JSON, <code>{"error": "message", "code": "ErrorName", "status": 422}</code>,
+          and is not cached; <code>code</code> is for programs, <code>error</code> for people. A condition has
+          the same status and code on every endpoint:</p>
+        <table>
+          <thead><tr><th>Status</th><th>When</th></tr></thead>
+          <tbody>
+            <tr><td>400</td><td>the request is malformed: <code>InvalidJson</code> (the body is not the JSON
+              object the endpoint takes), <code>InvalidEvent</code>, <code>NoOps</code>, <code>EmptyBody</code>,
+              a parameter that is missing or not of its type (<code>BadPage</code>, <code>BadDpi</code>,
+              <code>BadScale</code>, <code>BadRect</code>, <code>BadIndex</code>, <code>BadName</code>,
+              <code>NoName</code>, <code>BadMethod</code>, <code>BadTsaUrl</code>, <code>BadTsaUser</code>),
+              <code>TsaNeedsHttps</code>, <code>PasswordInUrl</code></td></tr>
+            <tr><td>401</td><td>the document's password: <code>DocumentPasswordRequired</code> when none was
+              sent, <code>IncorrectPassword</code> when it is wrong (opening a document, checking the
+              signatures of the encrypted file as opened online). A key file's password is part of the
+              request's content: 422 <code>KeyPasswordRequired</code>, <code>WrongKeyPassword</code></td></tr>
+            <tr><td>403</td><td><code>Forbidden</code>: a request from another site or for another host
+              name</td></tr>
+            <tr><td>404</td><td><code>NotFound</code> (no such endpoint or file), <code>NoSuchDocument</code>,
+              <code>NoSuchAttachment</code>, <code>NoXfa</code>, <code>FieldNotFound</code>,
+              <code>AnnotationNotFound</code></td></tr>
+            <tr><td>405</td><td><code>MethodNotAllowed</code></td></tr>
+            <tr><td>408</td><td><code>RequestTimeout</code>: the request body came too slowly; the connection
+              closes</td></tr>
+            <tr><td>409</td><td>the document is not in the state the request needs:
+              <code>VersionConflict</code>, <code>NothingToUndo</code>, <code>NothingToRedo</code>,
+              <code>OnlineCheckUnavailable</code>, <code>DuplicateFieldName</code>, and the sign endpoint's
+              <code>FieldAlreadySigned</code>, <code>FieldExists</code>, <code>CertifiedNoChanges</code></td></tr>
+            <tr><td>413</td><td><code>BodyTooLarge</code> (larger than the endpoint takes; the connection
+              closes), <code>TooManyOps</code>, <code>TooManyValues</code>, <code>TooManyImages</code>,
+              <code>TooManyFragments</code></td></tr>
+            <tr><td>417</td><td><code>ExpectationFailed</code>: an <code>Expect</code> header other than
+              <code>100-continue</code> on a request with a body</td></tr>
+            <tr><td>422</td><td>the request is well formed, but what it sends or asks for cannot be used:
+              <code>InvalidOp</code> (an op that is invalid or cannot be applied; the message names it),
+              <code>PageOutOfRange</code>, <code>NotAPdf</code>, <code>InvalidPdf</code>,
+              <code>UnsupportedEncryption</code>, <code>NotAnImage</code>, <code>NotAFragment</code>,
+              <code>PageTooLarge</code>, <code>TooComplex</code>, the sign endpoint's key, certificate and
+              image codes, and the other errors of edits, form scripts, rendering and text extraction, named
+              after the error</td></tr>
+            <tr><td>431</td><td><code>HeadersTooLarge</code>: the request's headers pass 32 KiB; the
+              connection closes</td></tr>
+            <tr><td>500</td><td>an internal error, named after it (a document that can no longer be parsed or
+              written, for one)</td></tr>
+            <tr><td>502</td><td><code>TimeStampFailed</code>, <code>TimeStampTooLarge</code>: the
+              time-stamping authority failed</td></tr>
+            <tr><td>503</td><td><code>TooManyConnections</code> and <code>ServerBusy</code> (with
+              <code>Retry-After</code>), <code>TooManyDocuments</code>, <code>OutOfMemory</code></td></tr>
+            <tr><td>507</td><td><code>DocumentMemoryFull</code>: the open documents fill the memory kept for
+              them</td></tr>
+          </tbody>
+        </table>
 
         <h3 id="api-ops">Edit operations</h3>
         <p><code>POST /api/docs/:id/ops</code> takes one op object or a batch:</p>
