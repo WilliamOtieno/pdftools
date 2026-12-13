@@ -123,17 +123,43 @@ jobs:
         with:
           name: dist
           path: dist
-      - name: Create the release
+      # Releases are immutable: once published, their files can't be added,
+      # replaced or deleted. gh release create uploads every file to a draft
+      # and then publishes it.
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.sign.outputs.version }}
         run: |
           bash scripts/release-notes.sh "$SITE_URL" > notes.txt
           files=(dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/SHA256SUMS dist/SHA256SUMS.asc)
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          if ! draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> /dev/null); then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "pdftools $VERSION" --notes-file notes.txt "${files[@]}"
+          elif [ "$draft" = true ]; then
+            # An earlier attempt's draft: finish it.
             gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "pdftools $VERSION" --notes-file notes.txt --draft=false
           else
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "pdftools $VERSION" --notes-file notes.txt "${files[@]}"
+            # Published by an earlier attempt: its files must be this run's,
+            # which the later jobs' manifests and repositories describe.
+            assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" --jq '.assets[] | "\(.digest) \(.name)"')
+            ok=true
+            for f in "${files[@]}"; do
+              if ! grep -qxF "sha256:$(sha256sum "$f" | cut -d' ' -f1) ${f#dist/}" <<< "$assets"; then
+                echo "::error::${f#dist/} is missing from $GITHUB_REF_NAME or differs from this run's"
+                ok=false
+              fi
+            done
+            n=$(grep -c . <<< "$assets" || true)
+            if [ "$n" -ne "${#files[@]}" ]; then
+              echo "::error::$GITHUB_REF_NAME has $n files, this run ${#files[@]}"
+              ok=false
+            fi
+            if [ "$ok" != true ]; then
+              echo "::error::$GITHUB_REF_NAME is published and its files can't be replaced. Re-run only the failed jobs of the run that published it, or release a new version."
+              exit 1
+            fi
+            echo "$GITHUB_REF_NAME is already published with this run's files"
           fi
 
   # FreeBSD's pkg, for the repo job, built here: no job with the signing
