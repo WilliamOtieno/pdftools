@@ -27,6 +27,7 @@ pub const js = @import("js.zig");
 pub const xfascript = @import("xfascript.zig");
 pub const xfastate = @import("xfastate.zig");
 pub const xfaproto = @import("xfaproto.zig");
+pub const xfadd = @import("xfadd.zig");
 pub const acrojs = @import("acrojs.zig");
 pub const formedit = @import("formedit.zig");
 pub const der = @import("der.zig");

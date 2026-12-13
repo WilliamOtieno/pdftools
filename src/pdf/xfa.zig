@@ -36,8 +36,20 @@
 //! (`contains="metaData"`): normal binding passes them over, data
 //! references and global fields reach them.
 //!
-//! Not modelled: the `consumeData` and `matchTemplate` merge modes beyond
-//! the default, and data descriptions.
+//! The root subform's `mergeMode` picks the merge (XFA 3.3 p.200):
+//!   - consumeData (the default): a data node binds by name to one form
+//!     node only, and a field may match data one or two levels up (a
+//!     scope match); a subform's `[*]` data reference skips the groups
+//!     bound already;
+//!   - matchTemplate: only direct matches, and data already bound by name
+//!     under another parent subform binds again (the fields share it);
+//!     under the same parent subform each node still takes its own.
+//! With either, a data reference may bind data bound already.
+//!
+//! A data description in the datasets packet (xfadd.zig) places data
+//! nodes the merge creates, and decides the namespace, order, required
+//! attributes and null form of new data. `xsi:nil="true"` makes a value
+//! null.
 //!
 //! Scratch memory comes from an arena over `gpa`; what stays attached to
 //! the document is allocated from the document arena.
@@ -52,6 +64,7 @@ const forms = @import("forms.zig");
 const xfascript = @import("xfascript.zig");
 const xfastate = @import("xfastate.zig");
 const xfaproto = @import("xfaproto.zig");
+const xfadd = @import("xfadd.zig");
 const Document = document.Document;
 const Object = obj.Object;
 const Array = obj.Array;
@@ -453,6 +466,21 @@ pub const DNode = struct {
     /// (`el` is null).
     attr_owner: ?*xml.Node = null,
     attr_name: []const u8 = "",
+    /// Its node in the data description (`desc_known` once looked up).
+    desc: ?*const xml.Node = null,
+    desc_known: bool = false,
+};
+
+/// matchTemplate binding: where the binding by name under one parent
+/// subform has got to in each list of same-named data nodes (data bound
+/// under other parent subforms may bind again).
+const Taken = struct {
+    values: NameMap(usize) = .empty,
+    groups: NameMap(usize) = .empty,
+
+    fn map(t: *Taken, value: bool) *NameMap(usize) {
+        return if (value) &t.values else &t.groups;
+    }
 };
 
 /// The children of one data node that share a name, in order, with
@@ -559,6 +587,15 @@ pub const Form = struct {
     /// The form packet (the saved state of the form), and its stream.
     form_el: ?*xml.Node = null,
     form_stream: ?*Stream = null,
+    /// The root subform has mergeMode="matchTemplate".
+    match_template: bool = false,
+    /// The data description (xfadd.zig), and whether it requires
+    /// attributes anywhere.
+    desc_root: ?*const xml.Node = null,
+    req_attrs: bool = false,
+    /// New data values whose description says to leave them out when
+    /// null (dd:nullType="exclude").
+    excludable: std.ArrayList(*DNode) = .empty,
 
     fn load(doc: *Document, a: Allocator) Error!?*Form {
         const src = (try source(doc)) orelse return null;
@@ -617,7 +654,40 @@ pub const Form = struct {
         };
         f.empty_merge = data.children.items.len == 0;
         f.dynamic = try isXfaOnly(doc);
+        if (f.template) |t| if (t.el) |el| {
+            f.match_template = std.mem.eql(u8, el.attr("mergeMode") orelse "", "matchTemplate");
+        };
+        if (f.datasets) |ds| if (xfadd.find(ds, if (f.template) |t| t.name else null)) |dd| {
+            f.desc_root = dd;
+            var budget: usize = max_work / 8;
+            f.req_attrs = xfadd.usesReqAttrs(dd, &budget);
+        };
         return f;
+    }
+
+    /// The node of the data description that describes `d` (null when
+    /// there is none, or it describes no such node).
+    fn describe(f: *Form, d: *DNode) Error!?*const xml.Node {
+        const root = f.desc_root orelse return null;
+        var chain: std.ArrayList(*DNode) = .empty;
+        var cur = d;
+        var desc: ?*const xml.Node = while (true) {
+            if (cur.desc_known) break cur.desc;
+            if (cur.is_data) break root;
+            if (cur.attr_owner != null) break null;
+            try chain.append(f.a, cur);
+            cur = cur.parent orelse break null;
+        };
+        var i = chain.items.len;
+        while (i > 0) {
+            i -= 1;
+            const n = chain.items[i];
+            try f.spend(1);
+            desc = if (desc) |p| xfadd.child(p, n.name) else null;
+            n.desc = desc;
+            n.desc_known = true;
+        }
+        return desc;
     }
 
     /// Wrap the elements under `el` (recursion bounded by xml.max_depth).
@@ -674,7 +744,7 @@ pub const Form = struct {
         const som = try f.segment("", t, &counts);
         if (f.dom) f.root_node = try xfascript.addNode(f.a, null, t, som, null, rec, rec);
         try f.containers.put(f.a, som, .{ .t = t, .scope = rec });
-        try f.bindChildren(t, rec, som, 0, f.root_node, f.empty_merge);
+        try f.bindChildren(t, rec, som, 0, f.root_node, f.empty_merge, null);
         // The state the form was saved in, before any script runs.
         if (f.root_node) |root| if (f.form_el) |el| if (xfastate.enabled(t)) try xfastate.restore(f.a, root, el);
     }
@@ -716,8 +786,12 @@ pub const Form = struct {
     /// their nodes under `fp` when building the form DOM. `empty`: no data
     /// to merge (an empty merge, or the inside of a new instance), so
     /// subforms get their `initial` count.
-    fn bindChildren(f: *Form, t: *const TNode, scope: *DNode, prefix: []const u8, depth: usize, fp: ?*xfascript.FNode, empty: bool) Error!void {
+    /// `taken`: that of the parent subform when `t` is not a subform
+    /// (matchTemplate).
+    fn bindChildren(f: *Form, t: *const TNode, scope: *DNode, prefix: []const u8, depth: usize, fp: ?*xfascript.FNode, empty: bool, taken: ?*Taken) Error!void {
         if (depth > max_depth) return;
+        var own: Taken = .{};
+        const tk = taken orelse &own;
         var counts: std.StringHashMapUnmanaged(usize) = .empty;
         for (t.children.items) |c| switch (c.kind) {
             .page_set, .page_area, .area, .subform_set => {
@@ -725,44 +799,44 @@ pub const Form = struct {
                 const som = try f.segment(prefix, c, &counts);
                 const node = if (fp) |p| try xfascript.addNode(f.a, p, c, som, null, null, scope) else null;
                 try f.containers.put(f.a, som, .{ .t = c, .scope = scope });
-                try f.bindChildren(c, scope, som, depth + 1, node, empty);
+                try f.bindChildren(c, scope, som, depth + 1, node, empty, tk);
             },
             .subform => {
-                const n = try f.instanceCount(c, scope, empty);
+                const n = try f.instanceCount(c, scope, empty, tk);
                 // Instances beyond the minimum stay only if the data has
                 // a group for each (an XFA-only form is merged again from
                 // its data when opened).
                 const keep = f.dynamic and n > c.min;
                 for (0..n) |k| {
                     const som = try f.segment(prefix, c, &counts);
-                    _ = try f.bindSubform(c, scope, som, k, depth, fp, empty, keep);
+                    _ = try f.bindSubform(c, scope, som, k, depth, fp, empty, keep, tk);
                 }
             },
             .field, .excl_group => {
                 const som = try f.segment(prefix, c, &counts);
-                _ = try f.bindField(c, scope, som, fp);
+                _ = try f.bindField(c, scope, som, fp, tk);
             },
         };
     }
 
     /// Bind instance `k` of subform `c` in `scope`, with its subtree.
-    fn bindSubform(f: *Form, c: *const TNode, scope: *DNode, som: []const u8, k: usize, depth: usize, fp: ?*xfascript.FNode, empty: bool, keep: bool) Error!?*xfascript.FNode {
+    fn bindSubform(f: *Form, c: *const TNode, scope: *DNode, som: []const u8, k: usize, depth: usize, fp: ?*xfascript.FNode, empty: bool, keep: bool, taken: *Taken) Error!?*xfascript.FNode {
         try f.spend(1);
         const transparent = c.name == null or c.match == .none;
-        const ds = if (transparent) scope else (try f.bindData(c, scope, k, false)) orelse scope;
+        const ds = if (transparent) scope else (try f.bindData(c, scope, k, false, taken)) orelse scope;
         if (keep and ds != scope) try f.persist.append(f.a, ds);
         const node = if (fp) |p| try xfascript.addNode(f.a, p, c, som, null, if (transparent) null else ds, ds) else null;
         try f.containers.put(f.a, som, .{ .t = c, .scope = ds });
-        try f.bindChildren(c, ds, som, depth + 1, node, empty);
+        try f.bindChildren(c, ds, som, depth + 1, node, empty, null);
         return node;
     }
 
-    fn bindField(f: *Form, c: *const TNode, scope: *DNode, som: []const u8, fp: ?*xfascript.FNode) Error!void {
+    fn bindField(f: *Form, c: *const TNode, scope: *DNode, som: []const u8, fp: ?*xfascript.FNode, taken: *Taken) Error!void {
         // Listing the field repeats its items for each instance.
         try f.spend(1 + som.len / 16 + c.items.len + c.save.len);
         const bound = c.name != null and c.match != .none and c.holdsValue();
         const inst = try f.a.create(Inst);
-        inst.* = .{ .som = som, .t = c, .data = if (bound) try f.bindData(c, scope, 0, true) else null };
+        inst.* = .{ .som = som, .t = c, .data = if (bound) try f.bindData(c, scope, 0, true, taken) else null };
         if (fp) |p| {
             const node = try xfascript.addNode(f.a, p, c, som, inst, inst.data, null);
             inst.node = node;
@@ -797,8 +871,8 @@ pub const Form = struct {
         if (!transparent) {
             const name = c.name.?;
             const found: ?*DNode = switch (c.match) {
-                .once => if (merge) try f.findOnce(name, scope, false) else null,
-                .data_ref => try f.resolveRef(c.ref orelse "", scope, k),
+                .once => if (merge) try f.findOnce(name, scope, false, null) else null,
+                .data_ref => try f.resolveRef(c.ref orelse "", scope, k, !f.match_template),
                 else => null,
             };
             ds = found orelse blk: {
@@ -811,7 +885,7 @@ pub const Form = struct {
         errdefer if (fresh) f.removeData(ds) catch {};
         const som = try std.fmt.allocPrint(f.a, "{s}.{s}[{d}]", .{ parent.som, c.name orelse "#subform", k });
         const node = try xfascript.addNode(f.a, null, c, som, null, if (transparent) null else ds, ds);
-        try f.bindChildren(c, ds, som, depth, node, true);
+        try f.bindChildren(c, ds, som, depth, node, true, null);
         if (!transparent) try f.persist.append(f.a, ds);
         f.changed = true;
         return node;
@@ -915,18 +989,18 @@ pub const Form = struct {
     /// merge) there are `initial`, as XFA and PDF.js have it; a hybrid
     /// (static) form keeps at least `initial`, the instances its AcroForm
     /// fields were laid out for.
-    fn instanceCount(f: *Form, c: *const TNode, scope: *DNode, empty: bool) !usize {
+    fn instanceCount(f: *Form, c: *const TNode, scope: *DNode, empty: bool, taken: *Taken) !usize {
         var n: usize = 0;
         var counted = false;
         if (c.name) |name| switch (c.match) {
             .once => {
                 counted = true;
                 if (try f.named(scope, name)) |list| {
-                    var i = list.first(false);
+                    var i = if (f.match_template) taken.groups.get(.{ .parent = scope, .name = name }) orelse 0 else list.first(false);
                     while (i < list.nodes.items.len) : (i += 1) {
                         if (c.max) |m| if (n >= m) break;
                         const d = list.nodes.items[i];
-                        if (!d.consumed and kindFits(d, false)) n += 1;
+                        if ((f.match_template or !d.consumed) and kindFits(d, false)) n += 1;
                     }
                 }
             },
@@ -974,7 +1048,13 @@ pub const Form = struct {
                 i = end + 1;
                 if (std.mem.eql(u8, inner, "*")) {
                     const list = (try f.named(cur, name)) orelse return 0;
-                    return list.nodes.items.len;
+                    // consumeData: a last `[*]` skips the groups bound already.
+                    if (f.match_template or i < r.len) return list.nodes.items.len;
+                    var n: usize = 0;
+                    for (list.nodes.items) |d| if (!d.consumed and kindFits(d, false)) {
+                        n += 1;
+                    };
+                    return n;
                 }
                 index = std.fmt.parseInt(usize, inner, 10) catch return null;
             }
@@ -985,13 +1065,22 @@ pub const Form = struct {
         return null;
     }
 
-    fn bindData(f: *Form, c: *const TNode, scope: *DNode, k: usize, value: bool) Error!?*DNode {
+    fn bindData(f: *Form, c: *const TNode, scope: *DNode, k: usize, value: bool, taken: *Taken) Error!?*DNode {
         const name = c.name orelse return null;
         const d = switch (c.match) {
             .none => return null,
-            .data_ref => (try f.resolveRef(c.ref orelse return null, scope, k)) orelse return null,
+            .data_ref => (try f.resolveRef(c.ref orelse return null, scope, k, !value and !f.match_template)) orelse return null,
             .global => (try f.bindGlobal(name, scope)) orelse return null,
-            .once => (try f.findOnce(name, scope, value)) orelse (try f.virtualChild(scope, name)) orelse return null,
+            .once => (try f.findOnce(name, scope, value, taken)) orelse blk: {
+                const made = (try f.describedPlace(scope, name, value)) orelse
+                    (try f.virtualChild(scope, name)) orelse return null;
+                // matchTemplate: the next namesake under this parent
+                // subform takes the node after it.
+                if (f.match_template and made.parent == scope) {
+                    try taken.map(value).put(f.a, .{ .parent = scope, .name = name }, made.rank + 1);
+                }
+                break :blk made;
+            },
         };
         // A subform does not bind to an attribute.
         if (!value and d.attr_owner != null) return null;
@@ -999,13 +1088,28 @@ pub const Form = struct {
         return d;
     }
 
-    /// The first unbound node `name` of the right kind in the scope, or
-    /// failing that in its parent and grandparent.
-    fn findOnce(f: *Form, name: []const u8, scope: *DNode, value: bool) !?*DNode {
+    /// consumeData: the first unbound node `name` of the right kind in
+    /// the scope, or failing that in its parent and grandparent.
+    /// matchTemplate: the next one in the scope for this parent subform
+    /// (`taken`), bound or not.
+    fn findOnce(f: *Form, name: []const u8, scope: *DNode, value: bool, taken: ?*Taken) !?*DNode {
+        if (f.match_template) if (taken) |tk| {
+            const list = (try f.named(scope, name)) orelse return null;
+            const gop = try tk.map(value).getOrPut(f.a, .{ .parent = scope, .name = name });
+            if (!gop.found_existing) gop.value_ptr.* = 0;
+            var i = gop.value_ptr.*;
+            while (i < list.nodes.items.len and !kindFits(list.nodes.items[i], value)) i += 1;
+            gop.value_ptr.* = @min(i + 1, list.nodes.items.len);
+            if (i >= list.nodes.items.len) return null;
+            const d = list.nodes.items[i];
+            d.consumed = true;
+            return d;
+        };
+        const levels: usize = if (f.match_template) 1 else 3;
         var s: ?*DNode = scope;
         var level: usize = 0;
         while (s) |sn| : (level += 1) {
-            if (level == 3) break;
+            if (level == levels) break;
             if (try f.named(sn, name)) |list| {
                 const i = list.first(value);
                 if (i < list.nodes.items.len) {
@@ -1016,6 +1120,23 @@ pub const Form = struct {
             }
             if (sn.is_data) break;
             s = sn.parent;
+        }
+        return null;
+    }
+
+    /// consumeData with a data description, when nothing matched: a new
+    /// data node where the description has one called `name` (of the
+    /// right kind) in the scope's parent or grandparent. null: in the
+    /// scope, as without a description.
+    fn describedPlace(f: *Form, scope: *DNode, name: []const u8, value: bool) Error!?*DNode {
+        if (f.match_template or f.desc_root == null) return null;
+        var s: *DNode = scope;
+        for (0..3) |level| {
+            if (try f.describe(s)) |dn| if (xfadd.child(dn, name)) |c| if (xfadd.describesGroup(c) != value) {
+                return if (level == 0) null else try f.virtualChild(s, name);
+            };
+            if (s.is_data) break;
+            s = s.parent orelse break;
         }
         return null;
     }
@@ -1043,8 +1164,10 @@ pub const Form = struct {
     }
 
     /// Resolve a `bind ref` data reference from `scope`; `k` stands for
-    /// `[*]` (the instance number). null for unsupported references.
-    fn resolveRef(f: *Form, ref: []const u8, scope: *DNode, k: usize) Error!?*DNode {
+    /// `[*]` (the instance number), or with `consume` a last `[*]` is the
+    /// first node not bound yet (a subform's, in consumeData). null for
+    /// unsupported references.
+    fn resolveRef(f: *Form, ref: []const u8, scope: *DNode, k: usize, consume: bool) Error!?*DNode {
         var r = std.mem.trim(u8, ref, " \t\r\n");
         var cur: *DNode = scope;
         const roots = [_]struct { []const u8, enum { record, data, scope } }{
@@ -1086,8 +1209,17 @@ pub const Form = struct {
             if (i < r.len and r[i] == '[') {
                 const end = std.mem.indexOfScalarPos(u8, r, i, ']') orelse return null;
                 const inner = std.mem.trim(u8, r[i + 1 .. end], " ");
-                index = if (std.mem.eql(u8, inner, "*")) k else std.fmt.parseInt(usize, inner, 10) catch return null;
+                const star = std.mem.eql(u8, inner, "*");
+                index = if (star) k else std.fmt.parseInt(usize, inner, 10) catch return null;
                 i = end + 1;
+                if (star and consume and i == r.len and !descendant) {
+                    const have: []const *DNode = if (try f.named(cur, name)) |list| list.nodes.items else &.{};
+                    index = have.len;
+                    for (have, 0..) |x, j| if (!x.consumed and kindFits(x, false)) {
+                        index = j;
+                        break;
+                    };
+                }
             }
             if (descendant) {
                 cur = (try f.findDescendant(cur, name)) orelse blk: {
@@ -1318,7 +1450,18 @@ pub const Form = struct {
     fn makeOne(f: *Form, d: *DNode) Error!void {
         const parent = d.parent.?;
         const el = try xml.createElement(f.a, d.name);
-        try parent.el.?.appendChildNs(f.a, el, try f.defaultNs(parent));
+        const ns = try f.defaultNs(parent);
+        const desc = try f.describe(d);
+        // In the namespace the data description gives it.
+        if (desc) |dn| if (!std.mem.eql(u8, dn.ns, ns)) {
+            try el.setAttr(f.a, "xmlns", dn.ns);
+            d.default_ns = dn.ns;
+        };
+        try parent.el.?.appendChildNs(f.a, el, d.default_ns orelse ns);
+        if (desc) |dn| {
+            try f.requireAttrs(el, dn);
+            if (xfadd.nullType(dn) == .exclude) try f.excludable.append(f.a, d);
+        }
         try f.fresh.put(f.a, el, {});
         if (!parent.grown) {
             parent.grown = true;
@@ -1356,8 +1499,87 @@ pub const Form = struct {
             }
             for (dn[di..]) |d| if (d.el) |e| if (present.contains(e)) out.appendAssumeCapacity(e);
             pel.children = out;
+            if (try f.describe(p)) |desc| if (xfadd.model(desc) != .unordered) try f.orderDescribed(pel, desc, &present);
         }
         f.grown.clearRetainingCapacity();
+    }
+
+    /// Move the new elements under `pel` (`fresh`) to their places in the
+    /// order of the data description: before the first older element the
+    /// description puts after them. Elements it does not describe stay
+    /// where binding put them.
+    fn orderDescribed(f: *Form, pel: *xml.Node, desc: *const xml.Node, fresh: *const std.AutoHashMapUnmanaged(*const xml.Node, void)) Error!void {
+        const Placed = struct { el: *xml.Node, rank: usize };
+        var news: std.ArrayList(Placed) = .empty;
+        for (pel.children.items) |c| if (fresh.contains(c)) {
+            try f.spend(1);
+            const r = xfadd.rank(desc, c.localName()) orelse continue;
+            try news.append(f.a, .{ .el = c, .rank = r });
+        };
+        if (news.items.len == 0) return;
+        std.sort.insertion(Placed, news.items, {}, struct {
+            fn lt(_: void, x: Placed, y: Placed) bool {
+                return x.rank < y.rank;
+            }
+        }.lt);
+        var moving: std.AutoHashMapUnmanaged(*const xml.Node, void) = .empty;
+        for (news.items) |x| try moving.put(f.a, x.el, {});
+        var out: std.ArrayList(*xml.Node) = .empty;
+        try out.ensureTotalCapacity(f.a, pel.children.items.len);
+        var next: usize = 0;
+        for (pel.children.items) |c| {
+            if (moving.contains(c)) continue;
+            if (c.kind == .element) if (xfadd.rank(desc, c.localName())) |r| {
+                while (next < news.items.len and news.items[next].rank < r) : (next += 1) out.appendAssumeCapacity(news.items[next].el);
+            };
+            out.appendAssumeCapacity(c);
+        }
+        for (news.items[next..]) |x| out.appendAssumeCapacity(x.el);
+        pel.children = out;
+    }
+
+    /// Give `el` the attributes description node `desc` requires
+    /// (dd:reqAttrs), empty, where it lacks them.
+    fn requireAttrs(f: *Form, el: *xml.Node, desc: *const xml.Node) Error!void {
+        var it = std.mem.tokenizeAny(u8, xfadd.reqAttrs(desc), " \t\r\n");
+        while (it.next()) |name| {
+            try f.spend(1);
+            if (el.attr(name) != null) continue;
+            if (std.mem.indexOfScalar(u8, name, ':')) |i| {
+                // A prefixed name: declare the prefix as the description does.
+                const pfx = name[0..i];
+                const ns = desc.lookupNamespace(pfx) orelse continue;
+                if (!std.mem.eql(u8, el.lookupNamespace(pfx) orelse "", ns)) {
+                    try el.setAttr(f.a, try std.mem.concat(f.a, u8, &.{ "xmlns:", pfx }), ns);
+                }
+            }
+            try el.setAttr(f.a, name, "");
+            f.changed = true;
+        }
+    }
+
+    /// Before saving: the attributes the data description requires on
+    /// data elements that lack them, and no element for new null values
+    /// it excludes.
+    fn applyDescription(f: *Form) Error!void {
+        for (f.excludable.items) |d| {
+            const el = d.el orelse continue;
+            if (d.removed or d.group or el.attrs.items.len > 0) continue;
+            if (el.children.items.len > 0) continue;
+            const pel = el.parent orelse continue;
+            pel.removeChild(el);
+            d.el = null;
+            f.changed = true;
+        }
+        f.excludable.clearRetainingCapacity();
+        if (!f.req_attrs) return;
+        var stack: std.ArrayList(*DNode) = .empty;
+        try stack.append(f.a, f.data);
+        while (stack.pop()) |d| {
+            try f.spend(1);
+            if (d.el) |el| if (!d.is_data) if (try f.describe(d)) |desc| try f.requireAttrs(el, desc);
+            for (d.children.items) |c| if (c.el != null and !c.removed) try stack.append(f.a, c);
+        }
     }
 
     /// The default namespace in scope at the element of `d`, which new
@@ -1458,11 +1680,17 @@ pub const Form = struct {
             return;
         }
         const existed = d.el != null;
+        const null_type: xfadd.NullType = if (try f.describe(d)) |dn| xfadd.nullType(dn) else .empty;
+        // A null value that the data description leaves out is not
+        // written into new data.
+        if (!existed and null_type == .exclude and v == .one and v.one.len == 0) return;
         const el = try f.materialize(d);
         switch (v) {
             .one => |s| {
-                if (existed and !el.hasElementChildren() and std.mem.eql(u8, try el.textContent(f.a), s)) return;
+                const was_nil = xfadd.isNil(el);
+                if (existed and !was_nil and !el.hasElementChildren() and std.mem.eql(u8, try el.textContent(f.a), s)) return;
                 try el.setText(f.a, s);
+                try f.setNil(el, s.len == 0 and null_type == .xsi);
             },
             .many => |list| {
                 el.children.clearRetainingCapacity();
@@ -1476,6 +1704,33 @@ pub const Form = struct {
                 }
             },
         }
+        f.changed = true;
+    }
+
+    /// Mark `el` null with xsi:nil="true", or take that mark away (a
+    /// value makes a node non-null).
+    fn setNil(f: *Form, el: *xml.Node, nil: bool) Error!void {
+        if (!nil) {
+            const name = xfadd.nilName(el) orelse return;
+            if (!xfadd.isNil(el)) return;
+            for (el.attrs.items, 0..) |at, i| if (std.mem.eql(u8, at.name, name)) {
+                _ = el.attrs.orderedRemove(i);
+                el.raw = null;
+                break;
+            };
+            f.changed = true;
+            return;
+        }
+        if (xfadd.isNil(el)) return;
+        if (xfadd.nilName(el)) |name| return el.setAttr(f.a, name, "true");
+        var pfx: []const u8 = "xsi";
+        if (el.lookupNamespace(pfx)) |ns| {
+            if (!std.mem.eql(u8, ns, xfadd.ns_xsi)) pfx = "xsi1";
+        }
+        if (!std.mem.eql(u8, el.lookupNamespace(pfx) orelse "", xfadd.ns_xsi)) {
+            try el.setAttr(f.a, try std.mem.concat(f.a, u8, &.{ "xmlns:", pfx }), xfadd.ns_xsi);
+        }
+        try el.setAttr(f.a, try std.mem.concat(f.a, u8, &.{ pfx, ":nil" }), "true");
         f.changed = true;
     }
 
@@ -1725,6 +1980,7 @@ pub const Form = struct {
         if (!f.changed) return;
         try f.keepInstances();
         try f.order();
+        try f.applyDescription();
         try f.markGroups();
         const da = f.doc.allocator();
         switch (f.src) {
@@ -1747,6 +2003,7 @@ pub const Form = struct {
     pub fn current(f: *Form, inst: *const Inst) ![]const []const u8 {
         if (inst.data) |d| if (d.attr_owner) |owner| return f.a.dupe([]const u8, &.{owner.attr(d.attr_name) orelse ""});
         if (inst.data) |d| if (d.el) |el| {
+            if (xfadd.isNil(el)) return f.a.dupe([]const u8, &.{""});
             var vals: std.ArrayList([]const u8) = .empty;
             if (el.hasElementChildren()) {
                 for (el.children.items) |c| if (c.is(null, "value")) try vals.append(f.a, try c.textContent(f.a));
@@ -2950,15 +3207,15 @@ test "dataRef paths" {
     const rec = (try f.virtualChild(data, "form1")).?;
     f.record = rec;
     const scope = (try f.virtualChild(rec, "P1")).?;
-    const x = (try f.resolveRef("$.a[2].b", scope, 0)).?;
+    const x = (try f.resolveRef("$.a[2].b", scope, 0, false)).?;
     try testing.expectEqualStrings("b", x.name);
     try testing.expectEqual(@as(usize, 3), scope.children.items.len);
-    try testing.expect((try f.resolveRef("$record.P1.a[2].b", scope, 0)).? == x);
-    try testing.expect((try f.resolveRef("$data.form1.P1", scope, 0)).? == scope);
-    try testing.expect((try f.resolveRef("$..b", rec, 0)).? == x);
-    try testing.expect((try f.resolveRef("a[*]", scope, 1)).? == scope.children.items[1]);
-    try testing.expectEqual(@as(?*DNode, null), try f.resolveRef("!data.x", scope, 0));
-    try testing.expectEqual(@as(?*DNode, null), try f.resolveRef("$.a[x]", scope, 0));
+    try testing.expect((try f.resolveRef("$record.P1.a[2].b", scope, 0, false)).? == x);
+    try testing.expect((try f.resolveRef("$data.form1.P1", scope, 0, false)).? == scope);
+    try testing.expect((try f.resolveRef("$..b", rec, 0, false)).? == x);
+    try testing.expect((try f.resolveRef("a[*]", scope, 1, false)).? == scope.children.items[1]);
+    try testing.expectEqual(@as(?*DNode, null), try f.resolveRef("!data.x", scope, 0, false));
+    try testing.expectEqual(@as(?*DNode, null), try f.resolveRef("$.a[x]", scope, 0, false));
 }
 
 /// The decoded packets of an /XFA array, as (name, bytes) pairs.
@@ -3337,4 +3594,150 @@ test "open: the scripts a viewer runs on opening, saved once" {
         seen = fld.value;
     };
     try testing.expectEqualStrings("hidden, readOnly, 3 choices, kept in the form state", seen);
+}
+
+/// The fields of a form as `name=value;`, with the SOM paths shortened by
+/// `cut` bytes.
+fn fieldList(doc: *Document, a: Allocator, cut: usize) ![]const u8 {
+    const info = (try formInfo(doc, a)).?;
+    var got: std.ArrayList(u8) = .empty;
+    for (info.fields) |fld| try got.print(a, "{s}={s};", .{ fld.name[@min(cut, fld.name.len)..], fld.value });
+    return got.items;
+}
+
+/// `a` keeps the XDP's bytes (the document's stream uses them).
+fn mergeDoc(gpa: Allocator, a: Allocator, mode: []const u8, body: []const u8, data: []const u8) !*Document {
+    const xdp = try std.mem.concat(a, u8, &.{
+        "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\"><template xmlns=\"http://www.xfa.org/schema/xfa-template/3.3/\"><subform name=\"root\" mergeMode=\"",
+        mode,
+        "\">",
+        body,
+        "</subform></template><xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data>",
+        data,
+        "</xfa:data></xfa:datasets></xdp:xdp>",
+    });
+    return testDoc(gpa, &.{.{ "", xdp }});
+}
+
+test "merge modes: consumeData and matchTemplate (XFA 3.3 example 4.63)" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sections =
+        \\<subform name="section"><occur min="0" max="-1"/><bind match="dataRef" ref="$.section[*]"/><field name="item"/></subform>
+        \\<subform name="section"><occur min="0" max="-1"/><bind match="dataRef" ref="$.section[*]"/><field name="item"/></subform>
+    ;
+    const data = "<root><section><item>item1</item></section><section><item>item2</item></section></root>";
+    {
+        // consumeData: the first subform takes both sections; the second
+        // finds them bound already and has no instance.
+        const doc = try mergeDoc(gpa, a, "consumeData", sections, data);
+        defer doc.deinit();
+        try testing.expectEqualStrings("section[0].item[0]=item1;section[1].item[0]=item2;", try fieldList(doc, a, "root[0].".len));
+    }
+    {
+        // matchTemplate: each subform binds both.
+        const doc = try mergeDoc(gpa, a, "matchTemplate", sections, data);
+        defer doc.deinit();
+        try testing.expectEqualStrings("section[0].item[0]=item1;section[1].item[0]=item2;section[2].item[0]=item1;section[3].item[0]=item2;", try fieldList(doc, a, "root[0].".len));
+    }
+    const shared =
+        \\<subform><field name="Name"/></subform><subform><field name="Name"/></subform>
+        \\<field name="Twice"/><field name="Twice"/>
+        \\<subform name="Addr"><field name="City"/></subform><field name="City"/>
+    ;
+    const people = "<root><Name>Ann</Name><Twice>1</Twice><Twice>2</Twice><Addr/><City>Top</City></root>";
+    {
+        // consumeData: each data value binds once; Addr.City scope-matches
+        // the City one level up.
+        const doc = try mergeDoc(gpa, a, "consumeData", shared, people);
+        defer doc.deinit();
+        try testing.expectEqualStrings("#subform[0].Name[0]=Ann;#subform[1].Name[0]=;Twice[0]=1;Twice[1]=2;Addr[0].City[0]=Top;City[0]=;", try fieldList(doc, a, "root[0].".len));
+    }
+    {
+        // matchTemplate: fields under different subforms share Name; under
+        // one subform each Twice has its own; only direct matches.
+        const doc = try mergeDoc(gpa, a, "matchTemplate", shared, people);
+        defer doc.deinit();
+        try testing.expectEqualStrings("#subform[0].Name[0]=Ann;#subform[1].Name[0]=Ann;Twice[0]=1;Twice[1]=2;Addr[0].City[0]=;City[0]=Top;", try fieldList(doc, a, "root[0].".len));
+        // A value written through one updates both.
+        _ = try fill(doc, gpa, &.{.{ .value = .{ .name = "root.#subform[1].Name", .value = "Bea" } }}, .{});
+        try testing.expectEqualStrings("#subform[0].Name[0]=Bea;#subform[1].Name[0]=Bea;Twice[0]=1;Twice[1]=2;Addr[0].City[0]=;City[0]=Top;", try fieldList(doc, a, "root[0].".len));
+        const out = try exportXml(doc, gpa, false);
+        defer gpa.free(out);
+        try testing.expect(std.mem.indexOf(u8, out, "<root><Name>Bea</Name><Twice>1</Twice><Twice>2</Twice><Addr/><City>Top</City></root>") != null);
+    }
+}
+
+test "data description: placing, namespace, order, required attributes, nulls" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const doc = try testDoc(gpa, &.{.{
+        "",
+        \\<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+        \\<subform name="order">
+        \\ <field name="orderid"/>
+        \\ <subform name="customer"><field name="lastname"/><field name="phone"/><field name="email"/></subform>
+        \\ <field name="note"/><field name="memo"/><field name="extra"/><field name="old"/>
+        \\</subform></template>
+        \\<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+        \\<dd:dataDescription xmlns:dd="http://ns.adobe.com/data-description/" name="order">
+        \\ <order>
+        \\  <orderid/>
+        \\  <phone/>
+        \\  <customer dd:reqAttrs="custid"><lastname/><email xmlns="urn:mail"/></customer>
+        \\  <note dd:nullType="xsi"/>
+        \\  <memo dd:nullType="exclude"/>
+        \\  <old/>
+        \\ </order>
+        \\</dd:dataDescription>
+        \\<xfa:data><order xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><customer><lastname>Coyote</lastname></customer><old xsi:nil="true">kept</old></order></xfa:data>
+        \\</xfa:datasets></xdp:xdp>
+    }});
+    defer doc.deinit();
+    // xsi:nil="true" makes a value null, whatever the element holds.
+    try testing.expectEqualStrings("orderid[0]=;customer[0].lastname[0]=Coyote;customer[0].phone[0]=;customer[0].email[0]=;note[0]=;memo[0]=;extra[0]=;old[0]=;", try fieldList(doc, a, "order[0].".len));
+    _ = try fill(doc, gpa, &.{
+        .{ .value = .{ .name = "order.orderid", .value = "A1" } },
+        .{ .value = .{ .name = "order.customer.phone", .value = "555" } },
+        .{ .value = .{ .name = "order.customer.email", .value = "w@e" } },
+        .{ .value = .{ .name = "order.note", .value = "x" } },
+        .{ .value = .{ .name = "order.memo", .value = "y" } },
+        .{ .value = .{ .name = "order.extra", .value = "z" } },
+        .{ .value = .{ .name = "order.old", .value = "new" } },
+    }, .{});
+    _ = try fill(doc, gpa, &.{
+        .{ .value = .{ .name = "order.note", .value = "" } },
+    }, .{});
+    const out = try exportXml(doc, gpa, false);
+    defer gpa.free(out);
+    // phone goes where the description has it (the order, not the
+    // customer); new elements take the description's order; custid is
+    // required; email is in the description's namespace; note is null
+    // as xsi:nil; old is no longer null; extra, undescribed, goes last.
+    const want =
+        \\<order xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"><orderid>A1</orderid><phone>555</phone><customer custid=""><lastname>Coyote</lastname><email xmlns="urn:mail">w@e</email></customer><note xsi:nil="true"/><memo>y</memo><old>new</old><extra>z</extra></order>
+    ;
+    if (std.mem.indexOf(u8, out, want) == null) {
+        std.debug.print("{s}\n", .{out});
+        return error.TestUnexpectedResult;
+    }
+    // A null value the description excludes is not written.
+    const doc2 = try testDoc(gpa, &.{.{
+        "",
+        \\<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+        \\<subform name="order"><field name="memo"/><field name="other"/></subform></template>
+        \\<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+        \\<dd:dataDescription xmlns:dd="http://ns.adobe.com/data-description/" name="order" dd:nullType="exclude"><order><memo/><other/></order></dd:dataDescription>
+        \\<xfa:data><order><other>o</other></order></xfa:data>
+        \\</xfa:datasets></xdp:xdp>
+    }});
+    defer doc2.deinit();
+    _ = try fill(doc2, gpa, &.{ .{ .value = .{ .name = "order.memo", .value = "" } }, .{ .value = .{ .name = "order.other", .value = "" } } }, .{});
+    const out2 = try exportXml(doc2, gpa, false);
+    defer gpa.free(out2);
+    try testing.expect(std.mem.indexOf(u8, out2, "<order><other></other></order>") != null or std.mem.indexOf(u8, out2, "<order><other/></order>") != null);
 }

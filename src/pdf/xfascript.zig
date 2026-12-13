@@ -30,6 +30,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const xml = @import("xml.zig");
+const xfadd = @import("xfadd.zig");
 const xfa = @import("xfa.zig");
 const sandbox = @import("sandbox.zig");
 const formcalc = @import("formcalc.zig");
@@ -3295,6 +3296,7 @@ fn isGroup(d: *const xfa.DNode) bool {
 fn dataText(a: Allocator, d: *const xfa.DNode) ![]const u8 {
     if (d.attr_owner) |owner| return owner.attr(d.attr_name) orelse "";
     const el = d.el orelse return "";
+    if (xfadd.isNil(el)) return "";
     return el.textContent(a);
 }
 
