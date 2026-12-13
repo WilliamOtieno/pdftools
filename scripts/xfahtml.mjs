@@ -9,6 +9,7 @@
 import { readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, resolve } from 'node:path';
+import './pdfjs_node.mjs';
 
 const dir = resolve(dirname(fileURLToPath(import.meta.url)), '../src/server/assets/pdfjs');
 if (Number(process.versions.node.split('.')[0]) < 22) {
