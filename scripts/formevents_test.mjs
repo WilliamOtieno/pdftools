@@ -10,7 +10,7 @@ import { dirname, resolve } from 'node:path';
 
 const dir = resolve(dirname(fileURLToPath(import.meta.url)), '../src/server/assets/js');
 const fe = await import(pathToFileURL(`${dir}/formevents.js`).href);
-const { textChange, rebase, Keystrokes, Timers, answerDialogs, FormEvents, MAX_TIMERS, MIN_INTERVAL } = fe;
+const { textChange, rebase, Keystrokes, Selections, selection, select, sameSelection, pickedItem, Timers, answerDialogs, FormEvents, stepStatus, MAX_TIMERS, MIN_INTERVAL } = fe;
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
@@ -141,10 +141,12 @@ test('dialogs: the alerts before a question are shown, then it is asked', async 
     prompt: async (d) => (shown.push(d.message), 'Ada'),
   };
   assert.equal(await answerDialogs({ dialogs: [] }, [], ui), null);
-  const a = await answerDialogs({ dialogs: [{ kind: 'alert', message: 'hi', buttons: 0 }], ask: { kind: 'response', message: 'name?' } }, [], ui);
-  assert.deepEqual(a, [1, 'Ada']);
-  const b = await answerDialogs({ dialogs: [], ask: { kind: 'alert', message: 'sure?', buttons: 2 } }, a, ui);
-  assert.deepEqual(b, [1, 'Ada', 4]);
+  const hi = { kind: 'alert', message: 'hi', buttons: 0 };
+  const a = await answerDialogs({ dialogs: [hi], ask: { kind: 'response', message: 'name?' } }, [], ui);
+  assert.deepEqual(a, { answers: ['Ada'], shown: 1 }, 'an alert with only OK takes no answer');
+  // The run is made again from the start: the alert shown is not shown again.
+  const b = await answerDialogs({ dialogs: [hi], ask: { kind: 'alert', message: 'sure?', buttons: 2 } }, a.answers, ui, a.shown);
+  assert.deepEqual(b, { answers: ['Ada', 4], shown: 1 });
   assert.deepEqual(shown, ['hi', 'name?', 'sure?']);
 });
 
@@ -205,16 +207,18 @@ test('events: open, the page events, and a question answered and sent again', as
 });
 
 test('events: a click whose script asks is sent again with the answers', async () => {
+  const welcome = { kind: 'alert', message: 'Welcome', buttons: 0 };
   const { fe, app, calls, answers } = editor([
-    { script: { dialogs: [], ask: { kind: 'response', message: 'Name?' } } },
-    { script: { dialogs: [], ask: { kind: 'alert', message: 'Sure?', buttons: 2 } } },
-    { changed: true, info: { version: 5 }, script: { focus: 'name', page: 0 } },
+    { script: { dialogs: [welcome], ask: { kind: 'response', message: 'Name?' } } },
+    { script: { dialogs: [welcome], ask: { kind: 'alert', message: 'Sure?', buttons: 2 } } },
+    { changed: true, info: { version: 5 }, script: { dialogs: [welcome, { kind: 'alert', message: 'Done', buttons: 0 }], focus: 'name', page: 0 } },
   ]);
   fe.docId = 'd1';
   const reply = await fe.fire('MouseUp', { field: 'hello', page: 0, index: 7 });
   await app.chain;
   assert.equal(reply.info.version, 5);
-  assert.deepEqual(answers, ['prompt', 'alert']);
+  // Welcome once, the two questions, then Done.
+  assert.deepEqual(answers, ['alert', 'prompt', 'alert', 'alert']);
   assert.deepEqual(calls.map((c) => c.answers), [[], ['Ada'], ['Ada', 4]]);
   assert.deepEqual(calls[0], { event: 'MouseUp', field: 'hello', page: 0, index: 7, answers: [] });
   assert.equal(app.tools.focused, 'name');
@@ -388,6 +392,155 @@ test('keystrokes check the value of a formatted field, not its text', async () =
   assert.equal(input.value, '$2.50');
 });
 
+test('combo and list boxes: a selection is a keystroke with the export value; a refused one goes back', async () => {
+  const sent = [];
+  const sel = new Selections(async (k) => (sent.push(k), { rc: k.change !== 'Green' }), 'R');
+  const select = { value: 'G', options: [{ value: 'R', text: 'Red' }, { value: 'G', text: 'Green' }, { value: 'B', text: 'Blue' }] };
+  await sel.changed(select);
+  assert.equal(select.value, 'R', 'refused: the selection goes back');
+  assert.deepEqual(sent[0], { value: 'Red', change: 'Green', changeEx: 'G', selStart: 0, selEnd: 3 });
+  select.value = 'B';
+  await sel.changed(select);
+  assert.equal(select.value, 'B');
+  assert.equal(sel.accepted, 'B');
+  assert.deepEqual(sent[1], { value: 'Red', change: 'Blue', changeEx: 'B', selStart: 0, selEnd: 3 });
+
+  // Bound: the input event (before change, which fills the field after idle).
+  const { fe, app, calls } = editor([{ event: { rc: false } }]);
+  fe.docId = 'd1';
+  const on = {};
+  const list = { tagName: 'SELECT', value: 'R', options: select.options, addEventListener: (t, f) => (on[t] = f) };
+  fe.bind(list, { field: 'color', page: 1, index: 6, kind: 'list', events: ['K'] });
+  list.value = 'G';
+  on.input();
+  await fe.idle(list);
+  await app.chain;
+  assert.equal(list.value, 'R');
+  assert.deepEqual(calls[0], { event: 'Keystroke', field: 'color', page: 1, index: 6, value: 'Red', change: 'Green', changeEx: 'G', selStart: 0, selEnd: 3, answers: [] });
+});
+
+/** A <select multiple> of `items` ([export, text]), `on` the values selected. */
+function multiList(items, on) {
+  const options = items.map(([value, text]) => ({ value, text, selected: on.includes(value) }));
+  return { tagName: 'SELECT', multiple: true, options, listeners: {}, addEventListener(t, f) {
+    this.listeners[t] = f;
+  } };
+}
+
+test('a list box that takes several items: the selection is an array, sent as arrays of texts and export values', async () => {
+  const items = [['ch', 'Cheese'], ['ol', 'Olives'], ['pe', 'Peppers'], ['an', 'Anchovies']];
+  const list = multiList(items, ['ch']);
+  assert.deepEqual(selection(list), ['ch']);
+  assert.equal(selection({ multiple: false, value: 'x' }), 'x');
+  assert.ok(sameSelection(['a', 'b'], ['a', 'b']));
+  assert.ok(!sameSelection(['a', 'b'], ['a']));
+  assert.ok(!sameSelection(['a'], 'a'));
+  assert.ok(sameSelection('a', 'a'));
+
+  const sent = [];
+  const sel = new Selections(async (k) => (sent.push(k), { rc: k.changeEx.length <= 3 }), selection(list));
+  // Ctrl/Cmd-click adds Olives.
+  list.options[1].selected = true;
+  await sel.changed(list);
+  assert.deepEqual(sent[0], { value: ['Cheese'], change: ['Cheese', 'Olives'], changeEx: ['ch', 'ol'], selStart: 0, selEnd: 0 });
+  assert.deepEqual(sel.accepted, ['ch', 'ol']);
+  // Shift-click selects the range to Anchovies: four items, refused; the selection goes back.
+  for (const o of list.options) o.selected = true;
+  await sel.changed(list);
+  assert.deepEqual(sent[1].changeEx, ['ch', 'ol', 'pe', 'an']);
+  assert.deepEqual(selection(list), ['ch', 'ol'], 'refused: the selection goes back');
+  // All deselected: an empty array.
+  select(list, []);
+  await sel.changed(list);
+  assert.deepEqual(sent[2], { value: ['Cheese', 'Olives'], change: [], changeEx: [], selStart: 0, selEnd: 0 });
+  // select takes a single value too.
+  select(list, 'pe');
+  assert.deepEqual(selection(list), ['pe']);
+
+  // Bound: the input event sends the event with arrays.
+  const { fe, app, calls } = editor([{ event: { rc: true } }]);
+  fe.docId = 'd1';
+  const bound = multiList(items, []);
+  fe.bind(bound, { field: 'toppings', page: 1, index: 8, kind: 'list', events: ['K'] });
+  bound.options[0].selected = true;
+  bound.options[2].selected = true;
+  bound.listeners.input();
+  await fe.idle(bound);
+  await app.chain;
+  assert.deepEqual(calls[0], { event: 'Keystroke', field: 'toppings', page: 1, index: 8, value: [], change: ['Cheese', 'Peppers'], changeEx: ['ch', 'pe'], selStart: 0, selEnd: 0, answers: [] });
+});
+
+test('an editable combo box: typing is checked as typed; an item picked from its list is one keystroke', async () => {
+  const options = [{ value: 'Small', dataset: { export: 'S' } }, { value: 'Large', dataset: { export: 'L' } }];
+  const input = new FakeInput('Sm');
+  input.list = { options };
+  assert.equal(pickedItem(input, { inputType: 'insertText' }), null, 'typed');
+  input.value = 'Large';
+  assert.deepEqual(pickedItem(input, { inputType: 'insertReplacementText' }), { change: 'Large', changeEx: 'L' });
+  input.value = 'Lar';
+  assert.equal(pickedItem(input, {}), null, 'no such item');
+
+  const { fe, app, calls } = editor([{ event: { rc: true, value: 'Sma', selStart: 3, selEnd: 3 } }, { event: { rc: true, value: 'Large', selStart: 5, selEnd: 5 } }]);
+  fe.docId = 'd1';
+  const combo = new FakeInput('Sm');
+  combo.list = { options };
+  fe.bind(combo, { field: 'size', page: 1, index: 5, kind: 'combo', events: ['K'] });
+  combo.value = 'Sma';
+  combo.emit('input');
+  await fe.idle(combo);
+  combo.value = 'Large';
+  for (const f of combo.on.input) f({ inputType: 'insertReplacementText' });
+  await fe.idle(combo);
+  await app.chain;
+  assert.deepEqual(calls.map(({ value, change, changeEx, selStart, selEnd }) => ({ value, change, changeEx, selStart, selEnd })), [
+    { value: 'Sm', change: 'a', changeEx: undefined, selStart: 2, selEnd: 2 },
+    { value: 'Sma', change: 'Large', changeEx: 'L', selStart: 0, selEnd: 3 },
+  ]);
+  assert.equal(combo.value, 'Large');
+});
+
+test('print: WillPrint and DidPrint when the document has them; what WillPrint changes is in before printing', async () => {
+  const { fe, calls, loads } = editor([{ changed: true, info: { version: 4 } }], { formScripts: { open: true, actions: ['WP', 'DP'] } });
+  fe.docId = 'd1';
+  await fe.docEvent('WillPrint');
+  assert.deepEqual(loads, [4], 'the document WillPrint changed is the one printed');
+  await fe.docEvent('DidPrint');
+  await fe.docEvent('WillSave');
+  assert.deepEqual(calls.map((c) => c.event), ['WillPrint', 'DidPrint']);
+});
+
+test('undo and redo: the status line says when the scripts\' state of the step was not kept', () => {
+  assert.equal(stepStatus('Undid', 'Fill form', []), 'Undid: Fill form');
+  assert.equal(stepStatus('Redid', null, undefined), 'Redid: edit');
+  const note = "the form scripts' state of this step was dropped to keep their memory within --script-memory: their variables and timers were left as they are";
+  assert.equal(stepStatus('Undid', 'Form scripts', [note]), `Undid: Form scripts (${note})`);
+});
+
+test('undo and redo: the timers follow the revision', () => {
+  const { fe, clock } = editor([]);
+  fe.docId = 'd1';
+  fe.timers.set([{ id: 1, ms: 1000, repeat: true }]);
+  assert.equal(clock.live.size, 1);
+  fe.moved({ id: 'd1', script: { timers: [], cleared: [1] } });
+  assert.equal(clock.live.size, 0, 'undo: the timer set since is cleared');
+  fe.moved({ id: 'd1', script: { timers: [{ id: 1, ms: 1000, repeat: true }], cleared: [] } });
+  assert.equal(clock.live.size, 1, 'redo: set again');
+  fe.moved({ id: 'd2', script: { cleared: [1] } });
+  assert.equal(clock.live.size, 1, 'another document');
+  fe.moved({ id: 'd1' });
+  assert.equal(clock.live.size, 1, 'nothing changed');
+});
+
+test('the notes of a reply go to the status line: scripts loaded again after they were unloaded', async () => {
+  const note = "the form's scripts were unloaded to save memory for other documents, and loaded again (their variables kept)";
+  const { fe, app } = editor([{ notes: [note] }]);
+  const shown = [];
+  app.status = (m) => shown.push(m);
+  fe.docId = 'd1';
+  await fe.fire('MouseUp', { field: 'count' });
+  assert.deepEqual(shown, [note]);
+});
+
 // Fill form's inputs (tools.js): what a page rebuild keeps of the input
 // that has the focus.
 const { Tools } = await import(pathToFileURL(`${dir}/tools.js`).href);
@@ -440,5 +593,48 @@ test('a rebuild keeps typed text in the focused input, not text the field alread
     assert.deepEqual(filled, [{ Name: 'ab' }]);
   } finally {
     globalThis.document = saved;
+  }
+});
+
+// Printing (viewerevents.js): an AcroForm's WillPrint and DidPrint, and an
+// XFA form's prePrint (which may cancel) and postPrint, around the print.
+const { onViewerEvent, printWithEvents } = await import(pathToFileURL(`${dir}/viewerevents.js`).href);
+
+test('printing runs the form scripts around it, and an XFA prePrint can cancel it', async () => {
+  const seen = [];
+  let cancel = false;
+  const off = onViewerEvent(async (name) => {
+    seen.push(name);
+    if (name === 'willPrint' && cancel) return { cancel: true };
+  });
+  try {
+    const steps = {
+      docEvent: async (name) => seen.push(name),
+      ready: async () => true,
+      print: async () => seen.push('print'),
+    };
+    assert.equal(await printWithEvents({ id: 'd1' }, steps), 'printed');
+    assert.deepEqual(seen, ['WillPrint', 'willPrint', 'print', 'DidPrint', 'didPrint']);
+
+    seen.length = 0;
+    cancel = true;
+    assert.equal(await printWithEvents({ id: 'd1' }, steps), 'cancelled');
+    assert.deepEqual(seen, ['WillPrint', 'willPrint'], 'nothing printed, no DidPrint');
+
+    seen.length = 0;
+    cancel = false;
+    assert.equal(await printWithEvents({ id: 'd1' }, { ...steps, ready: async () => false }), 'gone');
+    assert.deepEqual(seen, ['WillPrint', 'willPrint']);
+  } finally {
+    off();
+  }
+});
+
+test('every editor script parses: one syntax error keeps the editor from loading', async () => {
+  const { readdirSync } = await import('node:fs');
+  const { spawnSync } = await import('node:child_process');
+  for (const f of readdirSync(dir).filter((n) => n.endsWith('.js'))) {
+    const r = spawnSync(process.execPath, ['--check', `${dir}/${f}`], { encoding: 'utf8' });
+    assert.equal(r.status, 0, `${f}: ${r.stderr}`);
   }
 });

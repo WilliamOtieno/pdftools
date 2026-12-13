@@ -941,3 +941,16 @@ body.picking-box .overlay { pointer-events: auto; cursor: crosshair; touch-actio
 .sig-preview { background: var(--paper); font-size: 54px; padding: 24px 12px; border: 1px solid var(--border); border-radius: 8px; min-height: 120px; overflow: hidden; white-space: nowrap; }
 .sig-upload-preview { background: var(--paper); display: block; max-width: 100%; max-height: 180px; margin: 12px 0; }
 .text-view { font-family: ui-monospace, Menlo, monospace; font-size: 12px; white-space: pre; }
+
+/* Printing (viewer.js printDocument): only the pages drawn for it, each
+   fitted to a sheet. */
+#print-pages { display: none; }
+@media print {
+  @page { margin: 0; }
+  body > :not(#print-pages) { display: none !important; }
+  html, body { display: block !important; height: auto !important; overflow: visible !important; background: #fff; }
+  #print-pages { display: block; }
+  .print-page { height: 100vh; display: flex; align-items: center; justify-content: center; break-after: page; overflow: hidden; }
+  .print-page:last-child { break-after: auto; }
+  .print-page img { max-width: 100%; max-height: 100%; }
+}

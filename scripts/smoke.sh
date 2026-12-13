@@ -747,6 +747,36 @@ grep -q '^FieldValue: tick 1$' <<< "$(event_fields)" || fail "serve events: the 
 event '{"event":"WillSave"}' > /dev/null
 grep -q '^FieldValue: Saved on ' <<< "$(event_fields)" || fail "serve events: WillSave did not run"
 grep -q '"message":"Saved as events.pdf (/events.pdf)."' <<< "$(event '{"event":"DidSave"}')" || fail "serve events: DidSave alert"
+# Printing (More > Print in the editor): the WillPrint and DidPrint scripts.
+grep -q '"formScripts":{"open":true,"actions":\["WS","DS","WP","DP"\]}' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve events: no print actions in the info"
+event '{"event":"WillPrint"}' > /dev/null
+grep -q '^FieldValue: Print 1 started$' <<< "$(event_fields)" || fail "serve events: WillPrint did not run"
+event '{"event":"DidPrint"}' > /dev/null
+grep -q '^FieldValue: Printed 1 time(s)$' <<< "$(event_fields)" || fail "serve events: DidPrint did not run"
+# Combo and list boxes: keystrokes typed, and items picked from the list
+# (their export value is event.changeEx); the commit validates and formats.
+grep -q '"event":{"rc":false' <<< "$(event '{"event":"Keystroke","field":"size","value":"Sm","change":"1","selStart":2,"selEnd":2}')" || fail "serve events: a digit typed into the combo box was taken"
+resp=$(event '{"event":"Keystroke","field":"color","value":"","change":"Green","changeEx":"G","selStart":0,"selEnd":0}')
+grep -q '"event":{"rc":false' <<< "$resp" || fail "serve events: the list box took Green"
+grep -q '"message":"Green is sold out."' <<< "$resp" || fail "serve events: no alert for Green"
+event '{"event":"Keystroke","field":"color","value":"","change":"Blue","changeEx":"B","selStart":0,"selEnd":0}' > /dev/null
+grep -q '^FieldValue: Colour picked: Blue (B)$' <<< "$(event_fields)" || fail "serve events: the item picked was not seen with its export value"
+resp=$(curl -sf -H "$json" -d '{"op":"fill","values":{"size":"Huge"}}' "$url/api/docs/$id/ops")
+grep -q "size: 'Huge' was rejected by its validate script" <<< "$resp" || fail "serve fill: the combo box's validate script did not run"
+grep -qF '"size":"Size: Medium"' <<< "$(curl -sf -H "$json" -d '{"op":"fill","values":{"size":"Medium"}}' "$url/api/docs/$id/ops")" || fail "serve fill: the combo box's format script did not run"
+# A list box that takes several items: the selection is an array, in the
+# events (texts and export values) and in the fill (/V an array, /I).
+resp=$(event '{"event":"Keystroke","field":"toppings","value":["Cheese"],"change":["Cheese","Olives","Peppers","Anchovies"],"changeEx":["ch","ol","pe","an"]}')
+grep -q '"event":{"rc":false' <<< "$resp" || fail "serve events: the list box took four items"
+grep -q '"message":"Three toppings at most."' <<< "$resp" || fail "serve events: no alert for four items"
+event '{"event":"Keystroke","field":"toppings","value":["Cheese"],"change":["Cheese","Olives"],"changeEx":["ch","ol"]}' > /dev/null
+grep -q '^FieldValue: Toppings: Cheese,Olives$' <<< "$(event_fields)" || fail "serve events: the items selected were not seen as an array"
+resp=$(curl -sf -H "$json" -d '{"op":"fill","values":{"toppings":["ch","an"]}}' "$url/api/docs/$id/ops")
+grep -q "toppings: 'ch,an' was rejected by its validate script" <<< "$resp" || fail "serve fill: the list box's validate script did not see the array"
+resp=$(curl -sf -H "$json" -d '{"op":"fill","values":{"toppings":["ch","ol"]}}' "$url/api/docs/$id/ops")
+grep -q '"name":"toppings","kind":"list","flags":2097152,"value":"ch","values":\["ch","ol"\]' <<< "$resp" || fail "serve fill: the list box's items were not set"
+[ "$(event_fields | grep -A3 '^FieldName: toppings$' | grep -cE '^FieldValue: (ch|ol)$')" = 2 ] || fail "serve fill: /V of the list box is not the array"
+expect "serve events: an object as the change" 400 "$(status -H "$json" -d '{"event":"Keystroke","field":"toppings","change":{"a":1}}' "$url/api/docs/$id/events")"
 expect "serve events: unknown field" 404 "$(status -H "$json" -d '{"event":"Focus","field":"nope"}' "$url/api/docs/$id/events")"
 expect "serve events: unknown event" 400 "$(status -H "$json" -d '{"event":"Nope"}' "$url/api/docs/$id/events")"
 resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"interactive":true}' "$url/api/docs/$id/ops")
@@ -764,6 +794,33 @@ curl -sf -H "$json" -d '{"event":"Focus","field":"form1[0].Page1[0].Other[0]"}' 
 curl -sf "$url/api/docs/$hid/pdf" -o "$out/hybrid_focus2.pdf"
 grep -q '^FieldValue: acro focus Other$' <<< "$("$bin" fields "$out/hybrid_focus2.pdf" | tr -d '\r')" || fail "serve events: a hybrid widget's own action did not run"
 echo "ok   serve hybrid widget actions"
+# Undo takes the scripts' variables and timers back with the document.
+id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+event '{"event":"Open"}' > /dev/null
+event '{"event":"MouseUp","field":"count"}' > /dev/null
+curl -sf -H "$json" -d '{"op":"fill","values":{"name":"Ann"}}' "$url/api/docs/$id/ops" > /dev/null
+event '{"event":"MouseUp","field":"count"}' > /dev/null
+grep -q '^FieldValue: clicked 2 time(s)$' <<< "$(event_fields)" || fail "serve events: the counter did not count"
+curl -sf -X POST "$url/api/docs/$id/undo" > /dev/null
+grep -q '^FieldValue: clicked 1 time(s)$' <<< "$(event_fields)" || fail "serve undo: the counter's field was not undone"
+event '{"event":"MouseUp","field":"count"}' > /dev/null
+grep -q '^FieldValue: clicked 2 time(s)$' <<< "$(event_fields)" || fail "serve undo: the scripts' variable was not taken back"
+grep -q '"timers":\[{"id":1,"ms":1000,"repeat":true}\]' <<< "$(event '{"event":"MouseUp","field":"clock"}')" || fail "serve events: no timer"
+grep -q '"script":{"dialogs":\[\],"timers":\[\],"cleared":\[1\]}' <<< "$(curl -sf -X POST "$url/api/docs/$id/undo")" || fail "serve undo: the timer set since was not cleared"
+grep -q '"script":{"dialogs":\[\],"timers":\[{"id":1,"ms":1000,"repeat":true}\],"cleared":\[\]}' <<< "$(curl -sf -X POST "$url/api/docs/$id/redo")" || fail "serve redo: the timer was not set again"
+# ... and their functions: one defined again is the first again.
+curl -sf -H "$json" -d '{"op":"fill","values":{"name":"Bob"}}' "$url/api/docs/$id/ops" > /dev/null
+event '{"event":"MouseUp","field":"shout"}' > /dev/null
+grep -q '^FieldValue: CLICKED 2 TIMES$' <<< "$(event_fields)" || fail "serve events: the function was not defined again"
+curl -sf -X POST "$url/api/docs/$id/undo" > /dev/null
+event '{"event":"MouseUp","field":"count"}' > /dev/null
+grep -q '^FieldValue: clicked 3 time(s)$' <<< "$(event_fields)" || fail "serve undo: the function defined again was not put back"
+# A first event that is not Open: the document's scripts run before it, and
+# the answers are the event's.
+id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+resp=$(event '{"event":"MouseUp","field":"hello","answers":["Ada",4]}')
+grep -q '"dialogs":\[{"kind":"alert","message":"This form runs its scripts in the editor.","title":"Welcome"' <<< "$resp" || fail "serve events: no welcome alert before the first event"
+grep -q '^FieldValue: Ada$' <<< "$(event_fields)" || fail "serve events: the answers of a first event were not used"
 printf '{"price": "1234.5"}' > "$out/price.json"
 "$bin" fill "$acro_events" "$out/price.json" -o "$out/events_price.pdf" 2> /dev/null
 id=$(curl -sf --data-binary "@$out/events_price.pdf" "$url/api/docs?name=price.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -827,5 +884,39 @@ if command -v node > /dev/null; then
 	fi
 fi
 echo "ok   serve XFA fragments"
+# The memory of all documents' scripts (--script-memory, MB): past it, the
+# scripts of the document used least recently are unloaded, and loaded
+# again with their variables when it needs them; its reply says so.
+"$bin" serve --port 0 --quiet --script-memory 1 > "$out/serve2.log" 2>&1 &
+server2=$!
+trap 'kill $server $server2 2>/dev/null || true' EXIT
+url2=
+for _ in $(seq 1 100); do
+	url2=$(sed -n 's|.*running at \(http://[^ ]*\)/$|\1|p' "$out/serve2.log")
+	[ -n "$url2" ] && curl -sf "$url2/api/version" > /dev/null && break
+	sleep 0.1
+done
+[ -n "$url2" ] || fail "serve --script-memory: did not start"
+up2() { curl -sf --data-binary "@$acro_events" "$url2/api/docs?name=$1" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'; }
+event2() { curl -sf -H "$json" -d "$2" "$url2/api/docs/$1/events"; }
+a=$(up2 a.pdf)
+b=$(up2 b.pdf)
+event2 "$a" '{"event":"Open"}' > /dev/null
+event2 "$a" '{"event":"MouseUp","field":"count"}' > /dev/null
+event2 "$b" '{"event":"Open"}' > /dev/null
+resp=$(event2 "$a" '{"event":"MouseUp","field":"count"}')
+grep -q "unloaded to save memory" <<< "$resp" || fail "serve --script-memory: no note of the scripts loaded again"
+curl -sf "$url2/api/docs/$a/pdf" -o "$out/served_a.pdf"
+grep -q '^FieldValue: clicked 2 time(s)$' <<< "$("$bin" fields "$out/served_a.pdf" | tr -d '\r')" || fail "serve --script-memory: the variables were not kept"
+if grep -q "unloaded to save memory" <<< "$(event2 "$a" '{"event":"MouseUp","field":"count"}')"; then fail "serve --script-memory: unloaded while in use"; fi
+# The states undo keeps count too: the oldest are dropped first (here when
+# the other document's scripts are loaded again), and undo says so.
+curl -sf -H "$json" -d '{"op":"fill","values":{"name":"Ann"}}' "$url2/api/docs/$a/ops" > /dev/null
+event2 "$a" '{"event":"MouseUp","field":"count"}' > /dev/null
+event2 "$b" '{"event":"MouseUp","field":"count"}' > /dev/null
+grep -q "dropped to keep their memory within --script-memory" <<< "$(curl -sf -X POST "$url2/api/docs/$a/undo")" || fail "serve --script-memory: undo did not say the state was dropped"
+kill "$server2" 2>/dev/null || true
+wait "$server2" 2>/dev/null || true
+echo "ok   serve --script-memory"
 
 echo "all smoke tests passed"

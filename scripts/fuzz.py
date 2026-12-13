@@ -1007,13 +1007,17 @@ def load_seeds(kind, binary, dirs, work):
 
 def serve_events(binary, case_path, timeout, max_rss, fragments=None):
     """Start the editor's server, open the case and send it the form events
-    of its fields, pages and document. With `fragments` (a directory, for
-    serve --fragments), fetch the copy of the case for PDF.js's XFA layer
-    instead. A finding when the server dies, does not answer in time, or
-    grows above max_rss."""
+    of its fields, pages and document, items picked from lists (several at
+    once too, as arrays), fills of single values and arrays, undo and redo
+    (the scripts' state goes back, or its step says it was dropped), and a
+    second copy that takes the first one's script memory (--script-memory
+    1: states dropped, scripts unloaded and loaded again). With `fragments`
+    (a directory, for serve --fragments), fetch the copy of the case for
+    PDF.js's XFA layer instead. A finding when the server dies, does not
+    answer in time, or grows above max_rss."""
     errs = tempfile.TemporaryFile()
     extra = ["--fragments", fragments] if fragments else []
-    p = subprocess.Popen([binary, "serve", "--port", "0", "--quiet"] + extra, stdin=subprocess.DEVNULL,
+    p = subprocess.Popen([binary, "serve", "--port", "0", "--quiet", "--script-memory", "1"] + extra, stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=errs)
     argv = [binary, "@view" if fragments else "@events", case_path] + extra
     start = time.monotonic()
@@ -1079,17 +1083,35 @@ def serve_events(binary, case_path, timeout, max_rss, fragments=None):
                 body = {"event": ev, "field": name}
                 if ev == "Keystroke":
                     body.update(value=rng.choice(KEYS), change=rng.choice(KEYS), selStart=rng.randrange(3), selEnd=rng.randrange(3))
+                    if rng.random() < 0.3:
+                        body["changeEx"] = rng.choice(KEYS)
+                    if rng.random() < 0.2:
+                        # A list box's items, several selected.
+                        body.update(value=rng.sample(KEYS, 2), change=rng.sample(KEYS, rng.randrange(4)), changeEx=rng.sample(KEYS, 3))
                 event(body)
         for page in range(min(info.get("pageCount", 0), 3)):
             event({"event": "PageOpen", "page": page})
             event({"event": "PageClose", "page": page})
         call("POST", doc + "/ops", {"ops": [{"op": "fill", "values": {n: rng.choice(KEYS[:6]) for n in names[:4]}}],
                                     "interactive": True, "answers": rng.choice(ANSWERS)})
+        call("POST", doc + "/ops", {"ops": [{"op": "fill", "values": {n: rng.sample(KEYS[:6], rng.randrange(4)) for n in names[:6]}}],
+                                    "interactive": True, "answers": rng.choice(ANSWERS)})
         for ev in DOC_EVENTS:
             event({"event": ev})
         for t in sorted(timers)[:5]:
             for _ in range(3):
                 event({"event": "Timer", "timer": t})
+        for _ in range(6):
+            call("POST", doc + rng.choice(["/undo", "/undo", "/redo"]))
+            if names:
+                event({"event": "MouseUp", "field": rng.choice(names)})
+        # A second copy: the first one's scripts are unloaded, then loaded again.
+        with open(case_path, "rb") as fh:
+            other = call("POST", "/api/docs?name=other.pdf", raw=fh.read())
+        if other:
+            call("POST", f"/api/docs/{other['id']}/events", {"event": "Open", "answers": []})
+            event({"event": "WillPrint"})
+            call("DELETE", f"/api/docs/{other['id']}")
         call("DELETE", doc)
         if p.poll() is not None:
             return finding("crash", f"\nexit {p.returncode}")

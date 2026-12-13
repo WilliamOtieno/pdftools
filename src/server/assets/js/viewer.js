@@ -41,6 +41,68 @@ export function loadPdf(data, { xfa = false } = {}) {
   }).promise;
 }
 
+/** Resolution of printed pages (dots per inch). */
+const PRINT_DPI = 150;
+
+/**
+ * Print the PDF `data` with the browser's print dialog: each page is
+ * drawn as it prints (its annotations and fields as their appearances
+ * show them) into an image of a container only print shows (app.css).
+ * Resolves once the dialog is closed.
+ */
+export async function printDocument(data) {
+  const pdf = await loadPdf(data);
+  const box = el('div', { id: 'print-pages' });
+  const urls = [];
+  try {
+    for (let i = 1; i <= pdf.numPages; i++) {
+      const page = await pdf.getPage(i);
+      let viewport = page.getViewport({ scale: PRINT_DPI / 72 });
+      if (viewport.width * viewport.height > MAX_CANVAS_PIXELS) {
+        viewport = page.getViewport({ scale: Math.sqrt(MAX_CANVAS_PIXELS / (viewport.width * viewport.height)) * (PRINT_DPI / 72) });
+      }
+      const canvas = document.createElement('canvas');
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+      await page.render({
+        canvasContext: canvas.getContext('2d', { alpha: false }),
+        viewport,
+        intent: 'print',
+        annotationMode: pdfjsLib.AnnotationMode.ENABLE,
+      }).promise;
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve));
+      canvas.width = canvas.height = 0;
+      page.cleanup();
+      if (!blob) continue;
+      const url = URL.createObjectURL(blob);
+      urls.push(url);
+      box.append(el('div', { class: 'print-page' }, el('img', { src: url, alt: '' })));
+    }
+    document.body.append(box);
+    await Promise.all([...box.querySelectorAll('img')].map((img) => img.decode().catch(() => {})));
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        window.removeEventListener('afterprint', finish);
+        resolve();
+      };
+      window.addEventListener('afterprint', finish);
+      const start = Date.now();
+      window.print();
+      // Most browsers wait in print() until the dialog is closed; the
+      // others say so with afterprint (or do not, then give up after a while).
+      if (Date.now() - start > 500) finish();
+      else setTimeout(finish, 300_000);
+    });
+  } finally {
+    box.remove();
+    for (const u of urls) URL.revokeObjectURL(u);
+    destroyPdf(pdf);
+  }
+}
+
 class PageView {
   constructor(index) {
     this.index = index;

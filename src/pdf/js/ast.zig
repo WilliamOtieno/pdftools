@@ -201,4 +201,23 @@ pub const Func = struct {
 /// A parsed script: the top level as a function.
 pub const Script = struct {
     top: *Func,
+    /// With Options.name_funcs: every function of the script (the top
+    /// level last), in the order the parser made them, and its source; a
+    /// Context names functions by them (snapshot.zig).
+    funcs: []const *Func = &.{},
+    source: []const u8 = "",
+};
+
+/// Code parsed while scripts run in a Context (eval, the Function
+/// constructor), with its functions, as Interp.code_log keeps it: the
+/// same code parsed again has the same functions, in the same order.
+pub const Code = struct {
+    kind: Kind,
+    /// The source; the body for the Function constructor.
+    text: []const u8,
+    /// The Function constructor's parameters.
+    params: []const u8 = "",
+    funcs: []const *Func,
+
+    pub const Kind = enum { script, eval, strict_eval, function };
 };
