@@ -7,6 +7,7 @@ const ustr = @import("str.zig");
 const I = @import("interp.zig");
 const B = @import("builtins.zig");
 const b_typed = @import("b_typed.zig");
+const exec = @import("exec.zig");
 
 const Interp = I.Interp;
 const Value = I.Value;
@@ -22,6 +23,9 @@ const method = B.method;
 pub const statics = [_]Native{
     B.protoRef(.array_proto),
     method("isArray", isArray, 1),
+    method("from", arrayFrom, 1),
+    method("of", of, 0),
+    B.species,
 };
 
 pub const proto = [_]Native{
@@ -50,6 +54,10 @@ pub const proto = [_]Native{
     method("keys", keys, 0),
     method("values", values, 0),
     method("entries", entries, 0),
+    method("find", find, 1),
+    method("findIndex", findIndex, 1),
+    method("fill", fill, 1),
+    method("copyWithin", copyWithin, 2),
     // The same function as values.
     .{ .name = I.WellKnown.iterator.key(), .value = struct {
         fn f(it: *Interp) Err!Value {
@@ -95,16 +103,17 @@ pub fn iteratorNext(it: *Interp, c: *const Call) Err!Value {
     if (c.this != .object or c.this.object.data != .array_iter) return it.throwError(.type_error, "next called on an object that is not an array iterator", .{});
     const st = &c.this.object.data.array_iter;
     const o = st.target orelse return iterResult(it, .undefined, true);
+    // The index before the length (a getter of it may call next).
+    const i = st.i;
     const n: u32 = if (o.class == .typed_array) blk: {
         if (b_typed.isDetached(o)) return it.throwError(.type_error, "the typed array's ArrayBuffer is detached", .{});
         break :blk @intCast(b_typed.lengthOf(o));
     } else try it.lengthOf(o);
-    if (st.i >= n) {
+    if (i >= n) {
         st.target = null;
         return iterResult(it, .undefined, true);
     }
-    const i = st.i;
-    st.i += 1;
+    st.i = i + 1;
     const v: Value = switch (st.kind) {
         .keys => Value.num(@floatFromInt(i)),
         .values => try it.get(o, .{ .idx = i }),
@@ -125,27 +134,160 @@ pub fn iterResult(it: *Interp, v: Value, done: bool) Err!Value {
 }
 
 pub fn construct(it: *Interp, c: *const Call) Err!Value {
-    const o = try constructArray(it, c);
-    if (c.new_target) |nt| if (nt != c.callee) {
-        o.proto = try it.protoFromCtor(nt, .array_proto);
-    };
-    return .{ .object = o };
-}
-
-fn constructArray(it: *Interp, c: *const Call) Err!*Object {
+    // The prototype of the constructor `new` was applied to (a subclass;
+    // Array's own is fixed, so not asked for).
+    const sub: ?*Object = if (c.new_target) |nt| (if (nt != c.callee) try it.protoFromCtor(nt, .array_proto) else null) else null;
+    var o: *Object = undefined;
     if (c.args.len == 1 and c.args[0] == .number) {
         const x = c.args[0].number;
         const n = num.uint32(x);
         if (@as(f64, @floatFromInt(n)) != x) return it.throwError(.range_error, "invalid array length", .{});
-        const o = try it.newArray(&.{});
+        o = try it.newArray(&.{});
         o.length = n;
-        return o;
+    } else o = try it.newArray(c.args);
+    if (sub) |p| o.proto = p;
+    return .{ .object = o };
+}
+
+/// Construct(C, args) for Array.from and Array.of: an object.
+fn constructFrom(it: *Interp, ctor: Value, args: []const Value) Err!*Object {
+    const r = try it.construct(ctor.object, args);
+    if (r != .object) return it.throwError(.type_error, "the constructor made no object", .{});
+    return r.object;
+}
+
+fn isCtorValue(v: Value) bool {
+    return v == .object and v.object.isCtor();
+}
+
+/// GetMethod(v, key): null for undefined or null.
+pub fn getMethod(it: *Interp, v: Value, key: Key) Err!?Value {
+    const f = try it.getV(v, key);
+    if (f == .undefined or f == .null) return null;
+    if (!f.isCallable()) return it.throwError(.type_error, "not a function", .{});
+    return f;
+}
+
+/// GetIteratorFromMethod: an array whose iterator is the built-in one
+/// directly, as exec.iterate does.
+pub fn iteratorFrom(it: *Interp, v: Value, m: Value) Err!exec.Iter {
+    if (exec.isNative(m, values)) {
+        if (exec.isNative(try it.get(try it.intrinsic(.array_iterator_proto), .{ .str = "next" }), iteratorNext))
+            return .{ .obj = try it.toObject(v) };
     }
-    return it.newArray(c.args);
+    const r = try it.call(m, v, &.{});
+    if (r != .object) return it.throwError(.type_error, "Symbol.iterator returned a non-object", .{});
+    const f = try it.get(r.object, .{ .str = "next" });
+    return .{ .iter = r.object, .next_fn = f };
+}
+
+/// Array.from(items, mapfn, thisArg).
+fn arrayFrom(it: *Interp, c: *const Call) Err!Value {
+    const items = c.arg(0);
+    const mapfn = c.arg(1);
+    const this_arg = c.arg(2);
+    const mapping = mapfn != .undefined;
+    if (mapping and !mapfn.isCallable()) return it.throwError(.type_error, "Array.from: the map function is not callable", .{});
+    if (try getMethod(it, items, Key.sym(.iterator))) |m| {
+        const a = if (isCtorValue(c.this)) try constructFrom(it, c.this, &.{}) else try newArrayOfLength(it, 0);
+        var iter = try iteratorFrom(it, items, m);
+        var k: f64 = 0;
+        while (true) : (k += 1) {
+            const next = (try iter.next(it)) orelse {
+                try setLength(it, a, k);
+                return .{ .object = a };
+            };
+            var v = next;
+            if (mapping) v = it.call(mapfn, this_arg, &.{ v, Value.num(k) }) catch |e| return iter.closeOn(it, e);
+            createAt(it, a, k, v) catch |e| return iter.closeOn(it, e);
+        }
+    }
+    const al = try it.toObject(items);
+    const len = try lengthOf(it, al);
+    const a = if (isCtorValue(c.this)) try constructFrom(it, c.this, &.{Value.num(len)}) else try newArrayOfLength(it, len);
+    var k: f64 = 0;
+    while (k < len) : (k += 1) {
+        try it.step(1);
+        var v = try getAt(it, al, k);
+        if (mapping) v = try it.call(mapfn, this_arg, &.{ v, Value.num(k) });
+        try createAt(it, a, k, v);
+    }
+    try setLength(it, a, len);
+    return .{ .object = a };
+}
+
+/// Array.of(...items).
+fn of(it: *Interp, c: *const Call) Err!Value {
+    const len: f64 = @floatFromInt(c.args.len);
+    const a = if (isCtorValue(c.this)) try constructFrom(it, c.this, &.{Value.num(len)}) else try newArrayOfLength(it, len);
+    for (c.args, 0..) |v, k| {
+        try it.step(1);
+        try createAt(it, a, @floatFromInt(k), v);
+    }
+    try setLength(it, a, len);
+    return .{ .object = a };
 }
 
 fn isArray(it: *Interp, c: *const Call) Err!Value {
     return Value.bool_(try it.isArray(c.arg(0)));
+}
+
+fn findIn(it: *Interp, c: *const Call, comptime index: bool) Err!Value {
+    const o = try it.toObject(c.this);
+    const len = try lengthOf(it, o);
+    const f = try callbackArg(it, c);
+    var k: f64 = 0;
+    while (k < len) : (k += 1) {
+        try it.step(1);
+        const v = try getAt(it, o, k);
+        if (Interp.toBoolean(try it.call(f, c.arg(1), &.{ v, Value.num(k), .{ .object = o } })))
+            return if (index) Value.num(k) else v;
+    }
+    return if (index) Value.num(-1) else .undefined;
+}
+
+fn find(it: *Interp, c: *const Call) Err!Value {
+    return findIn(it, c, false);
+}
+
+fn findIndex(it: *Interp, c: *const Call) Err!Value {
+    return findIn(it, c, true);
+}
+
+fn fill(it: *Interp, c: *const Call) Err!Value {
+    const o = try it.toObject(c.this);
+    const len = try lengthOf(it, o);
+    var k = try relative(it, c.arg(1), len, 0);
+    const end = try relative(it, c.arg(2), len, len);
+    while (k < end) : (k += 1) {
+        try it.step(1);
+        try putAt(it, o, k, c.arg(0));
+    }
+    return .{ .object = o };
+}
+
+fn copyWithin(it: *Interp, c: *const Call) Err!Value {
+    const o = try it.toObject(c.this);
+    const len = try lengthOf(it, o);
+    var to = try relative(it, c.arg(0), len, 0);
+    var fr = try relative(it, c.arg(1), len, 0);
+    const end = try relative(it, c.arg(2), len, len);
+    var count = @min(end - fr, len - to);
+    var dir: f64 = 1;
+    if (fr < to and to < fr + count) {
+        dir = -1;
+        fr += count - 1;
+        to += count - 1;
+    }
+    while (count > 0) : (count -= 1) {
+        try it.step(1);
+        if (try hasAt(it, o, fr)) {
+            try putAt(it, o, to, try getAt(it, o, fr));
+        } else try deleteAt(it, o, to);
+        fr += dir;
+        to += dir;
+    }
+    return .{ .object = o };
 }
 
 // Helpers

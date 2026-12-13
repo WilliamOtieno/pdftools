@@ -537,6 +537,9 @@ pub const Intrinsic = enum {
     uint32_array_proto,
     float32_array_proto,
     float64_array_proto,
+    // Library
+    parse_int,
+    parse_float,
 };
 
 pub fn errorProto(k: ErrorKind) Intrinsic {
@@ -934,8 +937,8 @@ pub const Interp = struct {
     pub fn setProto(it: *Interp, o: *Object, p: ?*Object) Err!bool {
         if (o.class == .proxy) return b_proxy.setProto(it, o, p);
         if (o.proto == p) return true;
-        // Object.prototype's prototype is immutable.
-        if (o == try it.intrinsic(.object_proto)) return false;
+        // %Object.prototype% keeps its (null) prototype.
+        if (it.intrinsics[@backingInt(Intrinsic.object_proto)] == o) return false;
         if (!o.extensible) return false;
         var q = p;
         var n: usize = 0;

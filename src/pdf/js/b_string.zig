@@ -53,6 +53,7 @@ pub const proto = [_]Native{
     method("startsWith", startsWith, 1),
     method("endsWith", endsWith, 1),
     method("includes", includes, 1),
+    method("normalize", normalize, 0),
     B.symMethod(.iterator, iterator, 0),
 };
 
@@ -169,6 +170,23 @@ fn includes(it: *Interp, c: *const Call) Err!Value {
     return Value.bool_(std.mem.indexOf(u8, s[off..], needle) != null);
 }
 
+/// String.prototype.normalize(form).
+fn normalize(it: *Interp, c: *const Call) Err!Value {
+    const s = try thisStr(it, c);
+    const f = if (c.arg(0) == .undefined) "NFC" else try it.toString(c.arg(0));
+    const forms = [_]struct { []const u8, ustr.Form }{ .{ "NFC", .nfc }, .{ "NFD", .nfd }, .{ "NFKC", .nfkc }, .{ "NFKD", .nfkd } };
+    const form = for (forms) |x| {
+        if (std.mem.eql(u8, f, x[0])) break x[1];
+    } else return it.throwError(.range_error, "the normalization form must be NFC, NFD, NFKC or NFKD", .{});
+    try it.step(s.len / 16 + 1);
+    const r = ustr.normalize(it.a, s, form, it.budget.limits.max_string) catch |e| switch (e) {
+        error.TooLong => return it.throwError(.range_error, "string too long", .{}),
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+    try it.checkString(r.len);
+    return Value.str(r);
+}
+
 pub fn iterator(it: *Interp, c: *const Call) Err!Value {
     const s = try thisStr(it, c);
     const o = try it.newObject(try it.intrinsic(.string_iterator_proto));
@@ -277,24 +295,46 @@ fn localeCompare(it: *Interp, c: *const Call) Err!Value {
     });
 }
 
+fn coercible(it: *Interp, c: *const Call) Err!void {
+    if (c.this == .undefined or c.this == .null) return it.throwError(.type_error, "String.prototype method called on null or undefined", .{});
+}
+
+/// The argument's method at `w` (an object's only), if it has one.
+fn delegate(it: *Interp, v: Value, comptime w: I.WellKnown) Err!?Value {
+    if (v != .object) return null;
+    return b_array.getMethod(it, v, I.Key.sym(w));
+}
+
+/// Invoke(RegExpCreate(regexp, flags), w, [s]).
+fn viaRegExp(it: *Interp, regexp: Value, s: []const u8, comptime w: I.WellKnown) Err!Value {
+    const rx = try R.regExpCreate(it, regexp, .undefined);
+    const f = try it.get(rx, I.Key.sym(w));
+    return it.call(f, .{ .object = rx }, &.{Value.str(s)});
+}
+
 fn match(it: *Interp, c: *const Call) Err!Value {
-    const s = try thisStr(it, c);
-    return R.match(it, s, c.arg(0));
+    try coercible(it, c);
+    if (try delegate(it, c.arg(0), .match)) |m| return it.call(m, c.arg(0), &.{c.this});
+    return viaRegExp(it, c.arg(0), try it.toString(c.this), .match);
 }
 
 fn replace(it: *Interp, c: *const Call) Err!Value {
-    const s = try thisStr(it, c);
-    return R.replace(it, s, c.arg(0), c.arg(1));
+    try coercible(it, c);
+    if (try delegate(it, c.arg(0), .replace)) |m| return it.call(m, c.arg(0), &.{ c.this, c.arg(1) });
+    const s = try it.toString(c.this);
+    return R.replaceString(it, s, try it.toString(c.arg(0)), c.arg(1));
 }
 
 fn search(it: *Interp, c: *const Call) Err!Value {
-    const s = try thisStr(it, c);
-    return R.search(it, s, c.arg(0));
+    try coercible(it, c);
+    if (try delegate(it, c.arg(0), .search)) |m| return it.call(m, c.arg(0), &.{c.this});
+    return viaRegExp(it, c.arg(0), try it.toString(c.this), .search);
 }
 
 fn split(it: *Interp, c: *const Call) Err!Value {
-    const s = try thisStr(it, c);
-    return R.split(it, s, c.arg(0), c.arg(1));
+    try coercible(it, c);
+    if (try delegate(it, c.arg(0), .split)) |m| return it.call(m, c.arg(0), &.{ c.this, c.arg(1) });
+    return R.splitString(it, try it.toString(c.this), c.arg(0), c.arg(1));
 }
 
 /// A relative position (negative from the end) clamped to 0..len.
