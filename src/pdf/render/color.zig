@@ -107,6 +107,9 @@ pub const Ctx = struct {
     arena: Allocator,
     cms: ?*Cms = null,
     keep: Allocator = undefined,
+    /// Tint transforms and shading functions loaded already (see
+    /// function.Cache); null: loaded each time.
+    funcs: ?*function.Cache = null,
 };
 
 pub const ColorSpace = struct {
@@ -797,7 +800,8 @@ fn loadDepth(ctx: Ctx, o_in: Object, names: ?*const Dict, res: ?*const Dict, dep
                 }
                 const alt = try loadDepth(ctx, (try arg(doc, arr, 2)) orelse return error.InvalidColorSpace, names, res, depth + 1);
                 if (alt.family == .pattern or alt.n == 0) return error.InvalidColorSpace;
-                const tint = function.load(doc, arena, (try arg(doc, arr, 3)) orelse return error.InvalidColorSpace) catch |err| switch (err) {
+                if (arr.items.len < 4) return error.InvalidColorSpace;
+                const tint = function.loadCached(doc, arena, arr.items[3], ctx.funcs) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return error.InvalidColorSpace,
                 };

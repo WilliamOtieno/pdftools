@@ -47,6 +47,7 @@ const shading = @import("shading.zig");
 const imagedec = @import("imagedec.zig");
 const font_mod = @import("font.zig");
 const Font = font_mod.Font;
+const function = @import("function.zig");
 
 /// Flattening tolerance in device pixels.
 const tolerance = 0.2;
@@ -61,6 +62,22 @@ const max_content_bytes = 256 << 20;
 /// Offscreen bitmaps of transparency groups and soft masks alive at once;
 /// beyond it groups are drawn without their offscreen, with a warning.
 const max_group_bytes = 1 << 30;
+/// Drawing work one page may take, in units of about one pixel painted
+/// (see Interp.spend): the larger of Options.max_work and work_per_pixel
+/// times the page's pixels. Pages of real documents take a small fraction
+/// of it (each pixel painted a few times over); one that runs out stops
+/// drawing, with a warning. A unit is roughly 2 ns: 2^32 of them some 8
+/// seconds.
+const work_per_pixel = 64;
+/// Work of one image pixel decoded, of one mesh triangle set up, of one
+/// glyph outline point (beside the pixels they paint).
+const image_pixel_work = 8;
+const triangle_work = 256;
+const glyph_point_work = 2;
+/// Memory the mesh shadings of a page may take (each mesh loads once).
+const max_mesh_bytes = 256 << 20;
+/// Decoded images kept for drawing again on the same page.
+const max_image_cache_bytes = 128 << 20;
 
 const srgb_space: Space = .srgb_space;
 /// Blending spaces with conversion grids, per document (device and ICC
@@ -74,6 +91,13 @@ pub const Options = struct {
     annotations: bool = true,
     /// Operators run on a page before drawing stops (see max_content_bytes).
     max_ops: usize = 1 << 24,
+    /// Drawing work a page may take before drawing stops, at least (see
+    /// work_per_pixel): about 8 seconds' worth. The editor may want less.
+    max_work: u64 = 1 << 32,
+    /// Set from another thread to stop drawing (the page is returned as
+    /// drawn so far, with a warning): an editor can give up on a render
+    /// that takes too long, or that nobody waits for any more.
+    cancel: ?*const std.atomic.Value(bool) = null,
     /// Refuse pages larger than this many pixels.
     max_pixels: u64 = 100_000_000,
     /// Page background; null leaves it transparent.
@@ -148,6 +172,13 @@ pub const Renderer = struct {
     spaces: std.AutoHashMapUnmanaged(usize, *Space) = .empty,
     /// Bytes of group and soft mask bitmaps alive (max_group_bytes).
     group_bytes: u64 = 0,
+    /// What was done, for tests and diagnostics.
+    stats: struct {
+        images_decoded: usize = 0,
+        shadings_loaded: usize = 0,
+    } = .{},
+    /// Tint transforms and shading functions, loaded once per document.
+    funcs: function.Cache = .{ .arena = undefined },
 
     pub fn init(gpa: Allocator, doc: *Document, opts: Options) Renderer {
         return .{
@@ -206,6 +237,7 @@ pub const Renderer = struct {
         const g = try pageGeometry(doc, page, r.opts.scale);
         if (@as(u64, g.width) * g.height > r.opts.max_pixels) return error.PageTooLarge;
         r.loader = .{ .doc = doc, .arena = r.arena(), .std_fonts = r.opts.std_fonts, .warn = .{ .ctx = r, .warnFn = warnCb } };
+        r.funcs.arena = r.arena();
         try r.loadOptionalContent();
         try color.loadOutputIntent(.{ .doc = doc, .arena = r.arena(), .cms = &r.cms, .keep = r.arena() }, page);
 
@@ -227,6 +259,7 @@ pub const Renderer = struct {
             .text_clip = .init(r.gpa),
             .pattern_base = g.base,
             .page_rect = rect,
+            .work_left = @max(r.opts.max_work, @as(u64, g.width) * g.height * work_per_pixel),
         };
         defer it.deinit();
         const resources = (try doc.pageAttr(page, "Resources")) orelse Object.null;
@@ -265,7 +298,7 @@ pub const Renderer = struct {
                 r.warn("the page group is too large to blend in its colour space; blended in sRGB", .{});
             }
         }
-        const data = doc.pageContents(page) catch |err| blk: {
+        const data = doc.pageContentsIn(page_arena.allocator(), page) catch |err| blk: {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             r.warn("page {d}: cannot decode the content stream ({s})", .{ index + 1, @errorName(err) });
             break :blk "";
@@ -468,6 +501,12 @@ const GState = struct {
     }
 };
 
+/// Pixels in a rectangle.
+fn pixels(r: IRect) u64 {
+    if (r.isEmpty()) return 0;
+    return @as(u64, @intCast(r.width())) * @as(u64, @intCast(r.height()));
+}
+
 fn cellIndex(v: f64) i64 {
     return @intFromFloat(std.math.clamp(v, -1e6, 1e6));
 }
@@ -524,6 +563,22 @@ const Interp = struct {
     ops_seen: usize = 0,
     bytes_left: usize = max_content_bytes,
     over_budget: bool = false,
+    /// Drawing work left on this page (see `spend`).
+    work_left: u64,
+    /// Shadings loaded on this page, by object, resources and intent: each
+    /// `sh` or pattern colour would load them again.
+    shadings: std.AutoHashMapUnmanaged([3]usize, ?*shading.Shading) = .empty,
+    /// Memory mesh shadings may still take (max_mesh_bytes).
+    mesh_bytes_left: usize = max_mesh_bytes,
+    /// Images drawn more than once (see `drawImage`): decoded ones, and
+    /// those seen once.
+    images: std.AutoHashMapUnmanaged(ImageKey, imagedec.Image) = .empty,
+    images_seen: std.AutoHashMapUnmanaged(ImageKey, void) = .empty,
+    image_bytes: usize = 0,
+    /// Whether optional content membership dictionaries and visibility
+    /// expressions are off, by address: shared parts are evaluated once.
+    /// (Per page: those of a content stream live as long as its page.)
+    oc_memo: std.AutoHashMapUnmanaged(usize, bool) = .empty,
 
     fn deinit(it: *Interp) void {
         it.endTextKnockout();
@@ -532,6 +587,10 @@ const Interp = struct {
         it.path.deinit();
         it.text_clip.deinit();
         it.mc_hidden.deinit(it.r.gpa);
+        var imgs = it.images.valueIterator();
+        while (imgs.next()) |img| img.deinit(it.r.gpa);
+        it.images.deinit(it.r.gpa);
+        it.images_seen.deinit(it.r.gpa);
     }
 
     /// Release the masks of the current state and the saved states.
@@ -822,7 +881,7 @@ const Interp = struct {
         var ops = content.Iterator.init(it.arena, data);
         defer ops.deinit();
         while (!it.over_budget) {
-            if (it.ops_seen >= it.r.opts.max_ops) {
+            if (it.ops_seen >= it.r.opts.max_ops or it.cancelled()) {
                 it.stopDrawing();
                 break;
             }
@@ -830,6 +889,7 @@ const Interp = struct {
             it.ops_seen += 1;
             it.execute(op) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
+                error.PageTooComplex => {}, // stopDrawing warned
                 else => it.r.warn("error in operator {s}: {s}", .{ op.name, @errorName(err) }),
             };
         }
@@ -854,7 +914,34 @@ const Interp = struct {
     fn stopDrawing(it: *Interp) void {
         if (it.over_budget) return;
         it.over_budget = true;
-        it.r.warn("the page is too complex to draw in full: stopped after {d} operators", .{it.ops_seen});
+        if (it.cancelled()) {
+            it.r.warn("drawing the page was cancelled after {d} operators", .{it.ops_seen});
+        } else it.r.warn("the page is too complex to draw in full: stopped after {d} operators", .{it.ops_seen});
+    }
+
+    /// Count `units` of drawing work (about one per pixel painted: see
+    /// Options.max_work) against the page's budget: false, and drawing stops, once
+    /// it is spent.
+    fn spend(it: *Interp, units: u64) bool {
+        if (it.over_budget) return false;
+        if (units > it.work_left or it.cancelled()) {
+            it.work_left = 0;
+            it.stopDrawing();
+            return false;
+        }
+        it.work_left -= units;
+        return true;
+    }
+
+    fn cancelled(it: *const Interp) bool {
+        const c = it.r.opts.cancel orelse return false;
+        return c.load(.monotonic);
+    }
+
+    /// `spend`, failing with PageTooComplex (which ends the operator
+    /// quietly) once the budget is spent.
+    fn spendOrStop(it: *Interp, units: u64) error{PageTooComplex}!void {
+        if (!it.spend(units)) return error.PageTooComplex;
     }
 
     fn execute(it: *Interp, op: content.Op) anyerror!void {
@@ -1032,7 +1119,30 @@ const Interp = struct {
     // Colour
 
     fn colorCtx(it: *Interp) color.Ctx {
-        return .{ .doc = it.doc, .arena = it.arena, .cms = &it.r.cms, .keep = it.r.arena() };
+        return .{ .doc = it.doc, .arena = it.arena, .cms = &it.r.cms, .keep = it.r.arena(), .funcs = &it.r.funcs };
+    }
+
+    /// A shading, loaded once per page (for the current resources and
+    /// rendering intent); null when it cannot be drawn (warned once).
+    fn loadShading(it: *Interp, so: Object) anyerror!?*shading.Shading {
+        const v = try it.doc.resolve(so);
+        const addr: usize = switch (v) {
+            .dict => |d| @intFromPtr(d),
+            .stream => |st| @intFromPtr(st),
+            else => return null,
+        };
+        const key: [3]usize = .{ addr, @intFromPtr(it.resources), @backingInt(it.gs.intent) };
+        if (it.shadings.get(key)) |sh| return sh;
+        const sh: ?*shading.Shading = shading.load(it.colorCtx(), v, it.resources, it.gs.intent, &it.mesh_bytes_left) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        };
+        try it.shadings.put(it.arena, key, sh);
+        it.r.stats.shadings_loaded += 1;
+        const s = sh orelse return null;
+        // Axial and radial shadings evaluate their function for a table.
+        if (s.func) |f| if (s.kind == .axial or s.kind == .radial) try it.spendOrStop(shading.Shading.lut_entries * f.cost);
+        return s;
     }
 
     fn setIntent(it: *Interp, op: content.Op) void {
@@ -1115,12 +1225,9 @@ const Interp = struct {
         p.* = .{ .kind = if (pt == 2) .shading else .tiling, .dict = d, .stream = v.asStream(), .matrix = Matrix.fromArray(m) };
         if (pt == 2) {
             const so = d.get("Shading") orelse return null;
-            p.shading = shading.load(it.colorCtx(), so, it.resources, it.gs.intent) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => {
-                    it.r.warn("unsupported shading pattern", .{});
-                    return null;
-                },
+            p.shading = (try it.loadShading(so)) orelse {
+                it.r.warn("unsupported shading pattern", .{});
+                return null;
             };
         } else {
             p.paint_type = (try it.doc.getInt(d, "PaintType")) orelse 1;
@@ -1237,6 +1344,7 @@ const Interp = struct {
             it.r.warn("a soft mask needs too much memory; ignored", .{});
             return;
         }
+        try it.spendOrStop(pixels(bounds));
         var bm = try Bitmap.initSpace(it.gpa(), bounds, sp.n, sp.subtractive);
         it.r.group_bytes += bytes;
         defer {
@@ -1261,7 +1369,7 @@ const Interp = struct {
         // Transfer function.
         if (try doc.getObj(smd, "TR")) |tro| {
             if (!tro.isName("Identity")) {
-                if (@import("function.zig").load(doc, it.arena, tro)) |f| {
+                if (function.loadCached(doc, it.arena, smd.get("TR").?, &it.r.funcs)) |f| {
                     var lut: [256]u8 = undefined;
                     for (0..256) |i| {
                         var out: [color.max_components]f64 = @splat(0);
@@ -1311,6 +1419,7 @@ const Interp = struct {
         defer if (tile_bm) |*b| b.deinit(it.gpa());
         var mesh: ?*const shading.Shading = null;
         var mesh_m: Matrix = .identity;
+        var cost: u64 = 1;
         if (paint.pattern) |pat| {
             switch (pat.kind) {
                 .shading => {
@@ -1323,6 +1432,7 @@ const Interp = struct {
                     } else {
                         shader_storage = .{ .shade = try it.shadingShader(sh, inv, true) };
                         src = .{ .shader = shader_storage.shade.shader() };
+                        cost = pixelCost(sh);
                     }
                 },
                 .tiling => {
@@ -1338,9 +1448,11 @@ const Interp = struct {
         }
         r.raster.reset(it.gs.clip_rect.intersect(it.target.rect));
         try r.raster.addPath(path, m, tolerance);
+        // The edges' cells (the outline's length in pixels, clipped).
+        try it.spendOrStop(r.raster.cells.items.len);
         // Mesh patterns: triangles limited to the fill coverage.
         if (mesh) |sh| return it.paintMeshInCoverage(sh, mesh_m, rule, alpha);
-        var sink: PaintSink = .{ .it = it, .src = src, .st = it.paintState(alpha) };
+        var sink: PaintSink = .{ .it = it, .src = src, .st = it.paintState(alpha), .cost = cost };
         try r.raster.sweep(rule, &sink);
     }
 
@@ -1381,6 +1493,10 @@ const Interp = struct {
         }
         const area = it.gs.clip_rect.intersect(IRect.fromRect(dev.bounds()));
         if (area.isEmpty()) {
+            it.gs.clip_rect = .empty;
+            return;
+        }
+        if (!it.spend(pixels(area))) {
             it.gs.clip_rect = .empty;
             return;
         }
@@ -1524,6 +1640,9 @@ const Interp = struct {
         if (f.kind == .type3) return it.drawType3Glyph(f, code, trm);
         const g = try f.glyph(code);
         const path = g.path orelse return;
+        // Outlines are used again for every glyph drawn: their points cost
+        // each time, wherever the glyph lands.
+        try it.spendOrStop(path.points.items.len * glyph_point_work);
         const gm = (Matrix{ .a = g.hscale }).mul(trm);
         const mode = it.gs.render_mode;
         const do_fill = mode == 0 or mode == 2 or mode == 4 or mode == 6;
@@ -1610,38 +1729,54 @@ const Interp = struct {
         const ref = o.asRef();
         const d = (try it.doc.resolve(o)).asDict() orelse return false;
         if (d.isType("OCMD")) {
-            if (try it.doc.getArray(d, "VE")) |ve| return !(try it.visExpr(.{ .array = ve }, depth + 1));
-            const ocgs = (try it.doc.getObj(d, "OCGs")) orelse return false;
-            const policy = (try it.doc.getName(d, "P")) orelse "AnyOn";
-            var any_on = false;
-            var all_on = true;
-            var any_off = false;
-            var all_off = true;
-            const list: []const Object = switch (ocgs) {
-                .array => |a| a.items,
-                else => &.{d.get("OCGs").?},
-            };
-            for (list) |g| {
-                const off = try it.ocHidden(g, depth + 1);
-                if (off) {
-                    any_off = true;
-                    all_on = false;
-                } else {
-                    any_on = true;
-                    all_off = false;
-                }
-            }
-            const visible = if (eq(policy, "AllOn")) all_on else if (eq(policy, "AnyOff")) any_off else if (eq(policy, "AllOff")) all_off else any_on;
-            return !visible;
+            if (it.oc_memo.get(@intFromPtr(d))) |h| return h;
+            const h = try it.ocmdHidden(d, depth);
+            try it.oc_memo.put(it.arena, @intFromPtr(d), h);
+            return h;
         }
         if (ref) |rf| return it.r.oc_off.contains(rf.num);
         return false;
+    }
+
+    fn ocmdHidden(it: *Interp, d: *Dict, depth: usize) document.Error!bool {
+        if (try it.doc.getArray(d, "VE")) |ve| return !(try it.visExpr(.{ .array = ve }, depth + 1));
+        const ocgs = (try it.doc.getObj(d, "OCGs")) orelse return false;
+        const policy = (try it.doc.getName(d, "P")) orelse "AnyOn";
+        var any_on = false;
+        var all_on = true;
+        var any_off = false;
+        var all_off = true;
+        const list: []const Object = switch (ocgs) {
+            .array => |a| a.items,
+            else => &.{d.get("OCGs").?},
+        };
+        for (list) |g| {
+            const off = try it.ocHidden(g, depth + 1);
+            if (off) {
+                any_off = true;
+                all_on = false;
+            } else {
+                any_on = true;
+                all_off = false;
+            }
+        }
+        const visible = if (eq(policy, "AllOn")) all_on else if (eq(policy, "AnyOff")) any_off else if (eq(policy, "AllOff")) all_off else any_on;
+        return !visible;
     }
 
     fn visExpr(it: *Interp, o: Object, depth: usize) document.Error!bool {
         if (depth > 16) return true;
         const v = try it.doc.resolve(o);
         const arr = v.asArray() orelse return !(try it.ocHidden(o, depth + 1));
+        // Shared sub-expressions (arrays listed many times, at many levels)
+        // are evaluated once: the memo has "hidden", hence the negations.
+        if (it.oc_memo.get(@intFromPtr(arr))) |h| return !h;
+        const vis = try it.visArray(arr, depth);
+        try it.oc_memo.put(it.arena, @intFromPtr(arr), !vis);
+        return vis;
+    }
+
+    fn visArray(it: *Interp, arr: *object.Array, depth: usize) document.Error!bool {
         if (arr.items.len == 0) return true;
         const op = (try it.doc.resolve(arr.items[0])).asName() orelse return true;
         if (eq(op, "Not")) return if (arr.items.len > 1) !(try it.visExpr(arr.items[1], depth + 1)) else true;
@@ -1764,6 +1899,8 @@ const Interp = struct {
             it.r.warn("transparency groups need too much memory; some are drawn without their group", .{});
             return false;
         }
+        // Painted offscreen, then composited.
+        try it.spendOrStop(2 * pixels(area));
         var bm = try Bitmap.initSpace(it.gpa(), area, sp.n, sp.subtractive);
         it.r.group_bytes += bytes;
         defer {
@@ -1860,23 +1997,55 @@ const Interp = struct {
             .intent = it.gs.intent,
             .native = if (it.space.srgb) null else .{ .ctx = it.space, .convert = nativeImage },
         };
-        var img = imagedec.decode(ctx, d, raw, target) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            error.UnsupportedImage => {
-                const codec = imagedec.codecOf(it.doc, d);
-                const what = switch (codec) {
-                    .jbig2 => "JBIG2Decode",
-                    else => "this image encoding",
-                };
-                it.r.warn("{s} images are not supported yet; drawn as a gray box", .{what});
-                return it.grayBox(ctm);
-            },
-            else => {
-                it.r.warn("an image could not be decoded ({s}); skipped", .{@errorName(err)});
-                return;
-            },
+        // The same image drawn again the same way is decoded once.
+        const key: ImageKey = .{
+            .dict = @intFromPtr(d),
+            .data = @intFromPtr(raw.ptr),
+            .len = raw.len,
+            .target = .{ @bitCast(target[0]), @bitCast(target[1]) },
+            .resources = @intFromPtr(it.resources),
+            .native = if (it.space.srgb) 0 else @intFromPtr(it.space),
+            .intent = @backingInt(it.gs.intent),
         };
-        defer img.deinit(it.gpa());
+        var owned: ?imagedec.Image = null;
+        defer if (owned) |*o| o.deinit(it.gpa());
+        const img: *const imagedec.Image = if (it.images.getPtr(key)) |cached| cached else blk: {
+            try it.spendOrStop(try it.imagePixels(d) *| image_pixel_work);
+            it.r.stats.images_decoded += 1;
+            var dec = imagedec.decode(ctx, d, raw, target) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.UnsupportedImage => {
+                    const codec = imagedec.codecOf(it.doc, d);
+                    const what = switch (codec) {
+                        .jbig2 => "JBIG2Decode",
+                        else => "this image encoding",
+                    };
+                    it.r.warn("{s} images are not supported yet; drawn as a gray box", .{what});
+                    return it.grayBox(ctm);
+                },
+                else => {
+                    it.r.warn("an image could not be decoded ({s}); skipped", .{@errorName(err)});
+                    return;
+                },
+            };
+            // Kept once drawn a second time (most images are drawn once),
+            // while the cache has room.
+            const bytes = dec.pixels.len * @sizeOf(imagedec.Rgba) + if (dec.native) |n| n.len * @sizeOf([4]u8) else 0;
+            const seen = (it.images_seen.getOrPut(it.gpa(), key) catch |err| {
+                dec.deinit(it.gpa());
+                return err;
+            }).found_existing;
+            if (seen and it.image_bytes + bytes <= max_image_cache_bytes) {
+                it.images.put(it.gpa(), key, dec) catch |err| {
+                    dec.deinit(it.gpa());
+                    return err;
+                };
+                it.image_bytes += bytes;
+                break :blk it.images.getPtr(key).?;
+            }
+            owned = dec;
+            break :blk &owned.?;
+        };
         // Unit square -> device; image pixel space has y down.
         const to_img = Matrix{ .a = @floatFromInt(img.width), .d = -@as(f64, @floatFromInt(img.height)), .f = @floatFromInt(img.height) };
         const inv_ctm = ctm.invert() orelse return;
@@ -1885,7 +2054,7 @@ const Interp = struct {
         const sx = target[0] / @as(f64, @floatFromInt(img.width));
         const sy = target[1] / @as(f64, @floatFromInt(img.height));
         const smooth = img.interpolate or (sx < 4 and sy < 4);
-        var sh: ImageShader = .{ .img = &img, .inv = inv, .smooth = smooth };
+        var sh: ImageShader = .{ .img = img, .inv = inv, .smooth = smooth };
         if (!it.space.srgb) sh.space = it.space;
         if (img.stencil) {
             if (it.gs.fill.cs.family == .separation and it.gs.fill.cs.none) return;
@@ -1906,6 +2075,15 @@ const Interp = struct {
         try r.raster.sweep(.nonzero, &sink);
     }
 
+    /// Pixels of an image (its /Width times /Height), for the work of
+    /// decoding it.
+    fn imagePixels(it: *Interp, d: *Dict) document.Error!u64 {
+        const w = (try it.doc.resolve(d.get("Width") orelse d.get("W") orelse .null)).asInt() orelse 0;
+        const h = (try it.doc.resolve(d.get("Height") orelse d.get("H") orelse .null)).asInt() orelse 0;
+        if (w <= 0 or h <= 0) return 0;
+        return @as(u64, @intCast(@min(w, 1 << 20))) * @as(u64, @intCast(@min(h, 1 << 20)));
+    }
+
     fn grayBox(it: *Interp, m: Matrix) anyerror!void {
         var p = geom.Path.init(it.gpa());
         defer p.deinit();
@@ -1923,12 +2101,9 @@ const Interp = struct {
         const res = it.resources orelse return;
         const sd = (try it.doc.getDict(res, "Shading")) orelse return;
         const so = sd.get(name) orelse return;
-        const sh = shading.load(it.colorCtx(), so, it.resources, it.gs.intent) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => {
-                it.r.warn("unsupported shading", .{});
-                return;
-            },
+        const sh = (try it.loadShading(so)) orelse {
+            it.r.warn("unsupported shading", .{});
+            return;
         };
         const ctm = it.gs.ctm;
         const inv = ctm.invert() orelse return;
@@ -1958,8 +2133,15 @@ const Interp = struct {
         r.raster.reset(area);
         try r.raster.addPath(&p, ctm, tolerance);
         const ss = try it.shadingShader(sh, inv, false);
-        var sink: PaintSink = .{ .it = it, .src = .{ .shader = ss.shader() }, .st = it.paintState(it.gs.fill_alpha) };
+        var sink: PaintSink = .{ .it = it, .src = .{ .shader = ss.shader() }, .st = it.paintState(it.gs.fill_alpha), .cost = pixelCost(sh) };
         try r.raster.sweep(.nonzero, &sink);
+    }
+
+    /// Work of one pixel of a shading: function-based shadings evaluate
+    /// their function for each.
+    fn pixelCost(sh: *const shading.Shading) u64 {
+        const f = sh.func orelse return 1;
+        return if (sh.kind == .axial or sh.kind == .radial) 1 else 1 + f.cost;
     }
 
     /// A shader for an axial, radial or function-based shading, producing
@@ -1999,6 +2181,7 @@ const Interp = struct {
         var combined: ?Mask = null;
         defer if (combined) |*c| c.deinit(it.gpa());
         if (limit) |lm| {
+            try it.spendOrStop(pixels(lm.rect));
             const c = try Mask.init(it.gpa(), lm.rect);
             for (c.data, 0..) |*v, i| {
                 const x = lm.rect.x0 + @as(i32, @intCast(i % lm.rect.width()));
@@ -2010,7 +2193,10 @@ const Interp = struct {
             combined = c;
             st.clip = &combined.?;
         }
-        for (sh.triangles) |t| {
+        // A function is evaluated for each vertex, and each pixel.
+        const fcost: u64 = if (sh.func) |f| f.cost else 0;
+        for (sh.triangles) |*t| {
+            try it.spendOrStop(triangle_work + 3 * fcost);
             const d0 = m.apply(t.p[0].x, t.p[0].y);
             const d1 = m.apply(t.p[1].x, t.p[1].y);
             const d2 = m.apply(t.p[2].x, t.p[2].y);
@@ -2021,17 +2207,18 @@ const Interp = struct {
             try p.close();
             r.raster.reset(area);
             try r.raster.addPath(&p, .identity, tolerance);
-            var ts: TriangleShader = .{ .sh = sh, .p = .{ d0, d1, d2 }, .c = undefined, .tri = &t };
+            var ts: TriangleShader = .{ .sh = sh, .p = .{ d0, d1, d2 }, .c = undefined };
+            if (sh.func != null) ts.tv = .{ sh.vertex(t, 0)[0], sh.vertex(t, 1)[0], sh.vertex(t, 2)[0] };
             if (it.space.srgb) {
-                ts.c = .{ sh.vertexColor(&t.c[0]), sh.vertexColor(&t.c[1]), sh.vertexColor(&t.c[2]) };
+                ts.c = .{ sh.vertexColor(sh.vertex(t, 0)), sh.vertexColor(sh.vertex(t, 1)), sh.vertexColor(sh.vertex(t, 2)) };
             } else {
                 ts.space = it.space;
                 if (sh.func == null) for (0..3) |k| {
-                    ts.nc[k] = it.space.fromColorFast(sh.cs, t.c[k][0..sh.cs.n], sh.intent);
+                    ts.nc[k] = it.space.fromColorFast(sh.cs, sh.vertex(t, k), sh.intent);
                 };
             }
             ts.prepare();
-            var sink: PaintSink = .{ .it = it, .src = .{ .shader = ts.shader() }, .st = st, .binary = true };
+            var sink: PaintSink = .{ .it = it, .src = .{ .shader = ts.shader() }, .st = st, .binary = true, .cost = 1 + fcost };
             try r.raster.sweep(.nonzero, &sink);
         }
     }
@@ -2040,6 +2227,7 @@ const Interp = struct {
         const r = it.r;
         const b = r.raster.bounds().intersect(it.gs.clip_rect);
         if (b.isEmpty()) return;
+        try it.spendOrStop(pixels(b));
         var mask = try Mask.init(it.gpa(), b);
         defer mask.deinit(it.gpa());
         var ms: raster.MaskSink = .{ .mask = &mask };
@@ -2089,6 +2277,7 @@ const Interp = struct {
         xstep *= 1;
         ystep *= 1;
         // Cells are drawn in the target's blending space.
+        try it.spendOrStop(@as(u64, @intCast(tile_w)) * @as(u64, @intCast(tile_h)));
         var bm = try Bitmap.initSpace(it.gpa(), .{ .x0 = 0, .y0 = 0, .x1 = tile_w, .y1 = tile_h }, it.space.n, it.space.subtractive);
         errdefer bm.deinit(it.gpa());
         const to_tile = Matrix{ .a = tw / xstep, .d = th / ystep };
@@ -2218,14 +2407,28 @@ const Interp = struct {
 
 // Paint sinks and shaders
 
+/// What decoding an image depends on (see Interp.drawImage).
+const ImageKey = struct {
+    dict: usize,
+    data: usize,
+    len: usize,
+    target: [2]u64,
+    resources: usize,
+    native: usize,
+    intent: u8,
+};
+
 const PaintSink = struct {
     it: *Interp,
     src: canvas.Source,
     st: canvas.PaintState,
     /// Threshold coverage (mesh triangles, to avoid seams).
     binary: bool = false,
+    /// Work of each pixel (see Interp.spend).
+    cost: u64 = 1,
 
     pub fn row(s: *PaintSink, y: i32, x0: i32, cov: []const u8) !void {
+        try s.it.spendOrStop(cov.len *| s.cost);
         if (s.binary) {
             const tmp = try s.it.gpa().alloc(u8, cov.len);
             defer s.it.gpa().free(tmp);
@@ -2305,7 +2508,8 @@ const TriangleShader = struct {
     sh: *const shading.Shading,
     p: [3]geom.Point,
     c: [3][3]f32,
-    tri: *const shading.Triangle,
+    /// With a function: the vertices' parametric values.
+    tv: [3]f32 = .{ 0, 0, 0 },
     /// Barycentric setup.
     det: f64 = 0,
     /// A blending space other than sRGB, and the vertex colours in it
@@ -2346,7 +2550,7 @@ const TriangleShader = struct {
             const l = t.weights(fx, fy);
             if (use_func) {
                 // Interpolate the parametric value, then apply the function.
-                const v: f32 = @floatCast(l[0] * t.tri.c[0][0] + l[1] * t.tri.c[1][0] + l[2] * t.tri.c[2][0]);
+                const v: f32 = @floatCast(l[0] * t.tv[0] + l[1] * t.tv[1] + l[2] * t.tv[2]);
                 const c = t.sh.vertexColor(&.{v});
                 o.* = .{ toByte(c[0]), toByte(c[1]), toByte(c[2]), 255 };
             } else {
@@ -2366,7 +2570,7 @@ const TriangleShader = struct {
             const fx = @as(f64, @floatFromInt(x0 + @as(i32, @intCast(i)))) + 0.5;
             const l = t.weights(fx, fy);
             if (sh.func != null) {
-                const v: f32 = @floatCast(l[0] * t.tri.c[0][0] + l[1] * t.tri.c[1][0] + l[2] * t.tri.c[2][0]);
+                const v: f32 = @floatCast(l[0] * t.tv[0] + l[1] * t.tv[1] + l[2] * t.tv[2]);
                 var comps: [color.max_components]f32 = @splat(0);
                 sh.components(&.{v}, &comps);
                 o.* = .{ .c = sp.fromColorFast(sh.cs, comps[0..sh.cs.n], sh.intent) };
