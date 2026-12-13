@@ -1668,11 +1668,13 @@ test "text fixture: fonts, Unicode, rich text, comb and signature" {
     const t = try pageText(doc, 0);
     defer gpa.free(t);
     for ([_][]const u8{
-        "Helvetica AVATAR",                 "Times bold italic",                                                "Arial from the PDF",                                                       "Myriad Pro bold",
-        "\u{2714}\u{2718}\u{2605}\u{260E}", "\u{0395}\u{03BB}\u{03BB}\u{03B7}\u{03BD}\u{03B9}\u{03BA}\u{03AC}", "\u{041A}\u{0438}\u{0440}\u{0438}\u{043B}\u{043B}\u{0438}\u{0446}\u{0430}", "\u{20AC}\u{2030}",
-        "\u{4E2D}",                         "judges my vow.",                                                   "Spread all of these lines",                                                "1234.75",
-        "L e t t e r s p a c i n g",        "Dear Ada Lovelace, this is bold, italic, red and Times",           "E = mc2 and H2O.",                                                         "Total 42.00",
-        "A rich default value in blue.",    "K E 1 2 3",                                                        "4 7 1 1",                                                                  "Sign here",
+        "Helvetica AVATAR",                                          "Times bold italic",                                                "Arial from the PDF",                                                       "Myriad Pro bold",
+        "\u{2714}\u{2718}\u{2605}\u{260E}",                          "\u{0395}\u{03BB}\u{03BB}\u{03B7}\u{03BD}\u{03B9}\u{03BA}\u{03AC}", "\u{041A}\u{0438}\u{0440}\u{0438}\u{043B}\u{043B}\u{0438}\u{0446}\u{0430}", "\u{20AC}\u{2030}",
+        "\u{4E2D}",                                                  "judges my vow.",                                                   "Spread all of these lines",                                                "1234.75",
+        "L e t t e r s p a c i n g",                                 "Dear Ada Lovelace, this is bold, italic, red and Times",           "E = mc2 and H2O.",                                                         "Total 42.00",
+        "A rich default value in blue.",                             "K E 1 2 3",                                                        "4 7 1 1",                                                                  "Sign here",
+        // Symbol's "abgdp": the Greek it shows.
+        "\u{03B1}\u{03B2}\u{03B3}\u{03B4}\u{03C0} \u{2211}\u{221E}",
     }) |want| {
         if (std.mem.indexOf(u8, t, want) == null) {
             std.debug.print("missing '{s}' in:\n{s}\n", .{ want, t });

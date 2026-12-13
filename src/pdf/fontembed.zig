@@ -58,8 +58,10 @@ pub const Embedder = struct {
     list: std.ArrayList(*Out) = .empty,
 
     /// The font and CID that draw glyph `g` showing character `cp`.
-    pub fn use(e: *Embedder, g: xfafont.Glyph, cp: u21) Error!Use {
+    pub fn use(e: *Embedder, g: xfafont.Glyph, typed: u21) Error!Use {
         const src = g.src.?;
+        // ToUnicode gives what the glyph shows (alpha for "a" in Symbol).
+        const cp = src.shownChar(g.key, typed);
         const gop = try e.outs.getOrPut(e.a, src);
         if (!gop.found_existing) {
             const o = try e.a.create(Out);

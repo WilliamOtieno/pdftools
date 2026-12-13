@@ -168,6 +168,23 @@ pub const Source = struct {
         return null;
     }
 
+    /// The character a glyph drawn for `cp` shows: a symbol font drawing
+    /// by code ("a" as alpha in Symbol) shows its glyph's character, which
+    /// the ToUnicode map then gives, as pdftotext reads Symbol and
+    /// ZapfDingbats text; otherwise `cp`.
+    pub fn shownChar(s: *const Source, key: u32, cp: u21) u21 {
+        if (!s.by_code or cp >= 256) return cp;
+        const code: u8 = @intCast(cp);
+        if (s.codeGlyph(code) != key) return cp;
+        if (s.class == .dingbats) return dingbatsUnicode(code) orelse cp;
+        const name: ?[]const u8 = if (s.bundled and s.class == .symbol) encnames.symbol[code] else switch (s.prog.*) {
+            .cff => |*c| c.glyphName(key),
+            .type1 => if (key < s.names.len) s.names[key] else null,
+            else => null,
+        };
+        return encodings.glyphToUnicode(name orelse return cp) orelse cp;
+    }
+
     fn nameKey(s: *const Source, name: []const u8) ?u32 {
         for (s.names, 0..) |n, i| if (std.mem.eql(u8, n, name)) return @intCast(i);
         return null;
@@ -981,9 +998,13 @@ test "bundled faces: glyphs, fallbacks and the missing-glyph box" {
     const tick = helv.glyph(0x2714);
     try testing.expect(!tick.missing);
     try testing.expectEqualStrings("FoxitDingbats", tick.src.?.name);
-    // In the Symbol font, "a" is alpha.
+    // In the Symbol font, "a" is alpha, and shows it.
     const sym = try book.face("Symbol", false, false);
-    try testing.expectEqualStrings("FoxitSymbol", sym.glyph('a').src.?.name);
+    const sym_a = sym.glyph('a');
+    try testing.expectEqualStrings("FoxitSymbol", sym_a.src.?.name);
+    try testing.expectEqual(@as(u21, 0x03B1), sym_a.src.?.shownChar(sym_a.key, 'a'));
+    try testing.expectEqual(@as(u21, 0x2211), sym_a.src.?.shownChar(sym.glyph(0xE5).key, 0xE5));
+    try testing.expectEqual(@as(u21, 0x2714), tick.src.?.shownChar(tick.key, '4'));
     // No bundled font has Chinese.
     const han = helv.glyph(0x4E2D);
     try testing.expect(han.missing);
