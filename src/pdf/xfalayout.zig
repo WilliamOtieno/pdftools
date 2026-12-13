@@ -6,21 +6,39 @@
 //!
 //! Laid out:
 //!   - positioned content (x, y, anchorType) and the flowed layouts tb,
-//!     lr-tb, rl-tb, table (columnWidths, -1 for the widest cell), row and
-//!     rl-row (colSpan); growable containers, fields and draws (w or h
-//!     left out, minW, maxW, minH, maxH);
+//!     lr-tb, rl-tb, table (columnWidths, -1 or none for the widest cell),
+//!     row and rl-row (colSpan; cells after a colSpan -1 cell are not
+//!     shown); growable containers, fields and draws (w or h left out,
+//!     minW, maxW, minH, maxH);
+//!   - rotate, in quarter turns, on fields, draws, subforms and areas:
+//!     turned about the anchor point, taking what they cover turned in
+//!     flowed layouts (Box.x, y, w, h); their content in their own frame;
 //!   - pages: the page areas of the page set in order (orderedOccurrence,
-//!     each used as often as its occur allows, the page set repeating), or
-//!     by pagePosition and oddOrEven (simplexPaginated, duplexPaginated);
-//!     the content areas of each page in order; content that does not fit
-//!     goes to the next content area or page, or to its overflow target;
-//!     breakBefore, breakAfter and the older break element (contentArea or
-//!     pageArea, target and startNew); keep intact, and keep next and
-//!     previous between the children of a flowed subform;
+//!     each used as often as its occur allows, the page set repeating,
+//!     blank pages added for the occur minimums of page areas and the page
+//!     set), or by pagePosition, oddOrEven and blankOrNotBlank
+//!     (simplexPaginated, duplexPaginated: blank pages to give a page the
+//!     parity it needs, the last page laid out again on the last or only
+//!     page area or a blank last page after it, a blank back for a duplex
+//!     form ending on a front); the content areas of each page in order;
+//!   - content that does not fit goes to the next content area or page, or
+//!     to its overflow target, split where XFA 3.3 allows ("Content
+//!     Splitting"): text between lines (orphans and widows), containers
+//!     where all their content agrees (split consensus, never in their top
+//!     or bottom margin), lr-tb lines and table rows likewise; images,
+//!     widgets, geometric figures and turned content are not split; keep
+//!     intact contentArea (draws and rows by default) and pageArea; keep
+//!     next and previous chains in tb, table and lr-tb layouts;
+//!   - breakBefore, breakAfter and the older break element (contentArea,
+//!     pageArea, pageOdd, pageEven, target and startNew);
+//!   - leaders and trailers: overflow leaders and trailers (inherited from
+//!     the subforms around, "" stopping that; counted per subform against
+//!     their occur max; room kept for the trailer), bookend leaders and
+//!     trailers, and the leader and trailer of a break (the trailer before
+//!     the break is carried out, the leader after); targets by id or SOM;
 //!   - presence: hidden and inactive take no space, invisible takes space
 //!     and is not drawn.
-//! Not laid out: leaders and trailers (overflow, bookend), text split
-//! across pages, rotate, and pages added for occur min.
+//! Pages a break leaves empty are left out, as PDF.js does.
 //!
 //! Text is measured with the Standard 14 font metrics (std14.zig):
 //! Times for serif typefaces, Courier for monospaced ones, Helvetica for
@@ -174,6 +192,43 @@ fn anchored(anchor: Anchor, x: f64, y: f64, w: f64, h: f64) [2]f64 {
     return .{ x - fx * w, y - fy * h };
 }
 
+/// A vector (x right, y down) turned counterclockwise on the page by
+/// `quarter` quarter turns.
+fn turn(quarter: u2, x: f64, y: f64) [2]f64 {
+    return switch (quarter) {
+        0 => .{ x, y },
+        1 => .{ y, -x },
+        2 => .{ -x, -y },
+        3 => .{ -y, x },
+    };
+}
+
+/// The top left corner of what a box of unrotated size w x h covers when
+/// its `anchor` point is at (x, y) and it is turned `quarter` quarter turns
+/// counterclockwise about that point.
+fn anchoredTurned(anchor: Anchor, quarter: u2, x: f64, y: f64, w: f64, h: f64) [2]f64 {
+    const tl = anchored(anchor, 0, 0, w, h);
+    var min_x: f64 = inf;
+    var min_y: f64 = inf;
+    for ([_][2]f64{ .{ tl[0], tl[1] }, .{ tl[0] + w, tl[1] }, .{ tl[0], tl[1] + h }, .{ tl[0] + w, tl[1] + h } }) |c| {
+        const p = turn(quarter, c[0], c[1]);
+        min_x = @min(min_x, p[0]);
+        min_y = @min(min_y, p[1]);
+    }
+    return .{ x + min_x, y + min_y };
+}
+
+/// Where the unrotated top left corner of a box turned `quarter` quarter
+/// turns counterclockwise goes in the w x h rectangle it then covers.
+pub fn turnedOrigin(quarter: u2, w: f64, h: f64) [2]f64 {
+    return switch (quarter) {
+        0 => .{ 0, 0 },
+        1 => .{ 0, h },
+        2 => .{ w, h },
+        3 => .{ w, 0 },
+    };
+}
+
 pub const Insets = struct {
     t: f64 = 0,
     r: f64 = 0,
@@ -215,24 +270,37 @@ pub const Break = struct {
     kind: BreakKind = .auto,
     target: ?[]const u8 = null,
     start_new: bool = false,
+    /// pageOdd and pageEven: the page the content after the break goes
+    /// on (a blank page comes first when the next one has the other parity).
+    parity: Parity = .any,
+    /// Subforms laid down after moving to the target, and before it.
+    leader: ?[]const u8 = null,
+    trailer: ?[]const u8 = null,
 };
 
 fn breakKindOf(s: ?[]const u8) BreakKind {
     const v = s orelse return .auto;
     if (eql(v, "contentArea")) return .content_area;
-    // pageEven and pageOdd start a new page too (without a blank page
-    // to get the parity right).
     if (eql(v, "pageArea") or eql(v, "pageEven") or eql(v, "pageOdd")) return .page_area;
     return .auto;
 }
 
+fn parityOf(s: ?[]const u8) Parity {
+    const v = s orelse return .any;
+    return if (eql(v, "pageOdd")) .odd else if (eql(v, "pageEven")) .even else .any;
+}
+
 fn breakOf(el: *const xml.Node) ?Break {
+    const kind = el.attr("targetType");
     const b: Break = .{
-        .kind = breakKindOf(el.attr("targetType")),
+        .kind = breakKindOf(kind),
         .target = nonEmpty(el.attr("target")),
         .start_new = eql(el.attr("startNew") orelse "", "1"),
+        .parity = parityOf(kind),
+        .leader = nonEmpty(el.attr("leader")),
+        .trailer = nonEmpty(el.attr("trailer")),
     };
-    return if (b.kind == .auto) null else b;
+    return if (b.kind == .auto and b.leader == null and b.trailer == null) null else b;
 }
 
 // Look: fonts, paragraphs, borders, captions, widgets and draw content
@@ -707,11 +775,25 @@ pub const Node = struct {
     /// A table's column widths; negative for "as wide as the widest cell".
     columns: []const f64 = &.{},
     keep_intact: Keep = .none,
+    /// keep intact was given (else it depends on where the node is).
+    intact_set: bool = false,
     keep_next: Keep = .none,
     keep_previous: Keep = .none,
     before: ?Break = null,
     after: ?Break = null,
     overflow: ?[]const u8 = null,
+    /// The overflow leader and trailer: target lists ("" stops the
+    /// parent's from being inherited), null when not given.
+    overflow_leader: ?[]const u8 = null,
+    overflow_trailer: ?[]const u8 = null,
+    /// Quarter turns counterclockwise (rotate="90" is 1).
+    rotate: u2 = 0,
+    /// Lines of a paragraph that stay together at a split, at the
+    /// bottom (orphans) and at the top (widows).
+    orphans: u16 = 1,
+    widows: u16 = 1,
+    /// A leader or trailer laid down by the layout, not a node of the form.
+    added: bool = false,
     /// Containers: the border.
     border: ?*const Border = null,
     /// Fields and draws.
@@ -719,6 +801,18 @@ pub const Node = struct {
 
     pub fn takesSpace(n: *const Node) bool {
         return n.presence == .visible or n.presence == .invisible;
+    }
+
+    /// Whether the node may split over content areas when its parent
+    /// lays it out with `parent` layout (XFA 3.3 "Content Splitting":
+    /// keep intact, whose default depends on what the node is).
+    pub fn intact(n: *const Node, parent: LayoutKind) Keep {
+        if (n.intact_set) return n.keep_intact;
+        return switch (n.kind) {
+            .draw => .content_area,
+            .field => .none,
+            else => if (n.layout == .row or n.layout == .rl_row or parent == .position) .content_area else .none,
+        };
     }
 
     /// The value shown: a field's display text, a draw's text.
@@ -748,6 +842,16 @@ const Builder = struct {
     count: usize = 0,
     looks: std.AutoHashMapUnmanaged(*const xml.Node, *const Look) = .empty,
     deep: bool = false,
+    /// The template (prototypes applied): where leaders and trailers are.
+    template: ?*const xml.Node = null,
+    ids: ?std.StringHashMapUnmanaged(*const xml.Node) = null,
+    /// Leader and trailer subforms, by template element (null while built).
+    added: std.AutoHashMapUnmanaged(*const xml.Node, ?*Node) = .empty,
+    /// What each target names, from where.
+    targets: std.AutoHashMapUnmanaged(TargetKey, ?*const xml.Node) = .empty,
+    bad_target: bool = false,
+
+    const TargetKey = struct { from: *const xml.Node, spec: usize, len: usize };
 
     fn newNode(b: *Builder, n: Node) Error!*Node {
         b.count += 1;
@@ -783,6 +887,7 @@ const Builder = struct {
             n.look = try b.look(el, radio);
         } else {
             n.children = try b.children(v, depth + 1);
+            if (kind == .subform) n.children = try b.bookends(el, n.children, depth);
             if (parseBorder(el.child("border"))) |bd| {
                 const p = try b.a.create(Border);
                 p.* = bd;
@@ -793,7 +898,8 @@ const Builder = struct {
     }
 
     /// The children of a container in template order: its draws, and the
-    /// instances of its containers and fields (subform sets flattened).
+    /// instances of its containers and fields (subform sets flattened),
+    /// with the leaders and trailers of their breaks.
     fn children(b: *Builder, v: *const xfa.ViewNode, depth: usize) Error![]const *Node {
         if (depth > max_depth) {
             if (!b.deep) try b.notes.append(b.a, "the form nests too deeply: its innermost content is left out");
@@ -817,17 +923,287 @@ const Builder = struct {
         }
         // Instances met out of template order.
         while (vi < kids.len) : (vi += 1) try b.add(&out, kids[vi], depth, radio);
-        return out.toOwnedSlice(b.a);
+        return b.breakLeaders(out.items, depth);
     }
 
     fn add(b: *Builder, out: *std.ArrayList(*Node), v: *const xfa.ViewNode, depth: usize, radio: bool) Error!void {
         switch (v.kind) {
             .page_set => {}, // laid out as the pages
-            .subform_set => try out.appendSlice(b.a, try b.children(v, depth + 1)),
+            .subform_set => {
+                // A subform set is not laid out itself: its breaks go to
+                // its first and last child, its bookends around them.
+                var kids = try b.children(v, depth + 1);
+                if (kids.len > 0) {
+                    const set: Node = blk: {
+                        var s: Node = .{ .kind = .subform, .el = v.el };
+                        try props(b.a, &s);
+                        break :blk s;
+                    };
+                    if (set.before) |bk| if (kids[0].before == null) {
+                        kids[0].before = bk;
+                    };
+                    if (set.after) |bk| if (kids[kids.len - 1].after == null) {
+                        kids[kids.len - 1].after = bk;
+                    };
+                    kids = try b.bookends(v.el, kids, depth);
+                }
+                try out.appendSlice(b.a, kids);
+            },
             else => try out.append(b.a, try b.view(v, depth, radio)),
         }
     }
+
+    // Leaders and trailers (XFA 3.3 "Leaders and Trailers")
+
+    /// `kids` with a subform's bookend leader first and trailer last.
+    fn bookends(b: *Builder, el: *const xml.Node, kids: []const *Node, depth: usize) Error![]const *Node {
+        var leader: ?[]const u8 = null;
+        var trailer: ?[]const u8 = null;
+        if (el.child("bookend")) |be| {
+            leader = be.attr("leader");
+            trailer = be.attr("trailer");
+        } else if (el.child("break")) |br| {
+            leader = br.attr("bookendLeader");
+            trailer = br.attr("bookendTrailer");
+        }
+        const lead = try b.addedFrom(leader, el, depth);
+        const trail = try b.addedFrom(trailer, el, depth);
+        if (lead == null and trail == null) return kids;
+        var out: std.ArrayList(*Node) = .empty;
+        if (lead) |l| try out.append(b.a, l);
+        try out.appendSlice(b.a, kids);
+        if (trail) |t| try out.append(b.a, t);
+        return out.items;
+    }
+
+    /// The children with the leader and trailer of each break: a break's
+    /// trailer goes down before moving to its target, its leader after.
+    fn breakLeaders(b: *Builder, kids: []const *Node, depth: usize) Error![]const *Node {
+        var any = false;
+        for (kids) |c| {
+            if (c.before) |bk| if (bk.leader != null or bk.trailer != null) {
+                any = true;
+            };
+            if (c.after) |bk| if (bk.leader != null or bk.trailer != null) {
+                any = true;
+            };
+        }
+        if (!any) return kids;
+        var out: std.ArrayList(*Node) = .empty;
+        for (kids) |c| {
+            var before = c.before;
+            var after = c.after;
+            if (before) |bk| if (bk.leader != null or bk.trailer != null) {
+                const t = try b.addedCopy(bk.trailer, c.el, depth);
+                const l = try b.addedCopy(bk.leader, c.el, depth);
+                var moved = bk;
+                moved.leader = null;
+                moved.trailer = null;
+                if (t) |tn| try out.append(b.a, tn);
+                if (l) |ln| {
+                    // The break goes before the leader.
+                    ln.before = if (moved.kind == .auto) null else moved;
+                    before = null;
+                    try out.append(b.a, ln);
+                } else before = if (moved.kind == .auto) null else moved;
+            };
+            var trail_after: ?*Node = null;
+            var lead_after: ?*Node = null;
+            if (after) |bk| if (bk.leader != null or bk.trailer != null) {
+                trail_after = try b.addedCopy(bk.trailer, c.el, depth);
+                lead_after = try b.addedCopy(bk.leader, c.el, depth);
+                var moved = bk;
+                moved.leader = null;
+                moved.trailer = null;
+                after = if (moved.kind == .auto) null else moved;
+                // The break goes after the trailer.
+                if (trail_after) |tn| {
+                    tn.after = after;
+                    after = null;
+                }
+            };
+            c.before = before;
+            c.after = after;
+            try out.append(b.a, c);
+            if (trail_after) |tn| try out.append(b.a, tn);
+            if (lead_after) |ln| try out.append(b.a, ln);
+        }
+        return out.items;
+    }
+
+    /// A node of its own for the first subform of a target list, laid out
+    /// from the template (it may take a break).
+    fn addedCopy(b: *Builder, list: ?[]const u8, from: *const xml.Node, depth: usize) Error!?*Node {
+        const n = (try b.addedFrom(list, from, depth)) orelse return null;
+        b.count += 1;
+        if (b.count > max_nodes) return error.TooComplex;
+        const p = try b.a.create(Node);
+        p.* = n.*;
+        return p;
+    }
+
+    /// The subform the first target of a list names that can be found.
+    fn addedFrom(b: *Builder, list: ?[]const u8, from: *const xml.Node, depth: usize) Error!?*Node {
+        var it = std.mem.tokenizeScalar(u8, list orelse return null, ' ');
+        while (it.next()) |spec| if (try b.addedSubform(spec, from, depth)) |n| return n;
+        return null;
+    }
+
+    /// A leader or trailer: the subform `spec` names, laid out from the
+    /// template as it is (fields with their default values).
+    fn addedSubform(b: *Builder, spec: []const u8, from: *const xml.Node, depth: usize) Error!?*Node {
+        const el = (try b.findTarget(spec, from)) orelse {
+            if (!b.bad_target) try b.notes.append(b.a, "a leader or trailer the form names is not one of its subforms: it is left out");
+            b.bad_target = true;
+            return null;
+        };
+        if (b.added.get(el)) |n| return n;
+        if (depth > max_depth) return null;
+        // While it is being built: a leader of itself is left out.
+        try b.added.put(b.a, el, null);
+        const v = try b.synth(el, 0);
+        const n = try b.view(v, depth + 1, false);
+        n.added = true;
+        try b.added.put(b.a, el, n);
+        return n;
+    }
+
+    /// A form node for a template element not merged with data: its
+    /// containers and fields, a field with its default value.
+    fn synth(b: *Builder, el: *const xml.Node, depth: usize) Error!*xfa.ViewNode {
+        const v = try b.a.create(xfa.ViewNode);
+        const local = el.localName();
+        const kind: xfa.Kind = if (eql(local, "field")) .field else if (eql(local, "exclGroup")) .excl_group else if (eql(local, "area")) .area else if (eql(local, "subformSet")) .subform_set else .subform;
+        v.* = .{ .el = el, .kind = kind, .som = el.attr("name") orelse "" };
+        if (kind == .field) {
+            if (el.child("value")) |val| if (val.firstElement()) |c| {
+                v.value = try valueText(b.a, c);
+                v.display = v.value;
+            };
+            return v;
+        }
+        if (depth >= max_depth) return v;
+        var kids: std.ArrayList(*xfa.ViewNode) = .empty;
+        for (el.children.items) |c| {
+            if (c.kind != .element) continue;
+            const cl = c.localName();
+            if (eql(cl, "subform") or eql(cl, "subformSet") or eql(cl, "area") or eql(cl, "exclGroup") or eql(cl, "field")) {
+                b.count += 1;
+                if (b.count > max_nodes) return error.TooComplex;
+                try kids.append(b.a, try b.synth(c, depth + 1));
+            }
+        }
+        v.children = kids.items;
+        return v;
+    }
+
+    /// The subform a target names: "#id", or a SOM expression
+    /// ("Header", "Table.Header[0]", "$template.form1.#subform[2]") looked
+    /// up from `from` and its ancestors.
+    fn findTarget(b: *Builder, spec0: []const u8, from: *const xml.Node) Error!?*const xml.Node {
+        const key: TargetKey = .{ .from = from, .spec = @intFromPtr(spec0.ptr), .len = spec0.len };
+        if (b.targets.get(key)) |hit| return hit;
+        const el = try b.resolveTarget(spec0, from);
+        try b.targets.put(b.a, key, el);
+        return el;
+    }
+
+    fn resolveTarget(b: *Builder, spec0: []const u8, from: *const xml.Node) Error!?*const xml.Node {
+        const spec = std.mem.trim(u8, spec0, " \t\r\n");
+        if (spec.len == 0 or spec.len > 1024) return null;
+        if (spec[0] == '#') {
+            const el = (try b.idIndex()).get(spec[1..]) orelse return null;
+            return if (el.is(null, "subform")) el else null;
+        }
+        var segs = std.mem.splitScalar(u8, spec, '.');
+        var cur: ?*const xml.Node = null;
+        var seg = segs.next() orelse return null;
+        if (eql(seg, "xfa")) seg = segs.next() orelse return null;
+        if (eql(seg, "$template") or eql(seg, "template")) {
+            cur = b.template orelse return null;
+            seg = segs.next() orelse return null;
+        } else if (seg.len > 0 and seg[0] == '$') return null;
+        if (cur == null) {
+            // The first name: on the element, or under it or an ancestor.
+            var up: ?*const xml.Node = from;
+            var steps: usize = 0;
+            while (up) |u| : (up = u.parent) {
+                steps += 1;
+                if (steps > max_depth * 4) return null;
+                if (somChild(u, seg, 0)) |c| {
+                    cur = c;
+                    break;
+                }
+                if (steps > 1 and somMatch(u, seg)) {
+                    cur = u;
+                    break;
+                }
+                if (u.is(null, "template")) break;
+            }
+        } else cur = somChild(cur.?, seg, 0);
+        while (segs.next()) |s| cur = somChild(cur orelse return null, s, 0);
+        const el = cur orelse return null;
+        return if (el.is(null, "subform")) el else null;
+    }
+
+    fn idIndex(b: *Builder) Error!*const std.StringHashMapUnmanaged(*const xml.Node) {
+        if (b.ids == null) {
+            b.ids = .empty;
+            if (b.template) |t| {
+                var seen: usize = 0;
+                try indexIds(b.a, &b.ids.?, t, 0, &seen);
+            }
+        }
+        return &b.ids.?;
+    }
 };
+
+fn indexIds(a: Allocator, map: *std.StringHashMapUnmanaged(*const xml.Node), el: *const xml.Node, depth: usize, seen: *usize) Error!void {
+    if (depth > max_depth * 4) return;
+    for (el.children.items) |c| {
+        if (c.kind != .element) continue;
+        seen.* += 1;
+        if (seen.* > max_nodes) return;
+        if (c.attr("id")) |id| if (id.len > 0 and !map.contains(id)) try map.put(a, id, c);
+        try indexIds(a, map, c, depth + 1, seen);
+    }
+}
+
+/// Whether an element is the one a SOM name ("Name", "Name[1]", "#class") names.
+fn somMatch(el: *const xml.Node, seg: []const u8) bool {
+    const name = somName(seg);
+    if (name.len > 0 and name[0] == '#') return eql(el.localName(), name[1..]);
+    return if (el.attr("name")) |n| eql(n, name) else false;
+}
+
+fn somName(seg: []const u8) []const u8 {
+    return if (std.mem.indexOfScalar(u8, seg, '[')) |i| seg[0..i] else seg;
+}
+
+/// The child a SOM name names: by its name (or class), the index-th one,
+/// looking through nameless subforms, subform sets, areas and protos.
+fn somChild(el: *const xml.Node, seg: []const u8, depth: usize) ?*const xml.Node {
+    if (depth > 8) return null;
+    var want: usize = 0;
+    if (std.mem.indexOfScalar(u8, seg, '[')) |i| {
+        const close = std.mem.indexOfScalarPos(u8, seg, i, ']') orelse seg.len;
+        want = std.fmt.parseInt(usize, std.mem.trim(u8, seg[i + 1 .. close], " "), 10) catch 0;
+    }
+    var n: usize = 0;
+    for (el.children.items) |c| {
+        if (c.kind != .element or !somMatch(c, seg)) continue;
+        if (n == want) return c;
+        n += 1;
+    }
+    for (el.children.items) |c| {
+        if (c.kind != .element) continue;
+        const local = c.localName();
+        const nameless = c.attr("name") == null or eql(local, "proto");
+        if (nameless and (eql(local, "subform") or eql(local, "subformSet") or eql(local, "area") or eql(local, "proto")))
+            if (somChild(c, seg, depth + 1)) |hit| return hit;
+    }
+    return null;
+}
 
 /// Elements whose "value" property is their text.
 fn isContentElement(local: []const u8) bool {
@@ -931,6 +1307,9 @@ fn props(a: Allocator, n: *Node) Error!void {
     n.max_h = positive(measure(el.attr("maxH")));
     n.anchor = anchorOf(el.attr("anchorType"));
     n.layout = layoutOf(el.attr("layout"));
+    if (parseInt(el.attr("rotate"))) |deg| if (@mod(deg, 90) == 0) {
+        n.rotate = @intCast(@mod(@divTrunc(@mod(deg, 360), 90), 4));
+    };
     if (parseInt(el.attr("colSpan"))) |cs| n.col_span = if (cs < 0) -1 else @intCast(std.math.clamp(cs, 1, max_columns));
     if (el.attr("columnWidths")) |cw| {
         var cols: std.ArrayList(f64) = .empty;
@@ -951,8 +1330,13 @@ fn props(a: Allocator, n: *Node) Error!void {
             n.margin = parseInsets(c);
         } else if (eql(local, "keep")) {
             n.keep_intact = keepOf(c.attr("intact"));
+            n.intact_set = c.attr("intact") != null;
             n.keep_next = keepOf(c.attr("next"));
             n.keep_previous = keepOf(c.attr("previous"));
+        } else if (eql(local, "para")) {
+            // 0 means 1.
+            if (parseInt(c.attr("orphans"))) |v| n.orphans = @intCast(std.math.clamp(v, 1, 1000));
+            if (parseInt(c.attr("widows"))) |v| n.widows = @intCast(std.math.clamp(v, 1, 1000));
         } else if (eql(local, "breakBefore")) {
             if (!before_set) n.before = breakOf(c);
             before_set = true;
@@ -965,10 +1349,15 @@ fn props(a: Allocator, n: *Node) Error!void {
             const bk = breakKindOf(c.attr("before"));
             if (!before_set and bk != .auto) n.before = .{ .kind = bk, .target = nonEmpty(c.attr("beforeTarget")), .start_new = start_new };
             const ak = breakKindOf(c.attr("after"));
-            if (!after_set and ak != .auto) n.after = .{ .kind = ak, .target = nonEmpty(c.attr("afterTarget")), .start_new = start_new };
+            if (!after_set and ak != .auto) n.after = .{ .kind = ak, .target = nonEmpty(c.attr("afterTarget")), .start_new = start_new, .parity = parityOf(c.attr("after")) };
+            if (!before_set and bk != .auto) n.before.?.parity = parityOf(c.attr("before"));
             if (n.overflow == null) n.overflow = nonEmpty(c.attr("overflowTarget"));
+            if (n.overflow_leader == null) n.overflow_leader = c.attr("overflowLeader");
+            if (n.overflow_trailer == null) n.overflow_trailer = c.attr("overflowTrailer");
         } else if (eql(local, "overflow")) {
             n.overflow = nonEmpty(c.attr("target"));
+            n.overflow_leader = c.attr("leader");
+            n.overflow_trailer = c.attr("trailer");
         }
     }
 }
@@ -1164,13 +1553,30 @@ pub fn fieldRegions(a: Allocator, n: *const Node, content: Rect) Error!Regions {
 pub const Box = struct {
     node: *const Node,
     /// Relative to the parent box's top left corner (a content area's
-    /// for the root, the page's for page area content).
+    /// for the root, the page's for page area content). For a node turned
+    /// by its rotate property x, y, w and h are what it covers turned; its
+    /// children are placed in its own, unturned, frame.
     x: f64 = 0,
     y: f64 = 0,
     w: f64 = 0,
     h: f64 = 0,
     children: []const *Box = &.{},
+    /// A part of a field or draw split over content areas.
+    clip: ?Clip = null,
+    /// Parts of the node are in content areas before this one (above) or
+    /// after it (below): an open border has no top or bottom edge here.
+    above: bool = false,
+    below: bool = false,
+
+    /// The width and height unturned.
+    pub fn size(b: *const Box) [2]f64 {
+        return if (b.node.rotate % 2 == 1) .{ b.h, b.w } else .{ b.w, b.h };
+    }
 };
+
+/// The part of a field or draw `full` high (as laid out whole) from
+/// `offset` down that a box shows.
+pub const Clip = struct { offset: f64, full: f64 };
 
 pub const ContentArea = struct {
     x: f64,
@@ -1183,6 +1589,7 @@ pub const ContentArea = struct {
 
 pub const PagePosition = enum { any, first, last, only, rest };
 pub const Parity = enum { any, odd, even };
+pub const Blank = enum { any, blank, not_blank };
 
 pub const PageArea = struct {
     /// Its own content (drawn on each of its pages).
@@ -1192,10 +1599,13 @@ pub const PageArea = struct {
     w: f64 = 612,
     h: f64 = 792,
     areas: []const ContentArea = &.{},
-    /// Pages it may have; null: any number.
+    /// Pages it may have in its page set (ordered pagination); null: any number.
     max: ?usize = null,
+    /// Pages it must have in its page set (ordered pagination).
+    min: usize = 0,
     position: PagePosition = .any,
     parity: Parity = .any,
+    blank: Blank = .any,
 };
 
 pub const Placed = struct { x: f64, y: f64, box: *const Box };
@@ -1208,6 +1618,9 @@ pub const Page = struct {
     master: ?*const Box = null,
     /// What the content areas hold.
     content: []const Placed = &.{},
+    /// Added for a page area's or page set's minimum occurrence, or to
+    /// give the page after it the parity it needs: no content of the form.
+    blank: bool = false,
 };
 
 pub const Result = struct {
@@ -1219,15 +1632,24 @@ pub const Options = struct {
     max_pages: usize = max_pages,
 };
 
+/// The page set's relation: page areas in order, or chosen by position
+/// and parity (simplex: every page is odd).
+pub const Strategy = enum { ordered, simplex, duplex };
+
 const Status = enum { done, overflow, brk };
 
-/// Where to resume a container split across content areas: at child
-/// `index`, inside it at `child`.
+/// Where a node split over content areas goes on.
 const Resume = struct {
+    /// Flowed containers: the child to go on with, and where in it.
     index: usize = 0,
     /// The break before child `index` was taken.
     skip_break: bool = false,
     child: ?*const Resume = null,
+    /// Fields, draws, positioned containers, rows and lr-tb lines: how far
+    /// down the whole of it the parts laid out so far reach.
+    offset: f64 = 0,
+    /// The subform overflowed: its overflow leader goes first.
+    leader: bool = false,
 };
 
 const Frag = struct {
@@ -1235,6 +1657,15 @@ const Frag = struct {
     status: Status = .done,
     brk: ?Break = null,
     next: ?*const Resume = null,
+};
+
+/// The overflow leaders and trailers a subform asserts, and the ones it
+/// inherits.
+const Ovf = struct {
+    leader: ?[]const u8,
+    trailer: ?[]const u8,
+    owner: *const Node,
+    up: ?*const Ovf,
 };
 
 const Mode = struct {
@@ -1245,30 +1676,103 @@ const Mode = struct {
     /// A row's column widths.
     columns: ?[]const f64 = null,
     depth: usize = 0,
+    /// Overflow leaders and trailers from the subforms around.
+    ovf: ?*const Ovf = null,
+    /// The overflow trailer a subform around kept room for.
+    reserved: ?*const xml.Node = null,
 };
 
-const Saved = struct { area_empty: bool, overflow: ?[]const u8 };
+const Saved = struct { area_empty: bool, overflow: ?[]const u8, owned: bool, new_page: bool, placed: usize };
 
 const Target = union(enum) {
     next_area,
     area: usize,
-    page: struct { page: usize, area: usize },
+    page: PageTarget,
+};
+
+/// A new page: of page area `page` (null: the one the page set gives
+/// next), from its content area `area`, with the parity it needs.
+const PageTarget = struct { page: ?usize = null, area: usize = 0, parity: Parity = .any };
+
+/// Overflow leaders and trailers are counted per asserting subform.
+const UseKey = struct { owner: *const Node, el: *const xml.Node };
+const Picked = struct { node: *const Node, key: UseKey };
+
+const PageRun = struct {
+    content: []const Placed,
+    finished: bool,
+    next: ?*const Resume = null,
+    target: ?PageTarget = null,
+};
+
+const eps = 0.01;
+
+fn numberParity(number: usize) Parity {
+    return if (number % 2 == 1) .odd else .even;
+}
+
+/// Whether a child of a `parent` layout may split over content areas.
+fn canSplit(c: *const Node, parent: LayoutKind) bool {
+    return c.rotate == 0 and c.intact(parent) != .content_area and splittableKind(c);
+}
+
+/// Nodes that can split at all: containers, text and date fields, and
+/// text draws (XFA 3.3 "Split Restrictions": images, widgets, barcodes
+/// and geometric figures do not).
+fn splittableKind(c: *const Node) bool {
+    return switch (c.kind) {
+        .field => if (c.look) |l| (l.ui == .text or l.ui == .date) else false,
+        .draw => if (c.look) |l| l.content == .text else false,
+        .page_area => false,
+        else => true,
+    };
+}
+
+fn isRow(n: *const Node) bool {
+    return n.layout == .row or n.layout == .rl_row;
+}
+
+/// The most uses of a leader or trailer subform (its occur max); null: any.
+fn addedMax(el: *const xml.Node) ?usize {
+    const o = el.child("occur") orelse return null;
+    const m = parseInt(o.attr("max")) orelse return null;
+    return if (m < 0) null else @intCast(@min(m, 1 << 30));
+}
+
+const TextLines = struct {
+    /// The bottom of each line, from the top of the field or draw.
+    bottoms: []const f64 = &.{},
+    /// Whether the line ends a paragraph.
+    ends: []const bool = &.{},
 };
 
 const Layouter = struct {
     a: Allocator,
+    builder: *Builder,
     notes: std.ArrayList([]const u8) = .empty,
     work: usize = 0,
     /// Nothing is in the current content area yet: what comes next goes
     /// in whatever its size.
     area_empty: bool = true,
     overflow_target: ?[]const u8 = null,
+    /// The innermost subform that overflowed took the overflow (it lays
+    /// down the overflow trailer).
+    overflow_owned: bool = false,
+    /// What did not fit goes on the next page (keep intact pageArea).
+    new_page: bool = false,
     areas: []const PageArea = &.{},
+    strategy: Strategy = .ordered,
     cur_page: usize = 0,
     cur_area: usize = 0,
+    /// The number of the page being laid out (1-based).
+    page_number: usize = 1,
     deep: bool = false,
     /// Table column widths, measured once per table.
     columns: std.AutoHashMapUnmanaged(*const Node, ?[]const f64) = .empty,
+    /// Overflow leaders and trailers laid down.
+    uses: std.AutoHashMapUnmanaged(UseKey, usize) = .empty,
+    /// Those laid down in the current content area, to take back.
+    placed: std.ArrayList(UseKey) = .empty,
 
     fn spend(L: *Layouter, n: usize) Error!void {
         L.work += n;
@@ -1280,17 +1784,29 @@ const Layouter = struct {
     }
 
     fn save(L: *const Layouter) Saved {
-        return .{ .area_empty = L.area_empty, .overflow = L.overflow_target };
+        return .{ .area_empty = L.area_empty, .overflow = L.overflow_target, .owned = L.overflow_owned, .new_page = L.new_page, .placed = L.placed.items.len };
     }
 
     fn restore(L: *Layouter, s: Saved) void {
         L.area_empty = s.area_empty;
         L.overflow_target = s.overflow;
+        L.overflow_owned = s.owned;
+        L.new_page = s.new_page;
+        while (L.placed.items.len > s.placed) {
+            const k = L.placed.pop().?;
+            if (L.uses.getPtr(k)) |u| u.* -|= 1;
+        }
     }
 
     fn resumeAt(L: *Layouter, index: usize, skip_break: bool, child: ?*const Resume) Error!*const Resume {
         const r = try L.a.create(Resume);
         r.* = .{ .index = index, .skip_break = skip_break, .child = child };
+        return r;
+    }
+
+    fn resumeOff(L: *Layouter, index: usize, skip_break: bool, offset: f64) Error!*Resume {
+        const r = try L.a.create(Resume);
+        r.* = .{ .index = index, .skip_break = skip_break, .offset = offset };
         return r;
     }
 
@@ -1300,11 +1816,30 @@ const Layouter = struct {
         return b;
     }
 
+    fn copyBox(L: *Layouter, b: *const Box) Error!*Box {
+        const c = try L.a.create(Box);
+        c.* = b.*;
+        return c;
+    }
+
     fn layoutNode(L: *Layouter, n: *const Node, start: ?*const Resume, avail_w: f64, avail_h: f64, mode: Mode) Error!Frag {
         try L.spend(1);
+        if (n.rotate == 0) return L.layoutUnturned(n, start, avail_w, avail_h, mode);
+        // Turned content is laid out whole in its own frame (text in it
+        // cannot split); its parent places what it covers turned.
+        var m = mode;
+        m.split = false;
+        m.force_w = null;
+        m.columns = null;
+        const fr = try L.layoutUnturned(n, null, avail_w, inf, m);
+        if (fr.box) |b| if (n.rotate % 2 == 1) std.mem.swap(f64, &b.w, &b.h);
+        return .{ .box = fr.box };
+    }
+
+    fn layoutUnturned(L: *Layouter, n: *const Node, start: ?*const Resume, avail_w: f64, avail_h: f64, mode: Mode) Error!Frag {
         switch (n.kind) {
-            .field => return .{ .box = try L.fieldBox(n, avail_w, mode.force_w) },
-            .draw => return .{ .box = try L.drawBox(n, avail_w, mode.force_w) },
+            .field => return L.cut(n, try L.fieldBox(n, avail_w, mode.force_w), start, avail_h, mode),
+            .draw => return L.cut(n, try L.drawBox(n, avail_w, mode.force_w), start, avail_h, mode),
             else => {},
         }
         if (mode.depth > max_depth) {
@@ -1313,33 +1848,353 @@ const Layouter = struct {
             return .{ .box = try L.newBox(n, 0, 0, &.{}) };
         }
         const lay: LayoutKind = if (n.kind == .area or n.kind == .page_area) .position else n.layout;
-        return switch (lay) {
-            .position => L.flowPosition(n, start, avail_w, mode),
-            .tb, .table => L.flowTb(n, start, avail_w, avail_h, mode),
-            .lr_tb, .rl_tb => L.flowLr(n, start, avail_w, avail_h, mode),
-            .row, .rl_row => L.flowRow(n, avail_w, mode),
-        };
+        switch (lay) {
+            .tb, .table => return L.flowTb(n, start, avail_w, avail_h, mode),
+            .lr_tb, .rl_tb => return L.flowLr(n, start, avail_w, avail_h, mode),
+            .position, .row, .rl_row => {
+                // Laid out whole, then cut to the space there is.
+                const positioned = lay == .position;
+                if (start) |s| if (s.offset > 0 or s.leader) {
+                    var m = mode;
+                    m.split = false;
+                    const whole = (if (positioned) try L.flowPosition(n, null, avail_w, m) else try L.flowRow(n, avail_w, m)).box orelse return .{};
+                    return L.cut(n, whole, start, avail_h, mode);
+                };
+                const was_empty = L.area_empty;
+                const fr = if (positioned) try L.flowPosition(n, start, avail_w, mode) else try L.flowRow(n, avail_w, mode);
+                if (fr.status != .done or start != null) return fr;
+                // Whether the content area was empty decides how it may split.
+                L.area_empty = was_empty;
+                return L.cut(n, fr.box orelse return fr, null, avail_h, mode);
+            },
+        }
+    }
+
+    /// The overflow leaders and trailers of what a subform holds: its
+    /// own (if it asserts any), then those it inherits.
+    fn ovfChain(L: *Layouter, n: *const Node, inherited: ?*const Ovf) Error!?*const Ovf {
+        if (n.kind != .subform or (n.overflow_leader == null and n.overflow_trailer == null)) return inherited;
+        const o = try L.a.create(Ovf);
+        o.* = .{ .leader = n.overflow_leader, .trailer = n.overflow_trailer, .owner = n, .up = inherited };
+        return o;
+    }
+
+    /// The overflow leader or trailer to lay down next: the first target
+    /// of the nearest list whose occurrences are not used up ("" stops
+    /// the search).
+    fn pickAdded(L: *Layouter, chain: ?*const Ovf, which: enum { leader, trailer }) Error!?Picked {
+        var o = chain;
+        var hops: usize = 0;
+        while (o) |ov| : (o = ov.up) {
+            hops += 1;
+            if (hops > max_depth) return null;
+            const list = (if (which == .leader) ov.leader else ov.trailer) orelse continue;
+            if (std.mem.trim(u8, list, " \t\r\n").len == 0) return null;
+            var it = std.mem.tokenizeScalar(u8, list, ' ');
+            var tries: usize = 0;
+            while (it.next()) |spec| {
+                tries += 1;
+                if (tries > 64) break;
+                try L.spend(1);
+                const n = (try L.builder.addedSubform(spec, ov.owner.el, 0)) orelse continue;
+                if (!n.takesSpace()) continue;
+                const key: UseKey = .{ .owner = ov.owner, .el = n.el };
+                if (addedMax(n.el)) |mx| if ((L.uses.get(key) orelse 0) >= mx) continue;
+                return .{ .node = n, .key = key };
+            }
+        }
+        return null;
+    }
+
+    /// A leader or trailer laid out in container `in`: a table row in
+    /// the table's columns.
+    fn addedBox(L: *Layouter, p: Picked, in: *const Node, avail_w: f64, mode: Mode) Error!*Box {
+        const cols = if (in.layout == .table and isRow(p.node)) (L.columns.get(in) orelse null) else null;
+        const fr = try L.layoutNode(p.node, null, avail_w, inf, .{ .depth = mode.depth + 1, .columns = cols });
+        return fr.box orelse L.newBox(p.node, 0, 0, &.{});
+    }
+
+    fn useAdded(L: *Layouter, key: UseKey) Error!void {
+        const u = try L.uses.getOrPut(L.a, key);
+        if (!u.found_existing) u.value_ptr.* = 0;
+        u.value_ptr.* += 1;
+        try L.placed.append(L.a, key);
     }
 
     /// The fragment of container `n` holding `kids`, whose content is
-    /// content_w x content_h.
-    fn finish(L: *Layouter, n: *const Node, kids: []const *Box, content_w: f64, content_h: f64, mode: Mode, start: ?*const Resume, f: Frag) Error!Frag {
+    /// content_w x content_h. The innermost subform that overflows lays
+    /// down its overflow trailer, and its leader where it goes on.
+    fn finish(L: *Layouter, n: *const Node, kids: []const *Box, content_w: f64, content_h: f64, inner_w: f64, mode: Mode, chain: ?*const Ovf, start: ?*const Resume, f: Frag) Error!Frag {
         var out = f;
         if (f.status == .overflow and L.overflow_target == null) L.overflow_target = n.overflow;
         if (kids.len == 0 and (f.status != .done or start != null)) return out;
+        var list = kids;
+        var cw = content_w;
+        var ch = content_h;
+        if (f.status == .overflow and mode.split and n.kind == .subform and !L.overflow_owned) {
+            L.overflow_owned = true;
+            if (try L.pickAdded(chain, .trailer)) |t| {
+                const tb = try L.addedBox(t, n, inner_w, mode);
+                tb.x = n.margin.l;
+                tb.y = n.margin.t + ch;
+                ch += tb.h;
+                cw = @max(cw, tb.w);
+                list = try std.mem.concat(L.a, *Box, &.{ kids, &.{tb} });
+                try L.useAdded(t.key);
+            }
+            if (f.next) |nx| {
+                const r = try L.a.create(Resume);
+                r.* = nx.*;
+                r.leader = true;
+                out.next = r;
+            }
+        }
         const m = n.margin;
         const own_w = mode.force_w orelse n.w;
-        const w = if (own_w) |fw| @max(fw, content_w + m.horizontal()) else grow(content_w + m.horizontal(), n.min_w, n.max_w);
+        const w = if (own_w) |fw| @max(fw, cw + m.horizontal()) else grow(cw + m.horizontal(), n.min_w, n.max_w);
         const whole = start == null and f.status == .done;
-        const h = if (!whole) content_h + m.vertical() else if (n.h) |fh| @max(fh, content_h + m.vertical()) else grow(content_h + m.vertical(), n.min_h, n.max_h);
-        out.box = try L.newBox(n, w, h, try L.a.dupe(*Box, kids));
+        const h = if (!whole) ch + m.vertical() else if (n.h) |fh| @max(fh, ch + m.vertical()) else grow(ch + m.vertical(), n.min_h, n.max_h);
+        const b = try L.newBox(n, w, h, try L.a.dupe(*Box, list));
+        b.above = start != null;
+        b.below = f.status != .done;
+        out.box = b;
         return out;
     }
 
-    /// Positioned content: each child at its x, y. Splits only at breaks.
+    /// The part of `whole` (n laid out whole) from where `start` left off
+    /// that goes in `avail_h`: all of it, or down to the lowest place it
+    /// may split (between lines of text, at a place all its children
+    /// agree on, never in its top or bottom margin). Null `start`, and
+    /// all of it fits: `whole` itself.
+    fn cut(L: *Layouter, n: *const Node, whole: *Box, start: ?*const Resume, avail_h: f64, mode: Mode) Error!Frag {
+        const off = if (start) |s| s.offset else 0;
+        const lead = mode.split and n.kind == .subform and start != null and start.?.leader;
+        if (!lead and off <= 0 and (avail_h == inf or fits(whole.h, avail_h))) return .{ .box = whole };
+        const chain = try L.ovfChain(n, mode.ovf);
+        var space = avail_h;
+        var lead_pick: ?Picked = null;
+        var lead_box: ?*Box = null;
+        if (lead) if (try L.pickAdded(chain, .leader)) |l| {
+            lead_pick = l;
+            lead_box = try L.addedBox(l, n, whole.w, mode);
+            space -= lead_box.?.h;
+        };
+        var end = whole.h;
+        var status: Status = .done;
+        var trailer: ?Picked = null;
+        if (avail_h != inf and !fits(whole.h - off, space)) {
+            var room = space;
+            if (n.kind == .subform and !L.overflow_owned) if (try L.pickAdded(chain, .trailer)) |t| {
+                trailer = t;
+                if (t.node.el != mode.reserved) room -= (try L.addedBox(t, n, whole.w, mode)).h;
+            };
+            var s = try L.splitAt(whole, off, off + room, !L.area_empty);
+            if (s <= off and L.area_empty) s = try L.splitAt(whole, off, off + room, false);
+            if (s > off + eps and s < whole.h - eps) {
+                end = s;
+                status = .overflow;
+            } else if (!L.area_empty) {
+                // None of it fits: it goes on whole (its parent moves it).
+                return .{ .box = if (off > 0) try L.cutBox(whole, off, whole.h) else whole };
+            }
+            // Else the content area is empty: all of it goes here.
+        }
+        const part = if (off <= 0 and end >= whole.h) whole else try L.cutBox(whole, off, end);
+        if (lead_box == null and status == .done) return .{ .box = part };
+        var next: ?*Resume = null;
+        if (status == .overflow) next = try L.resumeOff(0, false, end);
+        if (n.kind != .subform) return .{ .box = part, .status = status, .next = next };
+        // A subform's part: its leader on top, its trailer below.
+        var kids: std.ArrayList(*Box) = .empty;
+        var top: f64 = 0;
+        if (lead_box) |lb| {
+            lb.x = n.margin.l;
+            lb.y = 0;
+            top = lb.h;
+            try kids.append(L.a, lb);
+            try L.useAdded(lead_pick.?.key);
+        }
+        for (part.children) |c| {
+            const cc = try L.copyBox(c);
+            cc.y += top;
+            try kids.append(L.a, cc);
+        }
+        var h = part.h + top;
+        if (status == .overflow and !L.overflow_owned) {
+            L.overflow_owned = true;
+            if (trailer) |t| {
+                const tb = try L.addedBox(t, n, whole.w, mode);
+                tb.x = n.margin.l;
+                tb.y = h;
+                h += tb.h;
+                try kids.append(L.a, tb);
+                try L.useAdded(t.key);
+            }
+            next.?.leader = true;
+        }
+        if (status == .overflow and L.overflow_target == null) L.overflow_target = n.overflow;
+        const out = try L.copyBox(part);
+        out.children = kids.items;
+        out.h = h;
+        return .{ .box = out, .status = status, .next = next };
+    }
+
+    /// The part of laid out box `b` from `off` down to `end`, its
+    /// children cut where they straddle either.
+    fn cutBox(L: *Layouter, b: *const Box, off: f64, end: f64) Error!*Box {
+        try L.spend(1);
+        const out = try L.copyBox(b);
+        out.h = @max(0, end - off);
+        out.above = b.above or off > eps;
+        out.below = b.below or end < b.h - eps;
+        if (b.node.kind == .field or b.node.kind == .draw or b.node.rotate != 0) {
+            const base = if (b.clip) |c| c.offset else 0;
+            out.clip = .{ .offset = base + off, .full = if (b.clip) |c| c.full else b.h };
+            return out;
+        }
+        var kids: std.ArrayList(*Box) = .empty;
+        for (b.children) |c| {
+            const top = c.y;
+            const bot = c.y + c.h;
+            const inside = if (c.h <= eps) top >= off - eps and top < end - eps else bot > off + eps and top < end - eps;
+            if (!inside) continue;
+            const from = @max(0, off - top);
+            const to = @min(c.h, end - top);
+            const part = if (from <= eps and to >= c.h - eps) try L.copyBox(c) else try L.cutBox(c, from, to);
+            part.y = @max(0, top - off);
+            try kids.append(L.a, part);
+        }
+        out.children = kids.items;
+        return out;
+    }
+
+    /// The lowest place above `limit` and below `from` where laid out
+    /// box `b` may split (from its top); `from` when there is none. Text
+    /// splits between lines, keeping `orphans` lines of a paragraph above
+    /// and `widows` below when `strict`; a container where all its
+    /// children may.
+    fn splitAt(L: *Layouter, b: *const Box, from: f64, limit: f64, strict: bool) Error!f64 {
+        try L.spend(1);
+        if (limit >= b.h) return b.h;
+        const n = b.node;
+        if (n.rotate != 0) return from;
+        switch (n.kind) {
+            .field, .draw => return L.textSplit(b, from, limit, strict),
+            else => {},
+        }
+        const m = n.margin;
+        const lay: LayoutKind = if (n.kind == .area or n.kind == .page_area) .position else n.layout;
+        return L.consensus(b.children, lay, from, @min(limit, b.h - m.b), m.t, strict);
+    }
+
+    /// The lowest place at or above `limit` where none of `kids` (boxes of
+    /// a `lay` layout) is cut where it may not split, below `top` and `from`
+    /// (XFA 3.3 "split consensus"); `from` when there is none.
+    fn consensus(L: *Layouter, kids: []const *Box, lay: LayoutKind, from: f64, limit: f64, top: f64, strict: bool) Error!f64 {
+        var s = limit;
+        var rounds: usize = 0;
+        while (s > from + eps) {
+            rounds += 1;
+            if (rounds > 10_000) return from;
+            try L.spend(1);
+            var moved = false;
+            for (kids) |c| {
+                const c_top = c.y;
+                if (c_top + c.h <= s + eps or c_top >= s - eps) continue;
+                // c is where s cuts.
+                const p = if (canSplit(c.node, lay)) c_top + try L.splitAt(c, @max(0, from - c_top), s - c_top, strict) else c_top;
+                if (p < s - eps) {
+                    s = p;
+                    moved = true;
+                }
+            }
+            if (!moved) break;
+        }
+        if (s <= from + eps or s <= top + eps) return from;
+        return s;
+    }
+
+    fn textSplit(L: *Layouter, b: *const Box, from: f64, limit: f64, strict: bool) Error!f64 {
+        const n = b.node;
+        if (!splittableKind(n)) return from;
+        const tl = try L.textLines(n, b.w, b.h);
+        const lines = tl.bottoms;
+        if (lines.len < 2) return from;
+        var best = from;
+        var para_start: usize = 0;
+        var first_here: ?usize = null;
+        for (lines[0 .. lines.len - 1], 0..) |y, k| {
+            // Lines of the paragraph that are in the part from `from` down.
+            if (first_here == null and (k == 0 or lines[k - 1] >= from - eps)) first_here = k;
+            defer if (tl.ends[k]) {
+                para_start = k + 1;
+            };
+            if (y <= from + eps) continue;
+            if (y > limit + eps) break;
+            if (strict and !tl.ends[k]) {
+                var para_end = k + 1;
+                while (para_end < lines.len and !tl.ends[para_end - 1]) para_end += 1;
+                const above = k + 1 - @max(para_start, first_here orelse k);
+                const below = para_end - (k + 1);
+                if (above < n.orphans or below < n.widows) continue;
+            }
+            best = y;
+        }
+        return best;
+    }
+
+    /// Where the lines of a field's value or a draw's text end, as
+    /// xfapages.zig draws them in a w x h box.
+    fn textLines(L: *Layouter, n: *const Node, w: f64, h: f64) Error!TextLines {
+        const look = n.look orelse return .{};
+        var area: Rect = (Rect{ .w = w, .h = h }).inset(n.margin);
+        var wrap: ?f64 = area.w;
+        const text = n.text();
+        if (n.kind == .field) {
+            area = (try fieldRegions(L.a, n, area)).widget.inset(look.ui_margin);
+            wrap = if (look.multi_line) area.w else null;
+        } else if (look.content != .text) return .{};
+        const block = try layoutText(L.a, look.font, look.para, text, wrap);
+        if (block.lines.len == 0) return .{};
+        const top = switch (look.para.v_align) {
+            .top => area.y,
+            .middle => area.y + (area.h - block.h) / 2,
+            .bottom => area.y + area.h - block.h,
+        };
+        const bottoms = try L.a.alloc(f64, block.lines.len);
+        var y = top + look.para.space_above;
+        for (block.lines, bottoms) |ln, *bt| {
+            y += ln.h;
+            bt.* = y;
+        }
+        // The paragraphs: each laid out alone has as many lines.
+        const ends = try L.a.alloc(bool, block.lines.len);
+        @memset(ends, false);
+        var it = std.mem.splitScalar(u8, text[0..@min(text.len, max_text)], '\n');
+        var count: usize = 0;
+        var ok = true;
+        while (it.next()) |p| {
+            try L.spend(1 + p.len / 64);
+            count += @max(1, (try layoutText(L.a, look.font, look.para, p, wrap)).lines.len);
+            if (count > ends.len) {
+                ok = false;
+                break;
+            }
+            ends[count - 1] = true;
+        }
+        if (!ok or count != ends.len) {
+            @memset(ends, false);
+            ends[ends.len - 1] = true;
+        }
+        return .{ .bottoms = bottoms, .ends = ends };
+    }
+
+    /// Positioned content: each child at its x, y. Splits at breaks, and
+    /// where its children agree (cut).
     fn flowPosition(L: *Layouter, n: *const Node, start: ?*const Resume, avail_w: f64, mode: Mode) Error!Frag {
         const m = n.margin;
         const inner_w = @max(0, (mode.force_w orelse n.w orelse avail_w) - m.horizontal());
+        const chain = try L.ovfChain(n, mode.ovf);
         var kids: std.ArrayList(*Box) = .empty;
         var right: f64 = 0;
         var bottom: f64 = 0;
@@ -1354,37 +2209,69 @@ const Layouter = struct {
             const c = n.children[i];
             if (!c.takesSpace()) continue;
             if (mode.split and !skip and resume_child == null) if (c.before) |b| if (L.wantBreak(b)) {
-                return L.finish(n, kids.items, right, bottom, mode, start, .{ .status = .brk, .brk = b, .next = try L.resumeAt(i, true, null) });
+                return L.finish(n, kids.items, right, bottom, inner_w, mode, chain, start, .{ .status = .brk, .brk = b, .next = try L.resumeAt(i, true, null) });
             };
-            const fr = try L.layoutNode(c, resume_child, inner_w, inf, .{ .split = mode.split, .depth = mode.depth + 1 });
+            const fr = try L.layoutNode(c, resume_child, inner_w, inf, .{ .split = mode.split, .depth = mode.depth + 1, .ovf = chain });
             if (fr.box) |b| {
-                const p = anchored(c.anchor, c.x, c.y, b.w, b.h);
+                const us = b.size();
+                const p = anchoredTurned(c.anchor, c.rotate, c.x, c.y, us[0], us[1]);
                 b.x = m.l + p[0];
                 b.y = m.t + p[1];
                 right = @max(right, p[0] + b.w);
                 bottom = @max(bottom, p[1] + b.h);
                 try kids.append(L.a, b);
-                L.area_empty = false;
+                if (mode.split) L.area_empty = false;
             }
             switch (fr.status) {
                 .done => if (mode.split) if (c.after) |b| if (L.wantBreak(b)) {
-                    return L.finish(n, kids.items, right, bottom, mode, start, .{ .status = .brk, .brk = b, .next = try L.resumeAt(i + 1, false, null) });
+                    return L.finish(n, kids.items, right, bottom, inner_w, mode, chain, start, .{ .status = .brk, .brk = b, .next = try L.resumeAt(i + 1, false, null) });
                 },
-                .overflow, .brk => return L.finish(n, kids.items, right, bottom, mode, start, .{
+                .overflow, .brk => return L.finish(n, kids.items, right, bottom, inner_w, mode, chain, start, .{
                     .status = fr.status,
                     .brk = fr.brk,
                     .next = try L.resumeAt(i, skip and fr.next == null, fr.next),
                 }),
             }
         }
-        return L.finish(n, kids.items, right, bottom, mode, start, .{});
+        return L.finish(n, kids.items, right, bottom, inner_w, mode, chain, start, .{});
+    }
+
+    /// The height of the content areas after the current one on this page.
+    fn roomBelow(L: *const Layouter) f64 {
+        if (L.cur_page >= L.areas.len) return 0;
+        const areas = L.areas[L.cur_page].areas;
+        var h: f64 = 0;
+        if (L.cur_area + 1 < areas.len) for (areas[L.cur_area + 1 ..]) |ca| {
+            h += ca.h;
+        };
+        return h;
+    }
+
+    /// Room for the overflow trailer a subform may lay down (when no
+    /// subform around kept room for the same one).
+    fn reserveTrailer(L: *Layouter, n: *const Node, chain: ?*const Ovf, inner_w: f64, mode: Mode, inner_h: *f64) Error!?*const xml.Node {
+        if (!mode.split or n.kind != .subform) return mode.reserved;
+        const t = (try L.pickAdded(chain, .trailer)) orelse return mode.reserved;
+        if (mode.reserved == t.node.el) return mode.reserved;
+        inner_h.* -= (try L.addedBox(t, n, inner_w, mode)).h;
+        return t.node.el;
+    }
+
+    /// Where a subform goes on after an overflow: its overflow leader on top.
+    fn continuationLeader(L: *Layouter, n: *const Node, start: ?*const Resume, chain: ?*const Ovf, inner_w: f64, mode: Mode) Error!?*Box {
+        const s = start orelse return null;
+        if (!s.leader or !mode.split or n.kind != .subform) return null;
+        const l = (try L.pickAdded(chain, .leader)) orelse return null;
+        const b = try L.addedBox(l, n, inner_w, mode);
+        try L.useAdded(l.key);
+        return b;
     }
 
     /// Top to bottom (tb, and table: rows of columns).
     fn flowTb(L: *Layouter, n: *const Node, start: ?*const Resume, avail_w: f64, avail_h: f64, mode: Mode) Error!Frag {
         const m = n.margin;
         const inner_w = @max(0, (mode.force_w orelse @min(n.w orelse inf, avail_w)) - m.horizontal());
-        const inner_h = if (mode.split) avail_h - m.vertical() else inf;
+        const chain = try L.ovfChain(n, mode.ovf);
         var cols: ?[]const f64 = null;
         if (n.layout == .table) {
             if (L.columns.get(n)) |c| {
@@ -1394,14 +2281,29 @@ const Layouter = struct {
                 try L.columns.put(L.a, n, cols);
             }
         }
+        var inner_h = if (mode.split) avail_h - m.vertical() else inf;
+        const reserved = try L.reserveTrailer(n, chain, inner_w, mode, &inner_h);
+        // Kids that adhere to one that does not fit go on with it; all of
+        // them, unless the content area was empty when this part began.
+        const min_keep: usize = if (L.area_empty) 1 else 0;
         var kids: std.ArrayList(*Box) = .empty;
+        // The child each kid is (null: a leader), and whether all of it.
+        var from: std.ArrayList(?usize) = .empty;
+        var whole: std.ArrayList(bool) = .empty;
         var y: f64 = 0;
         var cw: f64 = 0;
+        if (try L.continuationLeader(n, start, chain, inner_w, mode)) |lb| {
+            lb.x = m.l;
+            lb.y = m.t;
+            y = lb.h;
+            cw = lb.w;
+            try kids.append(L.a, lb);
+            try from.append(L.a, null);
+            try whole.append(L.a, false);
+        }
         var i: usize = if (start) |s| s.index else 0;
         var resume_child: ?*const Resume = if (start) |s| s.child else null;
         var skip = if (start) |s| s.skip_break else false;
-        // The child placed last, when it was placed whole.
-        var last_whole: ?usize = null;
         while (i < n.children.len) : ({
             i += 1;
             resume_child = null;
@@ -1410,62 +2312,100 @@ const Layouter = struct {
             const c = n.children[i];
             if (!c.takesSpace()) continue;
             if (mode.split and !skip and resume_child == null) if (c.before) |b| if (L.wantBreak(b)) {
-                return L.finish(n, kids.items, cw, y, mode, start, .{ .status = .brk, .brk = b, .next = try L.resumeAt(i, true, null) });
+                return L.finish(n, kids.items, cw, y, inner_w, mode, chain, start, .{ .status = .brk, .brk = b, .next = try L.resumeAt(i, true, null) });
             };
-            const can_split = mode.split and splittable(c);
             const space = inner_h - y;
             const saved = L.save();
-            const row = c.layout == .row or c.layout == .rl_row;
-            const fr = try L.layoutNode(c, resume_child, inner_w, if (can_split) space else inf, .{
-                .split = mode.split,
-                .columns = if (row) cols else null,
-                .depth = mode.depth + 1,
-            });
-            if (fr.box) |b| {
-                if (mode.split and resume_child == null and !saved.area_empty and !fits(b.h, space)) {
-                    L.restore(saved);
-                    // Keep the child with the one before it.
-                    if (last_whole) |li| if (kids.items.len >= 2 and (n.children[li].keep_next != .none or c.keep_previous != .none)) {
-                        const prev = kids.pop().?;
-                        return L.finish(n, kids.items, cw, y - prev.h, mode, start, .{ .status = .overflow, .next = try L.resumeAt(li, true, null) });
-                    };
-                    return L.finish(n, kids.items, cw, y, mode, start, .{ .status = .overflow, .next = try L.resumeAt(i, skip, resume_child) });
+            const row = isRow(c);
+            const child_mode: Mode = .{ .split = mode.split, .columns = if (row) cols else null, .depth = mode.depth + 1, .ovf = chain, .reserved = reserved };
+            const can_split = mode.split and canSplit(c, n.layout);
+            if (can_split and resume_child == null and !saved.area_empty and c.intact(n.layout) == .page_area) {
+                // Kept on one page: over this page's content areas, or on the next page.
+                var measure_mode = child_mode;
+                measure_mode.split = false;
+                const whole_h = if ((try L.layoutNode(c, null, inner_w, inf, measure_mode)).box) |b| b.h else 0;
+                if (!fits(whole_h, space + L.roomBelow())) {
+                    L.new_page = true;
+                    return L.finish(n, kids.items, cw, y, inner_w, mode, chain, start, .{ .status = .overflow, .next = try L.resumeAt(i, skip, null) });
                 }
+            }
+            const fr = try L.layoutNode(c, resume_child, inner_w, if (can_split) space else inf, child_mode);
+            // It does not fit, or none of it does: it goes on in the next
+            // content area, with the ones before it that adhere to it.
+            const moves = mode.split and resume_child == null and !saved.area_empty and
+                (if (fr.box) |b| !fits(b.h, space) else fr.status == .overflow);
+            if (moves) {
+                L.restore(saved);
+                var first = i;
+                var keep = kids.items.len;
+                while (keep > min_keep) {
+                    const prev = from.items[keep - 1] orelse break;
+                    if (!whole.items[keep - 1]) break;
+                    if (n.children[prev].keep_next == .none and n.children[first].keep_previous == .none) break;
+                    keep -= 1;
+                    first = prev;
+                }
+                if (keep < kids.items.len) {
+                    const top = kids.items[keep].y - m.t;
+                    kids.shrinkRetainingCapacity(keep);
+                    var kw: f64 = 0;
+                    for (kids.items) |k| kw = @max(kw, k.w);
+                    return L.finish(n, kids.items, kw, top, inner_w, mode, chain, start, .{ .status = .overflow, .next = try L.resumeAt(first, true, null) });
+                }
+                const next = if (fr.box == null) fr.next else null;
+                return L.finish(n, kids.items, cw, y, inner_w, mode, chain, start, .{ .status = .overflow, .next = try L.resumeAt(i, skip and next == null, next) });
+            }
+            if (fr.box) |b| {
                 b.x = m.l;
                 b.y = m.t + y;
                 try kids.append(L.a, b);
+                try from.append(L.a, i);
+                try whole.append(L.a, resume_child == null and fr.status == .done);
                 y += b.h;
                 cw = @max(cw, b.w);
-                L.area_empty = false;
-                last_whole = if (resume_child == null and fr.status == .done) i else null;
+                if (mode.split) L.area_empty = false;
             }
             switch (fr.status) {
                 .done => if (mode.split) if (c.after) |b| if (L.wantBreak(b)) {
-                    return L.finish(n, kids.items, cw, y, mode, start, .{ .status = .brk, .brk = b, .next = try L.resumeAt(i + 1, false, null) });
+                    return L.finish(n, kids.items, cw, y, inner_w, mode, chain, start, .{ .status = .brk, .brk = b, .next = try L.resumeAt(i + 1, false, null) });
                 },
-                .overflow, .brk => return L.finish(n, kids.items, cw, y, mode, start, .{
+                .overflow, .brk => return L.finish(n, kids.items, cw, y, inner_w, mode, chain, start, .{
                     .status = fr.status,
                     .brk = fr.brk,
                     .next = try L.resumeAt(i, skip and fr.next == null, fr.next),
                 }),
             }
         }
-        return L.finish(n, kids.items, cw, y, mode, start, .{});
+        return L.finish(n, kids.items, cw, y, inner_w, mode, chain, start, .{});
     }
 
     /// Left to right (or right to left) in lines, top to bottom. Splits
-    /// between lines.
+    /// between lines, and inside a line where all in it agree.
     fn flowLr(L: *Layouter, n: *const Node, start: ?*const Resume, avail_w: f64, avail_h: f64, mode: Mode) Error!Frag {
         const m = n.margin;
         const rl = n.layout == .rl_tb;
         const inner_w = @max(0, (mode.force_w orelse @min(n.w orelse inf, avail_w)) - m.horizontal());
-        const inner_h = if (mode.split) avail_h - m.vertical() else inf;
+        const chain = try L.ovfChain(n, mode.ovf);
+        var inner_h = if (mode.split) avail_h - m.vertical() else inf;
+        _ = try L.reserveTrailer(n, chain, inner_w, mode, &inner_h);
         var kids: std.ArrayList(*Box) = .empty;
+        // The lines laid out: the child each starts with, its first kid,
+        // the child it ends with.
+        const LineRec = struct { child: usize, skip: bool, kid: usize, last: usize, whole: bool };
+        const min_keep: usize = if (L.area_empty) 1 else 0;
+        var lines: std.ArrayList(LineRec) = .empty;
         var line: std.ArrayList(*Box) = .empty;
         var y: f64 = 0;
         var cw: f64 = 0;
+        const lead_box = try L.continuationLeader(n, start, chain, inner_w, mode);
+        if (lead_box) |lb| {
+            y = lb.h;
+            cw = lb.w;
+        }
         var i: usize = if (start) |s| s.index else 0;
         var skip = if (start) |s| s.skip_break else false;
+        // The first line goes on from here.
+        var line_off: f64 = if (start) |s| s.offset else 0;
         var result: Frag = .{};
         lines: while (i < n.children.len) {
             line.clearRetainingCapacity();
@@ -1474,6 +2414,7 @@ const Layouter = struct {
             const saved = L.save();
             var x: f64 = 0;
             var lh: f64 = 0;
+            var last: usize = i;
             var pending: ?Frag = null;
             while (i < n.children.len) {
                 const c = n.children[i];
@@ -1486,7 +2427,7 @@ const Layouter = struct {
                     if (line.items.len == 0) pending = .{ .status = .brk, .brk = b, .next = try L.resumeAt(i, true, null) };
                     break;
                 };
-                const fr = try L.layoutNode(c, null, inner_w, inf, .{ .depth = mode.depth + 1 });
+                const fr = try L.layoutNode(c, null, inner_w, inf, .{ .depth = mode.depth + 1, .ovf = chain });
                 const b = fr.box orelse {
                     i += 1;
                     skip = false;
@@ -1498,6 +2439,7 @@ const Layouter = struct {
                 try line.append(L.a, b);
                 x += b.w;
                 lh = @max(lh, b.h);
+                last = i;
                 i += 1;
                 skip = false;
                 if (mode.split) if (c.after) |a| if (L.wantBreak(a)) {
@@ -1506,18 +2448,59 @@ const Layouter = struct {
                 };
             }
             if (line.items.len > 0) {
-                if (mode.split and !saved.area_empty and !fits(lh, inner_h - y)) {
-                    L.restore(saved);
-                    result = .{ .status = .overflow, .next = try L.resumeAt(line_start, line_skip, null) };
+                const part_off = line_off;
+                line_off = 0;
+                var end = lh;
+                var split_here = false;
+                const space = inner_h - y;
+                if (mode.split and !fits(lh - part_off, space)) {
+                    // Split the line where all in it may, else move it on.
+                    var s = try L.consensus(line.items, n.layout, part_off, part_off + space, 0, !saved.area_empty);
+                    if (s <= part_off and saved.area_empty) s = try L.consensus(line.items, n.layout, part_off, part_off + space, 0, false);
+                    if (s > part_off + eps and s < lh - eps) {
+                        end = s;
+                        split_here = true;
+                    } else if (!saved.area_empty) {
+                        L.restore(saved);
+                        // The lines before it that adhere to it go with it.
+                        var first = line_start;
+                        var first_skip = line_skip;
+                        var keep = lines.items.len;
+                        while (keep > min_keep) {
+                            const prev = lines.items[keep - 1];
+                            if (!prev.whole) break;
+                            if (n.children[prev.last].keep_next == .none and n.children[first].keep_previous == .none) break;
+                            keep -= 1;
+                            first = prev.child;
+                            first_skip = prev.skip;
+                        }
+                        if (keep < lines.items.len) {
+                            const cut_kid = lines.items[keep].kid;
+                            y = if (cut_kid < kids.items.len) kids.items[cut_kid].y - m.t else y;
+                            kids.shrinkRetainingCapacity(cut_kid);
+                            cw = if (lead_box) |lb| lb.w else 0;
+                            for (kids.items) |k| cw = @max(cw, k.x + k.w);
+                        }
+                        result = .{ .status = .overflow, .next = try L.resumeAt(first, first_skip, null) };
+                        break :lines;
+                    }
+                    // Else the content area is empty: all of it goes here.
+                }
+                try lines.append(L.a, .{ .child = line_start, .skip = line_skip, .kid = kids.items.len, .last = last, .whole = part_off <= 0 and !split_here });
+                for (line.items) |b| {
+                    if (b.h <= part_off + eps and part_off > 0) continue;
+                    const piece = if (part_off <= 0 and end >= b.h) b else try L.cutBox(b, @min(part_off, b.h), @min(end, b.h));
+                    piece.x = b.x;
+                    piece.y = m.t + y;
+                    try kids.append(L.a, piece);
+                }
+                y += end - part_off;
+                cw = @max(cw, x);
+                if (mode.split) L.area_empty = false;
+                if (split_here) {
+                    result = .{ .status = .overflow, .next = try L.resumeOff(line_start, line_skip, end) };
                     break :lines;
                 }
-                for (line.items) |b| {
-                    b.y = m.t + y;
-                    try kids.append(L.a, b);
-                }
-                y += lh;
-                cw = @max(cw, x);
-                L.area_empty = false;
             }
             if (pending) |p| {
                 result = p;
@@ -1528,13 +2511,20 @@ const Layouter = struct {
         // Lines run from the left, or from the right edge for rl-tb.
         const content_w = if (mode.force_w orelse n.w) |fw| @max(0, fw - m.horizontal()) else cw;
         for (kids.items) |b| b.x = if (rl) m.l + content_w - b.x - b.w else m.l + b.x;
-        return L.finish(n, kids.items, cw, y, mode, start, result);
+        if (lead_box) |lb| {
+            lb.x = m.l;
+            lb.y = m.t;
+            try kids.insert(L.a, 0, lb);
+        }
+        return L.finish(n, kids.items, cw, y, inner_w, mode, chain, start, result);
     }
 
-    /// A table row: each child in the next columns, all as tall as the tallest.
+    /// A table row: each child in the next columns, all as tall as the
+    /// tallest; cells after one spanning the remaining columns are not shown.
     fn flowRow(L: *Layouter, n: *const Node, avail_w: f64, mode: Mode) Error!Frag {
         const m = n.margin;
         const cols = mode.columns orelse &.{};
+        const chain = try L.ovfChain(n, mode.ovf);
         var kids: std.ArrayList(*Box) = .empty;
         var x: f64 = 0;
         var rh: f64 = 0;
@@ -1549,25 +2539,44 @@ const Layouter = struct {
                 w = sum;
             }
             col +|= span;
-            const fr = try L.layoutNode(c, null, w orelse @max(0, avail_w - m.horizontal() - x), inf, .{ .force_w = w, .depth = mode.depth + 1 });
-            const b = fr.box orelse continue;
-            b.x = x;
-            b.y = m.t;
-            x += b.w;
-            rh = @max(rh, b.h);
-            try kids.append(L.a, b);
+            const fr = try L.layoutNode(c, null, w orelse @max(0, avail_w - m.horizontal() - x), inf, .{ .force_w = w, .depth = mode.depth + 1, .ovf = chain });
+            if (fr.box) |b| {
+                b.x = x;
+                b.y = m.t;
+                x += b.w;
+                rh = @max(rh, b.h);
+                try kids.append(L.a, b);
+            }
+            if (c.col_span < 0) break;
         }
         for (kids.items) |b| {
-            b.h = rh;
+            if (b.node.rotate == 0) b.h = rh;
             b.x = if (n.layout == .rl_row) m.l + x - b.x - b.w else m.l + b.x;
         }
-        return L.finish(n, kids.items, x, rh, mode, null, .{});
+        return L.finish(n, kids.items, x, rh, x, mode, chain, null, .{});
     }
 
-    /// A table's column widths, the -1 ones as wide as their widest cell.
+    /// A table's column widths: those it gives, the others (-1, or past
+    /// the end of the list) as wide as their widest cell.
     fn tableColumns(L: *Layouter, n: *const Node, inner_w: f64, mode: Mode) Error!?[]const f64 {
-        if (n.columns.len == 0) return null;
-        const cols = try L.a.dupe(f64, n.columns);
+        var count = n.columns.len;
+        for (n.children) |r| {
+            if (!r.takesSpace() or !isRow(r)) continue;
+            var k: usize = 0;
+            for (r.children) |cell| {
+                if (!cell.takesSpace()) continue;
+                if (cell.col_span < 0) {
+                    k += 1;
+                    break;
+                }
+                k +|= @intCast(cell.col_span);
+            }
+            count = @max(count, k);
+        }
+        if (count == 0) return null;
+        count = @min(count, max_columns);
+        const cols = try L.a.alloc(f64, count);
+        for (cols, 0..) |*c, j| c.* = if (j < n.columns.len) n.columns[j] else -1;
         var auto = false;
         for (cols) |c| if (c < 0) {
             auto = true;
@@ -1575,10 +2584,10 @@ const Layouter = struct {
         if (!auto) return cols;
         const widest = try L.a.alloc(f64, cols.len);
         @memset(widest, 0);
-        for (n.children) |row| {
-            if (!row.takesSpace() or (row.layout != .row and row.layout != .rl_row)) continue;
+        for (n.children) |r| {
+            if (!r.takesSpace() or !isRow(r)) continue;
             var col: usize = 0;
-            for (row.children) |cell| {
+            for (r.children) |cell| {
                 if (!cell.takesSpace()) continue;
                 if (col >= cols.len) break;
                 const span: usize = if (cell.col_span < 0) cols.len - col else @intCast(cell.col_span);
@@ -1587,6 +2596,7 @@ const Layouter = struct {
                     if (fr.box) |b| widest[col] = @max(widest[col], b.w);
                 }
                 col +|= span;
+                if (cell.col_span < 0) break;
             }
         }
         for (cols, widest) |*c, wv| if (c.* < 0) {
@@ -1687,11 +2697,12 @@ const Layouter = struct {
 
     // Pages
 
+    /// A page area a break or overflow may go to (not one only for blank pages).
     fn findPage(L: *const Layouter, target: ?[]const u8) ?usize {
         const t = targetName(target orelse return null);
-        for (L.areas, 0..) |pa, i| if (pa.id) |id| if (eql(id, t.text)) return i;
+        for (L.areas, 0..) |pa, i| if (pa.id) |id| if (eql(id, t.text) and pa.blank != .blank) return i;
         if (t.id_only) return null;
-        for (L.areas, 0..) |pa, i| if (pa.name) |nm| if (eql(nm, t.text)) return i;
+        for (L.areas, 0..) |pa, i| if (pa.name) |nm| if (eql(nm, t.text) and pa.blank != .blank) return i;
         return null;
     }
 
@@ -1711,6 +2722,7 @@ const Layouter = struct {
             .auto => return false,
             .page_area => {
                 if (b.start_new) return true;
+                if (b.parity != .any and numberParity(L.page_number) != b.parity) return true;
                 const t = L.findPage(b.target) orelse return false;
                 return t != L.cur_page;
             },
@@ -1724,7 +2736,7 @@ const Layouter = struct {
 
     fn breakTarget(L: *const Layouter, b: Break) Target {
         switch (b.kind) {
-            .page_area => return if (L.findPage(b.target)) |p| .{ .page = .{ .page = p, .area = 0 } } else .{ .page = .{ .page = L.cur_page, .area = 0 } },
+            .page_area => return .{ .page = .{ .page = L.findPage(b.target), .parity = b.parity } },
             .content_area => return L.areaTarget(L.findContentArea(b.target)),
             .auto => return .next_area,
         }
@@ -1737,9 +2749,10 @@ const Layouter = struct {
     }
 
     fn overflowTarget(L: *const Layouter) Target {
+        if (L.new_page) return .{ .page = .{} };
         const t = L.overflow_target orelse return .next_area;
         if (L.findContentArea(t)) |ca| return L.areaTarget(ca);
-        if (L.findPage(t)) |p| return .{ .page = .{ .page = p, .area = 0 } };
+        if (L.findPage(t)) |p| return .{ .page = .{ .page = p } };
         return .next_area;
     }
 
@@ -1749,10 +2762,66 @@ const Layouter = struct {
         return fr.box;
     }
 
-    fn paginate(L: *Layouter, root: *const Node, opts: Options, ordered: bool, set_max: ?usize) Error![]const Page {
+    /// The form's content on a page of page area `pa`, from content area
+    /// `start_area` on, going on from `from`.
+    fn layPage(L: *Layouter, root: *const Node, pa: usize, from: ?*const Resume, start_area: usize) Error!PageRun {
+        const area = &L.areas[pa];
+        var content: std.ArrayList(Placed) = .empty;
+        var res = from;
+        var ca = start_area;
+        L.cur_page = pa;
+        // A positioned root is kept whole unless it says otherwise.
+        const whole_root = (root.layout == .position or isRow(root)) and root.intact(.position) != .none;
+        while (ca < area.areas.len) {
+            L.cur_area = ca;
+            L.area_empty = true;
+            L.overflow_target = null;
+            L.overflow_owned = false;
+            L.new_page = false;
+            L.placed.clearRetainingCapacity();
+            const c = area.areas[ca];
+            const fr = try L.layoutNode(root, res, c.w, if (whole_root) inf else c.h, .{ .split = true });
+            if (fr.box) |b| {
+                b.x = 0;
+                b.y = 0;
+                try content.append(L.a, .{ .x = c.x, .y = c.y, .box = b });
+            }
+            if (fr.status == .done) return .{ .content = content.items, .finished = true };
+            res = fr.next;
+            const t = if (fr.status == .brk) L.breakTarget(fr.brk.?) else L.overflowTarget();
+            switch (t) {
+                .next_area => ca += 1,
+                .area => |j| ca = j,
+                .page => |p| return .{ .content = content.items, .finished = false, .next = res, .target = p },
+            }
+        }
+        return .{ .content = content.items, .finished = false, .next = res };
+    }
+
+    fn areaIndex(L: *const Layouter, p: *const PageArea) usize {
+        return (@intFromPtr(p) - @intFromPtr(L.areas.ptr)) / @sizeOf(PageArea);
+    }
+
+    fn blankPage(L: *Layouter, pages: *std.ArrayList(Page), pa: usize, masters: []const ?*const Box, opts: Options) Error!bool {
+        if (pages.items.len >= opts.max_pages) return false;
+        const area = &L.areas[pa];
+        try pages.append(L.a, .{ .area = area, .w = area.w, .h = area.h, .master = masters[pa], .blank = true });
+        return true;
+    }
+
+    /// Blank pages for the minimum occurrences of page areas `from` up to
+    /// (not including) `to` (ordered pagination, going forward).
+    fn fillMin(L: *Layouter, pages: *std.ArrayList(Page), seq: *Seq, from: usize, to: usize, masters: []const ?*const Box, opts: Options) Error!void {
+        if (to <= from) return;
+        for (from..to) |j| while (seq.uses[j] < L.areas[j].min) {
+            if (!try L.blankPage(pages, j, masters, opts)) return;
+            seq.uses[j] += 1;
+        };
+    }
+
+    fn paginate(L: *Layouter, root: *const Node, opts: Options, set_min: usize, set_max: ?usize) Error![]const Page {
         var pages: std.ArrayList(Page) = .empty;
-        var seq = try Seq.init(L.a, L.areas);
-        seq.ordered = ordered;
+        var seq = try Seq.init(L.a, L.areas, L.strategy);
         seq.set_max = set_max;
         const masters = try L.a.alloc(?*const Box, L.areas.len);
         for (L.areas, masters) |*pa, *mb| mb.* = try L.master(pa);
@@ -1765,13 +2834,14 @@ const Layouter = struct {
                 try pages.append(L.a, .{ .area = area, .w = area.w, .h = area.h, .master = m });
             return pages.items;
         }
-        var pa: usize = 0;
         // A break before the root, or before its first child, picks the first page area.
         var first_break = root.before;
         for (root.children) |c| if (c.takesSpace()) {
+            if (c.added and c.before == null) continue;
             if (first_break == null) first_break = c.before;
             break;
         };
+        var pa = seq.first();
         if (first_break) |b| if (b.kind == .page_area) if (L.findPage(b.target)) |p| {
             pa = p;
         };
@@ -1779,43 +2849,20 @@ const Layouter = struct {
         var res: ?*const Resume = null;
         var start_area: usize = 0;
         var stalled: usize = 0;
+        var limited = false;
+        // Where the last page with content began, to lay it out again on
+        // the page area for the last (or only) page.
+        var last: ?struct { index: usize, from: ?*const Resume, area: usize, uses: std.AutoHashMapUnmanaged(UseKey, usize) } = null;
         while (true) {
             if (pages.items.len >= opts.max_pages) {
                 try L.note("the form has more than {d} pages: the rest is left out", .{opts.max_pages});
+                limited = true;
                 break;
             }
+            L.page_number = pages.items.len + 1;
+            const uses = if (L.strategy == .ordered) L.uses else try L.uses.clone(L.a);
+            const run = try L.layPage(root, pa, res, start_area);
             const area = &L.areas[pa];
-            var content: std.ArrayList(Placed) = .empty;
-            var next_page: ?Target = null;
-            var finished = false;
-            var ca = start_area;
-            L.cur_page = pa;
-            while (ca < area.areas.len) {
-                L.cur_area = ca;
-                L.area_empty = true;
-                L.overflow_target = null;
-                const c = area.areas[ca];
-                const fr = try L.layoutNode(root, res, c.w, c.h, .{ .split = true });
-                if (fr.box) |b| {
-                    b.x = 0;
-                    b.y = 0;
-                    try content.append(L.a, .{ .x = c.x, .y = c.y, .box = b });
-                }
-                if (fr.status == .done) {
-                    finished = true;
-                    break;
-                }
-                res = fr.next;
-                const t = if (fr.status == .brk) L.breakTarget(fr.brk.?) else L.overflowTarget();
-                switch (t) {
-                    .next_area => ca += 1,
-                    .area => |j| ca = j,
-                    .page => {
-                        next_page = t;
-                        break;
-                    },
-                }
-            }
             if (area.areas.len == 0) {
                 // A page of its own content only (a cover page, say).
                 try pages.append(L.a, .{ .area = area, .w = area.w, .h = area.h, .master = masters[pa] });
@@ -1824,8 +2871,9 @@ const Layouter = struct {
                     try L.note("the form's page areas have no content areas for its content: the rest is left out", .{});
                     break;
                 }
-            } else if (content.items.len > 0) {
-                try pages.append(L.a, .{ .area = area, .w = area.w, .h = area.h, .master = masters[pa], .content = content.items });
+            } else if (run.content.len > 0) {
+                last = .{ .index = pages.items.len, .from = res, .area = start_area, .uses = uses };
+                try pages.append(L.a, .{ .area = area, .w = area.w, .h = area.h, .master = masters[pa], .content = run.content });
                 stalled = 0;
             } else {
                 // Nothing went on this page (a break at its top): it is not used.
@@ -1836,18 +2884,99 @@ const Layouter = struct {
                     break;
                 }
             }
-            if (finished) break;
+            if (run.finished) break;
+            res = run.next;
             start_area = 0;
-            if (next_page) |np| {
-                pa = np.page.page;
-                start_area = np.page.area;
-                seq.use(pa);
+            const t = run.target orelse {
+                pa = seq.next(pages.items.len + 1);
+                continue;
+            };
+            // The page the content goes on next may need a parity: a blank page first.
+            var want = t.parity;
+            if (want == .any and L.strategy == .duplex) if (t.page) |p| {
+                want = L.areas[p].parity;
+            };
+            if (want != .any and numberParity(pages.items.len + 1) != want) {
+                if (seq.filler(pages.items.len + 1, t.page)) |f| _ = try L.blankPage(&pages, f, masters, opts);
+            }
+            if (t.page) |p| {
+                if (L.strategy == .ordered) try L.fillMin(&pages, &seq, seq.cur, p, masters, opts);
+                pa = p;
+                seq.use(p);
             } else pa = seq.next(pages.items.len + 1);
+            start_area = t.area;
         }
         if (pages.items.len == 0 and L.areas.len > 0) {
             try pages.append(L.a, .{ .area = &L.areas[0], .w = L.areas[0].w, .h = L.areas[0].h, .master = masters[0] });
+            return pages.items;
+        }
+        if (limited) return pages.items;
+        switch (L.strategy) {
+            .ordered => {
+                // The minimum occurrences of the page areas not reached,
+                // and of the page set.
+                try L.fillMin(&pages, &seq, seq.cur, L.areas.len, masters, opts);
+                while (seq.set_uses < set_min and pages.items.len < opts.max_pages) {
+                    seq.set_uses += 1;
+                    @memset(seq.uses, 0);
+                    try L.fillMin(&pages, &seq, 0, L.areas.len, masters, opts);
+                }
+            },
+            .simplex, .duplex => {
+                if (last) |lp| if (lp.index + 1 == pages.items.len) try L.lastPage(&pages, root, lp.index, lp.from, lp.area, lp.uses, masters, opts);
+                // Duplex: a blank back for the last sheet.
+                if (L.strategy == .duplex and pages.items.len % 2 == 1) if (seq.pick(pages.items.len + 1, true)) |f| {
+                    _ = try L.blankPage(&pages, f, masters, opts);
+                };
+            },
         }
         return pages.items;
+    }
+
+    /// XFA 3.3 "Termination processing": the last page laid out again on
+    /// the page area for the only page, or for the last one; when it does
+    /// not fit there (or the page areas differ), a blank last page after it.
+    fn lastPage(L: *Layouter, pages: *std.ArrayList(Page), root: *const Node, index: usize, from: ?*const Resume, start_area: usize, uses: std.AutoHashMapUnmanaged(UseKey, usize), masters: []const ?*const Box, opts: Options) Error!void {
+        const cur = L.areaIndex(pages.items[index].area);
+        const count = pages.items.len;
+        if (count == 1) if (L.areaAt(.only)) |only| {
+            if (only != cur) if (try L.redo(root, only, from, start_area, uses, index)) |pg| {
+                pages.items[index] = pg;
+            };
+            return;
+        };
+        const li = L.areaAt(.last) orelse return;
+        if (li == cur) return;
+        const ca = &L.areas[cur];
+        const la = &L.areas[li];
+        const parity_ok = L.strategy != .duplex or la.parity == .any or la.parity == numberParity(count);
+        if (ca.areas.len == la.areas.len and ca.position != .first and ca.position != .last and parity_ok) {
+            if (try L.redo(root, li, from, start_area, uses, index)) |pg| {
+                pages.items[index] = pg;
+                return;
+            }
+        }
+        _ = try L.blankPage(pages, li, masters, opts);
+    }
+
+    fn areaAt(L: *const Layouter, pos: PagePosition) ?usize {
+        for (L.areas, 0..) |pa, j| if (pa.position == pos) return j;
+        return null;
+    }
+
+    /// A page laid out again on page area `pa`; null when the content
+    /// does not all fit on it.
+    fn redo(L: *Layouter, root: *const Node, pa: usize, from: ?*const Resume, start_area: usize, uses: std.AutoHashMapUnmanaged(UseKey, usize), index: usize) Error!?Page {
+        const kept = L.uses;
+        L.uses = try uses.clone(L.a);
+        L.page_number = index + 1;
+        const run = try L.layPage(root, pa, from, start_area);
+        if (!run.finished or run.content.len == 0) {
+            L.uses = kept;
+            return null;
+        }
+        const area = &L.areas[pa];
+        return .{ .area = area, .w = area.w, .h = area.h, .master = try L.master(area), .content = run.content };
     }
 };
 
@@ -1859,18 +2988,6 @@ fn grow(content: f64, min: f64, max: ?f64) f64 {
 
 fn fits(h: f64, space: f64) bool {
     return h <= space + fit_tolerance;
-}
-
-/// Containers that may split across content areas: flowed subforms and
-/// exclusion groups not kept intact.
-fn splittable(c: *const Node) bool {
-    return switch (c.kind) {
-        .subform, .excl_group => switch (c.layout) {
-            .tb, .table, .lr_tb, .rl_tb => c.keep_intact == .none,
-            else => false,
-        },
-        else => false,
-    };
 }
 
 const TargetName = struct { text: []const u8, id_only: bool };
@@ -1890,14 +3007,14 @@ const Seq = struct {
     areas: []const PageArea,
     uses: []usize,
     cur: usize = 0,
-    ordered: bool = true,
+    strategy: Strategy = .ordered,
     set_max: ?usize = null,
     set_uses: usize = 1,
 
-    fn init(a: Allocator, areas: []const PageArea) Error!Seq {
+    fn init(a: Allocator, areas: []const PageArea, strategy: Strategy) Error!Seq {
         const uses = try a.alloc(usize, areas.len);
         @memset(uses, 0);
-        return .{ .areas = areas, .uses = uses };
+        return .{ .areas = areas, .uses = uses, .strategy = strategy };
     }
 
     fn usable(s: *const Seq, j: usize) bool {
@@ -1913,10 +3030,16 @@ const Seq = struct {
         if (s.uses[j] > 0) s.uses[j] -= 1;
     }
 
+    /// The page area of the first page.
+    fn first(s: *const Seq) usize {
+        if (s.strategy == .ordered) return 0;
+        return s.pick(1, false) orelse s.fallback(1);
+    }
+
     /// The page area of page `number` (1-based).
     fn next(s: *Seq, number: usize) usize {
-        if (!s.ordered) {
-            const j = s.pick(number);
+        if (s.strategy != .ordered) {
+            const j = s.pick(number, false) orelse s.fallback(number);
             s.use(j);
             return j;
         }
@@ -1942,14 +3065,42 @@ const Seq = struct {
         return s.cur;
     }
 
-    /// simplexPaginated, duplexPaginated: by pagePosition and oddOrEven.
-    fn pick(s: *const Seq, number: usize) usize {
-        const parity: Parity = if (number % 2 == 0) .even else .odd;
-        const pos: PagePosition = if (number <= 1) .first else .rest;
-        for (s.areas, 0..) |pa, j| if ((pa.position == pos or (pos == .first and pa.position == .only)) and (pa.parity == parity or pa.parity == .any)) return j;
-        for (s.areas, 0..) |pa, j| if (pa.position == .any and pa.parity == parity) return j;
-        for (s.areas, 0..) |pa, j| if (pa.position == .any and pa.parity == .any) return j;
+    /// simplexPaginated, duplexPaginated: the first page area that matches
+    /// page `number`'s position (first or not), parity (always odd for
+    /// simplex) and whether it is blank (XFA 3.3 "Page selection").
+    fn pick(s: *const Seq, number: usize, blank: bool) ?usize {
+        const parity: Parity = if (s.strategy == .simplex) .odd else numberParity(number);
+        for (s.areas, 0..) |pa, j| {
+            const pos_ok = switch (pa.position) {
+                .any => true,
+                .first => number <= 1,
+                .rest => number > 1,
+                .last, .only => false,
+            };
+            const parity_ok = pa.parity == .any or pa.parity == parity;
+            const blank_ok = pa.blank == .any or (pa.blank == .blank) == blank;
+            if (pos_ok and parity_ok and blank_ok) return j;
+        }
+        return null;
+    }
+
+    /// No page area matches (a form error): one that matches the most.
+    fn fallback(s: *const Seq, number: usize) usize {
+        const parity: Parity = if (s.strategy == .simplex) .odd else numberParity(number);
+        for (s.areas, 0..) |pa, j| if (pa.position != .last and pa.position != .only and (pa.parity == .any or pa.parity == parity)) return j;
+        for (s.areas, 0..) |pa, j| if (pa.position != .last and pa.position != .only) return j;
         return 0;
+    }
+
+    /// The page area of a blank page `number` that gives the next one the
+    /// parity it needs; null: none may be blank.
+    fn filler(s: *Seq, number: usize, target: ?usize) ?usize {
+        if (s.strategy != .ordered) return s.pick(number, true);
+        if (target) |t| {
+            s.use(t);
+            return t;
+        }
+        return s.next(number);
     }
 };
 
@@ -1996,8 +3147,11 @@ fn pageArea(b: *Builder, v: *const xfa.ViewNode, ordered: bool) Error!PageArea {
         });
     }
     pa.areas = areas.items;
+    // Occurrences count in ordered pagination only; a page area without
+    // content areas may not repeat without limit.
     if (ordered) if (el.child("occur")) |o| {
         const min = parseInt(o.attr("min"));
+        if (min) |mn| pa.min = @intCast(std.math.clamp(mn, 0, 1000));
         if (parseInt(o.attr("max"))) |m| {
             pa.max = if (m < 0) null else @intCast(@max(@min(m, 1 << 30), 1));
         } else if (min) |mn| {
@@ -2008,6 +3162,8 @@ fn pageArea(b: *Builder, v: *const xfa.ViewNode, ordered: bool) Error!PageArea {
     pa.position = if (eql(pos, "first")) .first else if (eql(pos, "last")) .last else if (eql(pos, "only")) .only else if (eql(pos, "rest")) .rest else .any;
     const par = el.attr("oddOrEven") orelse "any";
     pa.parity = if (eql(par, "odd")) .odd else if (eql(par, "even")) .even else .any;
+    const bl = el.attr("blankOrNotBlank") orelse "any";
+    pa.blank = if (eql(bl, "blank")) .blank else if (eql(bl, "notBlank")) .not_blank else .any;
     return pa;
 }
 
@@ -2023,18 +3179,24 @@ fn collectPageAreas(b: *Builder, set: *const xfa.ViewNode, ordered: bool, out: *
 /// Lay out the form: its pages, and what is on each.
 pub fn layout(a: Allocator, view: xfa.View, opts: Options) Error!Result {
     var notes: std.ArrayList([]const u8) = .empty;
-    var b: Builder = .{ .a = a, .notes = &notes };
+    var b: Builder = .{ .a = a, .notes = &notes, .template = view.template };
     const root = try b.view(view.root, 0, false);
     var areas: std.ArrayList(PageArea) = .empty;
+    var set_min: usize = 0;
     var set_max: ?usize = null;
-    var ordered = true;
+    var strategy: Strategy = .ordered;
     for (view.root.children) |c| if (c.kind == .page_set) {
         const rel = c.el.attr("relation") orelse "orderedOccurrence";
-        ordered = !eql(rel, "simplexPaginated") and !eql(rel, "duplexPaginated");
-        if (c.el.child("occur")) |o| if (parseInt(o.attr("max"))) |m| {
-            set_max = if (m < 0) null else @intCast(std.math.clamp(m, 1, 1 << 30));
+        strategy = if (eql(rel, "simplexPaginated")) .simplex else if (eql(rel, "duplexPaginated")) .duplex else .ordered;
+        if (strategy == .ordered) if (c.el.child("occur")) |o| {
+            const min = parseInt(o.attr("min"));
+            if (min) |m| set_min = @intCast(std.math.clamp(m, 0, 1000));
+            // max defaults to min.
+            if (parseInt(o.attr("max"))) |m| {
+                set_max = if (m < 0) null else @intCast(std.math.clamp(m, 1, 1 << 30));
+            } else if (min != null) set_max = @max(set_min, 1);
         };
-        try collectPageAreas(&b, c, ordered, &areas, 0);
+        try collectPageAreas(&b, c, strategy == .ordered, &areas, 0);
         break;
     };
     if (areas.items.len == 0) {
@@ -2045,8 +3207,9 @@ pub fn layout(a: Allocator, view: xfa.View, opts: Options) Error!Result {
         ca[0] = .{ .x = 18, .y = 18, .w = 576, .h = 756 };
         try areas.append(a, .{ .node = node, .areas = ca });
     }
-    var L: Layouter = .{ .a = a, .areas = areas.items, .notes = notes };
-    const pages = try L.paginate(root, opts, ordered, set_max);
+    var L: Layouter = .{ .a = a, .builder = &b, .areas = areas.items, .notes = notes, .strategy = strategy };
+    b.notes = &L.notes;
+    const pages = try L.paginate(root, opts, set_min, set_max);
     return .{ .pages = pages, .notes = L.notes.items };
 }
 
@@ -2056,19 +3219,22 @@ pub fn layout(a: Allocator, view: xfa.View, opts: Options) Error!Result {
 /// {"pages":[{"width":612,"height":792,"pageArea":"Page1","boxes":[
 ///   {"kind":"field","path":"form1.Order.Name","x":18,"y":18,"w":340.16,"h":22.68}, ...]}]}
 /// Boxes are named containers, fields and draws, in points from the
-/// page's top left corner; a path joins the names of the named
-/// containers around a node (page area content starts below the page area).
+/// page's top left corner (what they cover, when turned); a path joins
+/// the names of the named containers around a node (page area content
+/// starts below the page area). Pages added blank have "blank":true.
 pub fn writeJson(res: Result, w: *std.Io.Writer) std.Io.Writer.Error!void {
     var path: [1024]u8 = undefined;
     try w.writeAll("{\"pages\":[");
     for (res.pages, 0..) |p, i| {
         if (i > 0) try w.writeByte(',');
-        try w.print("\n{{\"width\":{d:.2},\"height\":{d:.2},\"pageArea\":", .{ p.w, p.h });
+        try w.print("\n{{\"width\":{d:.2},\"height\":{d:.2},", .{ p.w, p.h });
+        if (p.blank) try w.writeAll("\"blank\":true,");
+        try w.writeAll("\"pageArea\":");
         try jsonString(w, p.area.name orelse "");
         try w.writeAll(",\"boxes\":[");
         var first = true;
-        if (p.master) |m| for (m.children) |c| try jsonBox(w, c, 0, 0, &path, 0, &first, 0);
-        for (p.content) |pl| try jsonBox(w, pl.box, pl.x, pl.y, &path, 0, &first, 0);
+        if (p.master) |m| for (m.children) |c| try jsonBox(w, c, .{}, &path, 0, &first, 0);
+        for (p.content) |pl| try jsonBox(w, pl.box, Affine.move(pl.x, pl.y), &path, 0, &first, 0);
         try w.writeAll("]}");
     }
     try w.writeAll("\n],\"notes\":[");
@@ -2079,10 +3245,60 @@ pub fn writeJson(res: Result, w: *std.Io.Writer) std.Io.Writer.Error!void {
     try w.writeAll("]}\n");
 }
 
-fn jsonBox(w: *std.Io.Writer, b: *const Box, ox: f64, oy: f64, path: *[1024]u8, len: usize, first: *bool, depth: usize) std.Io.Writer.Error!void {
+/// Page coordinates of a point in a box's frame: (a x + c y + e, b x + d y + f).
+pub const Affine = struct {
+    a: f64 = 1,
+    b: f64 = 0,
+    c: f64 = 0,
+    d: f64 = 1,
+    e: f64 = 0,
+    f: f64 = 0,
+
+    pub fn move(x: f64, y: f64) Affine {
+        return .{ .e = x, .f = y };
+    }
+
+    pub fn apply(t: Affine, x: f64, y: f64) [2]f64 {
+        return .{ t.a * x + t.c * y + t.e, t.b * x + t.d * y + t.f };
+    }
+
+    /// t, after moving by (x, y) and turning `quarter` quarter turns.
+    pub fn then(t: Affine, x: f64, y: f64, quarter: u2) Affine {
+        const o = t.apply(x, y);
+        const ux = turn(quarter, 1, 0);
+        const uy = turn(quarter, 0, 1);
+        return .{
+            .a = t.a * ux[0] + t.c * ux[1],
+            .b = t.b * ux[0] + t.d * ux[1],
+            .c = t.a * uy[0] + t.c * uy[1],
+            .d = t.b * uy[0] + t.d * uy[1],
+            .e = o[0],
+            .f = o[1],
+        };
+    }
+
+    /// What rectangle x, y, w, h of the frame covers on the page.
+    pub fn bounds(t: Affine, x: f64, y: f64, w: f64, h: f64) [4]f64 {
+        var lo: [2]f64 = .{ inf, inf };
+        var hi: [2]f64 = .{ -inf, -inf };
+        for ([_][2]f64{ .{ x, y }, .{ x + w, y }, .{ x, y + h }, .{ x + w, y + h } }) |c| {
+            const p = t.apply(c[0], c[1]);
+            lo = .{ @min(lo[0], p[0]), @min(lo[1], p[1]) };
+            hi = .{ @max(hi[0], p[0]), @max(hi[1], p[1]) };
+        }
+        return .{ lo[0], lo[1], hi[0] - lo[0], hi[1] - lo[1] };
+    }
+};
+
+/// The frame a box's children are placed in.
+pub fn childFrame(t: Affine, b: *const Box) Affine {
+    if (b.node.rotate == 0) return t.then(b.x, b.y, 0);
+    const o = turnedOrigin(b.node.rotate, b.w, b.h);
+    return t.then(b.x + o[0], b.y + o[1], b.node.rotate);
+}
+
+fn jsonBox(w: *std.Io.Writer, b: *const Box, t: Affine, path: *[1024]u8, len: usize, first: *bool, depth: usize) std.Io.Writer.Error!void {
     if (depth > max_depth + 4) return;
-    const x = ox + b.x;
-    const y = oy + b.y;
     const n = b.node;
     var plen = len;
     if (n.name) |name| {
@@ -2104,9 +3320,11 @@ fn jsonBox(w: *std.Io.Writer, b: *const Box, ox: f64, oy: f64, path: *[1024]u8, 
         first.* = false;
         try w.print("\n{{\"kind\":\"{s}\",\"path\":", .{kind});
         try jsonString(w, path[0..plen]);
-        try w.print(",\"x\":{d:.2},\"y\":{d:.2},\"w\":{d:.2},\"h\":{d:.2}}}", .{ x, y, b.w, b.h });
+        const r = t.bounds(b.x, b.y, b.w, b.h);
+        try w.print(",\"x\":{d:.2},\"y\":{d:.2},\"w\":{d:.2},\"h\":{d:.2}}}", .{ r[0], r[1], r[2], r[3] });
     }
-    for (b.children) |c| try jsonBox(w, c, x, y, path, plen, first, depth + 1);
+    const ct = childFrame(t, b);
+    for (b.children) |c| try jsonBox(w, c, ct, path, plen, first, depth + 1);
 }
 
 fn jsonString(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
@@ -2589,4 +3807,409 @@ test "hostile layouts end" {
         defer l.deinit();
         try testing.expectEqual(@as(usize, 5), l.res.pages.len);
     }
+}
+
+/// The `nth` laid out box of the node at `path` on page `page`.
+fn boxOf(l: *Laid, page: usize, path: []const u8, nth: usize) ?*const Box {
+    var n = nth;
+    const p = l.res.pages[page];
+    for (p.content) |pl| if (findBox(pl.box, path, &n, 0)) |b| return b;
+    return null;
+}
+
+fn findBox(b: *const Box, path: []const u8, n: *usize, depth: usize) ?*const Box {
+    if (depth > 40) return null;
+    var rest = path;
+    if (b.node.name) |name| {
+        if (!std.mem.startsWith(u8, path, name)) return null;
+        rest = path[name.len..];
+        if (rest.len == 0) {
+            if (n.* == 0) return b;
+            n.* -= 1;
+            return null;
+        }
+        if (rest[0] != '.') return null;
+        rest = rest[1..];
+    }
+    for (b.children) |c| if (findBox(c, rest, n, depth + 1)) |hit| return hit;
+    return null;
+}
+
+test "overflow fixture: a leader heads each part after the first, as PDF.js has it" {
+    const l = try Laid.fixture("layout-overflow.pdf");
+    defer l.deinit();
+    try testing.expectEqual(@as(usize, 3), l.res.pages.len);
+    // 3in content areas: the title (0.4in) and eight 0.3in orders.
+    try l.expectBox(0, "form1.Title", 0, .{ 36, 36, 252, 28.8 });
+    try l.expectBox(0, "form1.Orders", 0, .{ 36, 64.8, 252, 172.8 });
+    try l.expectBox(0, "form1.Orders.Order", 7, .{ 36, 216, 252, 21.6 });
+    try l.missing(0, "form1.Orders.OrdersHead");
+    // Then the leader (0.25in) and nine orders, the leader and seven.
+    try l.expectBox(1, "form1.Orders.OrdersHead", 0, .{ 36, 36, 252, 18 });
+    try l.expectBox(1, "form1.Orders.OrdersHead.H", 1, .{ 216, 36, 72, 18 });
+    try l.expectBox(1, "form1.Orders.Order", 0, .{ 36, 54, 252, 21.6 });
+    try l.expectBox(1, "form1.Orders", 0, .{ 36, 36, 252, 212.4 });
+    try l.expectBox(2, "form1.Orders", 0, .{ 36, 36, 252, 169.2 });
+    try l.expectBox(2, "form1.Orders.Order.Qty", 6, .{ 216, 183.6, 72, 21.6 });
+}
+
+test "leaders fixture: overflow, bookend and break leaders and trailers" {
+    const l = try Laid.fixture("layout-leaders.pdf");
+    defer l.deinit();
+    try testing.expectEqual(@as(usize, 5), l.res.pages.len);
+    // A 4in (288pt) content area. The bookend leader starts List; room is
+    // kept for the overflow trailer (0.25in): six 0.5in entries fit, the
+    // trailer goes under them.
+    try l.expectBox(0, "form1.List.Start", 0, .{ 36, 36, 540, 21.6 });
+    try l.expectBox(0, "form1.List.Entry", 0, .{ 36, 57.6, 540, 36 });
+    try l.expectBox(0, "form1.List.Entry", 5, .{ 36, 237.6, 540, 36 });
+    try l.expectBox(0, "form1.List.Foot", 0, .{ 36, 273.6, 540, 18 });
+    try l.expectBox(0, "form1.List", 0, .{ 36, 36, 540, 255.6 });
+    // The overflow leader heads the rest; the trailer was used up (occur
+    // max 1), so no room is kept. The bookend trailer ends List.
+    try l.expectBox(1, "form1.List.Head", 0, .{ 36, 36, 540, 21.6 });
+    try l.expectBox(1, "form1.List.Entry", 3, .{ 36, 165.6, 540, 36 });
+    try l.expectBox(1, "form1.List.End", 0, .{ 36, 201.6, 540, 21.6 });
+    try l.missing(1, "form1.List.Foot");
+    // Terms' break: its trailer goes down before the new page, its leader
+    // first on the new page.
+    try l.expectBox(1, "form1.Sign", 0, .{ 36, 223.2, 540, 28.8 });
+    try l.expectBox(2, "form1.Title", 0, .{ 36, 36, 540, 36 });
+    try l.expectBox(2, "form1.Terms.Body.Clause", 6, .{ 36, 288, 540, 36 });
+    // Body overflows, with the leader it inherits from Terms; Plain's
+    // leader="" stops the inheritance.
+    try l.expectBox(3, "form1.Terms.Body.Head", 0, .{ 36, 36, 540, 21.6 });
+    try l.expectBox(3, "form1.Terms.Body.Clause", 0, .{ 36, 57.6, 540, 36 });
+    try l.expectBox(3, "form1.Terms.Plain", 0, .{ 36, 165.6, 540, 144 });
+    try l.expectBox(4, "form1.Terms.Plain.Clause", 0, .{ 36, 36, 540, 36 });
+    try l.missing(4, "form1.Terms.Plain.Head");
+    try l.missing(4, "form1.Terms.Head");
+}
+
+test "leaders and trailers: targets, counts and hostile ones" {
+    // A trailer taller than the content area, leaders that name
+    // themselves, and targets that are not subforms: the layout ends.
+    const l = try Laid.xdp(
+        \\<subform name="f" layout="tb"><pageSet><pageArea name="P"><contentArea w="100pt" h="100pt"/></pageArea></pageSet>
+        \\ <subform name="L" layout="tb"><overflow leader="#Lead nothing #F" trailer="Big"/><bookend leader="#Lead" trailer="$template.f.#proto[0].Big"/>
+        \\  <field name="F" id="F" w="10pt" h="30pt"/><field name="F" w="10pt" h="30pt"/><field name="F" w="10pt" h="30pt"/><field name="F" w="10pt" h="30pt"/></subform>
+        \\ <proto><subform name="Lead" id="Lead"><overflow leader="#Lead"/><bookend leader="#Lead"/><occur max="2"/><field name="X" w="10pt" h="10pt"/></subform>
+        \\  <subform name="Big" layout="tb"><field name="Y" w="10pt" h="150pt"/></subform></proto>
+        \\</subform>
+    , .{ .max_pages = 20 });
+    defer l.deinit();
+    try testing.expect(l.res.pages.len > 1 and l.res.pages.len <= 20);
+    // The bookend leader starts L; "nothing" and #F (a field) are passed
+    // over for the overflow leader, used at most twice (occur max 2).
+    try l.expectBox(0, "f.L.Lead", 0, .{ 0, 0, 10, 10 });
+    var leads: usize = 0;
+    for (0..l.res.pages.len) |p| {
+        if (try l.find(p, "f.L.Lead", 0) != null) leads += 1;
+    }
+    try testing.expect(leads <= 3);
+}
+
+test "split fixture: text by lines, orphans and widows, consensus and keeps" {
+    const l = try Laid.fixture("layout-split.pdf");
+    defer l.deinit();
+    try testing.expectEqual(@as(usize, 13), l.res.pages.len);
+    // Two 3in (216pt) columns. Story: two paragraphs of four 10pt lines
+    // (bottoms 10, 22, ..., 94). After a 1.8in gap, 86.4pt are left: the
+    // seventh line would fit, but would leave one line of the paragraph
+    // (widows 2): the split goes after the sixth.
+    try l.expectBox(0, "form1.Text.Story", 0, .{ 36, 165.6, 252, 70 });
+    try l.expectBox(0, "form1.Text.Story", 1, .{ 324, 36, 252, 24 });
+    // Story2 has 61.2pt: the fifth line would leave one line of the
+    // second paragraph above the split (orphans 2): it goes after the first.
+    try l.expectBox(0, "form1.Text.Story2", 0, .{ 324, 190.8, 252, 46 });
+    try l.expectBox(1, "form1.Text.Story2", 0, .{ 36, 36, 252, 48 });
+    const part = boxOf(l, 1, "form1.Text.Story2", 0).?;
+    try testing.expectEqual(@as(f64, 46), part.clip.?.offset);
+    try testing.expectEqual(@as(f64, 94), part.clip.?.full);
+    try testing.expect(part.above and !part.below);
+    // A multi-line field splits between lines (72pt left: after the sixth).
+    try l.expectBox(2, "form1.Field.Remarks", 0, .{ 36, 180, 252, 70 });
+    try l.expectBox(2, "form1.Field.Remarks", 1, .{ 324, 36, 252, 24 });
+    // A draw keeps intact by default: on the next page.
+    try l.expectBox(3, "form1.Field.Whole", 0, .{ 36, 36, 252, 108 });
+    // Board (positioned, 4in) splits above the rectangle (which cannot
+    // split), at 2.5in; the rest goes on from there.
+    try l.expectBox(4, "form1.Panel.Board", 0, .{ 36, 36, 252, 180 });
+    try l.expectBox(4, "form1.Panel.Board.A", 0, .{ 36, 36, 252, 34 });
+    try l.expectBox(4, "form1.Panel.Board", 1, .{ 324, 36, 252, 108 });
+    try l.expectBox(4, "form1.Panel.Board.Box", 0, .{ 324, 36, 252, 72 });
+    try l.expectBox(4, "form1.Panel.Board.C", 0, .{ 324, 115.2, 252, 28.8 });
+    // Kept (keep intact contentArea) moves to the next column; PageKept
+    // (pageArea) does not fit what is left of the page: the next page,
+    // over both its columns.
+    try l.expectBox(5, "form1.Keep.Kept", 0, .{ 324, 36, 252, 94 });
+    try l.missing(5, "form1.Keep.PageKept");
+    try l.expectBox(6, "form1.Keep.PageKept", 0, .{ 36, 36, 252, 216 });
+    try l.expectBox(6, "form1.Keep.PageKept", 1, .{ 324, 36, 252, 72 });
+    // lr-tb: a line splits where all in it may.
+    try l.expectBox(7, "form1.Lines.Tiles.Long", 0, .{ 36, 216, 252, 34 });
+    try l.expectBox(7, "form1.Lines.Tiles.Long", 1, .{ 324, 36, 252, 36 });
+    try l.expectBox(7, "form1.Lines.Tiles.T", 3, .{ 450, 72, 126, 36 });
+    // Keep next in tb: Heading goes on with Detail to the second column;
+    // in lr-tb, the first line of Strip goes on with the second.
+    try l.expectBox(8, "form1.Chain.Gap", 0, .{ 36, 36, 252, 165.6 });
+    try l.expectBox(8, "form1.Chain.Heading", 0, .{ 324, 36, 252, 21.6 });
+    try l.expectBox(8, "form1.Chain.Detail", 0, .{ 324, 57.6, 252, 36 });
+    try l.missing(8, "form1.Chain.Strip");
+    try l.expectBox(9, "form1.Chain.Strip.S", 0, .{ 36, 36, 126, 28.8 });
+    try l.expectBox(9, "form1.Chain.Strip.S", 3, .{ 162, 64.8, 126, 28.8 });
+    // Rows: Split (keep intact none) splits where both cells may; Whole
+    // (a row keeps intact by default) moves on.
+    try l.expectBox(10, "form1.Rows.Grid.Split", 0, .{ 36, 216, 252, 34 });
+    try l.expectBox(10, "form1.Rows.Grid.Split.R", 1, .{ 450, 36, 126, 12 });
+    try l.missing(10, "form1.Rows.Grid.Whole");
+    try l.expectBox(11, "form1.Rows.Grid.Whole", 0, .{ 36, 36, 252, 46 });
+    // Framed's parts: the first has more below, the second more above.
+    const top = boxOf(l, 12, "form1.Open.Framed", 0).?;
+    const bottom = boxOf(l, 12, "form1.Open.Framed", 1).?;
+    try testing.expect(!top.above and top.below and bottom.above and !bottom.below);
+    try testing.expectEqual(@as(f64, 36), top.h);
+}
+
+test "text splits keep orphans and widows unless the content area is empty" {
+    // 10pt lines: bottoms 10, 22, 34, 46, 58 (one paragraph of five lines).
+    var t: std.ArrayList(u8) = .empty;
+    defer t.deinit(testing.allocator);
+    try t.appendSlice(testing.allocator,
+        \\<subform name="f" layout="tb"><pageSet><pageArea name="P"><contentArea w="40pt" h="40pt"/></pageArea></pageSet>
+        \\ <field name="Gap" w="40pt" h="10pt"/>
+        \\ <draw name="D" w="40pt"><keep intact="none"/><font typeface="Helvetica" size="10pt"/><para orphans="3" widows="3"/>
+        \\  <value><text>WWW WWW WWW WWW WWW</text></value></draw>
+        \\ <draw name="E" w="40pt"><keep intact="none"/><font typeface="Helvetica" size="10pt"/><para orphans="9" widows="9"/>
+        \\  <value><text>WWW WWW WWW WWW WWW</text></value></draw>
+        \\</subform>
+    );
+    const l = try Laid.xdp(t.items, .{});
+    defer l.deinit();
+    // D: 30pt left, room for two lines, but orphans 3: on the next page.
+    // There no split meets both orphans and widows; in an empty content
+    // area it splits where it can (after the third line).
+    try l.missing(0, "f.D");
+    try l.expectBox(1, "f.D", 0, .{ 0, 0, 40, 34 });
+    try l.expectBox(2, "f.D", 0, .{ 0, 0, 40, 24 });
+    // E (orphans and widows 9) does not split in the 16pt left, but on
+    // a page of its own.
+    try l.missing(2, "f.E");
+    try l.expectBox(3, "f.E", 0, .{ 0, 0, 40, 34 });
+    try l.expectBox(4, "f.E", 0, .{ 0, 0, 40, 24 });
+}
+
+test "rotate fixture: turned fields and draws, about their anchor" {
+    const l = try Laid.fixture("layout-rotate.pdf");
+    defer l.deinit();
+    // F90 (1.5 x 0.3in at 1in, 2.5in in Board) turned counterclockwise
+    // about its top left corner covers 0.3 x 1.5in above that point.
+    try l.expectBox(0, "form1.Board.F0", 0, .{ 72, 72, 108, 21.6 });
+    try l.expectBox(0, "form1.Board.F90", 0, .{ 108, 108, 21.6, 108 });
+    try l.expectBox(0, "form1.Board.F180", 0, .{ 216, 86.4, 108, 21.6 });
+    try l.expectBox(0, "form1.Board.F270", 0, .{ 374.4, 72, 21.6, 108 });
+    try l.expectBox(0, "form1.Board.D90", 0, .{ 198, 216, 36, 72 });
+    try l.expectBox(0, "form1.Board.D180", 0, .{ 324, 288, 72, 36 });
+    try l.expectBox(0, "form1.Board.D270", 0, .{ 468, 108, 36, 72 });
+    // In flowed layouts what turned content covers takes the space.
+    try l.expectBox(0, "form1.Flowed.Up", 0, .{ 36, 324, 21.6, 108 });
+    try l.expectBox(0, "form1.Flowed.Down", 0, .{ 36, 432, 21.6, 108 });
+    try l.expectBox(0, "form1.Flowed.Row", 0, .{ 36, 540, 540, 72 });
+    try l.expectBox(0, "form1.Flowed.Row.C", 0, .{ 129.6, 540, 72, 21.6 });
+    // A turned subform turns what it holds.
+    try l.expectBox(0, "form1.Flowed.Turned", 0, .{ 36, 612, 72, 144 });
+    try l.expectBox(0, "form1.Flowed.Turned.In", 0, .{ 54, 630, 21.6, 108 });
+    const t: Affine = (Affine{}).then(10, 20, 1);
+    try testing.expectEqual([2]f64{ 10 + 5, 20 - 3 }, t.apply(3, 5));
+}
+
+test "turned content is not split" {
+    const l = try Laid.xdp(
+        \\<subform name="f" layout="tb"><pageSet><pageArea name="P"><contentArea w="200pt" h="100pt"/></pageArea></pageSet>
+        \\ <field name="Gap" w="10pt" h="60pt"/>
+        \\ <field name="T" w="80pt" h="10pt" rotate="270"><ui><textEdit multiLine="1"/></ui><keep intact="none"/><value><text>a b c d e f g h</text></value></field>
+        \\</subform>
+    , .{});
+    defer l.deinit();
+    try testing.expectEqual(@as(usize, 2), l.res.pages.len);
+    try l.expectBox(1, "f.T", 0, .{ 0, 0, 10, 80 });
+}
+
+test "pages fixture: blank pages for occur minimums and a break to an odd page" {
+    const l = try Laid.fixture("layout-pages.pdf");
+    defer l.deinit();
+    const want = [_]struct { []const u8, bool }{
+        .{ "Cover", false }, .{ "Body", false }, .{ "Body", false }, .{ "Body", true }, .{ "Body", false }, .{ "Back", true },
+    };
+    try testing.expectEqual(want.len, l.res.pages.len);
+    for (want, l.res.pages) |w, p| {
+        try testing.expectEqualStrings(w[0], p.area.name.?);
+        try testing.expectEqual(w[1], p.blank);
+    }
+    try l.expectBox(4, "form1.Chapter.Start", 0, .{ 36, 36, 540, 36 });
+    // Blank pages have their page area's own content only.
+    try testing.expectEqual(@as(usize, 0), l.res.pages[3].content.len);
+    try l.expectBox(5, "Mark", 0, .{ 36, 360, 540, 21.6 });
+}
+
+test "duplex fixture: XFA 3.3 example 8.27, with first, last and blank page areas" {
+    const l = try Laid.fixture("layout-duplex.pdf");
+    defer l.deinit();
+    const want = [_]struct { []const u8, bool }{
+        .{ "First", false }, .{ "Even", false }, .{ "Odd", false }, .{ "Blank", true }, .{ "Last", false }, .{ "Blank", true },
+    };
+    try testing.expectEqual(want.len, l.res.pages.len);
+    for (want, l.res.pages) |w, p| {
+        try testing.expectEqualStrings(w[0], p.area.name.?);
+        try testing.expectEqual(w[1], p.blank);
+    }
+    try l.expectBox(4, "form1.Z.Field", 0, .{ 36, 36, 540, 72 });
+}
+
+test "occur minimums of the page set, and simplex positions" {
+    {
+        const l = try Laid.xdp(
+            \\<subform name="f" layout="tb"><pageSet><occur min="2" max="2"/>
+            \\ <pageArea name="A"><occur min="1" max="1"/><contentArea w="100pt" h="100pt"/></pageArea>
+            \\ <pageArea name="B"><occur min="2"/><contentArea w="100pt" h="100pt"/></pageArea></pageSet>
+            \\ <field name="X" w="10pt" h="10pt"/></subform>
+        , .{});
+        defer l.deinit();
+        const want = [_][]const u8{ "A", "B", "B", "A", "B", "B" };
+        try testing.expectEqual(want.len, l.res.pages.len);
+        for (want, l.res.pages, 0..) |w, p, i| {
+            try testing.expectEqualStrings(w, p.area.name.?);
+            try testing.expectEqual(i > 0, p.blank);
+        }
+    }
+    const simplex =
+        \\<subform name="f" layout="tb"><pageSet relation="simplexPaginated">
+        \\ <pageArea name="Even" oddOrEven="even"><contentArea w="100pt" h="100pt"/></pageArea>
+        \\ <pageArea name="Only" pagePosition="only"><contentArea w="100pt" h="100pt"/></pageArea>
+        \\ <pageArea name="First" pagePosition="first"><contentArea w="100pt" h="100pt"/></pageArea>
+        \\ <pageArea name="Rest" pagePosition="rest"><contentArea w="100pt" h="100pt"/></pageArea>
+        \\ <pageArea name="Last" pagePosition="last"><contentArea w="100pt" h="100pt"/></pageArea></pageSet>
+    ;
+    // One page: the only page's page area. Simplex pages are all odd: Even is never used.
+    {
+        const l = try Laid.xdp(simplex ++ "<field name=\"X\" w=\"10pt\" h=\"10pt\"/></subform>", .{});
+        defer l.deinit();
+        try testing.expectEqual(@as(usize, 1), l.res.pages.len);
+        try testing.expectEqualStrings("Only", l.res.pages[0].area.name.?);
+        try l.expectBox(0, "f.X", 0, .{ 0, 0, 10, 10 });
+    }
+    {
+        const l = try Laid.xdp(simplex ++ "<field name=\"X\" w=\"10pt\" h=\"80pt\"/><field name=\"X\" w=\"10pt\" h=\"80pt\"/><field name=\"X\" w=\"10pt\" h=\"80pt\"/></subform>", .{});
+        defer l.deinit();
+        const want = [_][]const u8{ "First", "Rest", "Last" };
+        try testing.expectEqual(want.len, l.res.pages.len);
+        for (want, l.res.pages) |w, p| try testing.expectEqualStrings(w, p.area.name.?);
+        try l.expectBox(2, "f.X", 0, .{ 0, 0, 10, 80 });
+    }
+    // The last page's content does not fit the last page area: a blank last page after it.
+    {
+        const l = try Laid.xdp(
+            \\<subform name="f" layout="tb"><pageSet relation="simplexPaginated">
+            \\ <pageArea name="Rest"><contentArea w="100pt" h="100pt"/></pageArea>
+            \\ <pageArea name="Last" pagePosition="last"><contentArea w="100pt" h="20pt"/><contentArea w="100pt" h="20pt"/></pageArea></pageSet>
+            \\ <field name="X" w="10pt" h="80pt"/><field name="X" w="10pt" h="80pt"/></subform>
+        , .{});
+        defer l.deinit();
+        const want = [_][]const u8{ "Rest", "Rest", "Last" };
+        try testing.expectEqual(want.len, l.res.pages.len);
+        for (want, l.res.pages) |w, p| try testing.expectEqualStrings(w, p.area.name.?);
+        try testing.expect(l.res.pages[2].blank);
+    }
+}
+
+test "rows fixture: a header row as overflow leader, spans and rl-row, as PDF.js has them" {
+    const l = try Laid.fixture("layout-rows.pdf");
+    defer l.deinit();
+    try testing.expectEqual(@as(usize, 2), l.res.pages.len);
+    // Columns 1.5in, 4in, 2in; 0.3in rows; 3in content areas: the header and nine rows.
+    try l.expectBox(0, "form1.Table.Head.H", 1, .{ 144, 36, 288, 21.6 });
+    try l.expectBox(0, "form1.Table.Row", 8, .{ 36, 230.4, 540, 21.6 });
+    try l.missing(0, "form1.Table.Note");
+    // The header heads the second page too, in the table's columns.
+    try l.expectBox(1, "form1.Table.Head", 0, .{ 36, 36, 540, 21.6 });
+    try l.expectBox(1, "form1.Table.Head.H", 2, .{ 432, 36, 144, 21.6 });
+    try l.expectBox(1, "form1.Table.Row.Amount", 4, .{ 432, 144, 144, 21.6 });
+    try l.expectBox(1, "form1.Table.Note.Text", 0, .{ 144, 165.6, 432, 21.6 });
+    try l.expectBox(1, "form1.Table.Wide.Rest", 0, .{ 144, 187.2, 432, 21.6 });
+    // rl-row: the first cell in the first column, from the right.
+    try l.expectBox(1, "form1.Table.Back.C", 0, .{ 468, 208.8, 108, 21.6 });
+    try l.expectBox(1, "form1.Table.Back.C", 2, .{ 36, 208.8, 144, 21.6 });
+}
+
+test "table columns: none given, and cells after one spanning the rest" {
+    const l = try Laid.xdp(
+        \\<subform name="f" layout="tb">
+    ++ page_set ++
+        \\ <subform name="T" layout="table">
+        \\  <subform name="R" layout="row"><field name="A" w="20pt" h="10pt"/><field name="B" w="30pt" h="10pt"/></subform>
+        \\  <subform name="R" layout="row"><field name="A" w="25pt" h="10pt"/><field name="B" w="5pt" h="10pt"/><field name="C" w="7pt" h="10pt"/></subform>
+        \\  <subform name="S" layout="row"><field name="A" w="5pt" h="10pt"/><field name="Rest" colSpan="-1" h="10pt"/><field name="Gone" w="5pt" h="10pt"/></subform>
+        \\ </subform>
+        \\</subform>
+    , .{});
+    defer l.deinit();
+    // No columnWidths: each column as wide as its widest cell (25, 30, 7).
+    try l.expectBox(0, "f.T.R.A", 0, .{ 10, 20, 25, 10 });
+    try l.expectBox(0, "f.T.R.B", 0, .{ 35, 20, 30, 10 });
+    try l.expectBox(0, "f.T.R.C", 0, .{ 65, 30, 7, 10 });
+    // colSpan -1 takes the rest; the cell after it is not shown.
+    try l.expectBox(0, "f.T.S.Rest", 0, .{ 35, 40, 37, 10 });
+    try l.missing(0, "f.T.S.Gone");
+}
+
+test "table fixture: every box, worked out from XFA 3.3" {
+    const l = try Laid.fixture("layout-table.pdf");
+    defer l.deinit();
+    try testing.expectEqual(@as(usize, 1), l.res.pages.len);
+    // The content area is at (36, 36). columnWidths "1in 3in -1": 72,
+    // 216, and the widest single-column cell of the third column: Amount
+    // (1.25in = 90; H is 72, Sum 72). The table is 378 wide.
+    // Rows are as tall as their tallest cell: Head 0.25in, Row 0.3in, Total 0.4in.
+    const boxes = [_]struct { []const u8, usize, [4]f64 }{
+        .{ "form1", 0, .{ 36, 36, 378, 235.8 } },
+        .{ "form1.Table", 0, .{ 36, 36, 378, 111.6 } },
+        .{ "form1.Table.Head", 0, .{ 36, 36, 378, 18 } },
+        .{ "form1.Table.Head.H", 0, .{ 36, 36, 72, 18 } },
+        .{ "form1.Table.Head.H", 1, .{ 108, 36, 216, 18 } },
+        .{ "form1.Table.Head.H", 2, .{ 324, 36, 90, 18 } },
+        .{ "form1.Table.Row", 0, .{ 36, 54, 378, 21.6 } },
+        .{ "form1.Table.Row.Code", 0, .{ 36, 54, 72, 21.6 } },
+        .{ "form1.Table.Row.Description", 0, .{ 108, 54, 216, 21.6 } },
+        .{ "form1.Table.Row.Amount", 0, .{ 324, 54, 90, 21.6 } },
+        .{ "form1.Table.Row", 1, .{ 36, 75.6, 378, 21.6 } },
+        .{ "form1.Table.Row.Code", 1, .{ 36, 75.6, 72, 21.6 } },
+        .{ "form1.Table.Row.Description", 1, .{ 108, 75.6, 216, 21.6 } },
+        .{ "form1.Table.Row.Amount", 1, .{ 324, 75.6, 90, 21.6 } },
+        .{ "form1.Table.Row", 2, .{ 36, 97.2, 378, 21.6 } },
+        .{ "form1.Table.Row.Code", 2, .{ 36, 97.2, 72, 21.6 } },
+        .{ "form1.Table.Row.Description", 2, .{ 108, 97.2, 216, 21.6 } },
+        .{ "form1.Table.Row.Amount", 2, .{ 324, 97.2, 90, 21.6 } },
+        // colSpan 2: the first two columns.
+        .{ "form1.Table.Total", 0, .{ 36, 118.8, 378, 28.8 } },
+        .{ "form1.Table.Total.Label", 0, .{ 36, 118.8, 288, 28.8 } },
+        .{ "form1.Table.Total.Sum", 0, .{ 324, 118.8, 90, 28.8 } },
+        // Three lines of 9pt Helvetica in 2in: 9 + 2 x 10.8.
+        .{ "form1.Wrapped", 0, .{ 36, 147.6, 144, 30.6 } },
+        // minH 0.5in over one 9pt line.
+        .{ "form1.Tall", 0, .{ 36, 178.2, 144, 36 } },
+        // minW 3in around a 1in field.
+        .{ "form1.Narrow", 0, .{ 36, 214.2, 216, 21.6 } },
+        .{ "form1.Narrow.A", 0, .{ 36, 214.2, 72, 21.6 } },
+        // Two lines of two 1.5in fields in 4in (0.6in), capped at maxH 0.5in.
+        .{ "form1.Capped", 0, .{ 36, 235.8, 288, 36 } },
+        .{ "form1.Capped.B", 0, .{ 36, 235.8, 108, 21.6 } },
+        .{ "form1.Capped.B", 1, .{ 144, 235.8, 108, 21.6 } },
+        .{ "form1.Capped.B", 2, .{ 36, 257.4, 108, 21.6 } },
+        .{ "form1.Capped.B", 3, .{ 144, 257.4, 108, 21.6 } },
+    };
+    for (boxes) |b| try l.expectBox(0, b[0], b[1], b[2]);
+    // Nothing else: 30 boxes in all.
+    var json: std.Io.Writer.Allocating = .init(l.arena.allocator());
+    try writeJson(l.res, &json.writer);
+    try testing.expectEqual(boxes.len, std.mem.count(u8, json.written(), "\"kind\""));
 }
