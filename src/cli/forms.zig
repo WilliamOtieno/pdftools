@@ -21,9 +21,11 @@ pub const fill_usage =
     \\  the XFA form's scripts then run (FormCalc and JavaScript, sandboxed), as when it is
     \\  opened, filled in and saved: initialize, docReady; then for each field given, in
     \\  document order, enter, change (when the value differs), exit (and click for check
-    \\  boxes and radio buttons); --click FIELD then clicks a button (its click event runs);
-    \\  then calculations, validations, preSave and postSave. Notes go to stderr;
-    \\  --no-scripts skips the scripts
+    \\  boxes and radio buttons); --click FIELD then clicks a button (its click event runs;
+    \\  a submit, execute or signData button runs preSubmit/postSubmit, preExecute/postExecute
+    \\  or preSign/postSign around what it would do, which is not done: nothing is sent);
+    \\  then calculations, validations, preSave and postSave. Notes go to stderr (also
+    \\  for xfa.host.exportData/importData: use 'pdftools xfa'); --no-scripts skips the scripts
     \\  a dynamic (XFA-only) form gets the subform instances the values name (Item[3]),
     \\  and its scripts may add and remove instances; a static form's instances are fixed
     \\  --flatten on an XFA-only form draws its pages and removes the XFA, as flatten does

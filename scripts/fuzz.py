@@ -110,6 +110,8 @@ KINDS = {
         ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf"],
         ["fill", "{in}", "{xfajson}", "--click", "form1.AddRow", "-o", "{out}/c.pdf"],
         ["fill", "{in}", "{xfajson}", "--click", "form1.Items.Item[1].Remove", "-o", "{out}/r.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Remerge", "-o", "{out}/m.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Send", "-o", "{out}/s.pdf"],
         ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf"],
         ["fields", "{in}"],
     ]),
@@ -221,11 +223,14 @@ SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { ret
                  b"xfa.form.recalculate(1);", b"xfa.host.resetData();", b"this.addItem(\"x\", \"y\");",
                  b"this.clearItems();", b"this.setItems(\"a,b,c\", 2);", b"this.selectedIndex = 7;",
                  b"this.border.fill.color.value = ", b"this.caption.value.text.value = ", b"this.presence = \"hidden\";",
-                 b"Eval(\"Eval(\\\"1\\\")\")", b"Eval(", b"$event.change"]
+                 b"Eval(\"Eval(\\\"1\\\")\")", b"Eval(", b"$event.change", b"xfa.form.remerge();",
+                 b"while (1) xfa.form.remerge();", b"xfa.host.importData();", b"xfa.host.exportData(\"x\", 0);",
+                 b"xfa.host.print(1, \"0\", \"0\", 0, 1, 0, 0, 0);", b"xfa.host.gotoURL(\"http://x\");"]
 
 # Event activities, for --kind script.
 ACTIVITIES = [b"click", b"change", b"enter", b"exit", b"full", b"initialize", b"indexChange", b"preSave",
-              b"postSave", b"docReady", b"ready", b"mouseDown", b"preOpen", b"validationState", b"calculate", b"x"]
+              b"postSave", b"docReady", b"ready", b"mouseDown", b"preOpen", b"validationState", b"calculate", b"x",
+              b"preSubmit", b"postSubmit", b"preExecute", b"postExecute", b"prePrint", b"preSign", b"docClose"]
 ACTIVITY_RE = re.compile(rb'activity="[^"]*"')
 
 NUM_RE = re.compile(rb"\d+")

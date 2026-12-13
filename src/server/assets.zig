@@ -30,6 +30,8 @@ const ui_files = [_]struct { []const u8, []const u8 }{
     .{ "js/docs.js", js },
     .{ "js/theme.js", js },
     .{ "js/theme-boot.js", js },
+    .{ "js/formevents.js", js },
+    .{ "js/xfaevents.js", js },
 };
 
 const pdfjs_files = [_]struct { []const u8, []const u8 }{

@@ -11,6 +11,8 @@ import { Panels } from './panels.js';
 import * as dialogs from './dialogs.js';
 import { $, $$, el, formatBytes, hydrateIcons, icon, isTyping, loadImage, pickFile, readFile, saveBlob, toast } from './util.js';
 import { themeButton } from './theme.js';
+import { formEvent } from './formevents.js';
+import { installXfaEvents, printPdf, xfaRequests } from './xfaevents.js';
 
 const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5, 6, 8];
 
@@ -33,6 +35,7 @@ class App {
     this.tools = new Tools(this);
     this.content = new ContentEditor(this);
     this.panels = new Panels($('#panel'), this);
+    installXfaEvents(this);
     this.find = new Find(this);
     hydrateIcons();
     this.bindToolbar();
@@ -147,7 +150,11 @@ class App {
   async closeDoc() {
     if (!this.docId) return;
     if (this.info?.canUndo && !(await dialogs.confirmDialog('Close document', `Close "${this.info.name}"? Unsaved edits live only on this server session; download first to keep them.`, 'Close', true))) return;
-    await api.close(this.docId).catch(() => {});
+    await this.opChain;
+    await formEvent('willClose', { id: this.docId });
+    // The server runs the form's docClose scripts; their messages come back.
+    const closed = await api.close(this.docId).catch(() => null);
+    if (closed?.notes?.length) toast(closed.notes.join('; '), 'info', 6000);
     this.viewer.close();
     this.thumbs.clear();
     this.docId = null;
@@ -174,6 +181,8 @@ class App {
         await this.load(this.docId, { keepScroll: true, info });
         this.status(info.notes?.length ? info.notes.join('; ') : `${info.undoLabel || 'Edit'} (rev ${info.version})`);
         if (okMessage) toast(okMessage, 'ok', 2000);
+        // What the form's scripts asked for runs after this op.
+        if (info.requests?.length) setTimeout(() => xfaRequests(this, info.requests), 0);
         return true;
       } catch (err) {
         this.error(err);
@@ -367,6 +376,20 @@ class App {
    *  removed) is shown again. */
   xfaClick(name) {
     return this.runOps([{ op: 'xfa_click', name }]);
+  }
+
+  /** Print the document with the browser's PDF viewer; form scripts
+   *  (prePrint, postPrint) run around it. */
+  async print() {
+    if (!this.docId) return;
+    await this.tools.commitPending?.();
+    await this.opChain;
+    const { cancel } = await formEvent('willPrint', { id: this.docId });
+    if (cancel) return toast('The form cancelled printing', 'info');
+    await this.opChain;
+    const bytes = await api.printBytes(this.docId, this.info.version).catch((e) => this.error(e));
+    if (bytes) await printPdf(bytes);
+    await formEvent('didPrint', { id: this.docId });
   }
 
   addAnnot(annot) {
@@ -656,6 +679,7 @@ class App {
           if (v != null) localStorage.setItem('pdftools.author', v.trim());
         },
       ],
+      ['Print…', 'print', () => this.print()],
       ['Documentation', 'help', () => window.open('/docs', '_blank', 'noopener')],
       ['Close document', 'close', () => this.closeDoc()],
     ];

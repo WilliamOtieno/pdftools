@@ -56,6 +56,43 @@ by SOM path: Name (exit sets Shout), a Copy button (click copies Name
 into Copy) and an AddRow button whose addInstance is refused (the rows
 of a static form are fixed).
 
+actions.pdf: an XFA-only form whose buttons do what a viewer does
+outside the form, with the events around it:
+  Name              a value for the data
+  Printed           set by prePrint and postPrint events
+  Signed            set by preSign and postSign events
+  Submitted         set by preSubmit and postSubmit events
+  Send              button: submits the form (format xml) to a URL
+  Print             button: xfa.host.print
+  Export, Import    buttons: xfa.host.exportData (XML), importData
+  Remerge           button: adds a row, merges the form with its data
+                    again (xfa.form.remerge) and sets Merged
+  Rows.Row          repeating subform (min 1) with a field A
+and a docClose event with a message.
+
+state.pdf: an XFA-only form saved with restoreState="auto", whose Change
+button alters how the form looks:
+  Name              its caption becomes "Full name", its fill yellow
+  Extra             hidden
+  Locked            read-only (access readOnly)
+  Choice            drop-down One / Two; Three is added
+  Note              not bound to the data (bind none): its value is kept
+                    in the form state
+  Seen              initialize: what the scripts find when the form opens
+
+prototypes.pdf: an XFA-only form built from prototypes (use, usehref), as
+Designer's fragments and styles are, with data in XML attributes:
+  proto             TextBase (a text field with its font, border and
+                    caption), Address (a subform with Street and City),
+                    Big (a font) and Money (a numeric field using TextBase)
+  Name, Email       usehref="#TextBase" and use="#TextBase"
+  Home, Work        subforms from Address (use="$template.form1.#proto.
+                    Address" and usehref=".#som(...)")
+  Total             usehref="#Money" with its own font use="#Big"
+  Customer.Id       bound to the data attribute id (dataRef $.id)
+  Customer.Level    a global field, bound to the attribute Level
+The datasets packet has <Customer id="C-42" Level="gold">.
+
 Usage: python3 scripts/make_xfa_fixtures.py [out-dir]
 """
 import os
@@ -821,6 +858,175 @@ def events():
     p.write(os.path.join(OUT, "events.pdf"), cat, "XFA form with events")
 
 
+REMERGE_JS = """Rows._Row.addInstance(true);
+xfa.form.remerge();
+Merged.rawValue = "merged again with " + Rows._Row.count + " row(s)";"""
+
+ACTIONS_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" locale="en_US" restoreState="auto">{event("docClose", 'xfa.host.messageBox("Goodbye");', js=True, ref="$host")}
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+{sfield("Name", "Name")}
+{sfield("Printed", "Printed", event("prePrint", 'this.rawValue = "printing";', js=True, ref="$host") + event("postPrint", 'this.rawValue = "printed";', js=True, ref="$host"))}
+{sfield("Signed", "Signed", event("preSign", 'this.rawValue = "signing";', js=True, ref="$host") + event("postSign", 'this.rawValue = "signed";', js=True, ref="$host"))}
+{sfield("Submitted", "Submitted", event("preSubmit", 'this.rawValue = "submitting " + Name.rawValue;', js=True, ref="$form") + event("postSubmit", 'this.rawValue += ", done";', js=True, ref="$form"))}
+<field name="Send" w="30mm" h="8mm">
+   <ui>
+      {BUTTON_UI}
+   </ui>
+   <bind match="none"/>
+   <caption reserve="30mm" placement="inline">
+      <para hAlign="center" vAlign="middle"/>
+      <value>
+         <text>Send</text>
+      </value>
+   </caption>
+   <event activity="click" name="event__click">
+      <submit format="xml" target="https://forms.example.com/submit" textEncoding="UTF-8"/>
+   </event>
+</field>
+{button("Print", "Print", 'xfa.host.print(1, "0", String(xfa.host.numPages - 1), 0, 1, 0, 0, 0);')}
+{button("Export", "Export data", 'xfa.host.exportData("", 0);')}
+{button("Import", "Import data", "xfa.host.importData();")}
+<subform name="Rows" layout="tb" w="8in">
+<subform name="Row" layout="tb" w="8in">
+   <occur min="1" max="-1" initial="1"/>
+{sfield("A", "A")}
+</subform>
+</subform>
+{button("Remerge", "Merge again", REMERGE_JS)}
+{sfield("Merged", "Merged")}
+<proto/>
+</subform>
+</template>"""
+
+
+def xfa_only_pdf(filename, template, title, datasets=""):
+    """An XFA-only PDF: the Please wait page and one XDP stream."""
+    p = Pdf()
+    cat = p.add()
+    pages = p.add()
+    page = p.add()
+    helv = p.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    content = "BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL\n" + "".join("%s Tj T*\n" % pstr(line) for line in PLEASE_WAIT) + "ET\n"
+    contents = p.add(p.stream(content))
+    p.set(page, "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> >> /Contents %d 0 R >>" % (pages, helv, contents))
+    p.set(pages, "<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % page)
+    xdp = '<?xml version="1.0" encoding="UTF-8"?>\n' + PREAMBLE + "\n" + CONFIG + "\n" + template + "\n" + (datasets + "\n" if datasets else "") + POSTAMBLE + "\n"
+    xfa = p.add(p.stream(xdp))
+    af = p.add("<< /Fields [] /XFA %d 0 R >>" % xfa)
+    p.set(cat, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R /NeedsRendering true >>" % (pages, af))
+    p.write(os.path.join(OUT, filename), cat, title)
+
+
+def actions():
+    xfa_only_pdf("actions.pdf", ACTIONS_TEMPLATE, "XFA form with actions")
+
+
+CHANGE_JS = """Name.caption.value.text.value = "Full name";
+Name.fillColor = "255,255,200";
+Extra.presence = "hidden";
+Locked.access = "readOnly";
+Choice.addItem("Three");
+Note.rawValue = "kept in the form state";"""
+SEEN_JS = """this.rawValue = Extra.presence + ", " + Locked.access + ", " + Choice.length + " choices, " + (Note.isNull ? "no note" : Note.rawValue);"""
+CHOICE_UI = '<choiceList><border><edge stroke="lowered"/></border><margin/></choiceList>'
+CHOICE_ITEMS = """
+   <items>
+      <text>One</text>
+      <text>Two</text>
+   </items>"""
+
+STATE_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" locale="en_US" restoreState="auto">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+{sfield("Name", "Name")}
+{sfield("Extra", "Extra")}
+{sfield("Locked", "Locked")}
+{sfield("Choice", "Choice", CHOICE_ITEMS, ui=CHOICE_UI)}
+{sfield("Note", "Note", chr(10) + '   <bind match="none"/>')}
+{button("Change", "Change", CHANGE_JS)}
+{sfield("Seen", "Seen", event("initialize", SEEN_JS, js=True))}
+<proto/>
+</subform>
+</template>"""
+
+
+def state():
+    xfa_only_pdf("state.pdf", STATE_TEMPLATE, "XFA form that keeps its state")
+
+
+PROTOTYPES_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" locale="en_US" restoreState="auto">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+<proto>
+   <field id="TextBase" w="120mm" h="8mm">
+      <ui>
+         <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+      </ui>
+      <font typeface="Helvetica" size="10pt"/>
+      <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+      <para vAlign="middle"/>
+      <caption reserve="25mm">
+         <para vAlign="middle"/>
+         <value>
+            <text>Text</text>
+         </value>
+      </caption>
+   </field>
+   <subform name="Address" id="AddressProto" layout="tb" w="8in">
+      <field name="Street" usehref="#TextBase"><caption><value><text>Street</text></value></caption></field>
+      <field name="City" usehref="#TextBase"><caption><value><text>City</text></value></caption></field>
+   </subform>
+   <font id="Big" typeface="Helvetica" size="14pt" weight="bold"/>
+   <field id="Money" use="#TextBase">
+      <ui>
+         <numericEdit><border><edge stroke="lowered"/></border><margin/></numericEdit>
+      </ui>
+      <value><decimal fracDigits="2"/></value>
+   </field>
+</proto>
+<field name="Name" usehref="#TextBase"><caption><value><text>Name</text></value></caption></field>
+<field name="Email" use="#TextBase"><caption><value><text>Email</text></value></caption></field>
+<subform name="Home" use="$template.form1.#proto.Address"/>
+<subform name="Work" usehref=".#som($template.form1.#proto.Address)"/>
+<field name="Total" usehref="#Money">
+   <font use="#Big"/>
+   <caption><value><text>Total</text></value></caption>
+   <calculate><script contentType="application/x-javascript">12.5 * 2</script></calculate>
+</field>
+<subform name="Customer" layout="tb" w="8in">
+   <field name="Id" usehref="#TextBase"><bind match="dataRef" ref="$.id"/><caption><value><text>Customer</text></value></caption></field>
+   <field name="Level" usehref="#TextBase"><bind match="global"/><caption><value><text>Level</text></value></caption></field>
+</subform>
+</subform>
+</template>"""
+
+PROTOTYPES_DATASETS = """<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+<xfa:data>
+<form1><Name>Ann</Name><Customer id="C-42" Level="gold"/></form1>
+</xfa:data>
+</xfa:datasets>"""
+
+
+def prototypes():
+    xfa_only_pdf("prototypes.pdf", PROTOTYPES_TEMPLATE, "XFA form built from prototypes", PROTOTYPES_DATASETS)
+
+
 def events_hybrid():
     p = Pdf()
     cat = p.add()
@@ -921,18 +1127,18 @@ def ldraw(name, w, h, value, x=None, y=None, extra="", attrs=""):
     return '<draw name="%s" w="%s" h="%s"%s%s>%s<value>%s</value></draw>' % (name, w, h, pos, attrs, extra, value)
 
 
-def text(s):
+def ltext(s):
     return "<text>%s</text>" % s
 
 
-HELV = '<font typeface="Helvetica" size="9pt"/>'
+LHELV = '<font typeface="Helvetica" size="9pt"/>'
 
 LAYOUT_FLOW_TEMPLATE = (
     '<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>\n'
     '<subform name="form1" layout="tb" locale="en_US">\n'
     '<pageSet>\n'
     '<pageArea name="First" id="First"><occur max="1"/><medium stock="letter" short="8.5in" long="11in"/>\n'
-    + ldraw("Header", "7.5in", "0.4in", text("Layout fixture: flows, tables and pages"), x="0.5in", y="0.3in",
+    + ldraw("Header", "7.5in", "0.4in", ltext("Layout fixture: flows, tables and pages"), x="0.5in", y="0.3in",
             extra='<font typeface="Helvetica" size="14pt" weight="bold"/>') + "\n"
     + ldraw("Rule", "7.5in", "0in", '<line><edge thickness="1pt"/></line>', x="0.5in", y="0.8in") + "\n"
     + '<contentArea name="Left" x="0.5in" y="1in" w="3.5in" h="4.5in"/>\n'
@@ -940,7 +1146,7 @@ LAYOUT_FLOW_TEMPLATE = (
     '</pageArea>\n'
     '<pageArea name="Rest" id="Rest"><medium stock="letter" short="8.5in" long="11in"/>\n'
     '<contentArea name="Body" x="0.5in" y="0.5in" w="7.5in" h="9.5in"/>\n'
-    + ldraw("Footer", "7.5in", "0.3in", text("Continued"), x="0.5in", y="10.4in", extra=HELV + '<para hAlign="center"/>') + "\n"
+    + ldraw("Footer", "7.5in", "0.3in", ltext("Continued"), x="0.5in", y="10.4in", extra=LHELV + '<para hAlign="center"/>') + "\n"
     + '</pageArea>\n'
     '</pageSet>\n'
     # PDF.js sizes a positioned subform by where its children would be
@@ -962,7 +1168,7 @@ LAYOUT_FLOW_TEMPLATE = (
     + '</subform>'
     '</subform>\n'
     '<subform name="Notes" layout="tb"><breakBefore targetType="pageArea" target="Rest" startNew="1"/>\n'
-    + ldraw("Note", "7.5in", "0.5in", text("Notes start a new page."), extra=HELV)
+    + ldraw("Note", "7.5in", "0.5in", ltext("Notes start a new page."), extra=LHELV)
     + lfield("Hidden", "2in", "0.3in", "Hidden", attrs=' presence="hidden"')
     + lfield("Invisible", "2in", "0.3in", "Invisible", attrs=' presence="invisible"')
     + lfield("Last", "2in", "0.3in", "Last")
@@ -979,19 +1185,19 @@ LAYOUT_TABLE_TEMPLATE = (
     '<contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>\n'
     '<subform name="Table" layout="table" columnWidths="1in 3in -1">\n'
     '<subform name="Head" layout="row">'
-    + "".join(ldraw("H", "1in", "0.25in", text(t), extra=HELV + '<border><edge/></border>') for t in ("Code", "Description", "Amount"))
+    + "".join(ldraw("H", "1in", "0.25in", ltext(t), extra=LHELV + '<border><edge/></border>') for t in ("Code", "Description", "Amount"))
     + '</subform>\n'
     '<subform name="Row" layout="row"><occur min="1" max="-1" initial="3"/>'
     + lfield("Code", "1in", "0.3in") + lfield("Description", "1in", "0.3in") + lfield("Amount", "1.25in", "0.3in")
     + '</subform>\n'
     '<subform name="Total" layout="row">'
-    + ldraw("Label", "1in", "0.4in", text("Total"), extra=HELV + '<para hAlign="right" vAlign="middle"/>', attrs=' colSpan="2"')
+    + ldraw("Label", "1in", "0.4in", ltext("Total"), extra=LHELV + '<para hAlign="right" vAlign="middle"/>', attrs=' colSpan="2"')
     + lfield("Sum", "1in", "0.3in")
     + '</subform>\n'
     '</subform>\n'
-    '<draw name="Wrapped" w="2in">' + HELV + '<value><text>A draw without a height grows to hold its text, '
+    '<draw name="Wrapped" w="2in">' + LHELV + '<value><text>A draw without a height grows to hold its text, '
     'which wraps to its width.</text></value></draw>\n'
-    '<draw name="Tall" w="2in" minH="0.5in">' + HELV + '<value><text>Short</text></value></draw>\n'
+    '<draw name="Tall" w="2in" minH="0.5in">' + LHELV + '<value><text>Short</text></value></draw>\n'
     '<subform name="Narrow" layout="tb" minW="3in"><border><edge/></border>' + lfield("A", "1in", "0.3in") + '</subform>\n'
     '<subform name="Capped" layout="lr-tb" w="4in" maxH="0.5in"><border><edge/></border>'
     + "".join(lfield("B", "1.5in", "0.3in") for _ in range(4)) + '</subform>\n'
@@ -1016,7 +1222,7 @@ def tiny_png():
             + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
 
 
-def check(size="4mm", shape="square"):
+def lcheck(size="4mm", shape="square"):
     return ('<checkButton size="%s" shape="%s"><border><edge stroke="lowered"/><fill/></border></checkButton>' % (size, shape))
 
 
@@ -1025,14 +1231,14 @@ def layout_draws_template():
     png = base64.b64encode(tiny_png()).decode("ascii")
     radios = "".join(
         '<field w="1in" h="0.3in"><ui>%s</ui>%s<caption placement="right" reserve="0.7in"><para vAlign="middle"/>'
-        '<value><text>%s</text></value></caption><items><text>%s</text></items></field>' % (check("4mm", "round"), HELV, label, v)
+        '<value><text>%s</text></value></caption><items><text>%s</text></items></field>' % (lcheck("4mm", "round"), LHELV, label, v)
         for label, v in (("Small", "s"), ("Medium", "m"), ("Large", "l")))
     return (
         '<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>\n'
         '<subform name="form1" locale="en_US">\n'
         '<pageSet><pageArea name="Page1" id="Page1"><medium stock="letter" short="8.5in" long="11in"/>'
         '<contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>\n'
-        + ldraw("Title", "7.5in", "0.5in", text("Draws and fields"), x="0in", y="0in",
+        + ldraw("Title", "7.5in", "0.5in", ltext("Draws and fields"), x="0in", y="0in",
                 extra='<font typeface="Times New Roman" size="18pt" weight="bold"/><para hAlign="center" vAlign="middle"/>') + "\n"
         + ldraw("Box", "2in", "1in", '<rectangle><edge thickness="2pt"><color value="0,0,255"/></edge>'
                 '<corner join="round" radius="0.15in"/><fill><color value="255,255,0"/></fill></rectangle>', x="0in", y="0.6in") + "\n"
@@ -1044,7 +1250,7 @@ def layout_draws_template():
         + ldraw("Rich", "3.5in", "0.8in", '<exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml">'
                 '<p>First <b>bold</b> paragraph.</p><p>Second paragraph.</p></body></exData>', x="0in", y="1.8in",
                 extra='<font typeface="Helvetica" size="10pt"/>') + "\n"
-        + ldraw("Framed", "3.5in", "0.8in", text("Right aligned"), x="3.7in", y="1.8in",
+        + ldraw("Framed", "3.5in", "0.8in", ltext("Right aligned"), x="3.7in", y="1.8in",
                 extra='<border><edge thickness="1pt"><color value="255,0,0"/></edge><edge thickness="1pt"><color value="0,0,255"/></edge>'
                 '<fill><color value="230,230,230"/></fill></border><margin topInset="2mm" rightInset="2mm"/>'
                 '<para hAlign="right"/><font typeface="Courier" size="10pt" posture="italic"/>') + "\n"
@@ -1053,16 +1259,16 @@ def layout_draws_template():
         + lfield("Code", "3.5in", "0.3in", "Code", placement="right", x="0in", y="3.4in") + "\n"
         + lfield("Notes", "3.5in", "0.9in", "Notes", reserve="0.2in", placement="bottom", x="3.7in", y="3.4in",
                  ui='<textEdit multiLine="1"><border><edge stroke="lowered"/></border><margin/></textEdit>') + "\n"
-        + lfield("Agree", "2in", "0.3in", "I agree", reserve="1.5in", placement="right", x="0in", y="4in", ui=check(),
+        + lfield("Agree", "2in", "0.3in", "I agree", reserve="1.5in", placement="right", x="0in", y="4in", ui=lcheck(),
                  extra="<items><integer>1</integer><integer>0</integer></items>") + "\n"
-        + lfield("Refuse", "2in", "0.3in", "I refuse", reserve="1.5in", placement="right", x="0in", y="4.4in", ui=check(),
+        + lfield("Refuse", "2in", "0.3in", "I refuse", reserve="1.5in", placement="right", x="0in", y="4.4in", ui=lcheck(),
                  extra="<items><integer>1</integer><integer>0</integer></items>") + "\n"
         + '<exclGroup name="Size" layout="lr-tb" x="0in" y="4.8in" w="3.5in">' + radios + "</exclGroup>\n"
         + lfield("Country", "3.5in", "0.3in", "Country", x="3.7in", y="4.4in", ui='<choiceList><border><edge stroke="lowered"/></border></choiceList>',
                  extra="<items><text>Kenya</text><text>Tanzania</text><text>Uganda</text></items>") + "\n"
         + lfield("Secret", "3.5in", "0.3in", "Password", x="3.7in", y="4.8in",
                  ui='<passwordEdit><border><edge stroke="lowered"/></border></passwordEdit>') + "\n"
-        + '<field name="Go" x="0in" y="5.3in" w="1.2in" h="0.35in"><ui>' + BUTTON_UI + '</ui>' + HELV
+        + '<field name="Go" x="0in" y="5.3in" w="1.2in" h="0.35in"><ui>' + BUTTON_UI + '</ui>' + LHELV
         + '<border hand="right"><edge stroke="raised"/><fill><color value="212,208,200"/></fill></border><bind match="none"/>'
         '<caption reserve="1.2in" placement="inline"><para hAlign="center" vAlign="middle"/><value><text>Go</text></value></caption></field>\n'
         '</subform>\n'
@@ -1116,6 +1322,9 @@ scripted()
 scripted_hybrid()
 events()
 events_hybrid()
+actions()
+state()
+prototypes()
 layout_flow()
 layout_table()
 layout_draws()
