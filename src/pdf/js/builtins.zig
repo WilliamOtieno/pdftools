@@ -15,6 +15,13 @@ const b_regexp = @import("b_regexp.zig");
 const b_date = @import("b_date.zig");
 const b_json = @import("b_json.zig");
 const b_acrobat = @import("b_acrobat.zig");
+const b_generator = @import("b_generator.zig");
+const b_symbol = @import("b_symbol.zig");
+const b_collection = @import("b_collection.zig");
+const b_promise = @import("b_promise.zig");
+const b_proxy = @import("b_proxy.zig");
+const b_reflect = @import("b_reflect.zig");
+const b_typed = @import("b_typed.zig");
 
 const Interp = I.Interp;
 const Value = I.Value;
@@ -57,6 +64,27 @@ pub fn constant(comptime name: []const u8, comptime x: f64) Native {
 
 pub fn method(comptime name: []const u8, comptime f: I.NativeFn, comptime len: u8) Native {
     return .{ .name = name, .f = f, .len = len };
+}
+
+/// A method at a well-known symbol.
+pub fn symMethod(comptime w: I.WellKnown, comptime f: I.NativeFn, comptime len: u8) Native {
+    return .{ .name = w.key(), .fname = w.fname(), .f = f, .len = len };
+}
+
+/// The @@toStringTag of a prototype.
+pub fn tag(comptime name: []const u8) Native {
+    return .{ .name = I.WellKnown.toStringTag.key(), .attrs = .{ .configurable = true }, .value = struct {
+        fn f(_: *Interp) Err!Value {
+            return Value.str(name);
+        }
+    }.f };
+}
+
+/// A `get [Symbol.species]` that returns this.
+pub const species: Native = .{ .name = I.WellKnown.species.key(), .fname = I.WellKnown.species.fname(), .get = thisValue, .attrs = .{ .configurable = true } };
+
+pub fn thisValue(_: *Interp, c: *const Call) Err!Value {
+    return c.this;
 }
 
 fn nop(_: *Interp, _: *const Call) Err!Value {
@@ -167,11 +195,88 @@ pub fn setup(it: *Interp, which: Intrinsic, o: *Object) Err!void {
             o.lazy = &b_acrobat.list;
         },
         .array_iterator_proto => {
-            o.proto = try it.intrinsic(.object_proto);
+            o.proto = try it.intrinsic(.iterator_proto);
             o.lazy = &b_array.iterator_proto;
         },
+        .iterator_proto => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &iterator_proto;
+        },
+        .Symbol => ctor(o, b_symbol.construct, 0, "Symbol", &b_symbol.statics),
+        .symbol_proto => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &b_symbol.proto;
+        },
+        .string_iterator_proto => {
+            o.proto = try it.intrinsic(.iterator_proto);
+            o.lazy = &b_string.iterator_proto;
+        },
+        // Library
+        .parse_int => nativeFn(o, gParseInt, 2, "parseInt"),
+        .parse_float => nativeFn(o, gParseFloat, 1, "parseFloat"),
+        .generator_proto => {
+            o.proto = try it.intrinsic(.iterator_proto);
+            o.lazy = &b_generator.proto;
+        },
+        .generator_function_proto => {
+            o.proto = try it.intrinsic(.function_proto);
+            o.lazy = &b_generator.function_proto;
+        },
+        .GeneratorFunction => {
+            ctor(o, b_generator.construct, 1, "GeneratorFunction", &b_generator.statics);
+            o.proto = try it.intrinsic(.Function);
+        },
+        // Collections and Promise
+        .Map => ctor(o, b_collection.constructMap, 0, "Map", &b_collection.map_statics),
+        .Set => ctor(o, b_collection.constructSet, 0, "Set", &b_collection.set_statics),
+        .WeakMap => ctor(o, b_collection.constructWeakMap, 0, "WeakMap", &b_collection.weakmap_statics),
+        .WeakSet => ctor(o, b_collection.constructWeakSet, 0, "WeakSet", &b_collection.weakset_statics),
+        .map_proto => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &b_collection.map_proto;
+        },
+        .set_proto => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &b_collection.set_proto;
+        },
+        .weakmap_proto => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &b_collection.weakmap_proto;
+        },
+        .weakset_proto => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &b_collection.weakset_proto;
+        },
+        .map_iterator_proto => {
+            o.proto = try it.intrinsic(.iterator_proto);
+            o.lazy = &b_collection.map_iterator_proto;
+        },
+        .set_iterator_proto => {
+            o.proto = try it.intrinsic(.iterator_proto);
+            o.lazy = &b_collection.set_iterator_proto;
+        },
+        .Promise => ctor(o, b_promise.construct, 1, "Promise", &b_promise.statics),
+        .promise_proto => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &b_promise.proto;
+        },
+        // Proxy and Reflect
+        .Proxy => ctor(o, b_proxy.ctor, 2, "Proxy", &b_proxy.statics),
+        .Reflect => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &b_reflect.natives;
+        },
+        // Binary data
+        .ArrayBuffer, .array_buffer_proto, .DataView, .data_view_proto, .TypedArray, .typed_array_proto, .Int8Array, .Uint8Array, .Uint8ClampedArray, .Int16Array, .Uint16Array, .Int32Array, .Uint32Array, .Float32Array, .Float64Array, .int8_array_proto, .uint8_array_proto, .uint8_clamped_array_proto, .int16_array_proto, .uint16_array_proto, .int32_array_proto, .uint32_array_proto, .float32_array_proto, .float64_array_proto => try b_typed.setup(it, which, o),
     }
     if (o.data == .func and o.proto == null) o.proto = try it.intrinsic(.function_proto);
+}
+
+/// A function intrinsic (one object wherever it is found).
+fn nativeFn(o: *Object, f: I.NativeFn, len: u8, name: []const u8) void {
+    o.class = .function;
+    o.data = .{ .func = .{ .native = .{ .f = f, .len = len, .name = name } } };
+    o.fn_pending = true;
 }
 
 fn ctor(o: *Object, f: I.NativeFn, len: u8, name: []const u8, statics: []const Native) void {
@@ -210,13 +315,14 @@ pub const globals = [_]Native{
     intrinsicValue("EvalError", .EvalError, Attrs.hidden),
     intrinsicValue("URIError", .URIError, Attrs.hidden),
     intrinsicValue("Math", .Math, Attrs.hidden),
+    intrinsicValue("Symbol", .Symbol, Attrs.hidden),
     intrinsicValue("JSON", .JSON, Attrs.hidden),
     intrinsicValue("eval", .eval, Attrs.hidden),
     intrinsicValue("util", .util, Attrs.hidden),
     intrinsicValue("console", .console, Attrs.hidden),
     intrinsicValue("app", .app, Attrs.hidden),
-    method("parseInt", gParseInt, 2),
-    method("parseFloat", gParseFloat, 1),
+    intrinsicValue("parseInt", .parse_int, Attrs.hidden),
+    intrinsicValue("parseFloat", .parse_float, Attrs.hidden),
     method("isNaN", gIsNaN, 1),
     method("isFinite", gIsFinite, 1),
     method("encodeURIComponent", gEncodeURIComponent, 1),
@@ -225,6 +331,27 @@ pub const globals = [_]Native{
     method("decodeURI", gDecodeURI, 1),
     method("escape", gEscape, 1),
     method("unescape", gUnescape, 1),
+    // Collections and Promise
+    intrinsicValue("Map", .Map, Attrs.hidden),
+    intrinsicValue("Set", .Set, Attrs.hidden),
+    intrinsicValue("WeakMap", .WeakMap, Attrs.hidden),
+    intrinsicValue("WeakSet", .WeakSet, Attrs.hidden),
+    intrinsicValue("Promise", .Promise, Attrs.hidden),
+    // Proxy and Reflect
+    intrinsicValue("Proxy", .Proxy, Attrs.hidden),
+    intrinsicValue("Reflect", .Reflect, Attrs.hidden),
+    // Binary data
+    intrinsicValue("ArrayBuffer", .ArrayBuffer, Attrs.hidden),
+    intrinsicValue("DataView", .DataView, Attrs.hidden),
+    intrinsicValue("Int8Array", .Int8Array, Attrs.hidden),
+    intrinsicValue("Uint8Array", .Uint8Array, Attrs.hidden),
+    intrinsicValue("Uint8ClampedArray", .Uint8ClampedArray, Attrs.hidden),
+    intrinsicValue("Int16Array", .Int16Array, Attrs.hidden),
+    intrinsicValue("Uint16Array", .Uint16Array, Attrs.hidden),
+    intrinsicValue("Int32Array", .Int32Array, Attrs.hidden),
+    intrinsicValue("Uint32Array", .Uint32Array, Attrs.hidden),
+    intrinsicValue("Float32Array", .Float32Array, Attrs.hidden),
+    intrinsicValue("Float64Array", .Float64Array, Attrs.hidden),
 };
 
 fn throwTypeError(it: *Interp, _: *const Call) Err!Value {
@@ -437,7 +564,13 @@ const object_statics = [_]Native{
     method("isFrozen", objIsFrozen, 1),
     method("isExtensible", objIsExtensible, 1),
     method("keys", objKeys, 1),
+    method("getOwnPropertySymbols", objGetOwnPropertySymbols, 1),
+    method("assign", objAssign, 2),
+    method("is", objIs, 2),
+    method("setPrototypeOf", objSetPrototypeOf, 2),
 };
+
+const iterator_proto = [_]Native{symMethod(.iterator, thisValue, 0)};
 
 const object_proto = [_]Native{
     ctorRef(.Object),
@@ -447,9 +580,12 @@ const object_proto = [_]Native{
     method("hasOwnProperty", objHasOwnProperty, 1),
     method("isPrototypeOf", objIsPrototypeOf, 1),
     method("propertyIsEnumerable", objPropertyIsEnumerable, 1),
+    .{ .name = "__proto__", .get = objProtoGet, .set = objProtoSet, .attrs = .{ .configurable = true } },
 };
 
 fn ctorObject(it: *Interp, c: *const Call) Err!Value {
+    // As the parent of a class: an object from new.target's prototype.
+    if (c.new_target) |nt| if (nt != c.callee) return .{ .object = try it.newObject(try it.protoFromCtor(nt, .object_proto)) };
     const v = c.arg(0);
     if (v == .undefined or v == .null) return .{ .object = try it.newPlain() };
     return .{ .object = try it.toObject(v) };
@@ -463,7 +599,7 @@ fn argObject(it: *Interp, c: *const Call, comptime what: []const u8) Err!*Object
 
 fn objGetPrototypeOf(it: *Interp, c: *const Call) Err!Value {
     const o = try it.toObject(c.arg(0));
-    return if (o.proto) |p| .{ .object = p } else .null;
+    return if (try it.getProto(o)) |p| .{ .object = p } else .null;
 }
 
 fn objGetOwnPropertyDescriptor(it: *Interp, c: *const Call) Err!Value {
@@ -489,6 +625,61 @@ fn objKeys(it: *Interp, c: *const Call) Err!Value {
     return keysArray(it, try it.ownKeys(o, true));
 }
 
+fn objGetOwnPropertySymbols(it: *Interp, c: *const Call) Err!Value {
+    const o = try it.toObject(c.arg(0));
+    const keys = try it.ownPropertyKeys(o);
+    var syms: std.ArrayList(Value) = .empty;
+    for (keys) |k| if (k.isSym()) try syms.append(it.a, try it.keyValue(k));
+    return .{ .object = try it.newArray(syms.items) };
+}
+
+/// Object.assign(target, ...sources): their own enumerable properties,
+/// symbols too, set on the target.
+fn objAssign(it: *Interp, c: *const Call) Err!Value {
+    const to = try it.toObject(c.arg(0));
+    if (c.args.len > 1) for (c.args[1..]) |src| {
+        if (src == .undefined or src == .null) continue;
+        const from = try it.toObject(src);
+        for (try it.ownPropertyKeys(from)) |k| {
+            const p = (try it.getOwn(from, k)) orelse continue;
+            if (!p.attrs.enumerable) continue;
+            try it.put(to, k, try it.get(from, k), true);
+        }
+    };
+    return .{ .object = to };
+}
+
+fn objIs(_: *Interp, c: *const Call) Err!Value {
+    return Value.bool_(I.sameValue(c.arg(0), c.arg(1)));
+}
+
+fn objSetPrototypeOf(it: *Interp, c: *const Call) Err!Value {
+    const v = c.arg(0);
+    if (v == .undefined or v == .null) return it.throwError(.type_error, "Object.setPrototypeOf called on null or undefined", .{});
+    const p = c.arg(1);
+    if (p != .object and p != .null) return it.throwError(.type_error, "Object prototype may only be an Object or null", .{});
+    if (v != .object) return v;
+    if (!try it.setProto(v.object, if (p == .object) p.object else null))
+        return it.throwError(.type_error, "cannot set the prototype of this object", .{});
+    return v;
+}
+
+/// Object.prototype.__proto__ (Annex B).
+fn objProtoGet(it: *Interp, c: *const Call) Err!Value {
+    const o = try it.toObject(c.this);
+    return if (try it.getProto(o)) |p| .{ .object = p } else .null;
+}
+
+fn objProtoSet(it: *Interp, c: *const Call) Err!Value {
+    if (c.this == .undefined or c.this == .null) return it.throwError(.type_error, "Object.prototype.__proto__ called on null or undefined", .{});
+    const p = c.arg(0);
+    if (p != .object and p != .null) return .undefined;
+    if (c.this != .object) return .undefined;
+    if (!try it.setProto(c.this.object, if (p == .object) p.object else null))
+        return it.throwError(.type_error, "cannot set the prototype of this object", .{});
+    return .undefined;
+}
+
 fn objCreate(it: *Interp, c: *const Call) Err!Value {
     const p = c.arg(0);
     if (p != .object and p != .null) return it.throwError(.type_error, "Object prototype may only be an Object or null", .{});
@@ -507,7 +698,7 @@ fn objDefineProperty(it: *Interp, c: *const Call) Err!Value {
 
 fn defineProperties(it: *Interp, o: *Object, props_v: Value) Err!void {
     const props = try it.toObject(props_v);
-    const keys = try it.ownKeys(props, false);
+    const keys = try it.ownPropertyKeys(props);
     var descs: std.ArrayList(struct { Key, Desc }) = .empty;
     for (keys) |k| {
         const p = (try it.getOwn(props, k)) orelse continue;
@@ -523,15 +714,18 @@ fn objDefineProperties(it: *Interp, c: *const Call) Err!Value {
     return .{ .object = o };
 }
 
+/// SetIntegrityLevel (ES2015 7.3.14).
 fn setIntegrity(it: *Interp, o: *Object, frozen: bool) Err!void {
-    const keys = try it.ownKeys(o, false);
+    if (!try it.preventExtensions(o)) return it.throwError(.type_error, "cannot prevent extensions", .{});
+    const keys = try it.ownPropertyKeys(o);
     for (keys) |k| {
-        const p = (try it.getOwn(o, k)) orelse continue;
         var d: Desc = .{ .configurable = false };
-        if (frozen and !p.attrs.accessor) d.writable = false;
+        if (frozen) {
+            const p = (try it.getOwn(o, k)) orelse continue;
+            if (!p.attrs.accessor) d.writable = false;
+        }
         _ = try it.defineOwn(o, k, d, true);
     }
-    o.extensible = false;
 }
 
 fn objSeal(it: *Interp, c: *const Call) Err!Value {
@@ -546,14 +740,15 @@ fn objFreeze(it: *Interp, c: *const Call) Err!Value {
     return c.arg(0);
 }
 
-fn objPreventExtensions(_: *Interp, c: *const Call) Err!Value {
-    if (c.arg(0) == .object) c.arg(0).object.extensible = false;
+fn objPreventExtensions(it: *Interp, c: *const Call) Err!Value {
+    if (c.arg(0) == .object and !try it.preventExtensions(c.arg(0).object))
+        return it.throwError(.type_error, "cannot prevent extensions", .{});
     return c.arg(0);
 }
 
 fn testIntegrity(it: *Interp, o: *Object, frozen: bool) Err!bool {
-    if (o.extensible) return false;
-    for (try it.ownKeys(o, false)) |k| {
+    if (try it.isExtensible(o)) return false;
+    for (try it.ownPropertyKeys(o)) |k| {
         const p = (try it.getOwn(o, k)) orelse continue;
         if (p.attrs.configurable) return false;
         if (frozen and !p.attrs.accessor and p.attrs.writable) return false;
@@ -571,14 +766,15 @@ fn objIsFrozen(it: *Interp, c: *const Call) Err!Value {
     return Value.bool_(try testIntegrity(it, c.arg(0).object, true));
 }
 
-fn objIsExtensible(_: *Interp, c: *const Call) Err!Value {
+fn objIsExtensible(it: *Interp, c: *const Call) Err!Value {
     if (c.arg(0) != .object) return Value.bool_(false);
-    return Value.bool_(c.arg(0).object.extensible);
+    return Value.bool_(try it.isExtensible(c.arg(0).object));
 }
 
+/// The builtinTag of Object.prototype.toString.
 pub fn className(o: *const Object) []const u8 {
     return switch (o.class) {
-        .object, .host, .list => "Object",
+        .object, .host, .list, .symbol, .math, .json, .array_buffer, .typed_array, .data_view => "Object",
         .array => "Array",
         .arguments => "Arguments",
         .function => "Function",
@@ -588,20 +784,26 @@ pub fn className(o: *const Object) []const u8 {
         .string => "String",
         .date => "Date",
         .regexp => "RegExp",
-        .math => "Math",
-        .json => "JSON",
+        .proxy => if (o.callable()) "Function" else "Object",
     };
 }
 
 fn objToString(it: *Interp, c: *const Call) Err!Value {
-    return switch (c.this) {
+    return objectToString(it, c.this);
+}
+
+/// Object.prototype.toString (ES2015 19.1.3.6): the builtinTag or the
+/// object's @@toStringTag.
+pub fn objectToString(it: *Interp, v: Value) Err!Value {
+    return switch (v) {
         .undefined => Value.str("[object Undefined]"),
         .null => Value.str("[object Null]"),
         else => blk: {
-            const o = try it.toObject(c.this);
-            // Array iterators as their @@toStringTag would have them.
-            const name = if (o.data == .array_iter or o == it.intrinsics[@backingInt(Intrinsic.array_iterator_proto)]) "Array Iterator" else className(o);
-            break :blk Value.str(try std.fmt.allocPrint(it.a, "[object {s}]", .{name}));
+            const o = try it.toObject(v);
+            const builtin = if (try it.isArray(.{ .object = o })) "Array" else className(o);
+            const t = try it.get(o, Key.sym(.toStringTag));
+            const name = if (t == .string) t.string else builtin;
+            break :blk Value.str(try std.mem.concat(it.a, u8, &.{ "[object ", name, "]" }));
         },
     };
 }
@@ -626,8 +828,8 @@ fn objIsPrototypeOf(it: *Interp, c: *const Call) Err!Value {
     const v = c.arg(0);
     if (v != .object) return Value.bool_(false);
     const o = try it.toObject(c.this);
-    var p = v.object.proto;
-    while (p) |x| : (p = x.proto) {
+    var p = try it.getProto(v.object);
+    while (p) |x| : (p = try it.getProto(x)) {
         if (x == o) return Value.bool_(true);
         try it.step(1);
     }
@@ -649,11 +851,21 @@ const function_proto = [_]Native{
     method("apply", fnApply, 2),
     method("call", fnCall, 1),
     method("bind", fnBind, 1),
+    .{ .name = I.WellKnown.hasInstance.key(), .fname = I.WellKnown.hasInstance.fname(), .f = fnHasInstance, .len = 1, .attrs = Attrs.none },
     .{ .name = "caller", .thrower = true, .attrs = .{ .configurable = true } },
     .{ .name = "arguments", .thrower = true, .attrs = .{ .configurable = true } },
 };
 
+fn fnHasInstance(it: *Interp, c: *const Call) Err!Value {
+    return Value.bool_(try it.ordinaryHasInstance(c.this, c.arg(0)));
+}
+
 fn ctorFunction(it: *Interp, c: *const Call) Err!Value {
+    return dynamicFunction(it, c, false);
+}
+
+/// Function(p1, ..., body), and GeneratorFunction's.
+pub fn dynamicFunction(it: *Interp, c: *const Call, generator: bool) Err!Value {
     var params: std.ArrayList(u8) = .empty;
     var body: []const u8 = "";
     if (c.args.len > 0) {
@@ -666,7 +878,7 @@ fn ctorFunction(it: *Interp, c: *const Call) Err!Value {
     var d: @import("../sandbox.zig").Diag = .{};
     try it.step((params.items.len + body.len) / 32 + 1);
     var funcs: []const *ast.Func = &.{};
-    const f = parse.parseFunction(it.a, params.items, body, &d, it.budget, if (it.code_log != null) &funcs else null) catch |e| switch (e) {
+    const f = parse.parseFunction(it.a, params.items, body, &d, it.budget, generator, if (it.code_log != null) &funcs else null) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooDeep => return error.TooDeep,
         error.ScriptError => {
@@ -675,8 +887,10 @@ fn ctorFunction(it: *Interp, c: *const Call) Err!Value {
             return it.throwError(.syntax_error, "{s}", .{if (std.mem.startsWith(u8, msg, p)) msg[p.len..] else msg});
         },
     };
-    try exec.logCode(it, .function, body, params.items, funcs);
-    return .{ .object = try it.newClosure(f, it.global_env, null) };
+    try exec.logCode(it, if (generator) .generator_function else .function, body, params.items, funcs, false);
+    const fo = try it.newClosure(f, it.global_env, null);
+    if (c.new_target) |nt| fo.proto = try it.protoFromCtor(nt, if (generator) .generator_function_proto else .function_proto);
+    return .{ .object = fo };
 }
 
 fn thisFunction(it: *Interp, c: *const Call) Err!*Object {
@@ -699,7 +913,7 @@ fn fnApply(it: *Interp, c: *const Call) Err!Value {
 fn fnBind(it: *Interp, c: *const Call) Err!Value {
     const target = try thisFunction(it, c);
     const rest = if (c.args.len > 1) try it.a.dupe(Value, c.args[1..]) else &.{};
-    const o = try it.newObject(target.proto);
+    const o = try it.newObject(try it.getProto(target));
     o.class = .function;
     o.data = .{ .func = .{ .bound = .{ .target = target, .this = c.arg(0), .args = rest } } };
     // length and name from the target.
@@ -720,6 +934,7 @@ fn fnBind(it: *Interp, c: *const Call) Err!Value {
 
 fn fnToString(it: *Interp, c: *const Call) Err!Value {
     const f = try thisFunction(it, c);
+    if (f.data == .proxy) return Value.str("function () { [native code] }");
     switch (f.data.func) {
         .script => |s| return Value.str(try ustr.fromUtf8(it.a, s.f.src)),
         .native => |n| return Value.str(try std.fmt.allocPrint(it.a, "function {s}() {{ [native code] }}", .{n.name})),
@@ -764,7 +979,7 @@ fn nativeErrorProto(comptime kind: ErrorKind) [3]Native {
 fn errorCtor(comptime kind: ErrorKind) I.NativeFn {
     return struct {
         fn f(it: *Interp, c: *const Call) Err!Value {
-            const o = try it.newObject(try it.intrinsic(I.errorProto(kind)));
+            const o = try it.newObject(if (c.new_target) |nt| try it.protoFromCtor(nt, I.errorProto(kind)) else try it.intrinsic(I.errorProto(kind)));
             o.class = .error_;
             if (c.arg(0) != .undefined) {
                 const msg = try it.toString(c.arg(0));
@@ -798,7 +1013,9 @@ const boolean_proto = [_]Native{
 fn ctorBoolean(it: *Interp, c: *const Call) Err!Value {
     const b = Value.bool_(Interp.toBoolean(c.arg(0)));
     if (c.new_target == null) return b;
-    return .{ .object = try it.toObject(b) };
+    const o = try it.toObject(b);
+    o.proto = try it.protoFromCtor(c.new_target.?, .boolean_proto);
+    return .{ .object = o };
 }
 
 fn thisBool(it: *Interp, c: *const Call) Err!bool {
@@ -834,6 +1051,8 @@ const number_statics = [_]Native{
     constant("MAX_SAFE_INTEGER", 9007199254740991),
     constant("MIN_SAFE_INTEGER", -9007199254740991),
     method("isSafeInteger", numIsSafeInteger, 1),
+    intrinsicValue("parseFloat", .parse_float, Attrs.hidden),
+    intrinsicValue("parseInt", .parse_int, Attrs.hidden),
 };
 
 const number_proto = [_]Native{
@@ -849,7 +1068,9 @@ const number_proto = [_]Native{
 fn ctorNumber(it: *Interp, c: *const Call) Err!Value {
     const x = Value.num(if (c.args.len == 0) 0 else try it.toNumber(c.arg(0)));
     if (c.new_target == null) return x;
-    return .{ .object = try it.toObject(x) };
+    const o = try it.toObject(x);
+    o.proto = try it.protoFromCtor(c.new_target.?, .number_proto);
+    return .{ .object = o };
 }
 
 fn numIsNaN(_: *Interp, c: *const Call) Err!Value {
@@ -929,6 +1150,7 @@ fn numToExponential(it: *Interp, c: *const Call) Err!Value {
 // Math
 
 const math_natives = [_]Native{
+    tag("Math"),
     constant("E", std.math.e),
     constant("LN10", std.math.ln10),
     constant("LN2", std.math.ln2),
@@ -958,7 +1180,93 @@ const math_natives = [_]Native{
     method("log10", math1(mLog10), 1),
     method("trunc", math1(mTrunc), 1),
     method("sign", math1(mSign), 1),
+    method("acosh", math1(mAcosh), 1),
+    method("asinh", math1(mAsinh), 1),
+    method("atanh", math1(mAtanh), 1),
+    method("cbrt", math1(mCbrt), 1),
+    method("clz32", mClz32, 1),
+    method("cosh", math1(mCosh), 1),
+    method("expm1", math1(mExpm1), 1),
+    method("fround", math1(mFround), 1),
+    method("hypot", mHypot, 2),
+    method("imul", mImul, 2),
+    method("log1p", math1(mLog1p), 1),
+    method("log2", math1(mLog2), 1),
+    method("sinh", math1(mSinh), 1),
+    method("tanh", math1(mTanh), 1),
 };
+
+fn mAcosh(x: f64) f64 {
+    return std.math.acosh(x);
+}
+fn mAsinh(x: f64) f64 {
+    return std.math.asinh(x);
+}
+fn mAtanh(x: f64) f64 {
+    return std.math.atanh(x);
+}
+fn mCbrt(x: f64) f64 {
+    return std.math.cbrt(x);
+}
+fn mCosh(x: f64) f64 {
+    return std.math.cosh(x);
+}
+fn mSinh(x: f64) f64 {
+    return std.math.sinh(x);
+}
+fn mTanh(x: f64) f64 {
+    return std.math.tanh(x);
+}
+fn mExpm1(x: f64) f64 {
+    return std.math.expm1(x);
+}
+fn mLog1p(x: f64) f64 {
+    return std.math.log1p(x);
+}
+fn mLog2(x: f64) f64 {
+    return @log2(x);
+}
+fn mFround(x: f64) f64 {
+    return @floatCast(@as(f32, @floatCast(x)));
+}
+
+fn mClz32(it: *Interp, c: *const Call) Err!Value {
+    const n = try it.toUint32(c.arg(0));
+    return Value.num(@floatFromInt(@clz(n)));
+}
+
+fn mImul(it: *Interp, c: *const Call) Err!Value {
+    const a = try it.toUint32(c.arg(0));
+    const b = try it.toUint32(c.arg(1));
+    const p: i32 = @bitCast(a *% b);
+    return Value.num(@floatFromInt(p));
+}
+
+/// Math.hypot: every argument converted first; an infinity wins over
+/// NaN; scaled so the squares do not overflow.
+fn mHypot(it: *Interp, c: *const Call) Err!Value {
+    const xs = try it.a.alloc(f64, c.args.len);
+    for (c.args, xs) |a, *x| x.* = try it.toNumber(a);
+    var nan = false;
+    var big: f64 = 0;
+    for (xs) |x| {
+        if (std.math.isInf(x)) return Value.num(std.math.inf(f64));
+        if (std.math.isNan(x)) nan = true else big = @max(big, @abs(x));
+    }
+    if (nan) return Value.num(std.math.nan(f64));
+    if (big == 0) return Value.num(0);
+    var sum: f64 = 0;
+    var comp: f64 = 0;
+    for (xs) |x| {
+        const r = x / big;
+        // Kahan summation of the squares.
+        const y = r * r - comp;
+        const t = sum + y;
+        comp = (t - sum) - y;
+        sum = t;
+    }
+    return Value.num(@sqrt(sum) * big);
+}
 
 fn math1(comptime f: fn (f64) f64) I.NativeFn {
     return struct {

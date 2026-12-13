@@ -320,6 +320,23 @@ test "canonical decomposition" {
         const want = try fromUtf8(a, c[1]);
         try std.testing.expectEqualStrings(want, try nfd(a, try fromUtf8(a, c[0])));
     }
+    // The other forms (as Python's unicodedata has them).
+    const forms = [_]struct { Form, []const u8, []const u8 }{
+        .{ .nfc, "o\u{308}", "\u{f6}" },
+        .{ .nfkc, "\u{fb01}", "fi" },
+        .{ .nfkd, "\u{1e9b}\u{323}", "s\u{323}\u{307}" },
+        .{ .nfc, "\u{1e9b}\u{323}", "\u{1e9b}\u{323}" },
+        .{ .nfkc, "\u{1e9b}\u{323}", "\u{1e69}" },
+        .{ .nfc, "\u{1111}\u{1171}\u{11b6}", "\u{d4db}" },
+        .{ .nfc, "\u{958}", "\u{915}\u{93c}" },
+        .{ .nfkc, "\u{2460}\u{bd}", "11\u{2044}2" },
+        .{ .nfc, "\u{301}a\u{301}", "\u{301}\u{e1}" },
+    };
+    for (forms) |c| {
+        const want = try fromUtf8(a, c[2]);
+        try std.testing.expectEqualStrings(want, try normalize(a, try fromUtf8(a, c[1]), c[0], 100));
+    }
+    try std.testing.expectError(error.TooLong, normalize(a, try fromUtf8(a, "\u{fdfa}"), .nfkd, 10));
     try std.testing.expectEqual(@as(u21, 'k'), simpleFold(0x212A));
     try std.testing.expectEqual(@as(u21, 0xDF), simpleFold(0x1E9E));
     try std.testing.expectEqual(@as(u21, 0x130), simpleFold(0x130));
@@ -447,8 +464,20 @@ fn decomposition(cp: u21) ?[]const u21 {
 /// Normalization Form D of a string (CESU-8): canonical decomposition
 /// and canonical order. Returns `s` itself when nothing changes.
 pub fn nfd(a: Allocator, s: []const u8) ![]const u8 {
+    return normalize(a, s, .nfd, std.math.maxInt(usize)) catch |e| switch (e) {
+        error.TooLong => unreachable,
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+}
+
+pub const Form = enum { nfc, nfd, nfkc, nfkd };
+
+/// A string (CESU-8) in a Normalization Form; `s` itself when nothing
+/// changes. TooLong past `max` code points.
+pub fn normalize(a: Allocator, s: []const u8, form: Form, max: usize) error{ OutOfMemory, TooLong }![]const u8 {
+    if (isAscii(s)) return s;
+    const compat = form == .nfkc or form == .nfkd;
     var cps: std.ArrayList(u21) = .empty;
-    var changed = false;
     var i: usize = 0;
     while (i < s.len) {
         const cp, const n = cpAt(s, i);
@@ -459,33 +488,118 @@ pub fn nfd(a: Allocator, s: []const u8) ![]const u8 {
             try cps.append(a, 0x1100 + k / 588);
             try cps.append(a, 0x1161 + (k % 588) / 28);
             if (k % 28 != 0) try cps.append(a, 0x11A7 + k % 28);
-            changed = true;
-        } else if (decomposition(cp)) |d| {
-            try cps.appendSlice(a, d);
-            changed = true;
-        } else try cps.append(a, cp);
+        } else {
+            var one: [1]u21 = undefined;
+            const d = (if (compat) compatDecomposition(cp, &one) else null) orelse decomposition(cp);
+            if (d) |x| try cps.appendSlice(a, x) else try cps.append(a, cp);
+        }
+        if (cps.items.len > max) return error.TooLong;
     }
-    // Canonical order: marks in a run of non-zero classes sorted
-    // (stably) by class.
+    // Canonical order: each run of non-zero classes sorted, stably, by
+    // class (a block sort, so that a long run costs n log n).
     const v = cps.items;
-    var j: usize = 1;
-    while (j < v.len) : (j += 1) {
-        const c = combiningClass(v[j]);
-        if (c == 0) continue;
-        var k = j;
-        while (k > 0) {
-            const b = combiningClass(v[k - 1]);
-            if (b <= c) break;
-            std.mem.swap(u21, &v[k - 1], &v[k]);
-            k -= 1;
-            changed = true;
+    var j: usize = 0;
+    while (j < v.len) {
+        if (combiningClass(v[j]) == 0) {
+            j += 1;
+            continue;
+        }
+        var end = j + 1;
+        while (end < v.len and combiningClass(v[end]) != 0) end += 1;
+        if (end - j > 1) std.sort.block(u21, v[j..end], {}, byClass);
+        j = end;
+    }
+    if (form == .nfc or form == .nfkc) composeAll(&cps);
+    var out: std.ArrayList(u8) = .empty;
+    try out.ensureTotalCapacityPrecise(a, s.len + cps.items.len);
+    for (cps.items) |cp| try appendCp(a, &out, cp);
+    if (std.mem.eql(u8, out.items, s)) return s;
+    return out.items;
+}
+
+fn byClass(_: void, x: u21, y: u21) bool {
+    return combiningClass(x) < combiningClass(y);
+}
+
+/// The compatibility decomposition of `cp` when it differs from the
+/// canonical one (a single character in `one`).
+fn compatDecomposition(cp: u21, one: *[1]u21) ?[]const u21 {
+    if (cp < 0xA0) return null;
+    const t = &unicode.compat;
+    var lo: usize = 0;
+    var hi: usize = t.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (cp < t[mid].cp) {
+            hi = mid;
+        } else if (cp > t[mid].cp) {
+            lo = mid + 1;
+        } else return unicode.compat_data[t[mid].off..][0..t[mid].len];
+    }
+    const r = &unicode.compat_runs;
+    lo = 0;
+    hi = r.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (cp < r[mid].first) {
+            hi = mid;
+        } else if (cp > r[mid].last) {
+            lo = mid + 1;
+        } else {
+            one[0] = @intCast(@as(i32, cp) + r[mid].delta);
+            return one[0..1];
         }
     }
-    if (!changed) return s;
-    var out: std.ArrayList(u8) = .empty;
-    try out.ensureTotalCapacityPrecise(a, s.len + v.len);
-    for (v) |cp| try appendCp(a, &out, cp);
-    return out.items;
+    return null;
+}
+
+/// The canonical composite of a starter and the character after it.
+fn composePair(x: u21, y: u21) ?u21 {
+    // Hangul: L V, then LV T.
+    if (x >= 0x1100 and x < 0x1100 + 19 and y >= 0x1161 and y < 0x1161 + 21)
+        return 0xAC00 + ((x - 0x1100) * 21 + (y - 0x1161)) * 28;
+    if (x >= 0xAC00 and x < 0xAC00 + 11172 and (x - 0xAC00) % 28 == 0 and y > 0x11A7 and y < 0x11A7 + 28)
+        return x + (y - 0x11A7);
+    const t = &unicode.compose;
+    var lo: usize = 0;
+    var hi: usize = t.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        const e = t[mid];
+        if (x < e[0] or (x == e[0] and y < e[1])) {
+            hi = mid;
+        } else if (x > e[0] or y > e[1]) {
+            lo = mid + 1;
+        } else return e[2];
+    }
+    return null;
+}
+
+/// Canonical composition (UAX #15) of a decomposed, ordered sequence.
+fn composeAll(list: *std.ArrayList(u21)) void {
+    const v = list.items;
+    if (v.len == 0) return;
+    var starter_pos: usize = 0;
+    var starter = v[0];
+    // A sequence that starts with a mark composes nothing into it.
+    var last: u16 = if (combiningClass(starter) == 0) 0 else 256;
+    var w: usize = 1;
+    for (v[1..]) |ch| {
+        const cc: u16 = combiningClass(ch);
+        if (composePair(starter, ch)) |comp| if (last < cc or last == 0) {
+            v[starter_pos] = comp;
+            starter = comp;
+            continue;
+        };
+        if (cc == 0) {
+            starter_pos = w;
+            starter = ch;
+        }
+        last = cc;
+        v[w] = ch;
+        w += 1;
+    }
+    list.items.len = w;
 }
 
 /// The value of hex digits (no sign, no prefix: std.fmt.parseInt takes

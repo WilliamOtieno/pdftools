@@ -386,7 +386,63 @@ JS_TOKENS = [b"get x() { return this.x; }", b"set x(v) { this.x = v; }", b"Objec
              b"util.printf(\"%,0.100f\", 1e300)", b"console.println(", b"app.alert(", b"globalThis",
              b"/[\\u{1F600}-\\u{1F64F}]+/giu", b"/(?:)/uy", b"/\\u{110000}/u", b"/(.+)\\1/iu.exec(\"\\u212a\\u212ak\")",
              b"[1, , 3].entries()", b"for (var [k, v] of [1, 2].entries()) ", b"var i = [].keys(); i.next(); i.next()",
-             b"\"o\\u0308\".localeCompare(\"\\u00f6\")", b"var a = []; a[4294967294] = 1; a.length"]
+             b"\"o\\u0308\".localeCompare(\"\\u00f6\")", b"var a = []; a[4294967294] = 1; a.length",
+             b"function* ", b"yield ", b"yield* ", b"function* g() { yield 1; yield* [2, 3]; return 4; } ",
+             b"{ *m() { yield this; } }", b"[...(function* () { yield 1; yield 2; })()]",
+             b"var g = (function* () { try { yield 1; } finally { yield 2; } })(); g.next(); g.return(5); g.next();",
+             b"g.throw(new Error(\"x\"))", b"for (var v of (function* () { while (1) yield; })()) ",
+             b"Object.getPrototypeOf(function* () {}).constructor(\"a\", \"yield a\")(1).next()",
+             b"var gs = []; for (var i = 0; i < 1e5; i++) { var q = (function* () { yield i; })(); q.next(); gs.push(q); }",
+             b"function* r() { yield* r(); } r().next();", b"(function* () { var x = yield; yield x; })()",
+             b"var [p = yield, ...q] = ", b"switch (yield) { case yield: }",
+             # Collections and promises
+             b"new Map([[1, 2], [NaN, 3]])", b"new Set([1, 1, -0, 0])", b"new WeakMap([[{}, 1]])", b"new WeakSet([{}])",
+             b".set(NaN, 1)", b".delete(-0)", b".forEach(function (v, k, m) { m.delete(k); m.set(k + 1, v); })",
+             b"for (var [k, v] of new Map([[1, 2]])) ", b"[...new Set('abc').entries()]", b"Map.prototype.get.call(new Set(), 1)",
+             b"var m = new Map(); for (var i = 0; i < 1e5; i++) m.set(i, i);",
+             b"Promise.resolve(1).then(function (v) { return v + 1; })", b"new Promise(function (res, rej) { rej(1); }).catch(String)",
+             b"Promise.all([1, Promise.resolve(2), { then: function (r) { r(3); } }])", b"Promise.race([])",
+             b"(function f() { Promise.resolve().then(f); })();", b"Promise.resolve({ get then() { throw 1; } })",
+             b"Promise.prototype.then.call(Object.create(Promise.prototype))", b"new Promise(function (r) { r(r); })",
+             # Classes, symbols, Proxy and Reflect
+             b"class ", b" extends ", b"super(", b"super.", b"new.target", b"static ", b"constructor() { super(); } ",
+             b"class A { constructor(x) { this.x = x; } get y() { return this.x; } static of() { return new this(1); } } ",
+             b"class B extends A { constructor() { super(2); return super.y; } m() { return super.m(); } } ",
+             b"class L extends Array {} new L(3).map(String)", b"class E extends Error {} new E(\"e\").stack",
+             b"class C extends null { constructor() { return Object.create(C.prototype); } } ", b"(class { [yield]() {} })",
+             b"var o = { __proto__: { m() { return 1; } }, m() { return super.m() + 1; } };",
+             b"function F() { return new.target; } Reflect.construct(F, [], Array)",
+             b"Symbol(", b"Symbol.for(\"k\")", b"Symbol.iterator", b"[Symbol.iterator]() { return this; } ", b"Symbol.toPrimitive",
+             b"{ [Symbol.toPrimitive](h) { return h; } }", b"{ [Symbol.toStringTag]: \"T\" }", b"Symbol.hasInstance",
+             b"Object.getOwnPropertySymbols(", b"Object.assign({}, ", b"Object.setPrototypeOf(", b"Object.is(-0, 0)",
+             b"new Proxy({}, {})", b"new Proxy(function () {}, { apply: function (t, h, a) { return a; } })",
+             b"new Proxy({}, { get: function (t, k, r) { return r; } })", b"new Proxy([], { ownKeys: function () { return [\"a\", \"a\"]; } })",
+             b"var r = Proxy.revocable({}, {}); r.revoke(); r.proxy", b"Object.preventExtensions(new Proxy({}, { preventExtensions: function () { return true; } }))",
+             b"var p = {}; for (var i = 0; i < 1e5; i++) p = new Proxy(p, {}); p.x",
+             b"Object.setPrototypeOf(Object.prototype, new Proxy({}, {}))",
+             b"Reflect.ownKeys(", b"Reflect.apply(", b"Reflect.construct(", b"Reflect.get(", b"Reflect.set(", b"Reflect.defineProperty(",
+             b"Reflect.getPrototypeOf(", b"Reflect.setPrototypeOf({}, null)", b"Reflect.has(", b"Reflect.deleteProperty(",
+             # Binary data: ArrayBuffer, typed arrays and DataView.
+             b"new ArrayBuffer(1e9)", b"new ArrayBuffer(-1)", b"new Uint8Array(1e8)", b"new Float64Array(2 ** 32)",
+             b"var ab = new ArrayBuffer(16), u8 = new Uint8Array(ab), f64 = new Float64Array(ab), dv = new DataView(ab, 4);",
+             b"new Int16Array(new ArrayBuffer(7), 1)", b"new Uint32Array(new ArrayBuffer(8), 4, 9)",
+             b"new Uint8ClampedArray([300, -1, 1.5, NaN])", b"Int8Array.from({ length: 1e6 }, function (x, i) { return i; })",
+             b"Float32Array.of(1, 2, 3).map(Math.sqrt)", b"new Int32Array([3, 1, 2]).sort(function (a, b) { throw a; })",
+             b"u8.set([1, 2, 3], 14)", b"u8.set(f64, -1)", b"u8.subarray(-2, 1e9)", b"u8.copyWithin(1, 0)",
+             b"u8.fill({ valueOf: function () { return 7; } }, -3)", b"u8['-0'] = 1; u8['1.5'] = 2; u8[1e10] = 3;",
+             b"Object.defineProperty(u8, '0', { value: 1, writable: false })", b"delete u8[0]",
+             b"dv.setFloat64(0, Math.PI, true); dv.getUint32(4)", b"dv.getInt32(1e9)", b"dv.setBigInt64",
+             b"ab.slice(-4, 1e9)", b"Object.getPrototypeOf(Int8Array).prototype.values.call(u8)",
+             b"for (var e of new Uint16Array(1e5)) ", b"[...new Float64Array(8)]",
+             b"Object.setPrototypeOf(o, u8); o[0] = 9; o[100] = 9;",
+             b"new Uint8Array({ length: 1e9 })", b"new Uint8Array({ [Symbol.iterator]: function* () { yield 1; yield 2; } })"]
+
+JS_TOKENS += [b"Array.from(", b"Array.of(1, 2)", b".find(function (x) { return x; })", b".findIndex(", b".fill(0, 1)",
+              b".copyWithin(0, 1)", b"Math.hypot(", b"Math.imul(", b"Math.fround(", b"Math.clz32(", b"Math.cbrt(",
+              b"Number.isSafeInteger(", b".normalize('NFKC')", b".normalize('NFD')", b"'\\ufdfa'.normalize('NFKD')",
+              b"/(a)|b/gy", b"[Symbol.match]", b"[Symbol.replace]", b"[Symbol.split]", b"[Symbol.search]",
+              b"RegExp.prototype[Symbol.split].call(", b"Object.defineProperty(RegExp, Symbol.species, { value: ",
+              b"'aaaa'.replace(/a/g, '$`$&$\\'$1')", b"'abc'.split(/(?:)/u)"]
 
 # AcroForm JavaScript: Acrobat's objects and the AForm functions.
 ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'this.getField("a.0")', b"event.value = ",
@@ -410,6 +466,20 @@ ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'th
                  b"function f(n) { return f(n + 1) } f(0);", b"for (;;) {}", b"while (1) this.getField(\"a\").value += \"xx\";",
                  b"new Array(4294967295)", b"var s = \"x\"; while (1) s += s;", b"try {", b"} catch (e) {}",
                  b"throw ", b"\\\\", b"\\)", b"\\(", b"\\n", b"null", b"undefined", b"NaN", b"1e308", b"-0", b";", b"{", b"}"]
+
+# ES2015 objects kept in the scripts' variables, for undo and redo to save
+# and put back (generators stopped inside their bodies, collections,
+# pending promises and their jobs, proxies, binary data, classes).
+ACROJS_TOKENS += [b"var gen = (function* () { var i = 0; for (;;) { try { yield i++; } finally { i += 10; } } })(); gen.next();",
+                  b"gen.next();", b"gen.return(1);", b"var spread = (function* () { yield* [1, 2, 3]; })(); spread.next();",
+                  b"var keep = new Map([[Symbol.for('k'), new Set([1, 2])]]); keep.set({}, new WeakMap([[keep, 1]]));",
+                  b"var walk = keep.entries(); walk.next(); keep.delete(Symbol.for('k'));",
+                  b"var pend; var prom = new Promise(function (r) { pend = r; }); prom.then(function (v) { event.value = v; });",
+                  b"pend(1);", b"Promise.all([prom, 2]).then(function (v) { app.alert(v); });",
+                  b"var prox = Proxy.revocable({}, {}); var held = prox.proxy; prox.revoke();",
+                  b"var bytes = new Uint8Array(new ArrayBuffer(8), 2); bytes[0] = 9; var view = new DataView(bytes.buffer);",
+                  b"class Kept extends Array { *[Symbol.iterator]() { yield super.length; } } var kept = new Kept(3);",
+                  b"var sym = Symbol('s'); this[sym] = sym;"]
 
 # Form data filled into AcroForm JavaScript mutants (the fixtures' fields).
 ACRO_JSON = (b'{"qty1": "3", "price1": "12.5", "qty2": "-2", "price2": "1,000.25", "date": "2/29/2024", '

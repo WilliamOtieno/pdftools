@@ -12,6 +12,9 @@ pub const Expr = struct {
     data: Data,
     /// Written in parentheses.
     paren: bool = false,
+    /// An array literal with a comma after a spread at its end, `[...a,]`
+    /// (not a destructuring pattern).
+    rest_comma: bool = false,
 
     pub const Data = union(enum) {
         num: f64,
@@ -45,6 +48,32 @@ pub const Expr = struct {
         spread: *Expr,
         /// A destructuring assignment target.
         pattern: *Pattern,
+        /// `yield x` (or `yield* x`, delegating to an iterator) in a
+        /// generator.
+        yield_: struct { arg: ?*Expr, delegate: bool },
+        class_: *const Class,
+        /// `super.name`, `super[key]` and `super(args)`.
+        super_member: []const u8,
+        super_index: *Expr,
+        super_call: []const *Expr,
+        new_target,
+    };
+};
+
+/// A class definition.
+pub const Class = struct {
+    name: ?[]const u8,
+    heritage: ?*Expr,
+    /// The constructor: the one written or the default one (`implicit`).
+    ctor: *Func,
+    members: []const Member,
+    line: u32,
+
+    pub const Member = struct {
+        key: PropKey,
+        static: bool,
+        kind: PropKind,
+        f: *Func,
     };
 };
 
@@ -98,7 +127,12 @@ pub const Decl = struct { target: *Pattern, init: ?*Expr };
 
 pub const LexKind = enum { let, const_, func, class };
 
-pub const LexName = struct { name: []const u8, kind: LexKind };
+pub const LexName = struct {
+    name: []const u8,
+    kind: LexKind,
+    /// A generator declaration (never declared twice in a block).
+    generator: bool = false,
+};
 
 /// The declarations of a block (or switch, or function body) made when
 /// it is entered.
@@ -160,16 +194,21 @@ pub const Stmt = struct {
         labeled: struct { label: []const u8, body: *Stmt },
         with: struct { obj: *Expr, body: *Stmt },
         debugger,
+        class_: *const Class,
     };
 };
 
-pub const FuncKind = enum { normal, arrow, method, getter, setter };
+/// `ctor`: a class constructor (called only with new).
+pub const FuncKind = enum { normal, arrow, method, getter, setter, ctor };
 
 pub const Param = struct { target: *Pattern, default: ?*Expr };
 
 pub const Func = struct {
     name: ?[]const u8,
     kind: FuncKind = .normal,
+    /// A generator (`function*`, `*method() {}`): a call makes a
+    /// generator object, which runs the body in steps.
+    generator: bool = false,
     /// A function expression with a name of its own (bound in a scope
     /// of its own).
     is_expr: bool = false,
@@ -196,6 +235,10 @@ pub const Func = struct {
     src: []const u8,
     /// The number of parameters before the first default or rest.
     length: u32,
+    /// A class constructor of a class with an `extends` clause.
+    derived: bool = false,
+    /// The default constructor of a class that has none written.
+    implicit: bool = false,
 };
 
 /// A parsed script: the top level as a function.
@@ -206,6 +249,9 @@ pub const Script = struct {
     /// Context names functions by them (snapshot.zig).
     funcs: []const *Func = &.{},
     source: []const u8 = "",
+    /// It has a tagged template, whose strings object a snapshot finds by
+    /// its place in the code (so the code is named with no function in it).
+    tagged: bool = false,
 };
 
 /// Code parsed while scripts run in a Context (eval, the Function
@@ -219,5 +265,5 @@ pub const Code = struct {
     params: []const u8 = "",
     funcs: []const *Func,
 
-    pub const Kind = enum { script, eval, strict_eval, function };
+    pub const Kind = enum { script, eval, strict_eval, function, generator_function };
 };
