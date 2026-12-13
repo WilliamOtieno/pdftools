@@ -13,6 +13,9 @@
 //!   POST   /api/docs/:id/download             JSON {object_streams, name, encrypt:{...}}
 //!   POST   /api/docs/:id/ops                  JSON op, or {"ops":[...], "version":N}; the
 //!                                             reply adds `notes` and `select` {page, index}
+//!   POST   /api/docs/:id/events               JSON {event, field?, page?, index?, value?, change?,
+//!                                             selStart?, selEnd?, timer?, answers?}: an event of
+//!                                             the editor for the form's scripts (`formEvent`)
 //!   POST   /api/docs/:id/undo | /redo
 //!   GET    /api/docs/:id/text?page=N          extracted text (all pages without `page`)
 //!   GET    /api/docs/:id/content?page=N       what the page's own content draws: objects
@@ -91,6 +94,7 @@ pub fn handle(x: *Exchange) !void {
             else => methodNotAllowed(x),
         };
         if (eql(sub, "ops")) return if (x.method == .POST) applyOps(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "events")) return if (x.method == .POST) formEvent(x, sess) else methodNotAllowed(x);
         if (eql(sub, "undo") or eql(sub, "redo")) {
             if (x.method != .POST) return methodNotAllowed(x);
             return undoRedo(x, sess, eql(sub, "undo"));
@@ -223,12 +227,97 @@ fn baseName(path: []const u8) []const u8 {
     return if (p.len == 0) "document.pdf" else p;
 }
 
-/// Extra fields of an ops reply: notes for the status bar, and the
-/// annotation an op created or moved.
+/// Extra fields of an ops reply: notes for the status bar, the
+/// annotation an op created or moved, and what the form's scripts ask of
+/// the editor.
 const Outcome = struct {
     notes: []const []const u8 = &.{},
     select: ?annots.Location = null,
+    script: ?*const ScriptOut = null,
 };
+
+/// What the form's scripts ask of the editor: dialogs to show, a
+/// question to answer (the request was dropped: send it again with the
+/// answer), timers to set or clear, a field to focus, a page to show.
+const ScriptOut = struct {
+    dialogs: std.ArrayList(pdf.acrojs.Dialog) = .empty,
+    ask: ?pdf.acrojs.Dialog = null,
+    timers: std.ArrayList(pdf.acrojs.Timer) = .empty,
+    cleared: std.ArrayList(u32) = .empty,
+    focus: ?[]const u8 = null,
+    page: ?usize = null,
+
+    fn add(o: *ScriptOut, a: Allocator, res: pdf.acrojs.Result) !void {
+        try o.dialogs.appendSlice(a, res.dialogs);
+        if (res.ask) |q| o.ask = q;
+        try o.timers.appendSlice(a, res.timers);
+        try o.cleared.appendSlice(a, res.cleared);
+        if (res.focus) |f| o.focus = f;
+        if (res.page) |p| o.page = p;
+    }
+
+    fn empty(o: *const ScriptOut) bool {
+        return o.dialogs.items.len == 0 and o.ask == null and o.timers.items.len == 0 and o.cleared.items.len == 0 and o.focus == null and o.page == null;
+    }
+
+    fn write(o: *const ScriptOut, jw: *Stringify) !void {
+        try jw.beginObject();
+        try jw.objectField("dialogs");
+        try jw.beginArray();
+        for (o.dialogs.items) |d| try writeDialog(jw, d);
+        try jw.endArray();
+        if (o.ask) |q| {
+            try jw.objectField("ask");
+            try writeDialog(jw, q);
+        }
+        try jw.objectField("timers");
+        try jw.write(o.timers.items);
+        try jw.objectField("cleared");
+        try jw.write(o.cleared.items);
+        if (o.focus) |f| {
+            try jw.objectField("focus");
+            try jw.write(f);
+        }
+        if (o.page) |p| {
+            try jw.objectField("page");
+            try jw.write(p);
+        }
+        try jw.endObject();
+    }
+};
+
+fn writeDialog(jw: *Stringify, d: pdf.acrojs.Dialog) !void {
+    try jw.beginObject();
+    try jw.objectField("kind");
+    try jw.write(@tagName(d.kind));
+    try jw.objectField("message");
+    try jw.write(d.message);
+    try jw.objectField("title");
+    try jw.write(d.title);
+    if (d.kind == .alert) {
+        try jw.objectField("icon");
+        try jw.write(d.icon);
+        try jw.objectField("buttons");
+        try jw.write(d.buttons);
+    } else {
+        try jw.objectField("default");
+        try jw.write(d.default);
+        try jw.objectField("label");
+        try jw.write(d.label);
+        try jw.objectField("password");
+        try jw.write(d.password);
+    }
+    try jw.endObject();
+}
+
+/// Answers to the scripts' dialogs (`answers` of a request): a number is
+/// an alert's button (1 OK, 2 Cancel, 3 No, 4 Yes), a string the text
+/// given to a question (or a button's name), null a cancelled question.
+fn parseAnswers(a: Allocator, v: ?std.json.Value) !?[]const pdf.acrojs.Answer {
+    const list = v orelse return &.{};
+    if (list == .null) return &.{};
+    return pdf.acrojs.answersFromJson(a, list);
+}
 
 fn sendInfo(x: *Exchange, sess: *Session, status: Status, out: Outcome) !void {
     sess.mutex.lockUncancelable(x.io());
@@ -275,6 +364,10 @@ fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, out: Outcome) !void {
         try jw.objectField("select");
         try jw.write(sel);
     }
+    if (out.script) |so| if (!so.empty()) {
+        try jw.objectField("script");
+        try so.write(jw);
+    };
 
     const doc = sess.doc(x.gpa()) catch |err| {
         try jw.objectField("error");
@@ -306,6 +399,14 @@ fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, out: Outcome) !void {
             try jw.write(mb);
             try jw.objectField("cropBox");
             try jw.write(cb);
+            // Page open and close actions (the editor sends PageOpen and
+            // PageClose events for them).
+            if (doc.getDict(page, "AA") catch null) |aa| {
+                try jw.objectField("actions");
+                try jw.beginArray();
+                for ([_][]const u8{ "O", "C" }) |k| if (aa.get(k) != null) try jw.write(k);
+                try jw.endArray();
+            }
         } else |err| {
             try jw.objectField("error");
             try jw.write(@errorName(err));
@@ -350,6 +451,7 @@ fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, out: Outcome) !void {
     if (pdf.forms.listFields(doc, arena)) |fields| {
         try jw.objectField("fields");
         try writePlain(jw, fields, 0);
+        try writeDisplay(jw, fields, sess.scripts);
     } else |err| try sectionError(jw, "fields", err);
 
     // Annotations, including widgets with their field data (annots.zig).
@@ -358,7 +460,41 @@ fn writeInfo(x: *Exchange, jw: *Stringify, sess: *Session, out: Outcome) !void {
         try jw.write(items);
     } else |err| try sectionError(jw, "annotations", err);
 
+    try writeFormScripts(jw, doc, arena);
     try jw.endObject();
+}
+
+/// `display`: the text the format scripts show for the fields whose value
+/// they formatted (`{name: text}`), which the editor shows in a field
+/// that does not have the focus.
+fn writeDisplay(jw: *Stringify, fields: []const pdf.forms.Field, scripts: ?*pdf.acrojs.Session) !void {
+    try jw.objectField("display");
+    try jw.beginObject();
+    if (scripts) |sc| for (fields) |f| {
+        if (sc.displayText(f.name, if (f.values.len > 0) f.values[0] else "")) |text| {
+            try jw.objectField(f.name);
+            try jw.write(text);
+        }
+    };
+    try jw.endObject();
+}
+
+/// `formScripts`: whether the document has scripts to run when it is
+/// opened (document-level JavaScript, an open action), and the document
+/// actions it has (WS, DS, WC, WP, DP), which the editor sends events for.
+fn writeFormScripts(jw: *Stringify, doc: *pdf.Document, arena: Allocator) !void {
+    const cat = doc.catalog() catch return;
+    var open = false;
+    if (doc.getDict(cat, "Names") catch null) |names| open = (doc.getObj(names, "JavaScript") catch null) != null;
+    if (!open) if (doc.getDict(cat, "OpenAction") catch null) |oa| {
+        open = if (doc.getName(oa, "S") catch null) |s| eql(s, "JavaScript") else false;
+    };
+    var actions: std.ArrayList([]const u8) = .empty;
+    if (doc.getDict(cat, "AA") catch null) |aa| for ([_][]const u8{ "WS", "DS", "WC", "WP", "DP" }) |k| {
+        if (aa.get(k) != null) try actions.append(arena, k);
+    };
+    try jw.objectField("formScripts");
+    try jw.write(.{ .open = open, .actions = actions.items });
 }
 
 /// Serialize plain data (numbers, strings, enums, optionals, slices, structs
@@ -762,6 +898,8 @@ const OpReq = struct {
     size: ?std.json.Value = null,
     need_appearances: bool = false,
     flatten: bool = false,
+    /// fill: run the form's scripts (XFA, else AcroForm JavaScript).
+    scripts: bool = true,
     annotations: bool = false,
     to_page: ?u32 = null,
     field: ?FieldReq = null,
@@ -819,6 +957,12 @@ const ApplyCtx = struct {
     select: ?annots.Location = null,
     /// Reason for BadRequest.
     message: []const u8 = "",
+    /// The form scripts' dialogs: a user answers them (the editor), and
+    /// the answers so far.
+    interactive: bool = false,
+    answers: []const pdf.acrojs.Answer = &.{},
+    answers_used: usize = 0,
+    script: ScriptOut = .{},
 
     fn fail(c: *ApplyCtx, comptime fmt: []const u8, args: anytype) error{BadRequest} {
         c.message = std.fmt.allocPrint(c.x.arena, fmt, args) catch "invalid request";
@@ -890,7 +1034,7 @@ pub const op_docs = [_]OpDoc{
     .{ .name = "merge", .label = "Append document", .fields = "blob | doc | data" },
     .{ .name = "insert_blank", .label = "Insert blank page", .fields = "at?, size? [w, h] (default: the size of the neighbouring page)" },
     .{ .name = "set_info", .label = "Edit properties", .fields = "info: {Key: \"value\" | null}" },
-    .{ .name = "fill", .label = "Fill form", .fields = "values: {name: value} | [{name, value}], need_appearances?, flatten?" },
+    .{ .name = "fill", .label = "Fill form", .fields = "values: {name: value} | [{name, value}], need_appearances?, flatten?, scripts?" },
     .{ .name = "flatten", .label = "Flatten form", .fields = "annotations? (also draw annotations, images and signatures into the page content)" },
     .{ .name = "add_field", .label = "Add form field", .fields = "field: {type (text, checkbox, radio, combo, list, signature), page, rect, name?, group? (radio group to join), " ++
         "tooltip?, required?, read_only?, multiline?, password?, comb?, max_len?, multi_select?, editable?, options? ([\"a\", ...] or [{value, label}]), " ++
@@ -944,6 +1088,9 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
     }
     if (ops.items.len == 0) return x.sendError(.bad_request, "NoOps", "no operations given");
     const expected: ?i64 = if (root.object.get("version")) |v| (if (v == .integer) v.integer else null) else null;
+    const answers = (try parseAnswers(arena, root.object.get("answers"))) orelse
+        return x.sendError(.bad_request, "InvalidJson", "'answers' must be an array of at most 64 numbers, strings or nulls");
+    const interactive = if (root.object.get("interactive")) |v| (v == .bool and v.bool) else false;
 
     // Copy the other documents that ops read from before locking this one:
     // holding two document locks at once could deadlock.
@@ -958,7 +1105,6 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
         try docs.put(arena, id, try arena.dupe(u8, other.bytes));
     };
 
-    var outcome: Outcome = .{};
     {
         sess.mutex.lockUncancelable(x.io());
         defer sess.mutex.unlock(x.io());
@@ -970,11 +1116,17 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
         const doc = pdf.Document.open(gpa, sess.bytes, .{ .borrow = true }) catch |err|
             return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
         defer doc.deinit();
-        var c: ApplyCtx = .{ .x = x, .doc = doc, .sess = sess, .docs = docs };
+        var c: ApplyCtx = .{ .x = x, .doc = doc, .sess = sess, .docs = docs, .interactive = interactive, .answers = answers };
         defer c.deinit();
 
         for (ops.items, 0..) |op, i| {
             applyOne(&c, op) catch |err| {
+                if (err == error.NeedsAnswer) {
+                    // Nothing is kept: the editor asks, then sends the ops again.
+                    const o = try JsonOut.create(arena);
+                    try writeInfo(x, &o.jw, sess, .{ .notes = c.notes.items, .script = &c.script });
+                    return x.sendJson(.ok, o.bytes());
+                }
                 const where = if (ops.items.len > 1) try std.fmt.allocPrint(arena, "ops[{d}] ({s}): ", .{ i, op.op }) else try std.fmt.allocPrint(arena, "{s}: ", .{op.op});
                 const status: Status, const msg: []const u8 = switch (err) {
                     error.BadRequest => .{ .unprocessable_entity, c.message },
@@ -1013,10 +1165,147 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
             gpa.free(out);
             return err;
         };
-        outcome = .{ .notes = c.notes.items, .select = c.select };
+        // Written while the ApplyCtx (and the scripts' output) lives.
+        const o = try JsonOut.create(arena);
+        try writeInfo(x, &o.jw, sess, .{ .notes = c.notes.items, .select = c.select, .script = &c.script });
+        return x.sendJson(.ok, o.bytes());
     }
-    return sendInfo(x, sess, .ok, outcome);
 }
+
+/// An event of the editor for the form's AcroForm scripts:
+///   {"event": Open | Keystroke | Focus | Blur | MouseEnter | MouseExit |
+///             MouseDown | MouseUp | PageOpen | PageClose | WillSave |
+///             DidSave | WillClose | WillPrint | DidPrint | Timer,
+///    "field": name, "page": n, "index": n (the widget's annotation; the
+///    page alone for PageOpen and PageClose), "value", "change",
+///    "selStart", "selEnd" (a keystroke: the text before it, what is typed,
+///    the part replaced, in UTF-16 code units), "timer": id,
+///    "answers": [...] (see parseAnswers), "version"?}
+/// The reply: {"event": {rc, value?, selStart, selEnd}, "script": {dialogs,
+/// ask?, timers, cleared, focus?, page?}, "notes", "version", "changed",
+/// and "info" (the document info) when the scripts changed the document,
+/// which is then a new version. With `script.ask` nothing was kept: send
+/// the event again with the answer added.
+fn formEvent(x: *Exchange, sess: *Session) !void {
+    const arena = x.arena;
+    const gpa = x.gpa();
+    const body = try x.readBody(arena);
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch
+        return x.sendError(.bad_request, "InvalidJson", "request body must be a JSON object");
+    if (root != .object) return x.sendError(.bad_request, "InvalidJson", "request body must be a JSON object");
+    const req = std.json.parseFromValueLeaky(EventReq, arena, root, .{ .ignore_unknown_fields = true }) catch |err| {
+        const msg = try std.fmt.allocPrint(arena, "invalid event ({s})", .{@errorName(err)});
+        return x.sendError(.bad_request, "InvalidEvent", msg);
+    };
+    const kind = pdf.acrojs.eventKind(req.event) orelse
+        return x.sendError(.bad_request, "InvalidEvent", "unknown event (Open, Keystroke, Focus, Blur, MouseEnter, MouseExit, MouseDown, MouseUp, PageOpen, PageClose, WillSave, DidSave, WillClose, WillPrint, DidPrint, Timer)");
+    const answers = (try parseAnswers(arena, root.object.get("answers"))) orelse
+        return x.sendError(.bad_request, "InvalidJson", "'answers' must be an array of at most 64 numbers, strings or nulls");
+    if (req.value.len > max_event_text or req.change.len > max_event_text)
+        return x.sendError(.bad_request, "InvalidEvent", "the value or change is too long");
+
+    sess.mutex.lockUncancelable(x.io());
+    defer sess.mutex.unlock(x.io());
+    if (req.version) |v| if (v != sess.version) {
+        const msg = try std.fmt.allocPrint(arena, "the document changed (version {d}, expected {d}); reload and retry", .{ sess.version, v });
+        return x.sendError(.conflict, "VersionConflict", msg);
+    };
+    // The bytes a change replaces, freed after the document that borrows them.
+    var replaced: ?[]u8 = null;
+    defer if (replaced) |b| gpa.free(b);
+    const doc = pdf.Document.open(gpa, sess.bytes, .{ .borrow = true }) catch |err|
+        return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
+    defer doc.deinit();
+    const scripts = try sess.formScripts(gpa);
+    var ev: pdf.forms.FormEvent = .{
+        .kind = kind,
+        .field = req.field,
+        .page = req.page orelse 0,
+        .value = req.value,
+        .change = req.change,
+        .sel_start = req.selStart,
+        .sel_end = req.selEnd,
+        .timer = req.timer,
+    };
+    if (req.page != null and req.index != null) ev.annot = .{ .page = req.page.?, .index = req.index.? };
+    const res = pdf.forms.runEvent(doc, gpa, scripts, ev, .{
+        .now = std.Io.Timestamp.now(x.io(), .real).toSeconds() * 1000,
+        .interactive = true,
+        .answers = answers,
+    }) catch |err| return switch (err) {
+        error.FieldNotFound => x.sendError(.not_found, "FieldNotFound", "no such form field (the document may have changed)"),
+        error.OutOfMemory => x.sendError(.service_unavailable, "OutOfMemory", "out of memory"),
+        else => x.sendError(.unprocessable_entity, @errorName(err), "the form's scripts could not run"),
+    };
+    var out: ScriptOut = .{};
+    try out.add(arena, res);
+    // The Open event of a session whose document's scripts ran already:
+    // the timers they set, for a client that lost them.
+    if (kind == .open and res.timers.len == 0) try out.timers.appendSlice(arena, try scripts.activeTimers(arena));
+
+    var changed = false;
+    if (res.ask == null and res.mutated) {
+        const bytes = pdf.writer.saveToBytes(doc, gpa, .{}) catch |err|
+            return x.sendError(.internal_server_error, @errorName(err), "cannot serialize the edited document");
+        replaced = sess.commitScripted(gpa, bytes, "Form scripts") catch |err| {
+            gpa.free(bytes);
+            return err;
+        };
+        changed = true;
+    }
+    var notes: std.ArrayList([]const u8) = .empty;
+    for (res.notes) |n| try notes.append(arena, n.text);
+
+    const o = try JsonOut.create(arena);
+    const jw = &o.jw;
+    try jw.beginObject();
+    try jw.objectField("event");
+    try jw.beginObject();
+    try jw.objectField("rc");
+    try jw.write(res.rc);
+    if (res.value) |v| {
+        try jw.objectField("value");
+        try jw.write(v);
+    }
+    try jw.objectField("selStart");
+    try jw.write(res.sel_start);
+    try jw.objectField("selEnd");
+    try jw.write(res.sel_end);
+    try jw.endObject();
+    try jw.objectField("script");
+    try out.write(jw);
+    try jw.objectField("notes");
+    try jw.write(notes.items);
+    try jw.objectField("version");
+    try jw.write(sess.version);
+    try jw.objectField("changed");
+    try jw.write(changed);
+    if (changed) {
+        try jw.objectField("info");
+        try writeInfo(x, jw, sess, .{ .notes = notes.items });
+    } else if (kind == .open) {
+        // What the fields show, found out by their format scripts.
+        if (pdf.forms.listFields(doc, arena)) |fields| try writeDisplay(jw, fields, scripts) else |_| {}
+    }
+    try jw.endObject();
+    return x.sendJson(.ok, o.bytes());
+}
+
+/// Longest value or change an event may carry.
+const max_event_text = 1 << 20;
+
+const EventReq = struct {
+    event: []const u8,
+    field: ?[]const u8 = null,
+    page: ?usize = null,
+    index: ?usize = null,
+    value: []const u8 = "",
+    change: []const u8 = "",
+    selStart: usize = 0,
+    selEnd: usize = 0,
+    timer: u32 = 0,
+    version: ?i64 = null,
+};
 
 fn allPages(a: Allocator, n: usize) ![]u32 {
     const out = try a.alloc(u32, n);
@@ -1116,7 +1405,20 @@ fn applyOne(c: *ApplyCtx, op: OpReq) !void {
         }
     } else if (eql(name, "fill")) {
         const values = try fieldValues(c, op.values orelse return c.fail("missing 'values'", .{}));
-        const report = try pdf.forms.setValues(doc, gpa, values, .{ .need_appearances = op.need_appearances, .flatten = op.flatten, .now = c.now() * 1000 });
+        const report = try pdf.forms.setValues(doc, gpa, values, .{
+            .need_appearances = op.need_appearances,
+            .flatten = op.flatten,
+            .scripts = op.scripts,
+            .now = c.now() * 1000,
+            .session = try c.sess.formScripts(gpa),
+            .file_name = c.sess.name,
+            .interactive = c.interactive,
+            .answers = c.answers[@min(c.answers_used, c.answers.len)..],
+        });
+        c.answers_used += report.script.answers_used;
+        try c.script.add(arena, report.script);
+        // The request is dropped until the question is answered.
+        if (report.script.ask != null) return error.NeedsAnswer;
         if (report.xfa_error) |err| {
             // An XFA-only form has nothing else to fill.
             if (pdf.xfa.isXfaOnly(doc) catch false) return c.fail("{s}", .{pdf.xfa.describe(err)});

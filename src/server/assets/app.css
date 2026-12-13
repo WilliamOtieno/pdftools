@@ -502,6 +502,11 @@ select.form-input option { background: var(--paper); color: var(--page-ink); }
 .formLayer textarea.form-input { resize: none; padding: 2px 3px; line-height: 1.15; }
 .formLayer input[type='checkbox'].form-input, .formLayer input[type='radio'].form-input { accent-color: var(--sel); background: none; border: none; }
 .formLayer .sig-field { font-size: 12px; color: var(--sel); cursor: pointer; border-style: dashed; }
+/* A push button: the page draws it, the input only takes the clicks. */
+.formLayer .push-field, .formLayer .push-field:focus { background: transparent; border-color: transparent; cursor: pointer; }
+.formLayer .push-field:hover { border-color: var(--sel-line); }
+.formLayer .push-field:active { background: color-mix(in srgb, var(--sel) 18%, transparent); }
+.modal .script-message { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 /* PDF.js text layer (from pdfjs-dist web/pdf_viewer.css) */
 .textLayer {

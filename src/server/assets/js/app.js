@@ -7,6 +7,7 @@ import { Viewer, loadPdf, destroyPdf } from './viewer.js';
 import { Thumbs } from './thumbs.js';
 import { Tools, TOOL_INFO, FIELD_TYPES, imageRect } from './tools.js';
 import { ContentEditor } from './content.js';
+import { FormEvents } from './formevents.js';
 import { Panels } from './panels.js';
 import * as dialogs from './dialogs.js';
 import { $, $$, el, formatBytes, hydrateIcons, icon, isTyping, loadImage, pickFile, readFile, saveBlob, toast } from './util.js';
@@ -31,6 +32,7 @@ class App {
     this.viewer.onZoom = () => this.updateZoomUi();
     this.thumbs = new Thumbs($('#thumbs'), this);
     this.tools = new Tools(this);
+    this.formEvents = new FormEvents(this);
     this.content = new ContentEditor(this);
     this.panels = new Panels($('#panel'), this);
     this.find = new Find(this);
@@ -85,6 +87,9 @@ class App {
       this.panels.render();
       this.updateUi();
       document.title = `${inf.name} — pdftools`;
+      // A document new to the editor opens: its form scripts and the open
+      // action of the page shown run.
+      this.formEvents.loaded(inf, same, this.viewer.current);
     } finally {
       this.busy(false);
     }
@@ -147,6 +152,8 @@ class App {
   async closeDoc() {
     if (!this.docId) return;
     if (this.info?.canUndo && !(await dialogs.confirmDialog('Close document', `Close "${this.info.name}"? Unsaved edits live only on this server session; download first to keep them.`, 'Close', true))) return;
+    await this.formEvents.docEvent('WillClose');
+    this.formEvents.closed();
     await api.close(this.docId).catch(() => {});
     this.viewer.close();
     this.thumbs.clear();
@@ -166,15 +173,27 @@ class App {
   runOps(ops, okMessage) {
     const run = async () => {
       if (!this.docId) return false;
+      let info;
       this.busy(true);
       try {
-        const info = await api.ops(this.docId, ops, this.info.version);
+        // A fill runs the form's scripts: their questions are asked here,
+        // and the fill is sent again with the answers.
+        const scripts = ops.some((o) => o.op === 'fill');
+        const send = (answers) => api.ops(this.docId, ops, this.info.version, scripts ? { interactive: true, answers } : undefined);
+        info = await send([]);
+        if (info.script?.ask) {
+          this.busy(false);
+          try {
+            info = await this.formEvents.settle(info, send);
+          } finally {
+            this.busy(true);
+          }
+        }
         // Annotation indices shift after edits; the server names the one to keep selected.
         this.tools.selected = info.select || null;
         await this.load(this.docId, { keepScroll: true, info });
         this.status(info.notes?.length ? info.notes.join('; ') : `${info.undoLabel || 'Edit'} (rev ${info.version})`);
         if (okMessage) toast(okMessage, 'ok', 2000);
-        return true;
       } catch (err) {
         this.error(err);
         if (err.status === 409 && err.code === 'VersionConflict') await this.load(this.docId, { keepScroll: true });
@@ -182,8 +201,15 @@ class App {
       } finally {
         this.busy(false);
       }
+      await this.formEvents.after(info.script);
+      return true;
     };
-    const p = this.opChain.then(run, run);
+    return this.serial(run);
+  }
+
+  /** Run `task` after the edits queued before it (ops, form events). */
+  serial(task) {
+    const p = this.opChain.then(task, task);
     this.opChain = p.catch(() => {});
     return p;
   }
@@ -417,11 +443,14 @@ class App {
     await this.tools.commitPending();
     const opts = await dialogs.downloadDialog(this.info.name);
     if (!opts) return;
+    // The form's scripts run before and after a save, as in a viewer.
+    await this.formEvents.docEvent('WillSave');
     this.busy(true);
     try {
       const blob = await api.download(this.docId, opts);
       saveBlob(blob, opts.name);
       this.status(`Downloaded ${opts.name} (${formatBytes(blob.size)})`);
+      this.formEvents.docEvent('DidSave');
     } catch (err) {
       this.error(err);
     } finally {
@@ -459,6 +488,7 @@ class App {
   onPageChange(i) {
     $('#page-input').value = String(i + 1);
     this.thumbs.setCurrent(i);
+    this.formEvents.pageChanged(i);
   }
 
   onPageSelection() {

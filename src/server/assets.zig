@@ -27,6 +27,7 @@ const ui_files = [_]struct { []const u8, []const u8 }{
     .{ "js/content.js", js },
     .{ "js/panels.js", js },
     .{ "js/dialogs.js", js },
+    .{ "js/formevents.js", js },
     .{ "js/docs.js", js },
     .{ "js/theme.js", js },
     .{ "js/theme-boot.js", js },
