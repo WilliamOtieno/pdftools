@@ -36,10 +36,15 @@ masks), for render,
 and --kind jbig2 the JBIG2 streams of the fixtures (NAME.jb2 with
 globals NAME.glob.jb2 if present), some with a flag flipped that changes
 how a segment is read (MMR, TPGDON, the extended template, colour), each
-mutant wrapped in a one-page PDF for render, and --kind xfa the layout
-of the XFA fixtures (sizes, layouts, page areas, breaks, occur, draws,
-and data packets of thousands of groups) for render, flatten and xfa
-layout. Build the binary
+mutant wrapped in a one-page PDF for render, --kind font the embedded
+font programs of the fixtures (the /FontFile, /FontFile2 and /FontFile3
+streams of the PDFs as pdftools uncompresses them, with sfnt tables,
+cmap headers, Type 1 and CFF tokens and extremes among the tokens), each
+mutant put back in its PDF with its /Length and cross-reference table
+made to match, for render, text and content --json, and --kind xfa the
+layout of the XFA fixtures (sizes, layouts, page areas, breaks, occur,
+draws, and data packets of thousands of groups) for render, flatten and
+xfa layout. Build the binary
 with runtime safety first, so out-of-bounds access and integer overflow
 panic instead of being undefined:
 
@@ -174,6 +179,11 @@ KINDS = {
     "jbig2": (".pdf", [
         ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "10"],
     ]),
+    "font": (".pdf", [
+        ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "20"],
+        ["text", "{in}"],
+        ["content", "{in}", "--json"],
+    ]),
     "revocation": (".pdf", [
         ["signatures", "{in}", "--no-system-trust", "--trust", "{ca}"],
         ["signatures", "{in}", "--json"],
@@ -229,6 +239,19 @@ IMAGE_TOKENS = [b"\x21\xf9\x04\x01\x00\x00\x00\x00", b"\x2c\x00\x00\x00\x00\xff\
                 b"\x3d\x01\x03\x00\x01\x00\x00\x00\x02\x00\x00\x00",
                 b"\x11\x01\x04\x00\xff\xff\x00\x00\x08\x00\x00\x00",
                 b"\xff\xff\xff\xff", b"\x7f\xff\xff\xff", b"\x00\x00\x00\x80", b"\x00\x00", b"\x01\x00"]
+
+# Font program pieces, for --kind font: sfnt table tags and cmap subtable
+# headers, Type 1 and CFF tokens, extremes.
+FONT_TOKENS = [b"cmap", b"glyf", b"loca", b"head", b"hhea", b"hmtx", b"maxp", b"post", b"CFF ", b"OS/2",
+               b"\x00\x01\x00\x00", b"OTTO", b"ttcf", b"\x00\x03\x00\x01", b"\x00\x03\x00\x0a",
+               b"\x00\x04\x00\x00", b"\x00\x0c\x00\x00", b"\x00\x0d\x00\x00", b"\x00\x06\x00\x00",
+               b"\x00\x02\x00\x00", b"\xff\xff", b"\x7f\xff", b"\x80\x00", b"\xff\xff\xff\xff",
+               b"\x7f\xff\xff\xff", b"\x00\x00\x00\x00", b"\x00\x01\x00\x00\x00\x00",
+               b"/Encoding 256 array", b"dup 255 /a put", b"dup 4294967295 /b put", b"eexec", b"closefile",
+               b"/CharStrings 65535 dict", b"/Subrs 65535 array", b" RD ", b" -| ", b" ND ", b" |- ", b" NP ",
+               b"/FontMatrix [0 0 0 0 0 0]", b"/FontBBox [-9999999 0 9999999 1e30]", b"/lenIV -1",
+               b"\x01\x00\x04\x04", b"\x0c\x1e", b"\x1c\x7f\xff", b"\x1d\x7f\xff\xff\xff",
+               b"\x1d\x80\x00\x00\x00", b"\x0e", b"\x0a", b"\x0b", b"\x1e\x1f\xff", b"\x0c\x24", b"\x0c\x25"]
 
 # JPEG 2000 markers (some with plausible lengths), box types and extremes.
 JPX_TOKENS = [b"\xff\x4f", b"\xff\x51", b"\xff\x52\x00\x0c", b"\xff\x53\x00\x09", b"\xff\x5c\x00\x05",
@@ -846,6 +869,36 @@ def mutate_acrojs(rng, pdf, seeds):
     return fix_xref(pdf)
 
 
+FONT_FILE_RE = re.compile(rb"/FontFile[23]?\s+(\d+)\s+0\s+R")
+
+
+def font_programs(pdf):
+    """Spans of the embedded font programs of a PDF (the streams that
+    /FontFile, /FontFile2 and /FontFile3 name), whose streams pdftools
+    uncompressed: (dictionary start, data start, data end) of each."""
+    out = []
+    for num in sorted({int(m.group(1)) for m in FONT_FILE_RE.finditer(pdf)}):
+        m = re.search(rb"(?:^|[\r\n])%d 0 obj\s*(<<)" % num, pdf)
+        start = pdf.find(b"stream", m.end(1)) if m else -1
+        if start < 0:
+            continue
+        start += 6
+        start += 2 if pdf[start:start + 2] == b"\r\n" else 1 if pdf[start:start + 1] in (b"\r", b"\n") else 0
+        length = re.search(rb"/Length\s+(\d+)(?!\s+\d+\s+R)", pdf[m.start(1):start])
+        end = start + int(length.group(1)) if length else pdf.find(b"endstream", start)
+        if start <= end <= len(pdf):
+            out.append((m.start(1), start, end))
+    return out
+
+
+def font_pdf(label, program):
+    """The seed PDF with one of its font programs replaced by `program`,
+    its /Length and the cross-reference table made to match."""
+    pdf, (dict_start, start, end) = label
+    head = re.sub(rb"/Length\s+\d+(\s+\d+\s+R)?", b"/Length %d" % len(program), pdf[dict_start:start], count=1)
+    return fix_xref(pdf[:dict_start] + head + program + pdf[end:])
+
+
 def fix_xref(pdf):
     """The cross-reference table of a classic PDF made again for its objects."""
     end = pdf.rfind(b"\nxref\n")
@@ -1049,9 +1102,10 @@ def dss_bases(fixtures):
 
 def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem,
-    and (globals, (width, height)) for --kind jbig2."""
+    (globals, (width, height)) for --kind jbig2, and (PDF, spans) of the
+    font program for --kind font."""
     exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff"), "data": (".pdf",),
-            "script": (".pdf",), "xfa": (".pdf",), "acrojs": (".pdf",), "pem": (".pem", ".key"), "keyfile": (".p12", ".pfx", ".key"), "jpx": (".j2k", ".jp2", ".jpx"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
+            "script": (".pdf",), "xfa": (".pdf",), "acrojs": (".pdf",), "pem": (".pem", ".key"), "keyfile": (".p12", ".pfx", ".key"), "jpx": (".j2k", ".jp2", ".jpx"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem"), "font": (".pdf",)}[kind]
     files = []
     for s in dirs:
         for root, _, names in os.walk(s):
@@ -1092,6 +1146,14 @@ def load_seeds(kind, binary, dirs, work):
             xdp = xdp_of(data)
             if xdp:
                 seeds.append((b"", xdp))
+        elif kind == "font":
+            # The font programs of the fixtures, uncompressed.
+            plain = os.path.join(work, f"seed{i}-u.pdf")
+            if FONT_FILE_RE.search(data) and subprocess.run([binary, "uncompress", f, "-o", plain],
+                                                            capture_output=True).returncode == 0:
+                with open(plain, "rb") as fh:
+                    pdf = fh.read()
+                seeds += [((pdf, span), pdf[span[1]:span[2]]) for span in font_programs(pdf)]
         elif kind == "acrojs":
             # The fixtures with JavaScript actions.
             if JS_RE.search(data):
@@ -1335,7 +1397,7 @@ def main():
     if not seeds:
         sys.exit("no seeds found")
     tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS + IMAGE_TOKENS, "data": DATA_TOKENS + TOKENS,
-              "script": SCRIPT_TOKENS, "xfa": LAYOUT_TOKENS, "acrojs": ACROJS_TOKENS, "pem": DER_TOKENS, "keyfile": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
+              "script": SCRIPT_TOKENS, "xfa": LAYOUT_TOKENS, "acrojs": ACROJS_TOKENS, "pem": DER_TOKENS, "keyfile": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS, "font": FONT_TOKENS}[args.kind]
     bases = dss_bases(args.fixtures) if args.kind == "revocation" else []
     raw = [d for _, d in seeds]
     print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
@@ -1375,6 +1437,8 @@ def main():
                     data = jbig2_pdf(rng, globals_, data, size)
                 elif args.kind == "revocation":
                     data = dss_update(rng.choice(bases), data)
+                elif args.kind == "font":
+                    data = font_pdf(label, data)
                 with open(path, "wb") as fh:
                     fh.write(data)
                 jobs += [(binary, path, c, args.timeout, args.max_rss, fixed) for c in commands]
