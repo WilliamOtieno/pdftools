@@ -1392,7 +1392,14 @@ def make_render_pdf():
          (drawn blank) and /SMaskInData 1 and 2 (opacity read as colour)
       4  what Ghostscript 10 gets wrong: a palette with a 12-bit column,
          5-bit samples and /Indexed over palette indices (drawn blank)
-      5  a 600x400 image drawn at several sizes (reduced resolutions)"""
+      5  a 600x400 image drawn at several sizes (reduced resolutions)
+      6  HTJ2K: OpenJPH's lossless and lossy codestreams, 16-bit grey,
+         tiles and precincts, and j2kenc.py's SigProp and MagRef passes
+      7  what neither reference decodes: Part 2 codestreams (kernels and
+         decompositions, single sample overlap, multiple component
+         transforms, 38-bit samples, non-linearities) and JPX files
+         (fragment tables, compositing layers, opacity boxes, colour
+         spaces)"""
     sys.path.insert(0, RENDER)
     from pdfw import Doc, label
     doc = Doc()
@@ -1404,7 +1411,7 @@ def make_render_pdf():
             p.block(i, text, ref, cols=cols, w=w, h=h, pitch=pitch, top=top, backdrop=len(b) > 2)
         p.finish()
 
-    page("jpx.pdf 1/5: JPEG 2000 codestream features", [
+    page("jpx.pdf 1/7: JPEG 2000 codestream features", [
         ("5/3 wavelet, RGB, lossless", jpx_image(doc, fixture("rev53.j2k"))),
         ("9/7 wavelet, lossy", jpx_image(doc, fixture("irr97.j2k"))),
         ("tiles, image and tile offsets", jpx_image(doc, fixture("tiles.j2k"))),
@@ -1426,7 +1433,7 @@ def make_render_pdf():
     smask = doc.stream(bytes(int(255 * x / 36) for y in range(30) for x in range(37)),
                        {"Type": "/XObject", "Subtype": "/Image", "Width": 37, "Height": 30,
                         "ColorSpace": "/DeviceGray", "BitsPerComponent": 8})
-    page("jpx.pdf 2/5: JP2 colour and PDF overrides", [
+    page("jpx.pdf 2/7: JP2 colour and PDF overrides", [
         ("sRGB", jpx_image(doc, fixture("rgb.jp2"))),
         ("greyscale, 9/7", jpx_image(doc, fixture("grey.jp2"))),
         ("ICC profile (RGB)", jpx_image(doc, fixture("icc.jp2"))),
@@ -1440,20 +1447,20 @@ def make_render_pdf():
         ("/Decode [1 0 1 0 1 0]", jpx_image(doc, fixture("rgb.jp2"), "/DeviceRGB", Decode=[1, 0, 1, 0, 1, 0])),
     ], cols=4, w=125, h=95, pitch=150, top=600)
 
-    page("jpx.pdf 3/5: 4:2:0 components and /SMaskInData (not in poppler)", [
+    page("jpx.pdf 3/7: 4:2:0 components and /SMaskInData (not in poppler)", [
         ("sYCC, 4:2:0", jpx_image(doc, fixture("sycc.jp2"))),
         ("RGB, 4:2:0 components", jpx_image(doc, fixture("sub420.j2k"))),
         ("opacity, /SMaskInData 1", jpx_image(doc, rgba, SMaskInData=1), True),
         ("premultiplied, /SMaskInData 2", jpx_image(doc, fixture("premul.jp2"), SMaskInData=2), True),
     ], cols=2, w=250, h=170, pitch=250, top=500)
 
-    page("jpx.pdf 4/5: 12-bit palette, 5-bit samples, /Indexed (not in Ghostscript)", [
+    page("jpx.pdf 4/7: 12-bit palette, 5-bit samples, /Indexed (not in Ghostscript)", [
         ("palette, 12-bit grey", jpx_image(doc, fixture("palette12.jp2"))),
         ("5-bit RGB", jpx_image(doc, fixture("bits5.j2k"))),
         ("/Indexed over palette indices", jpx_image(doc, pal_cs, ["/Indexed", "/DeviceRGB", 63, lut])),
     ], cols=2, w=250, h=170, pitch=250, top=500)
 
-    p = Page(doc, "jpx.pdf 5/5: a 600x400 image at reduced resolutions")
+    p = Page(doc, "jpx.pdf 5/7: a 600x400 image at reduced resolutions")
     big = encode("big", rgb(600, 400), 8, ["-n", "6", "-I", "-r", "100", "-b", "32,32"])
     ref = jpx_image(doc, jp2(big, [colr(16)]))
     p.content.append(label(36, 735, "540x360pt, 216x144pt, 108x72pt, 54x36pt and 27x18pt", 9))
@@ -1463,6 +1470,42 @@ def make_render_pdf():
         p.draw(ref, x, 200, w, w * 2 / 3)
         x += w + 20
     p.finish()
+
+    page("jpx.pdf 6/7: HTJ2K", [
+        ("HT, 5/3, RGB (OpenJPH)", jpx_image(doc, fixture("ht_rev.j2k"))),
+        ("HT, 9/7 (OpenJPH)", jpx_image(doc, fixture("ht_irr.j2k"))),
+        ("HT, 16-bit grey", jpx_image(doc, fixture("ht_grey16.j2k"))),
+        ("HT, tiles, precincts, PCRL", jpx_image(doc, fixture("ht_tiles.j2k"))),
+        ("HT SigProp and MagRef passes", jpx_image(doc, fixture("ht_refine.j2k"))),
+        ("HT, vertically causal", jpx_image(doc, fixture("ht_vsc.j2k"))),
+    ])
+
+    page("jpx.pdf 7/7: Part 2 and JPX files (no reference decodes them)", [
+        ("ATK kernel, DFS, anchor points", jpx_image(doc, fixture("p2_atk.j2k"))),
+        ("ATK 9/7, DFS", jpx_image(doc, fixture("p2_atk_irr.j2k"))),
+        ("SSO and TSSO, 9/7", jpx_image(doc, fixture("p2_sso_irr.j2k"))),
+        ("TCQ, HT code-blocks", jpx_image(doc, fixture("p2_tcq_ht.j2k"))),
+        ("visual masking", jpx_image(doc, fixture("p2_vms.j2k"))),
+        ("elliptic ROI, 9/7", jpx_image(doc, fixture("p2_roi_irr.j2k"))),
+        ("38-bit samples", jpx_image(doc, fixture("p2_deep38.j2k"))),
+        ("NLT gamma", jpx_image(doc, fixture("p2_nlt_gamma.j2k"))),
+        ("MCT decorrelation, CBD", jpx_image(doc, fixture("p2_mct.j2k"))),
+        ("MCT, irreversible", jpx_image(doc, fixture("p2_mct_irr.j2k"))),
+        ("MCT dependency", jpx_image(doc, fixture("p2_dep.j2k"))),
+        ("wavelet MCT, 5 components", jpx_image(doc, fixture("p2_wmct.j2k"))),
+        ("DCO with RCT", jpx_image(doc, fixture("p2_dco.j2k"))),
+        ("JPX fragment table, ICC", jpx_image(doc, fixture("frag.jpx"))),
+        ("JPX layer: palette, opacity", jpx_image(doc, fixture("layer.jpx"), SMaskInData=1), True),
+        ("JPX chroma key", jpx_image(doc, fixture("key.jpx"), SMaskInData=1), True),
+        ("cross-references", jpx_image(doc, fixture("cref.jpx"))),
+        ("YCbCr(1), video range", jpx_image(doc, fixture("ycc601v.jpx"))),
+        ("H.273 BT.709 (JPH)", jpx_image(doc, fixture("cicp709.jpx"))),
+        ("PhotoYCC", jpx_image(doc, fixture("photoycc.jpx"))),
+        ("CIELab, D65", jpx_image(doc, fixture("lab_ep.jpx"))),
+        ("ROMM-RGB", jpx_image(doc, fixture("romm.jpx"))),
+        ("e-sRGB, 10-bit", jpx_image(doc, fixture("esrgb.jpx"))),
+        ("YCCK", jpx_image(doc, fixture("ycck.jpx"))),
+    ], cols=4, w=125, h=95, pitch=112, top=640)
     doc.write(os.path.join(RENDER, "jpx.pdf"))
 
 

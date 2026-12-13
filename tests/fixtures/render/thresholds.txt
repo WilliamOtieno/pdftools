@@ -22,6 +22,11 @@ report          *     *         5         4
 # JPX blank and gets 12-bit palettes and 5-bit samples wrong.
 jpx             3     pdftoppm  -         -
 jpx             4     gs        -         -
+# HTJ2K: gs 10.08 measured 1.27 / 0.11, pdftoppm 1.03 / 0.38.
+jpx             6     *         3         1.5
+# Part 2 codestreams and JPX files: neither reference decodes them (both
+# use OpenJPEG, which reads only Part 1, HTJ2K and the JP2 boxes).
+jpx             7     *         skip      skip
 # JBIG2 images drawn 1:1: gs 10.08 matches almost exactly (mean 0.13),
 # gs 10.06 on the CI runners differs more (1.41 on page 1); pdftoppm
 # smooths the edges.
