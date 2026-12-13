@@ -2057,7 +2057,9 @@ pub const Form = struct {
     pub fn loadXml(f: *Form, d: *DNode, bytes: []const u8, ignore_root: bool, overwrite: bool) Error!usize {
         if (d.attr_owner != null or d.removed) return error.InvalidXfa;
         if (bytes.len > max_load_xml) return error.TooComplex;
-        const parsed = xml.parse(f.a, bytes) catch |err| return mapXml(err);
+        // The nodes keep slices of the text, which a script may have made
+        // in memory its run gives back.
+        const parsed = xml.parse(f.a, try f.a.dupe(u8, bytes)) catch |err| return mapXml(err);
         const root = parsed.root() orelse return error.InvalidXfa;
         const pel = try f.materialize(d);
         if (overwrite) {

@@ -4235,6 +4235,33 @@ test "the data DOM: createNode, nodes, resolveNode, loadXML, saveXML" {
     try expectValue(&t, "Attr", "7,metaData,false,true");
 }
 
+test "the data DOM keeps what scripts made at run time" {
+    // Text built by the script, and code made by eval and Function, live
+    // in the run's memory: what the data keeps of them is copied.
+    var t = try fillTest(
+        \\<subform name="form1">
+        \\ <field name="A"/>
+        \\ <field name="Go"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">
+        \\  var lt = String.fromCharCode(60), gt = String.fromCharCode(62);
+        \\  new Function("root", "lt", "gt",
+        \\   "root.loadXML(lt + 'Batch' + gt + lt + 'X a=\\'1\\'' + gt + 'x' + 1 + lt + '/X' + gt + lt + '/Batch' + gt, false, false);" +
+        \\   "var g = xfa.datasets.createNode('dataGroup', 'Ex' + 'tra'); g.setAttribute('v' + 7, 'i' + 'd');" +
+        \\   "var v = xfa.datasets.createNode('dataValue', 'No' + 'te'); v.value = 'ma' + 'de'; g.nodes.append(v);" +
+        \\   "root.nodes.append(g); g.name = 'Re' + 'named';")(xfa.datasets.data.form1, lt, gt);
+        \\  eval("xfa.datasets.loadXML(lt + 'Ev' + gt + 'e' + lt + '/Ev' + gt, false, false)");
+        \\ </script></event></field>
+        \\</subform>
+    , &.{.{ "form1.A", "a" }}, .{ .click = "form1.Go" });
+    defer t.deinit();
+    for ([_][]const u8{ "<Batch><X a='1'>x1</X></Batch>", "<Renamed id=\"v7\"><Note>made</Note></Renamed>", "<Ev>e</Ev>" }) |want| {
+        if (std.mem.indexOf(u8, t.data, want) == null) {
+            std.debug.print("{s}\n", .{t.data});
+            t.dumpNotes();
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "the data DOM refuses what cannot be" {
     var t = try fillTest(
         \\<subform name="form1">
