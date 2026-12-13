@@ -112,6 +112,9 @@ KINDS = {
         ["fill", "{in}", "{xfajson}", "--click", "form1.Items.Item[1].Remove", "-o", "{out}/r.pdf"],
         ["fill", "{in}", "{xfajson}", "--click", "form1.Remerge", "-o", "{out}/m.pdf"],
         ["fill", "{in}", "{xfajson}", "--click", "form1.Send", "-o", "{out}/s.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Change", "-o", "{out}/t.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Import", "--import-data", "{xfaxml}", "-o", "{out}/d.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Export", "--export-data", "{out}/e.xml", "-o", "{out}/e.pdf"],
         ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf"],
         ["fields", "{in}"],
     ]),
@@ -227,6 +230,17 @@ SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { ret
                  b"while (1) xfa.form.remerge();", b"xfa.host.importData();", b"xfa.host.exportData(\"x\", 0);",
                  b"xfa.host.print(1, \"0\", \"0\", 0, 1, 0, 0, 0);", b"xfa.host.gotoURL(\"http://x\");"]
 
+# Template and form packet pieces, for --kind script: prototypes, the
+# saved form state, data attributes.
+XDP_TOKENS = [b' use="#TextBase"', b' usehref="#TextBase"', b' usehref=".#som($template.form1.#proto.Address)"',
+              b' use="$template.form1.#proto.Address"', b' use="#Big"', b' usehref="lib.xdp#x"', b' id="TextBase"',
+              b'<proto><field id="L1" use="#L2"/><field id="L2" use="#L1"/><subform id="S" use="#S"><field/></subform></proto>',
+              b' restoreState="auto"', b' presence="hidden"', b' access="readOnly"',
+              b'<form xmlns="http://www.xfa.org/schema/xfa-form/2.8/"><subform name="form1"><field name="Note" presence="invisible">'
+              b'<value><text>x</text></value><items><text>a</text></items><caption><value><text>C</text></value></caption></field>'
+              b'<subform name="Rows"><instanceManager name="_Row"/><subform name="Row" w="1in"/></subform></subform></form>',
+              b'<bind match="dataRef" ref="$.id"/>', b'<bind match="global"/>', b' id="a1" Level="x"']
+
 # Event activities, for --kind script.
 ACTIVITIES = [b"click", b"change", b"enter", b"exit", b"full", b"initialize", b"indexChange", b"preSave",
               b"postSave", b"docReady", b"ready", b"mouseDown", b"preOpen", b"validationState", b"calculate", b"x",
@@ -330,7 +344,14 @@ def jpx_pdf(data, extra):
 
 def mutate_script(rng, xdp, seeds):
     """Mutate the text of one or more scripts of an XDP document, and
-    sometimes the activity of an event."""
+    sometimes the activity of an event or the template around them."""
+    if rng.random() < 0.2:
+        # An attribute into a start tag, an element after one.
+        tok = rng.choice(XDP_TOKENS)
+        ends = [m.start() for m in re.finditer(rb"[^/?]>", xdp)]
+        if ends:
+            pos = rng.choice(ends) + 1
+            xdp = xdp[:pos] + tok + xdp[pos:] if tok.startswith(b" ") else xdp[:pos + 1] + tok + xdp[pos + 1:]
     if rng.random() < 0.25:
         events = list(ACTIVITY_RE.finditer(xdp))
         if events:
