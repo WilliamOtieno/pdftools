@@ -43,13 +43,14 @@ pub const FillOptions = struct {
     /// field fill XFA fields by SOM name (the only fields of an XFA-only
     /// form). Ignored with `drop_xfa` or `flatten`.
     update_xfa: bool = true,
-    /// Run the form's scripts: those of an XFA form (calculations,
-    /// validations; see xfascript.zig) once the values are in its data,
-    /// else the AcroForm's JavaScript (keystroke and validate scripts of
-    /// the fields given, calculations, formats; see acrojs.zig).
+    /// Run the form's scripts: the AcroForm's JavaScript (keystroke and
+    /// validate scripts of the fields given, calculations, formats; see
+    /// acrojs.zig), then those of an XFA form (calculations, validations;
+    /// see xfascript.zig) once the values are in its data. In a hybrid
+    /// form a widget's validate action gives way to its XFA field's
+    /// validation.
     scripts: bool = true,
-    /// Run an XFA form's scripts (pdftk's fill_form does not); without
-    /// them the AcroForm's JavaScript runs.
+    /// Run an XFA form's scripts (pdftk's fill_form does not).
     xfa_scripts: bool = true,
     /// The time those scripts see, in milliseconds since 1970 (UTC).
     now: i64 = 0,
@@ -2552,16 +2553,22 @@ pub fn setValues(doc: *Document, gpa: Allocator, values: []const FieldValue, opt
     // filled if it has scripts, so that their results reach the AcroForm
     // fields of a hybrid form first.
     const with_xfa = has_xfa and ((!opts.drop_xfa and !opts.flatten) or xfa_scripts);
-    // A hybrid form's XFA scripts stand for its AcroForm's: only one set runs.
+    // A hybrid form's AcroForm scripts run too (document scripts, and the
+    // widgets' keystroke, format and calculate actions), except a
+    // widget's validate action where its XFA field validates (see
+    // xfa.fieldHasScript); the XFA scripts run after them.
     var scratch: std.heap.ArenaAllocator = .init(gpa);
     defer scratch.deinit();
     var form: ScriptForm = .{ .doc = doc, .model = &model, .setter = &s };
     const from: acrojs.Context = if (opts.session) |sess| .{ .session = sess } else .{ .own = .{ .file_name = opts.file_name } };
-    const runner: ?*acrojs.Runner = if (opts.scripts and !xfa_scripts)
+    const runner: ?*acrojs.Runner = if (opts.scripts)
         try acrojs.start(&form, gpa, scratch.allocator(), .{ .now = opts.now, .interactive = opts.interactive, .answers = opts.answers }, from, false)
     else
         null;
     defer if (runner) |r| r.deinit();
+    if (runner) |r| if (xfa_scripts) for (try xfa.validatedFields(doc, gpa, scratch.allocator())) |name| {
+        if (form.indexOf(name)) |i| r.fields[i].v = null;
+    };
     var xfa_entries: std.ArrayList(xfa.Entry) = .empty;
     for (values) |given| {
         const it = model.by_name.get(given.name) orelse {
@@ -2662,14 +2669,32 @@ pub const FormEvent = struct {
     timer: u32 = 0,
 };
 
+/// The XFA activity a field event of a hybrid form stands for (as PDFium
+/// maps them); null for events that stay the AcroForm's.
+fn xfaActivity(kind: acrojs.EventKind) ?xfa.Activity {
+    return switch (kind) {
+        .keystroke => .change,
+        .focus => .enter,
+        .blur => .exit,
+        .mouse_enter => .mouse_enter,
+        .mouse_exit => .mouse_exit,
+        .mouse_down => .mouse_down,
+        .mouse_up => .mouse_up,
+        else => null,
+    };
+}
+
 /// Run the AcroForm scripts of an event in `sess` (see
 /// acrojs.Runner.dispatch). The result says whether the document changed
-/// (`mutated`) and, with `ask`, that it is to be dropped. The scripts of
-/// an XFA form stand for the AcroForm's: none run then.
+/// (`mutated`) and, with `ask`, that it is to be dropped. In a hybrid
+/// form, a field event whose XFA field has a script for it is the XFA
+/// form's: the widget's own action does not run.
 pub fn runEvent(doc: *Document, gpa: Allocator, sess: *acrojs.Session, ev: FormEvent, req: acrojs.Request) !acrojs.Result {
     const a = doc.allocator();
     const has_xfa = try xfa.hasXfa(doc);
-    if (has_xfa and xfa.hasScripts(doc, gpa)) return .{};
+    if (has_xfa) if (ev.field) |name| if (xfaActivity(ev.kind)) |act| {
+        if (xfa.fieldHasScript(doc, gpa, name, act)) return .{};
+    };
     var model = try buildModel(doc, a);
     var s: Setter = .{ .doc = doc, .a = a, .model = &model, .ap = .{ .doc = doc, .a = a, .model = &model }, .need_appearances = false };
     var scratch: std.heap.ArenaAllocator = .init(gpa);

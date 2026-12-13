@@ -140,6 +140,48 @@ pub fn hasScripts(doc: *Document, gpa: Allocator) bool {
     return xfascript.hasScripts(f.template orelse return false);
 }
 
+/// Does the XFA field behind a hybrid form's AcroForm field `name` have
+/// a script for `activity`? Then that event is the XFA field's, and the
+/// widget's own action for it does not run (ISO 32000-1 12.7.8 gives the
+/// form's events to the XFA form; PDFium runs a widget's action only for
+/// events its XFA field has no script for). false when the form cannot
+/// be read or has no such field.
+pub fn fieldHasScript(doc: *Document, gpa: Allocator, name: []const u8, activity: Activity) bool {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const f = (Form.load(doc, arena.allocator()) catch return false) orelse return false;
+    f.bind() catch return false;
+    const inst = (f.lookup(name) catch return false) orelse return false;
+    if (activity == .validate) {
+        const p = inst.t.props orelse return false;
+        return p.validate != null or xfascript.hasEvent(inst.t, .validate);
+    }
+    return xfascript.hasEvent(inst.t, activity);
+}
+
+pub const Activity = xfascript.Activity;
+
+/// The fields of a hybrid form whose XFA validations stand for their
+/// widgets' validate actions (see fieldHasScript), by SOM path.
+pub fn validatedFields(doc: *Document, gpa: Allocator, a: Allocator) ![]const []const u8 {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const f = (Form.load(doc, arena.allocator()) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    }) orelse return &.{};
+    f.bind() catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    var out: std.ArrayList([]const u8) = .empty;
+    for (f.insts.items) |inst| {
+        const p = inst.t.props orelse continue;
+        if (p.validate != null or xfascript.hasEvent(inst.t, .validate)) try out.append(a, try a.dupe(u8, inst.som));
+    }
+    return out.items;
+}
+
 /// An XFA form without AcroForm fields (a dynamic form): its pages exist
 /// only in the XFA template.
 pub fn isXfaOnly(doc: *Document) !bool {
@@ -3740,4 +3782,22 @@ test "data description: placing, namespace, order, required attributes, nulls" {
     const out2 = try exportXml(doc2, gpa, false);
     defer gpa.free(out2);
     try testing.expect(std.mem.indexOf(u8, out2, "<order><other></other></order>") != null or std.mem.indexOf(u8, out2, "<order><other/></order>") != null);
+}
+
+test "hybrid form: widget actions run for the events the XFA field has no script for" {
+    const gpa = testing.allocator;
+    const doc = try openFixture(gpa, "hybrid-actions.pdf");
+    defer doc.deinit();
+    try testing.expect(fieldHasScript(doc, gpa, "form1[0].Page1[0].Name[0]", .enter));
+    try testing.expect(fieldHasScript(doc, gpa, "form1.Page1.Name", .enter));
+    try testing.expect(!fieldHasScript(doc, gpa, "form1[0].Page1[0].Name[0]", .exit));
+    try testing.expect(!fieldHasScript(doc, gpa, "form1[0].Page1[0].Other[0]", .enter));
+    try testing.expect(!fieldHasScript(doc, gpa, "nothing", .enter));
+    // Filling runs the AcroForm's document scripts as well as the XFA's.
+    const report = try forms.setValues(doc, gpa, &.{.{ .name = "form1[0].Page1[0].Other[0]", .value = "o" }}, .{});
+    try testing.expectEqual(@as(usize, 1), report.filled);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const got = try fieldList(doc, arena.allocator(), "form1[0].Page1[0].".len);
+    try testing.expectEqualStrings("Name[0]=;Other[0]=o;Log[0]=;Doc[0]=doc js;", got);
 }
