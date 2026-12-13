@@ -70,10 +70,11 @@ const max_group_bytes = 1 << 30;
 /// seconds.
 const work_per_pixel = 64;
 /// Work of one image pixel decoded, of one mesh triangle set up, of one
-/// glyph outline point (beside the pixels they paint).
+/// glyph outline point transformed and flattened (beside the pixels they
+/// paint).
 const image_pixel_work = 8;
 const triangle_work = 256;
-const glyph_point_work = 2;
+const glyph_point_work = 16;
 /// Memory the mesh shadings of a page may take (each mesh loads once).
 const max_mesh_bytes = 256 << 20;
 /// Decoded images kept for drawing again on the same page.
