@@ -595,7 +595,12 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           A form packet whose checksum no longer matches, because a program that leaves the packet alone
           changed the data, is ignored, as PDFium ignores it, and the form's scripts start from the template
           again; one without a checksum, as earlier versions of pdftools wrote them, is still read back. A
-          form saved with its state but no data gets an empty data packet for the checksum to cover.
+          form saved with its state but no data gets an empty data packet for the checksum to cover. A form in
+          UTF-16 gets its checksum the same way, as PDFium computes it for that encoding: PDFium hashes the
+          bytes between offsets it counts partly in UTF-8, so for UTF-16 they fall at about half the packets'
+          offsets, and the checksum often covers the template's start and none of the data. Where those bytes
+          would reach the form packet itself, no checksum is written. The form and data packets pdftools adds
+          to a form kept as UTF-16 streams are UTF-16 too.
           Without <code>restoreState="auto"</code> the form restores its look itself, and these changes last
           only while the scripts run. <code>pdftools fields</code>, the document info and the editor's Form
           tab follow the saved state: hidden, invisible and inactive fields are left out of the Form tab, and

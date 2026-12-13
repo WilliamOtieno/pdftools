@@ -766,6 +766,10 @@ def load_seeds(kind, binary, dirs, work):
             xdp = xdp_of(data)
             if xdp and SCRIPT_RE.search(xdp):
                 seeds.append((b"", xdp))
+                # A form that keeps its state, in UTF-16 too (the form
+                # packet's checksum is computed differently for it).
+                if b'restoreState="auto"' in xdp:
+                    seeds.append((b"", b"\xff\xfe" + xdp.decode("utf-8", "replace").encode("utf-16-le")))
         elif kind == "xfa":
             # The XDP of every XFA fixture.
             xdp = xdp_of(data)

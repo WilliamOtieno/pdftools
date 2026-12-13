@@ -898,7 +898,7 @@ pub const Form = struct {
                 try s.setDecoded(da, try da.dupe(u8, try f.xdp.?.toBytes(f.a)));
             },
             .packets => |arr| {
-                const kept = try da.dupe(u8, bytes);
+                const kept = try da.dupe(u8, if (try f.arrayUtf16()) |be| try xml.utf8ToUtf16(f.a, bytes, be) else bytes);
                 if (f.form_stream) |s| {
                     try s.setDecoded(da, kept);
                 } else {
@@ -919,9 +919,26 @@ pub const Form = struct {
     fn stamp(f: *Form) Error!void {
         if (!f.form_ok) return;
         const el = f.form_el orelse return;
-        const sum = (try xfachecksum.ofXdp(f.a, (try f.stored()) orelse return)) orelse return;
+        const before = (try f.stored()) orelse return;
+        const sum = (try xfachecksum.ofXdp(f.a, before)) orelse return;
         if (std.mem.eql(u8, el.attr("checksum") orelse "", &sum)) return;
         try xfastate.setChecksum(f.a, el, &sum);
+        try f.writeForm(el);
+        // A UTF-16 form's checksum covers bytes at offsets that drift with
+        // its text (xfachecksum.zig): where they reach the form packet, the
+        // checksum changes what it covers, and is left out instead (a form
+        // packet without one is still restored).
+        if (xfachecksum.isUtf16(before)) {
+            const now = (try f.stored()) orelse return;
+            if (!try xfachecksum.matches(f.a, &sum, now)) {
+                xfastate.dropChecksum(el);
+                try f.writeForm(el);
+            }
+        }
+    }
+
+    /// Store the form packet `el` as it now is.
+    fn writeForm(f: *Form, el: *xml.Node) Error!void {
         const da = f.doc.allocator();
         switch (f.src) {
             .single => |s| try s.setDecoded(da, try da.dupe(u8, try f.xdp.?.toBytes(f.a))),
@@ -929,9 +946,21 @@ pub const Form = struct {
                 const s = f.form_stream orelse return;
                 var aw: Writer.Allocating = .init(f.a);
                 xml.writeNode(f.a, &aw.writer, el.parent orelse el) catch return error.OutOfMemory;
-                try s.setDecoded(da, try da.dupe(u8, aw.written()));
+                const out = if (try f.arrayUtf16()) |be| try xml.utf8ToUtf16(f.a, aw.written(), be) else aw.written();
+                try s.setDecoded(da, try da.dupe(u8, out));
             },
         }
+    }
+
+    /// Whether the packets of an /XFA array are read as UTF-16 (their
+    /// streams joined start with a UTF-16 byte order mark, as PDFium
+    /// tells it), and big-endian: the packets pdftools adds are written
+    /// so too.
+    fn arrayUtf16(f: *Form) Error!?bool {
+        if (f.src != .packets) return null;
+        const x = (try f.stored()) orelse return null;
+        if (!xfachecksum.isUtf16(x)) return null;
+        return x[0] == 0xFE;
     }
 
     /// The XDP as a viewer reads it (see exportXml); null when a packet
@@ -1822,6 +1851,7 @@ pub const Form = struct {
             f.datasets = fresh;
         } else {
             const d = try xml.parse(f.a, text);
+            if (try f.arrayUtf16()) |be| d.encoding = if (be) .utf16be else .utf16le;
             f.ds_doc = d;
             f.datasets = d.root().?;
         }

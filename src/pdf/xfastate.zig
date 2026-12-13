@@ -22,7 +22,8 @@
 //! (`setChecksum`): a viewer restores the state only while the checksum
 //! matches, so state saved for other data is not applied. A form packet
 //! whose checksum does not match is ignored; one without a checksum, as
-//! pdftools wrote them before, is read back.
+//! pdftools wrote them before, is read back. (`dropChecksum` takes it out
+//! when, in a UTF-16 form, it would cover itself.)
 
 const std = @import("std");
 const xml = @import("xml.zig");
@@ -193,6 +194,15 @@ pub fn setChecksum(a: Allocator, el: *xml.Node, sum: []const u8) !void {
     if (el.attr("checksum") != null) return el.setAttr(a, "checksum", v);
     el.raw = null;
     try el.attrs.insert(a, 0, .{ .name = "checksum", .value = v });
+}
+
+/// Take the checksum out of form packet `el`.
+pub fn dropChecksum(el: *xml.Node) void {
+    for (el.attrs.items, 0..) |at, i| if (std.mem.eql(u8, at.name, "checksum")) {
+        _ = el.attrs.orderedRemove(i);
+        el.raw = null;
+        return;
+    };
 }
 
 /// The form packet's namespace: the form schema of the XFA version in the
@@ -537,6 +547,57 @@ test "the form packet's checksum: written, checked, and kept with the data" {
     defer gpa.free(legacy);
     try setStream(saved, null, legacy);
     try testing.expect(try isHidden(saved, "form1[0].Extra[0]"));
+}
+
+test "the form packet's checksum in UTF-16" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // One XDP stream in UTF-16: saved so, with a checksum PDFium's way
+    // (xfachecksum.zig) that holds when the form is opened again.
+    const doc = try openFixture(gpa, "state.pdf");
+    defer doc.deinit();
+    const utf8 = try xfa.exportXml(doc, gpa, true);
+    defer gpa.free(utf8);
+    try setStream(doc, null, try xml.utf8ToUtf16(a, utf8, false));
+    _ = try xfa.fill(doc, gpa, &.{.{ .value = .{ .name = "form1[0].Name[0]", .value = "Ann" } }}, .{ .click = "form1.Change" });
+    const bytes = try @import("writer.zig").saveToBytes(doc, gpa, .{});
+    defer gpa.free(bytes);
+    const saved = try Document.open(gpa, bytes, .{});
+    defer saved.deinit();
+    const xdp = try xfa.exportXml(saved, gpa, true);
+    defer gpa.free(xdp);
+    try testing.expect(xfachecksum.isUtf16(xdp));
+    const form = (try xml.parse(a, xdp)).root().?.child("form").?;
+    const sum = form.attr("checksum") orelse return error.TestUnexpectedResult;
+    try testing.expect(try xfachecksum.matches(gpa, sum, xdp));
+    try testing.expect(try isHidden(saved, "form1[0].Extra[0]"));
+
+    // An /XFA array of UTF-16 packets: the form and datasets packets
+    // added are UTF-16 too.
+    const pdoc = try packetDoc(gpa, &.{
+        .{ "preamble", try xml.utf8ToUtf16(a, "<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\">", false) },
+        .{
+            "template",
+            try xml.utf8ToUtf16(a,
+                \\<template xmlns="http://www.xfa.org/schema/xfa-template/3.1/"><subform name="form1" restoreState="auto">
+                \\ <field name="A"/><field name="B"><bind match="none"/></field>
+                \\ <field name="Go"><ui><button/></ui><event activity="click"><script contentType="application/x-javascript">B.presence = "hidden";</script></event></field>
+                \\</subform></template>
+            , false),
+        },
+        .{ "postamble", try xml.utf8ToUtf16(a, "</xdp:xdp>", false) },
+    });
+    defer pdoc.deinit();
+    _ = try xfa.click(pdoc, gpa, "form1.Go", .{});
+    try testing.expect(std.mem.startsWith(u8, (try xfaStream(pdoc, "form")).data, "\xFF\xFE"));
+    try testing.expect(std.mem.startsWith(u8, (try xfaStream(pdoc, "datasets")).data, "\xFF\xFE"));
+    const pxdp = try xfa.exportXml(pdoc, gpa, true);
+    defer gpa.free(pxdp);
+    const pform = (try xml.parse(a, (try xfaStream(pdoc, "form")).data)).root().?;
+    try testing.expect(try xfachecksum.matches(gpa, pform.attr("checksum") orelse return error.TestUnexpectedResult, pxdp));
+    try testing.expect(try isHidden(pdoc, "form1[0].B[0]"));
 }
 
 test "the form packet's checksum in an /XFA array" {

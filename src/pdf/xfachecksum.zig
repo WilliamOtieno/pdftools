@@ -37,6 +37,18 @@
 //! `Sax` is a port of its state machine; its work and memory are linear in
 //! the input, and no input makes it fail other than by running out of
 //! memory.
+//!
+//! An XDP in UTF-16 (one with a UTF-16 byte order mark, the only way
+//! PDFium tells it) is checked the same way, on the stream's bytes: PDFium
+//! hashes the raw bytes between the offsets its XML parser records, and
+//! for UTF-16 those offsets are not where the packets are. The parser
+//! counts a position as the byte offset of the 32K-character buffer it is
+//! reading plus the UTF-8 length of the characters read from it (one
+//! character a UTF-16 unit), so the bytes hashed are a stretch of the
+//! UTF-16 text at about half the packets' offsets, read by the byte-wise
+//! reader as they are. `utf16Packets` finds those stretches as PDFium
+//! does, so that a checksum written for a UTF-16 form is the one PDFium
+//! computes for it.
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
@@ -52,8 +64,14 @@ pub const Packets = struct { template: []const u8, datasets: []const u8 };
 /// The checksum of XDP document `xdp`; null when it lacks the template or
 /// the datasets packet.
 pub fn ofXdp(gpa: Allocator, xdp: []const u8) Allocator.Error!?Checksum {
-    const p = packets(xdp) orelse return null;
+    const p = (if (isUtf16(xdp)) try utf16Packets(gpa, xdp) else packets(xdp)) orelse return null;
     return try compute(gpa, &.{ p.template, p.datasets });
+}
+
+/// Whether PDFium reads XDP document `xdp` as UTF-16: it starts with a
+/// UTF-16 byte order mark.
+pub fn isUtf16(xdp: []const u8) bool {
+    return xdp.len >= 2 and ((xdp[0] == 0xFF and xdp[1] == 0xFE) or (xdp[0] == 0xFE and xdp[1] == 0xFF));
 }
 
 /// Whether `checksum` (a form packet's attribute) is that of XDP document
@@ -149,6 +167,104 @@ pub fn packets(xdp: []const u8) ?Packets {
         }
     }
     return .{ .template = found[0] orelse return null, .datasets = found[1] orelse return null };
+}
+
+/// What PDFium's checksum reads of a UTF-16 XDP document for its template
+/// and datasets packets (see the module comment): for each, the bytes
+/// from the offset CXFA_XMLParser records as its start (m_nStart), as
+/// many as it records as its size (m_nSize), taken as
+/// CXFA_ChecksumContext::UpdateChecksum takes them. Either may be empty
+/// (PDFium then reads nothing). Null when the packets are not both there.
+fn utf16Packets(gpa: Allocator, xdp: []const u8) Allocator.Error!?Packets {
+    const be = xdp[0] == 0xFE;
+    const units = (xdp.len - 2) / 2;
+    // The characters as the parser has them, one a UTF-16 unit, written
+    // in UTF-8 one unit at a time: offsets in this text are the UTF-8
+    // lengths PDFium counts.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    try text.ensureTotalCapacity(gpa, units);
+    for (0..units) |i| {
+        const u = unitAt(xdp, be, i);
+        if (u < 0x80) {
+            try text.append(gpa, @intCast(u));
+        } else if (u < 0x800) {
+            try text.appendSlice(gpa, &.{ @intCast(0xC0 | u >> 6), @intCast(0x80 | (u & 0x3F)) });
+        } else {
+            try text.appendSlice(gpa, &.{ @intCast(0xE0 | u >> 12), @intCast(0x80 | ((u >> 6) & 0x3F)), @intCast(0x80 | (u & 0x3F)) });
+        }
+    }
+    const p = packets(text.items) orelse return null;
+    return .{
+        .template = utf16Range(xdp, text.items, p.template),
+        .datasets = utf16Range(xdp, text.items, p.datasets),
+    };
+}
+
+fn unitAt(xdp: []const u8, be: bool, i: usize) u16 {
+    const a: u16 = xdp[2 + 2 * i];
+    const b: u16 = xdp[3 + 2 * i];
+    return if (be) a << 8 | b else b << 8 | a;
+}
+
+/// Characters a buffer of CFDE_XMLSyntaxParser holds (m_iXMLPlaneSize).
+const plane_size = 32 * 1024;
+
+/// The bytes PDFium hashes for `packet`, an element of `text` (the
+/// UTF-8 of `xdp`'s units). The parser reads `plane` characters at a
+/// time; GetCurrentBinaryPos is the stream offset of the buffer being
+/// read plus the UTF-8 length of what has been read from it. The start
+/// is taken when the tag name ends (at its delimiter), less the
+/// characters since the `<`; the end when the `>` of the end tag has been
+/// read, before the next buffer.
+fn utf16Range(xdp: []const u8, text: []const u8, packet: []const u8) []const u8 {
+    const plane: usize = @min(plane_size, xdp.len);
+    const s8 = @intFromPtr(packet.ptr) - @intFromPtr(text.ptr);
+    const e8 = s8 + packet.len;
+    var name_end = s8 + 1;
+    while (name_end < e8 and text[name_end] > 0x20 and text[name_end] != '/' and text[name_end] != '>') name_end += 1;
+    const lt = unitIndex(text, s8);
+    const d = unitIndex(text, name_end);
+    const e = unitIndex(text, e8);
+    const kd = d / plane;
+    const ke = (e - 1) / plane;
+    const start: i64 = @as(i64, @intCast(2 + 2 * plane * kd + (name_end - unitOffset(text, plane * kd)))) - @as(i64, @intCast(d - lt));
+    const end: i64 = @intCast(2 + 2 * plane * ke + (e8 - unitOffset(text, plane * ke)));
+    return pdfiumRead(xdp, start, end - start);
+}
+
+/// Units in `text` before byte `off` (a unit boundary).
+fn unitIndex(text: []const u8, off: usize) usize {
+    var n: usize = 0;
+    for (text[0..off]) |c| n += @intFromBool(c & 0xC0 != 0x80);
+    return n;
+}
+
+/// The byte offset in `text` of unit `k`.
+fn unitOffset(text: []const u8, k: usize) usize {
+    var n: usize = 0;
+    for (text, 0..) |c, i| if (c & 0xC0 != 0x80) {
+        if (n == k) return i;
+        n += 1;
+    };
+    return text.len;
+}
+
+/// What UpdateChecksum(file, offset, size) parses of `file`: `size` as a
+/// size_t (0: the whole file), both cast to uint32_t, and
+/// CFX_SAXFile::StartFile's checks (nothing from past the end; a length
+/// past it is cut; an end that wraps around reads nothing).
+fn pdfiumRead(file: []const u8, offset: i64, size: i64) []const u8 {
+    const file_size: u32 = @truncate(file.len);
+    var len64: u64 = @bitCast(size);
+    if (len64 == 0) len64 = file.len;
+    const start: u32 = @truncate(@as(u64, @bitCast(offset)));
+    var count: u32 = @truncate(len64);
+    if (start >= file_size) return &.{};
+    if (count == std.math.maxInt(u32) or start +% count > file_size) count = file_size - start;
+    const end = start +% count;
+    if (count == 0 or end <= start) return &.{};
+    return file[start..end];
 }
 
 /// The `>` that ends the start tag from `from`, past quoted values.
@@ -734,23 +850,25 @@ test "the template and datasets packets of an XDP" {
     try testing.expect(packets("<x><y><template/><datasets/></y></x>") == null);
 }
 
+const sample_xdp =
+    \\<?xml version="1.0" encoding="UTF-8"?>
+    \\<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">
+    \\<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?templateDesigner Hyphenation excludeAllCaps:1?>
+    \\  <subform name="form1" restoreState="auto">
+    \\    <field name="A" w="1in"><caption><value><text>Say &quot;hi&quot; &amp; go</text></value></caption></field>
+    \\    <!-- a note -->
+    \\  </subform>
+    \\</template>
+    \\<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+    \\  <xfa:data><form1><A>x &lt; y</A></form1></xfa:data>
+    \\</xfa:datasets>
+    \\<form checksum="kept out" xmlns="http://www.xfa.org/schema/xfa-form/3.3/"/>
+    \\</xdp:xdp>
+;
+
 test "a checksum computed independently" {
     // Python's hashlib over the canonical text written out by hand.
-    const xdp =
-        \\<?xml version="1.0" encoding="UTF-8"?>
-        \\<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">
-        \\<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?templateDesigner Hyphenation excludeAllCaps:1?>
-        \\  <subform name="form1" restoreState="auto">
-        \\    <field name="A" w="1in"><caption><value><text>Say &quot;hi&quot; &amp; go</text></value></caption></field>
-        \\    <!-- a note -->
-        \\  </subform>
-        \\</template>
-        \\<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
-        \\  <xfa:data><form1><A>x &lt; y</A></form1></xfa:data>
-        \\</xfa:datasets>
-        \\<form checksum="kept out" xmlns="http://www.xfa.org/schema/xfa-form/3.3/"/>
-        \\</xdp:xdp>
-    ;
+    const xdp = sample_xdp;
     const want = "<template xmlns=\"http://www.xfa.org/schema/xfa-template/3.3/\"><?templateDesigner Hyphenation excludeAllCaps:1?>" ++
         "<subform name=\"form1\" restoreState=\"auto\"><field name=\"A\" w=\"1in\"><caption><value><text>Say \"hi\" &amp; go</text></value></caption></field>" ++
         "\n    <!-- a note -->\n  </subform>\n</template>" ++
@@ -772,6 +890,81 @@ test "a checksum computed independently" {
     try testing.expect(!try matches(testing.allocator, &sum, changed));
 }
 
+/// `utf8` in UTF-16 with a byte order mark (test inputs).
+fn testUtf16(a: Allocator, utf8: []const u8, be: bool) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(a);
+    var units: std.ArrayList(u16) = .empty;
+    defer units.deinit(a);
+    try units.append(a, 0xFEFF);
+    var it = (try std.unicode.Utf8View.init(utf8)).iterator();
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 0x10000) try units.append(a, @intCast(cp)) else try units.appendSlice(a, &.{ @intCast(0xD800 + ((cp - 0x10000) >> 10)), @intCast(0xDC00 + ((cp - 0x10000) & 0x3FF)) });
+    }
+    for (units.items) |u| try out.appendSlice(a, if (be) &.{ @intCast(u >> 8), @intCast(u & 0xFF) } else &.{ @intCast(u & 0xFF), @intCast(u >> 8) });
+    return out.toOwnedSlice(a);
+}
+
+fn offsetIn(whole: []const u8, part: []const u8) usize {
+    return @intFromPtr(part.ptr) - @intFromPtr(whole.ptr);
+}
+
+test "UTF-16: the bytes PDFium reads, and their checksum" {
+    // Offsets and checksums from Python: a port of PDFium's XML parser
+    // positions and of its SAX reader and checksum handler, written from
+    // the C++ (not from this file).
+    const a = testing.allocator;
+    for ([_]bool{ false, true }) |be| {
+        const x = try testUtf16(a, sample_xdp, be);
+        defer a.free(x);
+        try testing.expect(isUtf16(x));
+        const p = (try utf16Packets(a, x)).?;
+        // About half the packets' offsets: the first half of the template,
+        // and none of the data.
+        try testing.expectEqual(@as(usize, 88), offsetIn(x, p.template));
+        try testing.expectEqual(@as(usize, 312), p.template.len);
+        try testing.expectEqual(@as(usize, 401), offsetIn(x, p.datasets));
+        try testing.expectEqual(@as(usize, 136), p.datasets.len);
+        const sum = (try ofXdp(a, x)).?;
+        try testing.expectEqualStrings("YfhwOj69AKqoY/LgmXDzF7ZuSl8=", &sum);
+        try testing.expect(try matches(a, &sum, x));
+        // So, as in PDFium, changing the data keeps the checksum.
+        const edited = try std.mem.replaceOwned(u8, a, sample_xdp, "x &lt; y", "x &lt; z");
+        defer a.free(edited);
+        const changed = try testUtf16(a, edited, be);
+        defer a.free(changed);
+        try testing.expect(try matches(a, &sum, changed));
+    }
+    // Past one buffer of the parser (32K characters), with characters of
+    // two and three UTF-8 bytes.
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(a);
+    try big.appendSlice(a, "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\n<xdp:xdp xmlns:xdp=\"http://ns.adobe.com/xdp/\">\n<config><note>");
+    for (0..1500) |_| try big.appendSlice(a, "Zürich 東京 ");
+    try big.appendSlice(a, "</note></config>\n<template xmlns=\"http://www.xfa.org/schema/xfa-template/3.3/\"><subform name=\"form1\"><field name=\"A\"/></subform></template>\n" ++
+        "<xfa:datasets xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"><xfa:data><form1><A>");
+    for (0..20000) |_| try big.appendSlice(a, "é");
+    try big.appendSlice(a, "</A></form1></xfa:data></xfa:datasets>\n</xdp:xdp>");
+    const x = try testUtf16(a, big.items, false);
+    defer a.free(x);
+    try testing.expectEqual(@as(usize, 70754), x.len);
+    const p = (try utf16Packets(a, x)).?;
+    try testing.expectEqual(@as(usize, 22620), offsetIn(x, p.template));
+    try testing.expectEqual(@as(usize, 122), p.template.len);
+    try testing.expectEqual(@as(usize, 22743), offsetIn(x, p.datasets));
+    try testing.expectEqual(@as(usize, 47951), p.datasets.len);
+    try testing.expectEqualStrings("wdeyvvb2+cATe5fd5+1BdBTiWGg=", &((try ofXdp(a, x)).?));
+    // What UpdateChecksum reads of a range: nothing from past the end
+    // (or before the start), the rest of the file for a size of 0 or -1,
+    // a length past the end cut, nothing when the end wraps around.
+    try testing.expectEqual(@as(usize, 0), pdfiumRead("abc", 3, 1).len);
+    try testing.expectEqualStrings("bc", pdfiumRead("abc", 1, 0));
+    try testing.expectEqualStrings("bc", pdfiumRead("abc", 1, 9));
+    try testing.expectEqual(@as(usize, 0), pdfiumRead("abc", -1, 2).len);
+    try testing.expectEqualStrings("bc", pdfiumRead("abc", 1, -1));
+    try testing.expectEqual(@as(usize, 0), pdfiumRead("abc", 2, -2).len);
+}
+
 test "hostile input" {
     // Every prefix of markup full of special cases, and random bytes:
     // nothing fails, and the work stays linear.
@@ -790,5 +983,11 @@ test "hostile input" {
         for (buf[0..n]) |*c| c.* = if (r.boolean()) alphabet[r.uintLessThan(usize, alphabet.len)] else r.int(u8);
         _ = try compute(testing.allocator, &.{ buf[0..n], buf[0 .. n / 2] });
         _ = packets(buf[0..n]);
+        // The same bytes read as UTF-16.
+        if (n >= 2) {
+            buf[0] = 0xFF;
+            buf[1] = 0xFE;
+            _ = try ofXdp(testing.allocator, buf[0..n]);
+        }
     }
 }
