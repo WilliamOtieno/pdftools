@@ -8,7 +8,11 @@
 //! XFA 3.3 (unqualified names are looked up from the script's container
 //! outwards; an omitted index is inferred from the container's own
 //! instance), `xfa.resolveNode(s)`, `$record`/`$data` data nodes, instance
-//! managers (`_Item.count`) and a recorded `xfa.host.messageBox`.
+//! managers (`_Item.count`) and a recorded `xfa.host.messageBox`. The
+//! data DOM is Acrobat's: `xfa.datasets.createNode`, `loadXML`, `saveXML`
+//! and `resolveNode(s)`, and on data nodes `nodes` (append, insert,
+//! remove, item, namedItem), `resolveNode(s)`, `loadXML`, `saveXML`,
+//! `clone`, `getAttribute` and `setAttribute` (xfa.zig makes the changes).
 //!
 //! Order of a fill: the given values are written into the data, then
 //! the initialize scripts and form:ready scripts run in document order;
