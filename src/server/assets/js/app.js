@@ -3,7 +3,7 @@
 // is then reloaded into PDF.js in place.
 
 import { api } from './api.js';
-import { Viewer, loadPdf, destroyPdf } from './viewer.js';
+import { Viewer, loadPdf, destroyPdf, pdfjsLib } from './viewer.js';
 import { Thumbs } from './thumbs.js';
 import { Tools, TOOL_INFO, FIELD_TYPES, imageRect } from './tools.js';
 import { ContentEditor } from './content.js';
@@ -13,6 +13,7 @@ import { $, $$, el, formatBytes, hydrateIcons, icon, isTyping, loadImage, pickFi
 import { themeButton } from './theme.js';
 import { formEvent } from './formevents.js';
 import { installXfaEvents, printPdf, xfaRequests } from './xfaevents.js';
+import { XfaView } from './xfaview.js';
 
 const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5, 6, 8];
 
@@ -31,6 +32,9 @@ class App {
       },
     });
     this.viewer.onZoom = () => this.updateZoomUi();
+    // XFA-only forms: their pages drawn from the form.
+    this.xfaView = new XfaView(this, pdfjsLib.XfaLayer);
+    this.viewer.xfaLayer = this.xfaView;
     this.thumbs = new Thumbs($('#thumbs'), this);
     this.tools = new Tools(this);
     this.content = new ContentEditor(this);
@@ -71,7 +75,20 @@ class App {
     try {
       const inf = info || (await api.info(id));
       const bytes = await api.pdfBytes(id, inf.version);
+      // PDF.js takes the bytes it is given (to its worker): a copy for the
+      // XFA layout.
+      const xfaBytes = this.xfaView.wants(inf) ? bytes.slice(0) : null;
       const pdf = await loadPdf(bytes);
+      // The viewer draws an XFA-only form's own pages; the thumbnails and
+      // page tools keep the PDF's pages.
+      let shown = pdf;
+      if (xfaBytes) {
+        const xpdf = await loadPdf(xfaBytes, { xfa: true }).catch(() => null);
+        if (xpdf?.isPureXfa) shown = xpdf;
+        else if (xpdf) destroyPdf(xpdf);
+      }
+      const prevThumbs = this.thumbs.pdf;
+      const prevShown = this.viewer.pdf;
       const same = this.docId === id;
       if (!same) {
         this.tools.select(null);
@@ -82,8 +99,9 @@ class App {
       this.docId = id;
       this.info = inf;
       if (location.hash.slice(1) !== id) history.replaceState(null, '', `#${id}`);
-      await this.viewer.open(pdf, inf, { keepScroll: keepScroll && same });
+      await this.viewer.open(shown, inf, { keepScroll: keepScroll && same });
       this.thumbs.open(pdf, inf);
+      if (prevThumbs && prevThumbs !== prevShown && prevThumbs !== pdf) setTimeout(() => destroyPdf(prevThumbs), 0);
       this.find.invalidate();
       this.panels.render();
       this.updateUi();
@@ -155,6 +173,8 @@ class App {
     // The server runs the form's docClose scripts; their messages come back.
     const closed = await api.close(this.docId).catch(() => null);
     if (closed?.notes?.length) toast(closed.notes.join('; '), 'info', 6000);
+    const thumbsPdf = this.thumbs.pdf;
+    if (thumbsPdf && thumbsPdf !== this.viewer.pdf) destroyPdf(thumbsPdf);
     this.viewer.close();
     this.thumbs.clear();
     this.docId = null;

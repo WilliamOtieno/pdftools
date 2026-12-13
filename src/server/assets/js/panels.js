@@ -296,10 +296,23 @@ export class Panels {
    *  remove show once the document comes back. */
   renderXfaFields(xfa) {
     const app = this.app;
+    const xv = app.xfaView;
+    const drawn = xfa.dynamic && xv?.enabled;
     this.body.append(
-      el('p', { class: 'muted' }, "An XFA form: its pages are drawn by XFA viewers only, so its fields are filled here. Filling a field runs its scripts (change, exit); buttons run their click scripts."),
-      el('h3', {}, `Fields (${xfa.fields.length + (xfa.more || 0)})`),
+      el(
+        'p',
+        { class: 'muted' },
+        drawn
+          ? 'An XFA form: its pages are drawn from the form, and its fields can be filled there or here. Filling a field runs its scripts (change, exit); buttons run their click scripts.'
+          : "An XFA form: its pages are drawn by XFA viewers only, so its fields are filled here. Filling a field runs its scripts (change, exit); buttons run their click scripts.",
+      ),
     );
+    if (xfa.dynamic && xv) {
+      this.body.append(
+        el('div', { class: 'row' }, el('button', { type: 'button', class: 'btn', onclick: () => xv.setEnabled(!xv.enabled) }, xv.enabled ? 'Show the PDF pages' : 'Draw the form')),
+      );
+    }
+    this.body.append(el('h3', {}, `Fields (${xfa.fields.length + (xfa.more || 0)})`));
     const list = el('div', { class: 'field-list' });
     const short = (som) => som.replace(/\[0\]/g, '');
     let group = null;
