@@ -84,8 +84,9 @@ The editor runs at <http://127.0.0.1:8080/>, with PDF.js built into the binary,
 so it works offline. It reorders, rotates, inserts and deletes pages, fills
 forms and adds form fields, adds comments, highlights, signatures and images,
 changes the text and graphics already on a page (retype a line, move a logo),
-and edits metadata, with undo and redo. The reference for the CLI, the editor
-and the HTTP API is at <http://127.0.0.1:8080/docs>.
+checks digital signatures and edits metadata, with undo and redo. The
+reference for the CLI, the editor and the HTTP API is at
+<http://127.0.0.1:8080/docs>.
 
 | Preparing a form | Comments and a signature |
 |---|---|
@@ -94,16 +95,20 @@ and the HTTP API is at <http://127.0.0.1:8080/docs>.
 The server has no authentication and listens on `127.0.0.1`; use
 `--host 0.0.0.0` only on a trusted network.
 
-## Limitations
+## Form scripts
 
-- Rendering has no HTJ2K or other JPEG 2000 Part 2 features, and skips
-  JBIG2's extended generic template and colour extensions. Transparency
-  groups are blended in sRGB.
-- XFA scripts run in a sandbox that supports an ES5 subset of JavaScript.
-  Adding or removing subform instances, and click, change or exit events, are
-  not supported. JavaScript in plain AcroForm fields does not run.
-- The editor has no signatures panel: check signatures with
-  `pdftools signatures` or the API.
+The editor and `pdftools fill` run a form's scripts, as a viewer does:
+JavaScript (ECMAScript 2015) in AcroForm fields and XFA forms, and FormCalc in
+XFA forms; `fill --no-scripts` fills without them. They run in a sandbox that
+sees only the document, with limits on steps, memory and call depth. Nothing a
+script does reaches outside the document, by design:
+
+- submitting a form, sending mail and opening URLs or other files are reported,
+  not performed, and FormCalc's Get, Post and Put are refused;
+- XFA scripts marked `runAt="server"` do not run, as in Adobe Reader;
+- XFA template fragments come only from local files, under the PDF's folder or
+  `--fragments DIR`, or from files uploaded in the editor, never from the
+  network; files that declare XML entities are refused.
 
 ## Building
 
