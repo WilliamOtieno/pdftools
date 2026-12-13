@@ -139,6 +139,7 @@ const Client = struct {
                 r.warnings = try gpa.dupe(u8, value);
             }
         }
+        r.length = len;
         if (with_body) r.body = try gpa.dupe(u8, try in.take(len));
         return r;
     }
@@ -156,6 +157,8 @@ const Reply = struct {
     close: bool = false,
     retry_after: bool = false,
     no_store: bool = false,
+    /// The Content-Length header.
+    length: usize = 0,
     /// The x-pdf-warnings header.
     warnings: []u8 = "",
     body: []u8 = "",
@@ -210,6 +213,48 @@ test "HEAD with a body header closes the connection, and the server lives" {
         try std.testing.expect(r.close);
         try std.testing.expect(c.closed());
         try expectAlive(h);
+    }
+}
+
+test "HEAD is answered wherever GET is, without the body" {
+    const h = try Harness.start(.{});
+    defer h.stop();
+    const doc = try pdf.document.buildTestPdf(gpa, 1);
+    defer gpa.free(doc);
+    const id = try h.open(doc);
+    for ([_][]const u8{ "/", "/docs", "/api/version", "/api/commands", "/api/ops", "/api/docs", "/api/docs/{s}", "/api/docs/{s}/pdf", "/api/docs/{s}/download", "/api/docs/{s}/text", "/api/docs/{s}/content?page=0", "/api/docs/{s}/render?page=0", "/api/docs/{s}/signatures" }) |pattern| {
+        const path = try std.mem.replaceOwned(u8, gpa, pattern, "{s}", &id);
+        defer gpa.free(path);
+        const get = try std.fmt.allocPrint(gpa, "GET {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{path});
+        defer gpa.free(get);
+        var g = try h.ask(get);
+        defer g.deinit();
+        try std.testing.expectEqual(@as(u16, 200), g.status);
+        // The HEAD reply has no body: the next request on the connection
+        // is answered right after it.
+        const c = try h.connect();
+        defer c.close();
+        const head = try std.fmt.allocPrint(gpa, "HEAD {s} HTTP/1.1\r\nHost: localhost\r\n\r\n", .{path});
+        defer gpa.free(head);
+        try c.write(head);
+        var r = try c.reply(false);
+        defer r.deinit();
+        try std.testing.expectEqual(@as(u16, 200), r.status);
+        try std.testing.expect(r.length > 0);
+        try c.write("GET /api/version HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        var next = try c.reply(true);
+        defer next.deinit();
+        try std.testing.expectEqual(@as(u16, 200), next.status);
+        try std.testing.expectEqualStrings("pdftools", (try next.field("name")).?);
+    }
+    // The endpoints that only describe the server take nothing else.
+    for ([_][]const u8{ "/api/version", "/api/commands", "/api/ops" }) |path| {
+        const post_req = try std.fmt.allocPrint(gpa, "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n", .{path});
+        defer gpa.free(post_req);
+        var r = try h.ask(post_req);
+        defer r.deinit();
+        try std.testing.expectEqual(@as(u16, 405), r.status);
+        try std.testing.expectEqualStrings("MethodNotAllowed", try r.code());
     }
 }
 

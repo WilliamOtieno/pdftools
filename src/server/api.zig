@@ -18,8 +18,8 @@
 //!                                             template with its fragment files put in,
 //!                                             and the images it names by href (files,
 //!                                             uploads, data: URIs) as base64
-//!   GET    /api/docs/:id/download?object_streams=1&name=
-//!   POST   /api/docs/:id/download             JSON {object_streams, name, encrypt:{...}}
+//!   GET    /api/docs/:id/download?object_streams=1&uncompress=1&name=
+//!   POST   /api/docs/:id/download             JSON {object_streams, uncompress, name, encrypt:{...}}
 //!   POST   /api/docs/:id/ops                  JSON op, or {"ops":[...], "version":N}; the
 //!                                             reply adds `notes`, `warnings` and `select`
 //!                                             {page, index}. Edits of a signed document are
@@ -52,7 +52,8 @@
 //!                                             it); the reply is the document info
 //!   POST   /api/blobs?name=                   upload a resource (image/PDF) for later ops
 //!
-//! Errors are `{"error": message, "code": ErrorName, "status": N}`.
+//! HEAD is answered wherever GET is (without the body). Errors are
+//! `{"error": message, "code": ErrorName, "status": N}`.
 //!
 //! Request bodies are limited per endpoint (`max_*_body`): JSON requests
 //! are small, files go through /api/blobs, /images and /fragments, and
@@ -86,22 +87,27 @@ pub fn handle(x: *Exchange) !void {
     }
     const p = segs[0..n];
     if (n == 0) return x.sendError(.not_found, "NotFound", "no such endpoint");
+    // HEAD is answered wherever GET is: the same reply, without its body
+    // (the HTTP server leaves it out).
+    const method: std.http.Method = if (x.method == .HEAD) .GET else x.method;
 
     if (eql(p[0], "version") and n == 1) {
+        if (method != .GET) return methodNotAllowed(x);
         return x.sendJson(.ok, "{\"name\":\"pdftools\",\"api\":1}");
     }
-    if (eql(p[0], "commands") and n == 1) return listCommands(x);
+    if (eql(p[0], "commands") and n == 1) return if (method == .GET) listCommands(x) else methodNotAllowed(x);
     if (eql(p[0], "ops") and n == 1) {
+        if (method != .GET) return methodNotAllowed(x);
         const o = try JsonOut.create(x.arena);
         try o.jw.write(.{ .ops = op_docs });
         return x.sendJson(.ok, o.bytes());
     }
     if (eql(p[0], "blobs") and n == 1) {
-        if (x.method != .POST) return methodNotAllowed(x);
+        if (method != .POST) return methodNotAllowed(x);
         return putBlob(x);
     }
     if (!eql(p[0], "docs")) return x.sendError(.not_found, "NotFound", "no such endpoint");
-    if (n == 1) return switch (x.method) {
+    if (n == 1) return switch (method) {
         .GET => listDocs(x),
         .POST => openDoc(x),
         else => methodNotAllowed(x),
@@ -111,8 +117,8 @@ pub fn handle(x: *Exchange) !void {
     const sess = store.acquire(p[1]) orelse return x.sendError(.not_found, "NoSuchDocument", "unknown document id (the server may have been restarted)");
     defer store.release(sess);
 
-    if (n == 2) return switch (x.method) {
-        .GET, .HEAD => sendInfo(x, sess, .ok, .{}),
+    if (n == 2) return switch (method) {
+        .GET => sendInfo(x, sess, .ok, .{}),
         .DELETE => {
             const notes = try closeForm(x, sess);
             _ = store.remove(&sess.id);
@@ -124,29 +130,29 @@ pub fn handle(x: *Exchange) !void {
     };
     const sub = p[2];
     if (n == 3) {
-        if (eql(sub, "pdf")) return if (x.method == .GET or x.method == .HEAD) (if (x.queryFlag("print")) sendPrintPdf(x, sess) else if (x.queryFlag("xfa_view")) sendViewPdf(x, sess) else sendPdf(x, sess, false)) else methodNotAllowed(x);
-        if (eql(sub, "download")) return switch (x.method) {
-            .GET, .HEAD => download(x, sess, null),
+        if (eql(sub, "pdf")) return if (method == .GET) (if (x.queryFlag("print")) sendPrintPdf(x, sess) else if (x.queryFlag("xfa_view")) sendViewPdf(x, sess) else sendPdf(x, sess, false)) else methodNotAllowed(x);
+        if (eql(sub, "download")) return switch (method) {
+            .GET => download(x, sess, null),
             .POST => downloadPost(x, sess),
             else => methodNotAllowed(x),
         };
-        if (eql(sub, "ops")) return if (x.method == .POST) applyOps(x, sess) else methodNotAllowed(x);
-        if (eql(sub, "events")) return if (x.method == .POST) formEvent(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "ops")) return if (method == .POST) applyOps(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "events")) return if (method == .POST) formEvent(x, sess) else methodNotAllowed(x);
         if (eql(sub, "undo") or eql(sub, "redo")) {
-            if (x.method != .POST) return methodNotAllowed(x);
+            if (method != .POST) return methodNotAllowed(x);
             return undoRedo(x, sess, eql(sub, "undo"));
         }
-        if (eql(sub, "text")) return if (x.method == .GET) extractText(x, sess) else methodNotAllowed(x);
-        if (eql(sub, "images")) return if (x.method == .POST) putImage(x, sess) else methodNotAllowed(x);
-        if (eql(sub, "content")) return if (x.method == .GET) listContent(x, sess) else methodNotAllowed(x);
-        if (eql(sub, "render")) return if (x.method == .GET) renderPage(x, sess) else methodNotAllowed(x);
-        if (eql(sub, "signatures")) return if (x.method == .GET or x.method == .POST) signatures(x, sess) else methodNotAllowed(x);
-        if (eql(sub, "xfa")) return if (x.method == .GET) exportXfa(x, sess) else methodNotAllowed(x);
-        if (eql(sub, "fragments")) return if (x.method == .POST) putFragment(x, sess) else methodNotAllowed(x);
-        if (eql(sub, "sign")) return if (x.method == .POST) signDoc(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "text")) return if (method == .GET) extractText(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "images")) return if (method == .POST) putImage(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "content")) return if (method == .GET) listContent(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "render")) return if (method == .GET) renderPage(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "signatures")) return if (method == .GET or method == .POST) signatures(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "xfa")) return if (method == .GET) exportXfa(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "fragments")) return if (method == .POST) putFragment(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "sign")) return if (method == .POST) signDoc(x, sess) else methodNotAllowed(x);
     }
     if (n == 4 and eql(sub, "attachments")) {
-        if (x.method != .GET) return methodNotAllowed(x);
+        if (method != .GET) return methodNotAllowed(x);
         const idx = std.fmt.parseInt(usize, p[3], 10) catch return x.sendError(.bad_request, "BadIndex", "attachment index must be a number");
         return getAttachment(x, sess, idx);
     }
@@ -844,7 +850,7 @@ fn downloadPost(x: *Exchange, sess: *Session) !void {
 fn download(x: *Exchange, sess: *Session, req_in: ?DownloadReq) !void {
     var req = req_in orelse DownloadReq{};
     if (req_in == null) {
-        req.object_streams = x.queryFlag("object_streams") or x.queryFlag("compress");
+        req.object_streams = x.queryFlag("object_streams");
         req.uncompress = x.queryFlag("uncompress");
         req.name = x.queryParam("name");
     }
