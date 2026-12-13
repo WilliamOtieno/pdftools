@@ -20,6 +20,7 @@ scripted_hybrid=$fx/xfa/scripted-hybrid.pdf
 events=$fx/xfa/events.pdf
 events_hybrid=$fx/xfa/events-hybrid.pdf
 actions=$fx/xfa/actions.pdf
+state=$fx/xfa/state.pdf
 sign=$fx/sign
 # Fixture keys are stored as "TESTING KEY" PEM blocks (tests/fixtures/sign/make.sh).
 testkey() { sed 's/TESTING KEY-----/PRIVATE KEY-----/' "$sign/$1" > "$out/$1" && echo "$out/$1"; }
@@ -160,6 +161,12 @@ expect "fill --click (submit events)" "<Submitted>submitting ann, done</Submitte
 grep -q 'asks to export its data' "$out/actions2.err" || fail "fill --click: exportData not noted"
 "$bin" fill "$actions" "$out/none.json" --click form1.Remerge -o "$out/actions3.pdf" 2> /dev/null
 expect "fill --click (remerge)" "<Merged>merged again with 2 row(s)</Merged>" "$("$bin" xfa export "$out/actions3.pdf" | grep -o '<Merged>[^<]*</Merged>')"
+
+# What scripts change in how the form looks is kept (restoreState auto)
+# and is back when the form opens again.
+"$bin" fill "$state" "$out/none.json" --click form1.Change -o "$out/state1.pdf" 2> /dev/null
+"$bin" fill "$out/state1.pdf" "$out/actions.json" -o "$out/state2.pdf" 2> /dev/null
+expect "fill (form state restored)" "<Seen>hidden, readOnly, 3 choices, kept in the form state</Seen>" "$("$bin" xfa export "$out/state2.pdf" | grep -o '<Seen>[^<]*</Seen>')"
 
 # Signatures (made by pyHanko); a changed byte breaks one.
 "$bin" signatures "$sign/pyhanko-two.pdf" --trust "$sign/ca.pem" | tr -d '\r' > "$out/sigs.txt"
@@ -373,5 +380,16 @@ curl -sf -H "$json" -d "{\"op\":\"xfa_import\",\"blob\":\"$blob\"}" "$url/api/do
 grep -q '<Name>Imported</Name>' <<< "$(curl -sf "$url/api/docs/$id/xfa?xdp=1")" || fail "serve xfa_import: data not imported"
 grep -q 'message: Goodbye' <<< "$(curl -sf -X DELETE "$url/api/docs/$id")" || fail "serve close: docClose not run"
 echo "ok   serve XFA form events, import and export"
+
+# The Form panel's fields follow presence and access as the scripts left them.
+id=$(curl -sf --data-binary "@$state" "$url/api/docs?name=state.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: state upload returned no id"
+curl -sf -H "$json" -d '{"op":"xfa_click","name":"form1.Change"}' "$url/api/docs/$id/ops" > /dev/null || fail "serve xfa_click (state) failed"
+info=$(curl -sf "$url/api/docs/$id")
+grep -q '"name":"form1\[0\].Extra\[0\]"[^}]*"hidden":true' <<< "$info" || fail "serve info: hidden field not hidden"
+grep -q '"name":"form1\[0\].Locked\[0\]"[^}]*"read_only":true' <<< "$info" || fail "serve info: read-only field not read-only"
+grep -q '"label":"Full name"' <<< "$info" || fail "serve info: caption not changed"
+curl -sf -X DELETE "$url/api/docs/$id" > /dev/null
+echo "ok   serve XFA form state"
 
 echo "all smoke tests passed"

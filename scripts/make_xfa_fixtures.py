@@ -70,6 +70,16 @@ outside the form, with the events around it:
   Rows.Row          repeating subform (min 1) with a field A
 and a docClose event with a message.
 
+state.pdf: an XFA-only form saved with restoreState="auto", whose Change
+button alters how the form looks:
+  Name              its caption becomes "Full name", its fill yellow
+  Extra             hidden
+  Locked            read-only (access readOnly)
+  Choice            drop-down One / Two; Three is added
+  Note              not bound to the data (bind none): its value is kept
+                    in the form state
+  Seen              initialize: what the scripts find when the form opens
+
 Usage: python3 scripts/make_xfa_fixtures.py [out-dir]
 """
 import os
@@ -904,6 +914,44 @@ def actions():
     xfa_only_pdf("actions.pdf", ACTIONS_TEMPLATE, "XFA form with actions")
 
 
+CHANGE_JS = """Name.caption.value.text.value = "Full name";
+Name.fillColor = "255,255,200";
+Extra.presence = "hidden";
+Locked.access = "readOnly";
+Choice.addItem("Three");
+Note.rawValue = "kept in the form state";"""
+SEEN_JS = """this.rawValue = Extra.presence + ", " + Locked.access + ", " + Choice.length + " choices, " + (Note.isNull ? "no note" : Note.rawValue);"""
+CHOICE_UI = '<choiceList><border><edge stroke="lowered"/></border><margin/></choiceList>'
+CHOICE_ITEMS = """
+   <items>
+      <text>One</text>
+      <text>Two</text>
+   </items>"""
+
+STATE_TEMPLATE = f"""<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" locale="en_US" restoreState="auto">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+{sfield("Name", "Name")}
+{sfield("Extra", "Extra")}
+{sfield("Locked", "Locked")}
+{sfield("Choice", "Choice", CHOICE_ITEMS, ui=CHOICE_UI)}
+{sfield("Note", "Note", chr(10) + '   <bind match="none"/>')}
+{button("Change", "Change", CHANGE_JS)}
+{sfield("Seen", "Seen", event("initialize", SEEN_JS, js=True))}
+<proto/>
+</subform>
+</template>"""
+
+
+def state():
+    xfa_only_pdf("state.pdf", STATE_TEMPLATE, "XFA form that keeps its state")
+
+
 def events_hybrid():
     p = Pdf()
     cat = p.add()
@@ -968,3 +1016,4 @@ scripted_hybrid()
 events()
 events_hybrid()
 actions()
+state()
