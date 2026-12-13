@@ -42,6 +42,7 @@
         <li><a href="#rendering">Rendering and colour</a></li>
         <li><a href="#signatures">Digital signatures</a>
           <ul>
+            <li><a href="#modifications">Changes after signing</a></li>
             <li><a href="#revocation">Revocation</a></li>
             <li><a href="#signing">Signing</a></li>
             <li><a href="#timestamps">Time stamps</a></li>
@@ -432,6 +433,7 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
   Integrity:    ok - the document digest matches and the signature verifies
   Coverage:     warning - the signature covers its revision (10522 of 18361 bytes); 1 incremental update(s) follow
                 later changes: 1 page; 1 annotation
+  Changes:      ok - changed since signing: page 1: a comment added
   Certificate:  ok - valid at the signing time (2025-01-01 00:00:00 UTC to 2027-12-31 23:59:59 UTC)
   Trust:        failed - root 'Example CA' is not trusted
   LTV data:     DSS, with a VRI entry for this signature
@@ -441,7 +443,8 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           <thead><tr><th>Verdict</th><th>Meaning</th></tr></thead>
           <tbody>
             <tr><td>Integrity</td><td>the bytes in <code>/ByteRange</code> hash to the signed digest and the signature over the signed attributes verifies with the signer's certificate</td></tr>
-            <tr><td>Coverage</td><td>whether the signature covers the whole file; otherwise how many incremental updates were added after it and what kinds of objects they changed (pages, annotations, form fields, further signatures). For a certification signature that allows no changes, later updates are a warning</td></tr>
+            <tr><td>Coverage</td><td>whether the signature covers the whole file; otherwise how many incremental updates were added after it and what kinds of objects they changed (pages, annotations, form fields, further signatures)</td></tr>
+            <tr><td>Changes</td><td>what those updates changed, judged against what the signature permits; see <a href="#modifications">Changes after signing</a>. Failed when the document was changed in a way its certification or field lock does not permit</td></tr>
             <tr><td>Certificate</td><td>the signer's certificate was valid at the signing time: the time of a verified signature time stamp, else the signed <code>signingTime</code> attribute, else <code>/M</code>, which the signer can set freely</td></tr>
             <tr><td>Trust</td><td>the certificate chains, through the certificates in the signature, to a root in the system's certificate store or a <code>--trust</code> file</td></tr>
             <tr><td>Revocation</td><td>no certificate of the chain was revoked at the signing time, by the CRLs and OCSP responses in the document (and from the CAs with <code>--online</code>); see <a href="#revocation">Revocation</a></td></tr>
@@ -450,7 +453,8 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
         </table>
         <p>Each verdict is <code>ok</code>, <code>warning</code>, <code>failed</code> or <code>unknown</code>, so a
           self-signed signature reads "integrity ok, trust failed". The exit status is 1 when a signature is
-          broken (integrity or the byte range failed) or its certificate was revoked before the signing time.
+          broken (integrity or the byte range failed), the document was changed in a way its certification or
+          field lock does not permit, or its certificate was revoked before the signing time.
           Supported formats (<code>/SubFilter</code>) are
           <code>adbe.pkcs7.detached</code>, <code>ETSI.CAdES.detached</code>, <code>adbe.pkcs7.sha1</code> and
           document time stamps (<code>ETSI.RFC3161</code>), with RSA (PKCS#1 v1.5 and PSS) and ECDSA (P-256,
@@ -460,6 +464,35 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           pages and ISO 8601 times; <code>GET /api/docs/:id/signatures</code> returns the same for a document
           open in the editor, which shows it in its Signatures tab (see <a href="#editor-signatures">Signing
           and checking signatures in the editor</a>).</p>
+        <h3 id="modifications">Changes after signing</h3>
+        <p>A signature covers the revision it signed; later incremental updates can change the document
+          without breaking it. pdftools compares the signed revision with the document as it is now, object
+          by object, and sorts each change (the analysis follows pyHanko's):</p>
+        <table class="ref">
+          <thead><tr><th>Kind</th><th>Changes</th></tr></thead>
+          <tbody>
+            <tr><td>Validation data</td><td>a DSS (<code>/DSS</code>, PAdES LT and LTA), document time stamps and their invisible fields, the document information dictionary, the document's XMP metadata, the catalog's <code>/Extensions</code> and <code>/Version</code>. Every signature permits these</td></tr>
+            <tr><td>Form filling</td><td>field values and their appearances, XFA form data (the <code>datasets</code> packet), form defaults (<code>/DR</code>, <code>/DA</code>, <code>/NeedAppearances</code>), signing an empty signature field, adding signature fields</td></tr>
+            <tr><td>Annotations</td><td>adding, changing and deleting comments and other annotations (not form fields)</td></tr>
+            <tr><td>Other</td><td>anything else: page content, rotation, size or resources, pages added, removed or reordered, form fields added or removed, field properties, a changed signature value, other catalog entries (bookmarks, actions, names), deleted objects. Instantiating page templates counts here too</td></tr>
+          </tbody>
+        </table>
+        <p>A certification signature (DocMDP, ISO 32000-2 12.8.2.2) says what may change after it:
+          <code>/P 1</code> nothing (validation data only), <code>/P 2</code> form filling and signing,
+          <code>/P 3</code> also annotations. A change beyond that makes the certification invalid, with the
+          changes named, as Acrobat reports a document "modified in a way not permitted":</p>
+<pre>  Certifies:    form filling and signing allowed
+  Changes:      failed - the document was modified in a way the certification does not permit (it allows form filling and signing): page 1 rotated</pre>
+        <p>A field lock (FieldMDP: the <code>/Lock</code> dictionary of a signature field, or the FieldMDP
+          transform of the signature, with <code>/Action</code> <code>All</code>, <code>Include</code> or
+          <code>Exclude</code> and <code>/Fields</code>) forbids changes to the fields it names once the field is
+          signed; a changed locked field makes that signature invalid. A PDF 2.0 lock's <code>/P</code> limits
+          later changes as a certification does. An approval signature without either permits any change, but
+          changes beyond form filling, signing and annotations are a warning. <code>--json</code> gives
+          <code>"modifications": {status, message, level, permitted, changes: [{level, change, count}],
+          notPermitted, lockedFieldsChanged, lock: {action, fields, p}}</code>, with the levels
+          <code>validationData</code>, <code>formFilling</code>, <code>annotations</code> and
+          <code>other</code>.</p>
         <h3 id="revocation">Revocation</h3>
         <p>Each certificate of the signer's chain, up to but not including the trusted root, is checked at the
           signature's time. That is the time of a verified signature time stamp, or of a valid document time
@@ -489,7 +522,8 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           timeSource, timeTrusted, certificates: [{subject, name, status, method, source, issued, revokedAt,
           reason, note}]}</code> for each signature.</p>
         <h3 id="signing">Signing</h3>
-<pre>pdftools sign in.pdf --cert cert.pem --key key.pem -o signed.pdf [--chain ca.pem]...
+<pre>pdftools sign in.pdf --key key.pem|id.p12 [--cert cert.pem] -o signed.pdf [--chain ca.pem]...
+              [--key-password-env NAME | --key-password-file FILE]
               [--field NAME] [--page N] [--rect 'x y w h'] [--image sig.png]
               [--name NAME] [--reason TEXT] [--location TEXT] [--contact TEXT] [--password PW]
               [--tsa URL [--tsa-user USER --tsa-password PW]] [--ltv]</pre>
@@ -509,16 +543,32 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           visible field shows "Digitally signed by", the signer's name (<code>--name</code>, by default the
           certificate's common name), the date, the reason and the location, or the <code>--image</code> (PNG or
           JPEG) scaled to fit.</p>
+        <p><code>--key</code> is the private key, RSA of 2048 to 4096 bits or EC P-256 or P-384, in one of
+          these forms:</p>
+        <table class="ref">
+          <thead><tr><th>Form</th><th>Details</th></tr></thead>
+          <tbody>
+            <tr><td>PEM or DER</td><td>PKCS#1 (<code>RSA PRIVATE KEY</code>), SEC1 (<code>EC PRIVATE KEY</code>) or PKCS#8 (<code>PRIVATE KEY</code>)</td></tr>
+            <tr><td>Encrypted PKCS#8</td><td><code>ENCRYPTED PRIVATE KEY</code>: PBES2 with PBKDF2 (HMAC-SHA-1 or SHA-2) and AES-128/256-CBC, DES-EDE3-CBC or RC2-CBC, as <code>openssl pkcs8 -topk8</code> and <code>openssl genpkey -aes256</code> write; also the older PKCS#12 and PBES1 schemes (3DES, RC2, RC4, DES)</td></tr>
+            <tr><td>Traditional encrypted PEM</td><td><code>Proc-Type: 4,ENCRYPTED</code> with <code>DEK-Info</code> AES-128-CBC, AES-256-CBC or DES-EDE3-CBC, as <code>openssl rsa -aes256</code> writes</td></tr>
+            <tr><td>PKCS#12 (.p12, .pfx)</td><td>the OpenSSL 3 default (PBES2, PBKDF2-HMAC-SHA-256, AES-256-CBC, SHA-256 MAC), the legacy form that older tools and Windows write (<code>pbeWithSHAAnd3-KeyTripleDES-CBC</code> keys, <code>pbeWithSHAAnd40BitRC2-CBC</code> certificates, SHA-1 MAC) and PBMAC1. Its certificates are used as the signer's certificate and chain</td></tr>
+          </tbody>
+        </table>
+        <p>The password comes from <code>--key-password-env NAME</code> (an environment variable) or
+          <code>--key-password-file FILE</code> (its first line), never from the command line, where other
+          users could see it; without either, pdftools asks for it when stdin is a terminal, with echo off.
+          A wrong password, a damaged file (a PKCS#12 MAC that does not match) and an unsupported scheme are
+          told apart. Key derivation is limited to a few million iterations, so a crafted file cannot make
+          pdftools work for minutes.</p>
         <p><code>--cert</code> holds the signer's certificate, optionally followed by its chain (PEM or DER);
+          it can be left out when the key file holds the certificate (a PKCS#12 file, or a PEM file with both).
           <code>--chain</code> adds certificates, typically intermediates, so that verifiers can build the
-          chain. <code>--key</code> is an unencrypted PEM private key: RSA of 2048 to 4096 bits (PKCS#1 or
-          PKCS#8) or EC P-256 or P-384 (SEC1 or PKCS#8). For an encrypted key or a PKCS#12 file, convert it
-          first: <code>openssl pkcs12 -in id.p12 -nodes -out id.pem</code> gives one file to pass to both
-          <code>--cert</code> and <code>--key</code>. Encrypted PDFs are signed with their encryption kept
+          chain. Encrypted PDFs are signed with their encryption kept
           (<code>--password</code> is the user or owner password). Files whose cross-reference data is damaged
           cannot be updated incrementally: rewrite them first, e.g. with <code>pdftools compress</code>. As in
           Acrobat, a document certified with no changes allowed (DocMDP <code>/P 1</code>) is not signed; one
-          that allows form filling and signing (<code>/P 2</code> or <code>3</code>) is.</p>
+          that allows form filling and signing (<code>/P 2</code> or <code>3</code>) is (see
+          <a href="#modifications">Changes after signing</a>).</p>
         <h3 id="timestamps">Time stamps</h3>
 <pre>pdftools sign in.pdf --cert cert.pem --key key.pem --tsa http://tsa.example/ -o signed.pdf
 pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER --tsa-password PW]</pre>
@@ -573,22 +623,28 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           right-hand panel. It checks the current document as <code>pdftools signatures</code> does, against
           the system's root certificates and those given with <code>serve --trust roots.pem</code>, and shows a summary, then each signature with its verdict and the
           reasons for it: <b>Valid</b> (intact, by a trusted signer whose certificate was valid),
-          <b>Invalid</b> (changed after signing, a certificate revoked before the signing time, or a
-          certificate not valid then) or <b>Validity unknown</b> (intact, but the signer could not be
+          <b>Invalid</b> (changed after signing, changed later in a way its certification or field lock does
+          not permit, a certificate revoked before the signing time, or a certificate not valid then) or <b>Validity unknown</b> (intact, but the signer could not be
           confirmed, e.g. a root that is not trusted). Each one lists the signer and issuer, the signing time
           and whether a trusted time stamp backs it, the reason, location and contact, what it covers (the
-          whole document, or an earlier revision and the changes made after it), the checks with their
+          whole document, or an earlier revision and the changes made after it, those it does not permit
+          first and in red), what a certification allows and which fields a signature locks, the checks with their
           messages, revocation by certificate, whether the document holds LTV data for it (DSS, VRI), and the
           certificate chain under <i>Certificate chain</i>. Clicking a signature's name scrolls to its field
           and outlines it. Document time stamps and unsigned signature fields are listed after the
           signatures.</p>
         <p><b>Check online</b> checks again, also asking the certificate authorities about revocation (OCSP
           and CRLs, as <code>signatures --online</code>): the pdftools server makes these requests, so they
-          only happen when you click it. For an encrypted file it is not available until an edit is made, as
-          the signatures were checked on the file as opened.</p>
+          only happen when you click it. For an encrypted file it checks the file as opened, which the
+          server keeps in memory for the session (cleared when the document is closed); if the file has a
+          user password, the editor asks for it again, as the password itself is not kept.</p>
         <p>Edits of a signed document are appended as incremental updates, so its signatures stay valid for
           the revision they signed, and the tab lists the edits under the changes made after signing (it
-          always describes the document as it is now, with its revision number). A file whose
+          always describes the document as it is now, with its revision number). An edit that a
+          certification or a field lock does not permit (rotating a page of a document certified for form
+          filling, say, or changing a locked field) is made all the same, with a warning that it invalidates
+          that signature; undo restores it. So is an edit that takes signed fields out of the form, such as
+          flattening it. A file whose
           cross-reference data is damaged can only be rewritten; the editor then warns that its signatures
           no longer verify, and undo restores them. Downloading keeps the signatures unless Compress or
           password protection is ticked, which rewrite the file; the download dialog says so. An encrypted
@@ -596,14 +652,17 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           signed.</p>
         <p><b>Sign…</b> (in the tab, next to an unsigned field, or <b>Sign digitally…</b> in the More menu)
           signs as <code>pdftools sign</code> does, in a new revision that can be undone: an unsigned
-          signature field, or a new invisible signature on a page (for a visible one, add a signature field
-          with Prepare form first, then sign it). It takes the signer's certificate (PEM or DER), the
-          unencrypted PEM private key (a PEM file holding both can be chosen for both), optional intermediate
-          certificates, name, reason, location and contact, a time-stamping authority URL with an optional
-          user and password, and LTV validation data. PKCS#12 files and encrypted keys are not supported, as
-          with <code>pdftools sign</code>; convert them with <code>openssl pkcs12 -in id.p12 -nodes -out
-          id.pem</code>. The key and the TSA password are sent to the pdftools server for that request only:
-          it keeps them in memory that it clears when the request ends, and never logs or stores them.
+          signature field, a new invisible signature, or a new visible one: choose <i>New visible signature
+          (draw its box)</i>, click <b>Draw the box on a page…</b> and drag a rectangle on any page (a click
+          gives the default size; <kbd>Esc</kbd> cancels). A visible signature shows the text lines that
+          <code>pdftools sign</code> draws ("Digitally signed by", the name, the date, the reason and the
+          location) or an image (PNG or JPEG), with a preview in the dialog. It takes the private key in any
+          form <code>pdftools sign</code> reads (PEM, DER, encrypted PEM or a PKCS#12 file) and its password, the
+          signer's certificate (not needed when the key file holds it), optional intermediate certificates,
+          name, reason, location and contact, a time-stamping authority URL with an optional user and
+          password, and LTV validation data. The key, its password and the TSA password are sent to the
+          pdftools server for that request only: it keeps them in memory that it clears when the request
+          ends, and never logs or stores them; the dialog clears its fields too.
           "New signature…" and the Sign tool (<kbd>G</kbd>) are different: they place a picture of a
           handwritten signature, not a digital signature.</p>
         <h3 id="editor-pages">Page thumbnails</h3>
@@ -633,13 +692,13 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>GET /api/docs/:id/pdf</code></td><td>the current PDF bytes, inline (header <code>x-pdf-version</code>)</td></tr>
             <tr><td><code>GET /api/docs/:id/download?object_streams=1&amp;uncompress=1&amp;name=</code></td><td>the PDF as an attachment</td></tr>
             <tr><td><code>POST /api/docs/:id/download</code></td><td>JSON <code>{object_streams, uncompress, name, encrypt: {user_password, owner_password, method (rc4_40, rc4_128, aes_128, aes_256), print, print_high, copy, modify, annotate, fill_forms, assemble, accessibility}}</code></td></tr>
-            <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below. Edits of a signed document are appended as an incremental update, so its signatures stay valid; when the file is damaged and has to be rewritten, the reply has <code>warnings</code></td></tr>
+            <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below. Edits of a signed document are appended as an incremental update, so its signatures stay valid; the reply has <code>warnings</code> when the file is damaged and has to be rewritten, when the edit is a change a certification or field lock does not permit (<a href="#modifications">Changes after signing</a>), and when it takes signed fields out of the form</td></tr>
             <tr><td><code>POST /api/docs/:id/undo</code>, <code>/redo</code></td><td>step through the history; 409 <code>NothingToUndo</code> / <code>NothingToRedo</code></td></tr>
             <tr><td><code>GET /api/docs/:id/text?page=N</code></td><td><code>{page, text}</code>, or <code>{pages: [...]}</code> without <code>page</code></td></tr>
             <tr><td><code>GET /api/docs/:id/content?page=N</code></td><td>what page <code>N</code> (zero-based) draws itself: <code>{page, version, editable, objects: [{id, kind, bbox, lines?}]}</code>. <code>kind</code> is <code>text</code>, <code>path</code>, <code>image</code>, <code>form</code> (a form XObject, edited as a whole), <code>shading</code> or <code>group</code>; <code>lines</code> are <code>{id, text, font, base_font, size, color, origin, dir, bbox, editable, reason?, full_font}</code>. The ids are valid for that <code>version</code> only; see <a href="#editor-content">Editing page content</a></td></tr>
             <tr><td><code>GET /api/docs/:id/render?page=N&amp;dpi=D</code></td><td>page <code>N</code> (zero-based, default 0) rendered as a PNG at <code>D</code> dpi (default 72, or <code>scale=F</code> for 72&times;F); <code>annots=0</code> leaves out annotations, <code>gray=1</code> gives grayscale. Pages over 50 megapixels get 422 <code>PageTooLarge</code></td></tr>
-            <tr><td><code>GET /api/docs/:id/signatures?online=1</code></td><td>signature fields and their verification, as <code>pdftools signatures --json</code> prints it (<a href="#signatures">Digital signatures</a>), after what it describes: <code>version</code>, <code>edited</code> (not the file as opened), <code>rewritten</code> (an edit rewrote the signed file, so its signatures no longer verify), <code>decrypted</code> (checked on the encrypted file as opened) and <code>online</code>. Trust is checked against the system's root certificates and the <code>serve --trust</code> files, and revocation with the data in the document (at the current time when a signature states none); <code>online=1</code> also asks the CAs, as <code>--online</code> does: network requests from the server (409 <code>OnlineCheckUnavailable</code> for an encrypted file as opened)</td></tr>
-            <tr><td><code>POST /api/docs/:id/sign</code></td><td>sign, as <code>pdftools sign</code> does, in a new revision (an undo step). JSON <code>{key, cert, chain?, field?, page?, rect?, name?, reason?, location?, contact?, tsa?, tsa_user?, tsa_password?, ltv?, version?}</code>: <code>key</code>, <code>cert</code> and <code>chain</code> are PEM text or base64 of a PEM or DER file (<code>cert</code> may be left out when the key file holds it); <code>page</code> is zero-based and <code>rect</code> <code>[x0, y0, x1, y1]</code> for a new visible field. Replies with the document info, <code>signedField</code> and <code>notes</code>; 422 for an unusable key or certificate (<code>EncryptedKey</code>, <code>Pkcs12NotSupported</code>, <code>KeyDoesNotMatchCertificate</code>…), 409 for a field signed already, a version conflict or a document certified with no changes allowed, 502 when the time-stamping authority fails. The key and password are used for this request only, in memory cleared afterwards, and never logged. Bodies are limited to 4 MB</td></tr>
+            <tr><td><code>GET /api/docs/:id/signatures?online=1</code></td><td>signature fields and their verification, as <code>pdftools signatures --json</code> prints it (<a href="#signatures">Digital signatures</a>), after what it describes: <code>version</code>, <code>edited</code> (not the file as opened), <code>rewritten</code> (an edit rewrote the signed file, so its signatures no longer verify), <code>decrypted</code> (checked on the encrypted file as opened), <code>needs_password</code> (checking that file online needs its password) and <code>online</code>. Trust is checked against the system's root certificates and the <code>serve --trust</code> files, and revocation with the data in the document (at the current time when a signature states none); <code>online=1</code> also asks the CAs, as <code>--online</code> does: network requests from the server. For an encrypted file as opened, <code>POST</code> with <code>online=1</code> and JSON <code>{password}</code> checks it online (422 <code>DocumentPasswordRequired</code> without the password, 422 <code>IncorrectPassword</code>); the password is used for that request only</td></tr>
+            <tr><td><code>POST /api/docs/:id/sign</code></td><td>sign, as <code>pdftools sign</code> does, in a new revision (an undo step). JSON <code>{key, key_password?, cert, chain?, field?, page?, rect?, image?, name?, reason?, location?, contact?, tsa?, tsa_user?, tsa_password?, ltv?, version?}</code>: <code>key</code>, <code>cert</code> and <code>chain</code> are PEM text or base64 of a PEM, DER or PKCS#12 file (<code>cert</code> may be left out when the key file holds it); <code>page</code> is zero-based and <code>rect</code> <code>[x0, y0, x1, y1]</code> for a new visible field; <code>image</code> is the base64 of a PNG or JPEG it shows instead of the text. Replies with the document info, <code>signedField</code>, <code>notes</code> and <code>warnings</code> (a lock the new signature breaks); 422 for an unusable key, image or certificate (<code>KeyPasswordRequired</code>, <code>WrongKeyPassword</code>, <code>KeyFileDamaged</code>, <code>UnsupportedKeyEncryption</code>, <code>KeyTooExpensive</code>, <code>UnsupportedKey</code>, <code>MissingCertificate</code>, <code>InvalidImage</code>, <code>KeyDoesNotMatchCertificate</code>…), 409 for a field signed already, a version conflict or a document certified with no changes allowed, 502 when the time-stamping authority fails. The key and passwords are used for this request only, in memory cleared afterwards, and never logged. Bodies are limited to 8 MB</td></tr>
             <tr><td><code>GET /api/docs/:id/attachments/:i</code></td><td>the bytes of an embedded file</td></tr>
             <tr><td><code>POST /api/blobs?name=</code></td><td>upload an image or PDF for later ops; replies <code>{id, size, name}</code> (the 32 most recent uploads are kept)</td></tr>
             <tr><td><code>GET /docs</code></td><td>this page</td></tr>

@@ -73,8 +73,8 @@ const EDITOR = {
     rows: [
       ['Place an image', 'Image tool or More ▸ Insert image…; or paste one with {Ctrl+V} (on the page under the pointer, or in the middle of the current page); or drop an image file onto a page. PNG and JPEG files are embedded as they are; GIF, WebP, SVG and other formats the browser reads are converted to PNG. It stays a movable stamp annotation until flattened.'],
       ['Place a signature', 'Sign tool, or click a signature field with the Fill form tool. Signatures are image stamps as well.'],
-      ['Sign digitally', 'More ▸ Sign digitally…, or Sign… in the Signatures tab: signs an unsigned signature field, or a new invisible signature, with a certificate and private key, in a new revision. See Signing and checking signatures below.'],
-      ['Check signatures', 'The Signatures tab, shown when the document has signature fields: a verdict and its reasons for each signature, what it covers, revocation, LTV data and the certificate chain. Check online also asks the CAs about revocation.'],
+      ['Sign digitally', 'More ▸ Sign digitally…, or Sign… in the Signatures tab: signs an unsigned signature field, a new invisible signature or a new visible one whose box you draw on a page, with a private key (PEM, encrypted PEM or PKCS#12, and its password) and certificate, in a new revision. See Signing and checking signatures below.'],
+      ['Check signatures', 'The Signatures tab, shown when the document has signature fields: a verdict and its reasons for each signature, what it covers and what changed after it, a certification\'s permissions and field locks, revocation, LTV data and the certificate chain. Check online also asks the CAs about revocation.'],
       ['Flatten annotations', 'More menu: draws all annotations, images and signatures into the page content.'],
       ['Flatten form fields', 'More menu, or the Form tab: draws the fields into the page content and removes the form.'],
       ['Highlight fields', 'More menu, on until turned off: tints every form field outside the form tools, with a red edge on required ones. The choice is remembered.'],
