@@ -11,7 +11,7 @@ import { Panels } from './panels.js';
 import * as dialogs from './dialogs.js';
 import { $, $$, el, formatBytes, hydrateIcons, icon, isTyping, loadImage, pickFile, readFile, saveBlob, toast } from './util.js';
 import { themeButton } from './theme.js';
-import { formEvent } from './formevents.js';
+import { viewerEvent } from './viewerevents.js';
 import { installXfaEvents, printPdf, xfaRequests } from './xfaevents.js';
 import { XfaView } from './xfaview.js';
 
@@ -169,7 +169,7 @@ class App {
     if (!this.docId) return;
     if (this.info?.canUndo && !(await dialogs.confirmDialog('Close document', `Close "${this.info.name}"? Unsaved edits live only on this server session; download first to keep them.`, 'Close', true))) return;
     await this.opChain;
-    await formEvent('willClose', { id: this.docId });
+    await viewerEvent('willClose', { id: this.docId });
     // The server runs the form's docClose scripts; their messages come back.
     const closed = await api.close(this.docId).catch(() => null);
     if (closed?.notes?.length) toast(closed.notes.join('; '), 'info', 6000);
@@ -404,12 +404,12 @@ class App {
     if (!this.docId) return;
     await this.tools.commitPending?.();
     await this.opChain;
-    const { cancel } = await formEvent('willPrint', { id: this.docId });
+    const { cancel } = await viewerEvent('willPrint', { id: this.docId });
     if (cancel) return toast('The form cancelled printing', 'info');
     await this.opChain;
     const bytes = await api.printBytes(this.docId, this.info.version).catch((e) => this.error(e));
     if (bytes) await printPdf(bytes);
-    await formEvent('didPrint', { id: this.docId });
+    await viewerEvent('didPrint', { id: this.docId });
   }
 
   addAnnot(annot) {

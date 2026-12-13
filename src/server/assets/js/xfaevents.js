@@ -5,14 +5,14 @@
 
 import { api } from './api.js';
 import * as dialogs from './dialogs.js';
-import { onFormEvent } from './formevents.js';
+import { onViewerEvent } from './viewerevents.js';
 import { pickFile, saveBlob, toast } from './util.js';
 
 const XFA_EVENTS = { willPrint: 'prePrint', didPrint: 'postPrint', willSign: 'preSign', didSign: 'postSign' };
 
 /** Run XFA form events for `app`'s document. */
 export function installXfaEvents(app) {
-  onFormEvent(async (name) => {
+  onViewerEvent(async (name) => {
     const event = XFA_EVENTS[name];
     if (!event || !app.info?.xfa?.form_events?.includes(event)) return;
     const ok = await app.runOps([{ op: 'xfa_event', event }]);

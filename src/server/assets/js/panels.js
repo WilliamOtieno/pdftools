@@ -309,7 +309,7 @@ export class Panels {
     );
     if (xfa.dynamic && xv) {
       this.body.append(
-        el('div', { class: 'row' }, el('button', { type: 'button', class: 'btn', onclick: () => xv.setEnabled(!xv.enabled) }, xv.enabled ? 'Show the PDF pages' : 'Draw the form')),
+        el('div', { class: 'row-actions' }, el('button', { type: 'button', class: 'btn', onclick: () => xv.setEnabled(!xv.enabled) }, xv.enabled ? 'Show the PDF pages' : 'Draw the form')),
       );
     }
     this.body.append(el('h3', {}, `Fields (${xfa.fields.length + (xfa.more || 0)})`));
