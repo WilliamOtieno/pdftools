@@ -94,7 +94,9 @@ fn now(it: *Interp, _: *const Call) Err!Value {
 }
 
 fn parse(it: *Interp, c: *const Call) Err!Value {
-    return Value.num(parseDate(try it.toString(c.arg(0))));
+    const s = try it.toString(c.arg(0));
+    try it.chargeBytes(s.len);
+    return Value.num(parseDate(s));
 }
 
 fn fromParts(it: *Interp, args: []const Value) Err!f64 {
@@ -122,7 +124,10 @@ pub fn construct(it: *Interp, c: *const Call) Err!Value {
             t = x.object.data.date;
         } else {
             const p = try it.toPrimitive(x, .default);
-            t = if (p == .string) parseDate(p.string) else timeClip(try it.toNumber(p));
+            t = if (p == .string) blk: {
+                try it.chargeBytes(p.string.len);
+                break :blk parseDate(p.string);
+            } else timeClip(try it.toNumber(p));
         }
     } else t = try fromParts(it, c.args);
     const o = try newDate(it, t);

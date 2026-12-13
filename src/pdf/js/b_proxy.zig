@@ -137,7 +137,7 @@ fn sameFn(a: ?Value, b: ?*Object) bool {
 
 /// IsCompatiblePropertyDescriptor (ValidateAndApplyPropertyDescriptor
 /// without an object).
-fn compatible(extensible: bool, d: Desc, cur: ?Own) bool {
+fn compatible(it: *Interp, extensible: bool, d: Desc, cur: ?Own) Err!bool {
     const c = cur orelse return extensible;
     if (!c.attrs.configurable) {
         if (d.configurable == true) return false;
@@ -148,7 +148,7 @@ fn compatible(extensible: bool, d: Desc, cur: ?Own) bool {
             if (!sameFn(d.get, c.getter) or !sameFn(d.set, c.setter)) return false;
         } else if (!c.attrs.writable) {
             if (d.writable == true) return false;
-            if (d.value) |v| if (!I.sameValue(v, c.value)) return false;
+            if (d.value) |v| if (!try it.same(v, c.value)) return false;
         }
     }
     return true;
@@ -179,7 +179,7 @@ pub fn getOwn(it: *Interp, o: *Object, key: Key) Err!?Own {
         full.value = result.value;
         full.writable = result.attrs.writable;
     }
-    if (!compatible(extensible, full, target_desc)) return invariant(it, "getOwnPropertyDescriptor trap returned an incompatible descriptor");
+    if (!try compatible(it, extensible, full, target_desc)) return invariant(it, "getOwnPropertyDescriptor trap returned an incompatible descriptor");
     if (!result.attrs.configurable) {
         const td = target_desc orelse return invariant(it, "getOwnPropertyDescriptor trap reported a non-configurable property the target lacks");
         if (td.attrs.configurable) return invariant(it, "getOwnPropertyDescriptor trap reported a configurable property as non-configurable");
@@ -210,7 +210,7 @@ pub fn defineOwn(it: *Interp, o: *Object, key: Key, d: Desc, throw: bool) Err!bo
     const extensible = try it.isExtensible(p.target);
     const config_false = d.configurable == false;
     if (target_desc) |td| {
-        if (!compatible(extensible, d, td)) return invariant(it, "defineProperty trap accepted an incompatible descriptor");
+        if (!try compatible(it, extensible, d, td)) return invariant(it, "defineProperty trap accepted an incompatible descriptor");
         if (config_false and td.attrs.configurable) return invariant(it, "defineProperty trap made a configurable property non-configurable");
         if (!td.attrs.accessor and !td.attrs.configurable and td.attrs.writable and d.writable == false)
             return invariant(it, "defineProperty trap made a writable property non-writable");
@@ -237,7 +237,7 @@ pub fn get(it: *Interp, o: *Object, key: Key, receiver: Value) Err!Value {
     const t = (try trap(it, p.handler, "get")) orelse return it.getWith(p.target, key, receiver);
     const r = try it.call(t, .{ .object = p.handler }, &.{ .{ .object = p.target }, try it.keyValue(key), receiver });
     if (try it.getOwn(p.target, key)) |td| if (!td.attrs.configurable) {
-        if (!td.attrs.accessor and !td.attrs.writable and !I.sameValue(r, td.value))
+        if (!td.attrs.accessor and !td.attrs.writable and !try it.same(r, td.value))
             return invariant(it, "get trap reported another value for a non-writable, non-configurable property");
         if (td.attrs.accessor and td.getter == null and r != .undefined)
             return invariant(it, "get trap reported a value for a property without a getter");
@@ -250,7 +250,7 @@ pub fn set(it: *Interp, o: *Object, key: Key, v: Value, receiver: Value) Err!boo
     const t = (try trap(it, p.handler, "set")) orelse return it.setWith(p.target, key, v, receiver);
     if (!Interp.toBoolean(try it.call(t, .{ .object = p.handler }, &.{ .{ .object = p.target }, try it.keyValue(key), v, receiver }))) return false;
     if (try it.getOwn(p.target, key)) |td| if (!td.attrs.configurable) {
-        if (!td.attrs.accessor and !td.attrs.writable and !I.sameValue(v, td.value))
+        if (!td.attrs.accessor and !td.attrs.writable and !try it.same(v, td.value))
             return invariant(it, "set trap changed a non-writable, non-configurable property");
         if (td.attrs.accessor and td.setter == null)
             return invariant(it, "set trap set a property without a setter");
@@ -268,17 +268,24 @@ pub fn delete(it: *Interp, o: *Object, key: Key, throw: bool) Err!bool {
     return true;
 }
 
-fn keyEql(a: Key, b: Key) bool {
-    return switch (a) {
-        .idx => |i| b == .idx and b.idx == i,
-        .str => |s| b == .str and std.mem.eql(u8, s, b.str),
-    };
-}
-
-fn indexOfKey(keys: []const Key, k: Key) ?usize {
-    for (keys, 0..) |x, i| if (keyEql(x, k)) return i;
-    return null;
-}
+/// Keys by content (the trap's keys are checked against the target's
+/// with a set: a scan for each would take time in proportion to the
+/// square of their number).
+const KeyCtx = struct {
+    pub fn hash(_: KeyCtx, k: Key) u64 {
+        return switch (k) {
+            .idx => |i| std.hash.Wyhash.hash(1, std.mem.asBytes(&i)),
+            .str => |s| std.hash.Wyhash.hash(2, s),
+        };
+    }
+    pub fn eql(_: KeyCtx, a: Key, b: Key) bool {
+        return switch (a) {
+            .idx => |i| b == .idx and b.idx == i,
+            .str => |s| b == .str and std.mem.eql(u8, s, b.str),
+        };
+    }
+};
+const KeySet = std.HashMapUnmanaged(Key, void, KeyCtx, std.hash_map.default_max_load_percentage);
 
 /// [[OwnPropertyKeys]]: all keys (strings then symbols as the trap gave
 /// them); `only_enumerable` and `symbols` filter them as ownKeysOf does.
@@ -304,12 +311,15 @@ fn ownKeysAll(it: *Interp, o: *Object) Err![]Key {
     const n = try it.lengthOf(r.object);
     if (n > it.budget.limits.max_array) return it.throwError(.range_error, "too many keys", .{});
     var keys: std.ArrayList(Key) = .empty;
+    // The keys not yet matched with the target's.
+    var unchecked: KeySet = .empty;
     for (0..n) |i| {
         try it.step(1);
         const v = try it.get(r.object, .{ .idx = @intCast(i) });
         if (v != .string and v != .symbol) return invariant(it, "ownKeys trap returned a key that is neither a string nor a symbol");
         const k = try it.toKey(v);
-        if (indexOfKey(keys.items, k) != null) return invariant(it, "ownKeys trap returned a key twice");
+        const gop = try unchecked.getOrPut(it.a, k);
+        if (gop.found_existing) return invariant(it, "ownKeys trap returned a key twice");
         try keys.append(it.a, k);
     }
     const extensible = try it.isExtensible(p.target);
@@ -322,20 +332,16 @@ fn ownKeysAll(it: *Interp, o: *Object) Err![]Key {
         if (d != null and !d.?.attrs.configurable) try nonconfig.append(it.a, k) else try config.append(it.a, k);
     }
     if (extensible and nonconfig.items.len == 0) return keys.items;
-    var unchecked = try it.a.dupe(Key, keys.items);
-    var left = unchecked.len;
     for (nonconfig.items) |k| {
-        const i = indexOfKey(unchecked[0..left], k) orelse return invariant(it, "ownKeys trap left out a non-configurable key");
-        unchecked[i] = unchecked[left - 1];
-        left -= 1;
+        try it.chargeKey(k);
+        if (!unchecked.remove(k)) return invariant(it, "ownKeys trap left out a non-configurable key");
     }
     if (extensible) return keys.items;
     for (config.items) |k| {
-        const i = indexOfKey(unchecked[0..left], k) orelse return invariant(it, "ownKeys trap left out a key of a non-extensible target");
-        unchecked[i] = unchecked[left - 1];
-        left -= 1;
+        try it.chargeKey(k);
+        if (!unchecked.remove(k)) return invariant(it, "ownKeys trap left out a key of a non-extensible target");
     }
-    if (left > 0) return invariant(it, "ownKeys trap added a key to a non-extensible target");
+    if (unchecked.count() > 0) return invariant(it, "ownKeys trap added a key to a non-extensible target");
     return keys.items;
 }
 

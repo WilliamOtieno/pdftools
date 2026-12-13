@@ -452,10 +452,10 @@ fn symSearch(it: *Interp, c: *const Call) Err!Value {
     const rx = try thisObject(it, c);
     var in: Input = .{ .s = try it.toString(c.arg(0)) };
     const previous = try it.get(rx, last_index);
-    if (!I.sameValue(previous, Value.num(0))) try it.put(rx, last_index, Value.num(0), true);
+    if (!try it.same(previous, Value.num(0))) try it.put(rx, last_index, Value.num(0), true);
     const r = try regExpExec(it, rx, &in);
     const current = try it.get(rx, last_index);
-    if (!I.sameValue(current, previous)) try it.put(rx, last_index, previous, true);
+    if (!try it.same(current, previous)) try it.put(rx, last_index, previous, true);
     if (r == .null) return Value.num(-1);
     return it.get(r.object, .{ .str = "index" });
 }
@@ -693,8 +693,8 @@ fn symSplit(it: *Interp, c: *const Call) Err!Value {
 pub fn replaceString(it: *Interp, s: []const u8, needle: []const u8, repl: Value) Err!Value {
     const functional = repl.isCallable();
     const repl_str = if (functional) "" else try it.toString(repl);
-    const at = std.mem.indexOf(u8, s, needle) orelse return Value.str(s);
-    try it.step(s.len / 64 + 1);
+    try it.step((s.len + needle.len) / 64 + 1);
+    const at = ustr.find(s, needle, 0) orelse return Value.str(s);
     const position = ustr.length(s[0..at]);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(it.a, s[0..at]);
@@ -731,13 +731,17 @@ pub fn splitString(it: *Interp, s: []const u8, sep: Value, limit: Value) Err!Val
     }
     if (s.len == 0) return .{ .object = try it.newArray(&.{Value.str(s)}) };
     var i: usize = 0;
-    while (std.mem.indexOfPos(u8, s, i, r)) |j| {
-        try it.step(1);
+    // Linear in all: each search reads from the last match on.
+    const finder: ustr.Finder = .init(r);
+    try it.step(r.len / 64);
+    while (finder.next(s, i)) |j| {
+        try it.step(1 + (j - i + r.len) / 64);
         try out.append(it.a, Value.str(s[i..j]));
         try checkLength(it, out.items.len);
         if (out.items.len == lim) return .{ .object = try it.newArray(out.items) };
         i = j + r.len;
     }
+    try it.step((s.len - i) / 64);
     try out.append(it.a, Value.str(s[i..]));
     return .{ .object = try it.newArray(out.items) };
 }

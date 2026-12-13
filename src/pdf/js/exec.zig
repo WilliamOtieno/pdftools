@@ -163,6 +163,9 @@ pub fn callScriptIn(it: *Interp, fo: *Object, f: *const ast.Func, parent: *Env, 
         it.home = fo.data.func.script.home;
         it.in_fn = true;
     }
+    // The bindings made below: a call takes steps in proportion to them
+    // (a function may declare thousands of names and return at once).
+    try chargeNames(it, f.param_names.len + f.vars.len + f.funcs.len + f.lex.len, .{ f.param_names, f.vars, f.lex });
     const env = try it.a.create(Env);
     env.* = .{ .parent = parent };
     const with_args = needsArguments(f);
@@ -284,16 +287,23 @@ fn makeArguments(it: *Interp, fo: *Object, f: *const ast.Func, env: *Env, args: 
     if (mapped and args.len > 0) {
         map = try it.a.alloc(?u32, args.len);
         @memset(map, null);
-        var i = @min(f.param_names.len, args.len);
+        // A later parameter of the same name takes the binding: the
+        // names after each, in a set when there are many (a scan of them
+        // for each would take time in proportion to the square of their
+        // number).
+        const names = f.param_names;
+        const many = names.len > 8;
+        var later: std.StringHashMapUnmanaged(void) = .empty;
+        const n = @min(names.len, args.len);
+        if (many) for (names[n..]) |m| try later.put(it.a, m, {});
+        var i = n;
         while (i > 0) {
             i -= 1;
-            const name = f.param_names[i];
-            // A later parameter of the same name takes the binding.
-            var later = false;
-            for (f.param_names[i + 1 ..]) |m| if (std.mem.eql(u8, m, name)) {
-                later = true;
-            };
-            if (!later) map[i] = env.find(name);
+            const name = names[i];
+            const shadowed = if (many) (try later.getOrPut(it.a, name)).found_existing else for (names[i + 1 ..]) |m| {
+                if (std.mem.eql(u8, m, name)) break true;
+            } else false;
+            if (!shadowed) map[i] = env.find(name);
         }
     }
     o.data = .{ .arguments = .{ .env = env, .map = map } };
@@ -807,7 +817,20 @@ fn execList(it: *Interp, env: *Env, body: []const *Stmt) Err!?Value {
     return v;
 }
 
+/// Steps for making `n` bindings: their names (in `lists`, slices of
+/// names or of ast.LexName) are compared with those made before them
+/// (a few bindings) or hashed (many: Env.index).
+fn chargeNames(it: *Interp, n: usize, lists: anytype) Err!void {
+    var bytes: usize = 0;
+    inline for (lists) |list| for (list) |x| {
+        bytes += if (@TypeOf(x) == ast.LexName) x.name.len else x.len;
+    };
+    const cost = if (n <= 8) n * bytes / 1024 else n / 8 + bytes / 64;
+    if (cost > 0) try it.step(cost);
+}
+
 fn blockEnv(it: *Interp, env: *Env, sc: *const ast.Scope) Err!*Env {
+    try chargeNames(it, sc.names.len + sc.funcs.len, .{sc.names});
     const e = try it.a.create(Env);
     e.* = .{ .parent = env };
     try e.binds.ensureTotalCapacityPrecise(it.a, sc.names.len + sc.funcs.len);
@@ -1023,6 +1046,7 @@ fn copyEnv(it: *Interp, e: *Env) Err!*Env {
     const n = try it.a.create(Env);
     n.* = .{ .parent = e.parent };
     n.binds = .fromOwnedSlice(try it.a.dupe(Binding, e.binds.items));
+    try n.reindex(it.a);
     return n;
 }
 
@@ -1459,7 +1483,7 @@ fn execSwitch(it: *Interp, env: *Env, sw: anytype, s: *const Stmt) Err!?Value {
                 .i = ci,
                 .j = if (default) |x| x + 1 else 0,
             });
-            if (I.strictEquals(d, tv)) {
+            if (try it.strictEq(d, tv)) {
                 start = ci;
                 break;
             }
@@ -1501,7 +1525,13 @@ fn unscopable(it: *Interp, o: *Object, name: []const u8) Err!bool {
 
 pub fn resolve(it: *Interp, env: *Env, name: []const u8) Err!Ref {
     var e: ?*Env = env;
+    // Each environment asked hashes or compares the name; scopes nest a
+    // few hundred deep at most.
+    const cost = name.len / 64;
+    var n: usize = 0;
     while (e) |x| : (e = x.parent) {
+        n += 1;
+        if (n % 16 == 0 or cost > 0) try it.step(cost + @intFromBool(n % 16 == 0));
         if (x.obj) |o| {
             if (try it.hasProperty(o, Key.of(name))) {
                 if (!x.with or !try unscopable(it, o, name)) return .{ .object = .{ .obj = o, .with = x.with } };
@@ -2481,8 +2511,8 @@ pub fn binary(it: *Interp, op: ast.BinOp, l: Value, r: Value) Err!Value {
         },
         .eq => return Value.bool_(try looseEquals(it, l, r)),
         .ne => return Value.bool_(!try looseEquals(it, l, r)),
-        .seq => return Value.bool_(I.strictEquals(l, r)),
-        .sne => return Value.bool_(!I.strictEquals(l, r)),
+        .seq => return Value.bool_(try it.strictEq(l, r)),
+        .sne => return Value.bool_(!try it.strictEq(l, r)),
         .in_ => {
             if (r != .object) return it.throwError(.type_error, "cannot use 'in' to search in a non-object", .{});
             return Value.bool_(try it.hasProperty(r.object, try it.toKey(l)));
@@ -2513,7 +2543,7 @@ fn compare(it: *Interp, x: Value, y: Value, left_first: bool) Err!?bool {
         py = try it.toPrimitive(y, .number);
         px = try it.toPrimitive(x, .number);
     }
-    if (px == .string and py == .string) return std.mem.order(u8, px.string, py.string) == .lt;
+    if (px == .string and py == .string) return (try it.orderStr(px.string, py.string)) == .lt;
     const nx = try it.toNumber(px);
     const ny = try it.toNumber(py);
     if (std.math.isNan(nx) or std.math.isNan(ny)) return null;
@@ -2521,10 +2551,10 @@ fn compare(it: *Interp, x: Value, y: Value, left_first: bool) Err!?bool {
 }
 
 pub fn looseEquals(it: *Interp, x: Value, y: Value) Err!bool {
-    if (@as(std.meta.Tag(Value), x) == @as(std.meta.Tag(Value), y)) return I.strictEquals(x, y);
+    if (@as(std.meta.Tag(Value), x) == @as(std.meta.Tag(Value), y)) return it.strictEq(x, y);
     if ((x == .undefined or x == .null) and (y == .undefined or y == .null)) return true;
-    if (x == .number and y == .string) return x.number == num.stringToNumber(y.string);
-    if (x == .string and y == .number) return num.stringToNumber(x.string) == y.number;
+    if (x == .number and y == .string) return x.number == try it.toNumber(y);
+    if (x == .string and y == .number) return try it.toNumber(x) == y.number;
     if (x == .boolean) return looseEquals(it, Value.num(if (x.boolean) 1 else 0), y);
     if (y == .boolean) return looseEquals(it, x, Value.num(if (y.boolean) 1 else 0));
     if ((x == .string or x == .number or x == .symbol) and y == .object) return looseEquals(it, x, try it.toPrimitive(y, .default));

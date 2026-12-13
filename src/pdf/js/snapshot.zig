@@ -501,17 +501,85 @@ const Copier = struct {
 /// the tree, the function itself first. The same code parsed again
 /// gives the same order, so a place found by its number is the same
 /// place. The functions inside are not walked (they are their own).
+///
+/// The walk keeps the nodes still to visit on a list of its own, not on
+/// the native stack: a tree may be deeper than the stack is (the parser
+/// builds `a.b.b.b...` and `1+1+1...` in loops, whatever their length).
 const GenNodes = struct {
     nodes: std.ArrayList(usize) = .empty,
     ids: std.AutoHashMapUnmanaged(usize, u32) = .empty,
 
     const Error = error{OutOfMemory};
 
+    /// A node still to visit: one of the syntax tree's node types, or a
+    /// statement list (a place too: exec.zig's execList).
+    const Kind = enum { expr, stmt, pattern, scope, template, class, regex, list };
+    const Item = struct { kind: Kind, p: usize, len: usize = 0 };
+
+    fn kindOf(comptime C: type) ?Kind {
+        return switch (C) {
+            ast.Expr => .expr,
+            ast.Stmt => .stmt,
+            ast.Pattern => .pattern,
+            ast.Scope => .scope,
+            ast.Template => .template,
+            ast.Class => .class,
+            ast.RegexLit => .regex,
+            else => null,
+        };
+    }
+
     fn of(a: Allocator, f: *const ast.Func) Error!GenNodes {
         var w: GenNodes = .{};
         _ = try w.add(a, @intFromPtr(f));
-        try w.walk(a, ast.Func, f.*);
+        var stack: std.ArrayList(Item) = .empty;
+        defer stack.deinit(a);
+        var kids: std.ArrayList(Item) = .empty;
+        defer kids.deinit(a);
+        try children(a, ast.Func, f.*, &kids);
+        try push(a, &stack, kids.items);
+        while (stack.pop()) |item| {
+            kids.clearRetainingCapacity();
+            switch (item.kind) {
+                .list => {
+                    // Numbered, and its statements visited, every time it
+                    // is met (as a recursive walk does).
+                    _ = try w.add(a, item.p);
+                    const list: [*]const *ast.Stmt = @ptrFromInt(item.p);
+                    for (list[0..item.len]) |st| try kids.append(a, .{ .kind = .stmt, .p = @intFromPtr(st) });
+                },
+                // A regular expression literal's compiled form is no node.
+                .regex => {
+                    _ = try w.add(a, item.p);
+                    continue;
+                },
+                inline else => |k| {
+                    if (!try w.add(a, item.p)) continue;
+                    const C = switch (k) {
+                        .expr => ast.Expr,
+                        .stmt => ast.Stmt,
+                        .pattern => ast.Pattern,
+                        .scope => ast.Scope,
+                        .template => ast.Template,
+                        .class => ast.Class,
+                        else => unreachable,
+                    };
+                    const x: *const C = @ptrFromInt(item.p);
+                    try children(a, C, x.*, &kids);
+                },
+            }
+            try push(a, &stack, kids.items);
+        }
         return w;
+    }
+
+    /// Onto the stack so that the first child is visited first.
+    fn push(a: Allocator, stack: *std.ArrayList(Item), kids: []const Item) Error!void {
+        var i = kids.len;
+        while (i > 0) {
+            i -= 1;
+            try stack.append(a, kids[i]);
+        }
     }
 
     fn at(w: *const GenNodes, p: *const anyopaque) ?u32 {
@@ -531,30 +599,26 @@ const GenNodes = struct {
         return true;
     }
 
-    fn isNode(comptime C: type) bool {
-        return C == ast.Expr or C == ast.Stmt or C == ast.Pattern or C == ast.Scope or C == ast.Template or
-            C == ast.Class or C == ast.RegexLit;
-    }
-
-    fn walk(w: *GenNodes, a: Allocator, comptime T: type, x: T) Error!void {
+    /// The nodes and statement lists in `x` (a node's contents), in
+    /// order. The recursion here is through the parts of one node only
+    /// (bounded by the types), never into another node.
+    fn children(a: Allocator, comptime T: type, x: T, out: *std.ArrayList(Item)) Error!void {
         switch (@typeInfo(T)) {
             .pointer => |p| switch (p.size) {
-                .one => if (comptime isNode(p.child)) {
-                    if (!try w.add(a, @intFromPtr(x))) return;
-                    // A regular expression literal's compiled form is no node.
-                    if (p.child != ast.RegexLit) try w.walk(a, p.child, x.*);
+                .one => if (comptime kindOf(p.child)) |k| {
+                    try out.append(a, .{ .kind = k, .p = @intFromPtr(x) });
                 },
                 .slice => if (p.child != u8) {
-                    // A statement list is a place too (exec.zig's execList).
-                    if ((p.child == *ast.Stmt or p.child == *const ast.Stmt) and x.len > 0) _ = try w.add(a, @intFromPtr(x.ptr));
-                    for (x) |e| try w.walk(a, p.child, e);
+                    if (p.child == *ast.Stmt or p.child == *const ast.Stmt) {
+                        if (x.len > 0) try out.append(a, .{ .kind = .list, .p = @intFromPtr(x.ptr), .len = x.len });
+                    } else for (x) |e| try children(a, p.child, e, out);
                 },
                 else => {},
             },
-            .optional => |o| if (x) |v| try w.walk(a, o.child, v),
-            .@"struct" => |st| inline for (st.field_names, st.field_types) |name, F| try w.walk(a, F, @field(x, name)),
+            .optional => |o| if (x) |v| try children(a, o.child, v, out),
+            .@"struct" => |st| inline for (st.field_names, st.field_types) |name, F| try children(a, F, @field(x, name), out),
             .@"union" => |u| if (u.tag_type != null) switch (x) {
-                inline else => |v| try w.walk(a, @TypeOf(v), v),
+                inline else => |v| try children(a, @TypeOf(v), v, out),
             },
             else => {},
         }
@@ -1659,6 +1723,7 @@ const Restorer = struct {
                 .dead = sb.dead,
             });
         }
+        try e.reindex(a);
     }
 
     /// The function `ord` of the code `k` of the save, in this context

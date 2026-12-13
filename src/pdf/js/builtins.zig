@@ -367,7 +367,9 @@ fn gEval(it: *Interp, c: *const Call) Err!Value {
 }
 
 fn gParseInt(it: *Interp, c: *const Call) Err!Value {
-    const s0 = ustr.trim(try it.toString(c.arg(0)), true, false);
+    const text = try it.toString(c.arg(0));
+    try it.chargeBytes(text.len);
+    const s0 = ustr.trim(text, true, false);
     var s = s0;
     var neg = false;
     if (s.len > 0 and (s[0] == '+' or s[0] == '-')) {
@@ -407,7 +409,9 @@ fn gParseInt(it: *Interp, c: *const Call) Err!Value {
 }
 
 fn gParseFloat(it: *Interp, c: *const Call) Err!Value {
-    const s = ustr.trim(try it.toString(c.arg(0)), true, false);
+    const text = try it.toString(c.arg(0));
+    try it.chargeBytes(text.len);
+    const s = ustr.trim(text, true, false);
     const n = num.decimalPrefix(s);
     if (n == 0) return Value.num(std.math.nan(f64));
     return Value.num(num.parseDecimalText(s[0..n]));
@@ -649,8 +653,8 @@ fn objAssign(it: *Interp, c: *const Call) Err!Value {
     return .{ .object = to };
 }
 
-fn objIs(_: *Interp, c: *const Call) Err!Value {
-    return Value.bool_(I.sameValue(c.arg(0), c.arg(1)));
+fn objIs(it: *Interp, c: *const Call) Err!Value {
+    return Value.bool_(try it.same(c.arg(0), c.arg(1)));
 }
 
 fn objSetPrototypeOf(it: *Interp, c: *const Call) Err!Value {
@@ -936,7 +940,10 @@ fn fnToString(it: *Interp, c: *const Call) Err!Value {
     const f = try thisFunction(it, c);
     if (f.data == .proxy) return Value.str("function () { [native code] }");
     switch (f.data.func) {
-        .script => |s| return Value.str(try ustr.fromUtf8(it.a, s.f.src)),
+        .script => |s| {
+            try it.chargeBytes(s.f.src.len);
+            return Value.str(try ustr.fromUtf8(it.a, s.f.src));
+        },
         .native => |n| return Value.str(try std.fmt.allocPrint(it.a, "function {s}() {{ [native code] }}", .{n.name})),
         .host => |h| return Value.str(try std.fmt.allocPrint(it.a, "function {s}() {{ [native code] }}", .{try ustr.fromUtf8(it.a, h.name)})),
         .bound => return Value.str("function () { [native code] }"),
