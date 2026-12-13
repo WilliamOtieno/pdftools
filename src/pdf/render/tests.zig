@@ -343,6 +343,64 @@ test "JPXDecode: the JP2 file's ICC profile is applied" {
     try testing.expect(sums[1] > sums[0] + sums[0] / 10);
 }
 
+test "JPXDecode: JPX opacity boxes, compositing layers and cross-references" {
+    const gpa = testing.allocator;
+    const key = try readJpxFixture("key.jpx");
+    defer gpa.free(key);
+    const layer = try readJpxFixture("layer.jpx");
+    defer gpa.free(layer);
+    const cref = try readJpxFixture("cref.jpx");
+    defer gpa.free(cref);
+    const im1 = try jpxObject("/Width 17/Height 13/SMaskInData 1", key);
+    defer gpa.free(im1);
+    const im2 = try jpxObject("/Width 17/Height 13/SMaskInData 1", layer);
+    defer gpa.free(im2);
+    const im3 = try jpxObject("/Width 17/Height 13", cref);
+    defer gpa.free(im3);
+    var r = try renderPdf(.{
+        .media = "[0 0 204 52]",
+        .content = "0 1 0 rg 0 0 204 52 re f q 68 0 0 52 0 0 cm /Im1 Do Q q 68 0 0 52 68 0 cm /Im2 Do Q q 68 0 0 52 136 0 cm /Im3 Do Q",
+        .resources = "<</XObject<</Im1 5 0 R/Im2 6 0 R/Im3 7 0 R>>>>",
+    }, &.{ im1, im2, im3 }, .{});
+    defer r.deinit();
+    try testing.expectEqual(0, r.warnings);
+    // Four pixels a sample. The chroma key makes sample (0, 0) clear and
+    // leaves (3, 0), which is dark.
+    try expectColor(.{ 0, 255, 0 }, r.px(1, 1), 8);
+    try testing.expect(r.px(14, 2)[1] < 100);
+    // The layer's opacity channel clears (0, 0); its palette (from the
+    // second codestream's header) makes index 0 blue.
+    try expectColor(.{ 0, 255, 0 }, r.px(69, 1), 8);
+    try expectColor(blue, r.px(74, 2), 40);
+    // The palette and the ICC profile come from fragments elsewhere in the
+    // file: index 0 is blue there too.
+    try expectColor(blue, r.px(137, 1), 40);
+}
+
+test "JPXDecode: Part 2 codestreams and JPX colour spaces" {
+    const gpa = testing.allocator;
+    const files = [_][]const u8{ "p2_mct.j2k", "p2_many.j2k", "p2_deep38.j2k", "ycck.jpx", "lab.jpx", "esrgb.jpx" };
+    var objs: [files.len][]u8 = undefined;
+    var n: usize = 0;
+    defer for (objs[0..n]) |o| gpa.free(o);
+    for (files) |f| {
+        const data = try readJpxFixture(f);
+        defer gpa.free(data);
+        objs[n] = try jpxObject("/Width 9/Height 7", data);
+        n += 1;
+    }
+    var r = try renderPdf(.{
+        .media = "[0 0 120 20]",
+        .content = "1 0 0 rg 0 0 120 20 re f q 20 0 0 20 0 0 cm /Im1 Do Q q 20 0 0 20 20 0 cm /Im2 Do Q q 20 0 0 20 40 0 cm /Im3 Do Q " ++
+            "q 20 0 0 20 60 0 cm /Im4 Do Q q 20 0 0 20 80 0 cm /Im5 Do Q q 20 0 0 20 100 0 cm /Im6 Do Q",
+        .resources = "<</XObject<</Im1 5 0 R/Im2 6 0 R/Im3 7 0 R/Im4 8 0 R/Im5 9 0 R/Im6 10 0 R>>>>",
+    }, &.{ objs[0], objs[1], objs[2], objs[3], objs[4], objs[5] }, .{});
+    defer r.deinit();
+    try testing.expectEqual(0, r.warnings);
+    // Every image is drawn over the red background.
+    for (0..6) |i| try testing.expect(!std.mem.eql(u8, &r.px(20 * i + 10, 10), &red));
+}
+
 test "axial shading" {
     var r = try renderPdf(.{
         .content = "/S sh",

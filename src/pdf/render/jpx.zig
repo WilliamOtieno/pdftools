@@ -105,8 +105,11 @@ pub const Image = struct {
     data: []u8,
     space: Space = .unknown,
     /// The ICC profile of a colour specification box (space == .icc),
-    /// pointing into the input bytes.
+    /// pointing into the input bytes, or into `owned` when the profile was
+    /// put together from fragments.
     icc: ?[]const u8 = null,
+    /// Memory of the image's own (freed by deinit).
+    owned: ?[]u8 = null,
     /// Resolution levels dropped (Options): the image is about 2^reduced
     /// times smaller than its full size.
     reduced: u5 = 0,
@@ -117,6 +120,7 @@ pub const Image = struct {
 
     pub fn deinit(img: *Image, gpa: Allocator) void {
         gpa.free(img.data);
+        if (img.owned) |o| gpa.free(o);
         img.* = undefined;
     }
 };
@@ -157,7 +161,20 @@ pub fn decode(gpa: Allocator, bytes: []const u8, opts: Options) Error!Image {
     try d.readTileParts();
     try d.setup();
     try d.decodeTiles();
-    return assemble(gpa, &d, &file.jp2);
+    var img = try assemble(gpa, &d, &file.jp2);
+    if (img.icc) |icc| {
+        // A profile from a cross-reference lives in the arena.
+        const inside = @intFromPtr(icc.ptr) >= @intFromPtr(bytes.ptr) and @intFromPtr(icc.ptr + icc.len) <= @intFromPtr(bytes.ptr + bytes.len);
+        if (!inside) {
+            const copy = gpa.dupe(u8, icc) catch |err| {
+                img.deinit(gpa);
+                return err;
+            };
+            img.owned = copy;
+            img.icc = copy;
+        }
+    }
+    return img;
 }
 
 /// Divides the colour channels by the opacity (for Alpha.premultiplied).
@@ -216,7 +233,7 @@ fn floorLog2(x: u32) u32 {
     return std.math.log2_int(u32, x);
 }
 
-// JP2 boxes
+// JP2 and JPX boxes
 
 const box_jp2h = 0x6A703268;
 const box_jp2c = 0x6A703263;
@@ -224,6 +241,18 @@ const box_colr = 0x636F6C72;
 const box_pclr = 0x70636C72;
 const box_cmap = 0x636D6170;
 const box_cdef = 0x63646566;
+// JPX (Part 2 Annex M)
+const box_jpch = 0x6A706368;
+const box_jplh = 0x6A706C68;
+const box_cgrp = 0x63677270;
+const box_opct = 0x6F706374;
+const box_creg = 0x63726567;
+const box_ftbl = 0x6674626C;
+const box_flst = 0x666C7374;
+const box_cref = 0x63726566;
+
+/// Boxes looked at per superbox and at the top level of a file.
+const max_boxes = 4096;
 
 const Box = struct { typ: u32, body: []const u8 };
 
@@ -260,15 +289,78 @@ const Palette = struct {
 const Cmap = struct { comp: u16, palette: bool, column: u8 };
 const Cdef = struct { channel: u16, typ: u16, assoc: u16 };
 
-/// What the JP2 header says about the codestream's components.
-const Jp2 = struct {
-    /// colr METH: 0 when there is no usable colour specification.
-    method: u8 = 0,
+/// A colour specification box (JP2 I.5.3.3, JPX M.11.7.2).
+const Colour = struct {
+    /// 1 enumerated, 2 restricted ICC, 3 any ICC, 5 parameterized.
+    method: u8,
+    /// Precedence: the supported specification with the highest wins.
+    prec: i8 = 0,
     enumcs: u32 = 0,
-    icc: ?[]const u8 = null,
+    /// Enumerated parameters (CIELab ranges, offsets and illuminant).
+    ep: []const u8 = &.{},
+    icc: []const u8 = &.{},
+    /// Parameterized colourspace (ITU-T H.273 code points): colour
+    /// primaries and transfer characteristics (taken as sRGB's), matrix
+    /// coefficients and the full range flag.
+    matrix: u16 = 0,
+    full_range: bool = false,
+};
+
+fn parseColour(b: []const u8) ?Colour {
+    if (b.len < 4) return null;
+    var c: Colour = .{ .method = b[0], .prec = @bitCast(b[1]) };
+    switch (b[0]) {
+        1 => {
+            if (b.len < 7) return null;
+            c.enumcs = be32(b, 3);
+            c.ep = b[7..];
+        },
+        2, 3 => c.icc = b[3..],
+        5 => {
+            if (b.len < 10) return null;
+            c.matrix = be16(b, 7);
+            c.full_range = b[9] & 0x80 != 0;
+        },
+        else => return null,
+    }
+    return if (colourSupported(c)) c else null;
+}
+
+/// Colour specifications assemble can map to a Space: the JPX baseline
+/// ones but CIEJab and e-sYCC, and the other enumerated spaces with a
+/// fixed definition.
+fn colourSupported(c: Colour) bool {
+    return switch (c.method) {
+        1 => switch (c.enumcs) {
+            0, 1, 3, 4, 9, 11, 12, 13, 14, 15, 16, 17, 18, 20, 21, 22, 23 => true,
+            else => false,
+        },
+        2, 3 => true,
+        5 => switch (c.matrix) {
+            0, 1, 2, 4, 5, 6, 7, 9, 10 => true,
+            else => false,
+        },
+        else => false,
+    };
+}
+
+/// Opacity box (M.11.7.6).
+const Opacity = struct {
+    /// 0 the last channel is opacity, 1 premultiplied opacity, 2 a chroma
+    /// key makes samples of one colour transparent.
+    typ: u8,
+    /// Chroma key values, each padded to whole bytes.
+    key: []const u8 = &.{},
+    nch: u8 = 0,
+};
+
+/// What the file says about the codestream's components.
+const Jp2 = struct {
+    colour: ?Colour = null,
     palette: ?Palette = null,
     cmap: ?[]const Cmap = null,
     cdef: ?[]const Cdef = null,
+    opacity: ?Opacity = null,
 };
 
 const File = struct {
@@ -276,75 +368,195 @@ const File = struct {
     jp2: Jp2 = .{},
 };
 
-fn parseFile(arena: Allocator, bytes: []const u8) Error!File {
-    if (bytes.len >= 4 and be32(bytes, 0) == 0xFF4FFF51) return .{ .codestream = bytes };
-    var file: File = .{ .codestream = &.{} };
-    var found = false;
-    var have_header = false;
+/// The boxes of a header superbox (jp2h, jpch, jplh) that matter, each the
+/// first of its kind; colour specifications in file order.
+const Header = struct {
+    colours: std.ArrayList(Colour) = .empty,
+    pclr: ?[]const u8 = null,
+    cmap: ?[]const u8 = null,
+    cdef: ?[]const u8 = null,
+    opct: ?[]const u8 = null,
+    creg: ?[]const u8 = null,
+};
+
+/// Reads a header superbox; Cross-Reference boxes (M.11.4) stand for the
+/// box their fragments put together, and a Colour Group box (M.11.7.1)
+/// holds the layer's colour specifications. `budget`: bytes fragments may
+/// still be copied into.
+fn readHeader(arena: Allocator, file: []const u8, body: []const u8, h: *Header, budget: *u64) Allocator.Error!void {
     var pos: usize = 0;
-    while (nextBox(bytes, &pos)) |box| {
-        switch (box.typ) {
-            box_jp2h => if (!have_header) {
-                have_header = true;
-                try parseJp2Header(arena, box.body, &file.jp2);
+    var n: usize = 0;
+    while (nextBox(body, &pos)) |box| : (n += 1) {
+        if (n >= max_boxes) break;
+        var typ = box.typ;
+        var b = box.body;
+        if (typ == box_cref) {
+            if (b.len < 4) continue;
+            typ = be32(b, 0);
+            const wanted = switch (typ) {
+                box_colr, box_cgrp => h.colours.items.len < max_boxes,
+                box_pclr => h.pclr == null,
+                box_cmap => h.cmap == null,
+                box_cdef => h.cdef == null,
+                box_opct => h.opct == null,
+                box_creg => h.creg == null,
+                else => false,
+            };
+            if (!wanted) continue;
+            var p: usize = 4;
+            const fl = nextBox(b, &p) orelse continue;
+            if (fl.typ != box_flst) continue;
+            b = (try fragments(arena, file, fl.body, budget)) orelse continue;
+        }
+        switch (typ) {
+            box_colr => if (h.colours.items.len < max_boxes) if (parseColour(b)) |c| try h.colours.append(arena, c),
+            box_cgrp => {
+                var q: usize = 0;
+                while (nextBox(b, &q)) |cb| {
+                    if (h.colours.items.len >= max_boxes) break;
+                    if (cb.typ == box_colr) if (parseColour(cb.body)) |c| try h.colours.append(arena, c);
+                }
             },
-            box_jp2c => if (!found) {
-                found = true;
-                file.codestream = box.body;
+            box_pclr => if (h.pclr == null) {
+                h.pclr = b;
+            },
+            box_cmap => if (h.cmap == null) {
+                h.cmap = b;
+            },
+            box_cdef => if (h.cdef == null) {
+                h.cdef = b;
+            },
+            box_opct => if (h.opct == null) {
+                h.opct = b;
+            },
+            box_creg => if (h.creg == null) {
+                h.creg = b;
             },
             else => {},
         }
-        if (found and have_header) break;
     }
-    if (!found or file.codestream.len < 4 or be32(file.codestream, 0) != 0xFF4FFF51) {
+}
+
+/// The data a Fragment List box (M.11.3.1) puts together from this file;
+/// null when a fragment lies in another file or outside this one, or when
+/// copying the fragments would exceed `budget`.
+fn fragments(arena: Allocator, file: []const u8, flst: []const u8, budget: *u64) Allocator.Error!?[]const u8 {
+    if (flst.len < 2) return null;
+    const nf: usize = be16(flst, 0);
+    if (nf == 0 or flst.len < 2 + nf * 14) return null;
+    const size: u64 = file.len;
+    var total: u64 = 0;
+    for (0..nf) |i| {
+        const e = flst[2 + 14 * i ..][0..14];
+        const off = be64(e, 0);
+        const len: u64 = be32(e, 8);
+        if (be16(e, 12) != 0 or off > size or len > size - off) return null;
+        total += len;
+        if (total > size) return null;
+    }
+    if (nf == 1) {
+        const off: usize = @intCast(be64(flst, 2));
+        return file[off..][0..be32(flst, 10)];
+    }
+    if (total > budget.*) return null;
+    budget.* -= total;
+    const out = try arena.alloc(u8, @intCast(total));
+    var at: usize = 0;
+    for (0..nf) |i| {
+        const e = flst[2 + 14 * i ..][0..14];
+        const off: usize = @intCast(be64(e, 0));
+        const len: usize = be32(e, 8);
+        @memcpy(out[at..][0..len], file[off..][0..len]);
+        at += len;
+    }
+    return out;
+}
+
+/// A raw codestream, or a JP2 or JPX file: the first compositing layer
+/// (M.9.2.2) with its codestream (contiguous or fragmented) and the header
+/// boxes that apply to it, those of the Codestream Header and Compositing
+/// Layer Header boxes overriding the JP2 Header box's.
+fn parseFile(arena: Allocator, bytes: []const u8) Error!File {
+    if (bytes.len >= 4 and be32(bytes, 0) == 0xFF4FFF51) return .{ .codestream = bytes };
+    var file: File = .{ .codestream = &.{} };
+    // Fragments copied together: twice the file at most.
+    var budget: u64 = 2 * @as(u64, bytes.len);
+    var global: Header = .{};
+    var have_jp2h = false;
+    var cs_headers: std.ArrayList([]const u8) = .empty;
+    var layer: ?[]const u8 = null;
+    var streams: std.ArrayList(Box) = .empty;
+    var pos: usize = 0;
+    var n: usize = 0;
+    while (nextBox(bytes, &pos)) |box| : (n += 1) {
+        if (n >= max_boxes) break;
+        switch (box.typ) {
+            box_jp2h => if (!have_jp2h) {
+                have_jp2h = true;
+                try readHeader(arena, bytes, box.body, &global, &budget);
+            },
+            box_jpch => try cs_headers.append(arena, box.body),
+            box_jplh => if (layer == null) {
+                layer = box.body;
+            },
+            box_jp2c, box_ftbl => try streams.append(arena, box),
+            else => {},
+        }
+    }
+
+    // The layer's codestream: the first one its registration box names.
+    var lh: Header = .{};
+    if (layer) |l| try readHeader(arena, bytes, l, &lh, &budget);
+    var index: usize = 0;
+    if (lh.creg) |c| if (c.len >= 6) {
+        index = be16(c, 4);
+    };
+    if (index < streams.items.len) {
+        const s = streams.items[index];
+        if (s.typ == box_jp2c) {
+            file.codestream = s.body;
+        } else {
+            var p: usize = 0;
+            if (nextBox(s.body, &p)) |fl| if (fl.typ == box_flst) {
+                file.codestream = (try fragments(arena, bytes, fl.body, &budget)) orelse &.{};
+            };
+        }
+    }
+    var ch: Header = .{};
+    if (index < cs_headers.items.len) try readHeader(arena, bytes, cs_headers.items[index], &ch, &budget);
+
+    // The supported colour specification of highest precedence, the first
+    // of them on a tie (JP2 files leave the precedence at 0).
+    const colours = if (lh.colours.items.len > 0) lh.colours.items else global.colours.items;
+    for (colours) |c| {
+        if (file.jp2.colour == null or c.prec > file.jp2.colour.?.prec) file.jp2.colour = c;
+    }
+    if (ch.pclr orelse global.pclr) |b| file.jp2.palette = try parsePalette(arena, b);
+    if (ch.cmap orelse global.cmap) |b| if (b.len >= 4) {
+        const m = try arena.alloc(Cmap, b.len / 4);
+        for (m, 0..) |*e, i| e.* = .{ .comp = be16(b, 4 * i), .palette = b[4 * i + 2] == 1, .column = b[4 * i + 3] };
+        file.jp2.cmap = m;
+    };
+    if (lh.opct) |b| {
+        // An Opacity box replaces any channel definitions.
+        if (b.len >= 1 and b[0] <= 2) {
+            file.jp2.opacity = .{ .typ = b[0] };
+            if (b[0] == 2 and b.len >= 2) file.jp2.opacity.?.nch = b[1];
+            if (b[0] == 2) file.jp2.opacity.?.key = b[@min(b.len, 2)..];
+        }
+    } else if (lh.cdef orelse global.cdef) |b| if (b.len >= 2) {
+        const c = try arena.alloc(Cdef, @min(be16(b, 0), (b.len - 2) / 6));
+        for (c, 0..) |*e, i| e.* = .{ .channel = be16(b, 2 + 6 * i), .typ = be16(b, 4 + 6 * i), .assoc = be16(b, 6 + 6 * i) };
+        file.jp2.cdef = c;
+    };
+
+    const cs = file.codestream;
+    if (cs.len < 4 or be32(cs, 0) != 0xFF4FFF51) {
         // Not a JP2 file (or a damaged one): look for the codestream itself.
         const i = std.mem.indexOf(u8, bytes, "\xFF\x4F\xFF\x51") orelse return error.InvalidJpx;
         file.codestream = bytes[i..];
     }
     return file;
-}
-
-fn parseJp2Header(arena: Allocator, body: []const u8, jp2: *Jp2) Allocator.Error!void {
-    var pos: usize = 0;
-    var have_colr = false;
-    while (nextBox(body, &pos)) |box| {
-        const b = box.body;
-        switch (box.typ) {
-            box_colr => if (!have_colr and b.len >= 3) {
-                // Only the first specification counts (JP2); JPX readers
-                // may pick another one, which this one does not.
-                switch (b[0]) {
-                    1 => if (b.len >= 7) {
-                        jp2.method = 1;
-                        jp2.enumcs = be32(b, 3);
-                        have_colr = true;
-                    },
-                    2, 3 => {
-                        jp2.method = b[0];
-                        jp2.icc = b[3..];
-                        have_colr = true;
-                    },
-                    else => {},
-                }
-            },
-            box_pclr => if (jp2.palette == null) {
-                jp2.palette = try parsePalette(arena, b);
-            },
-            box_cmap => if (jp2.cmap == null and b.len >= 4) {
-                const n = b.len / 4;
-                const m = try arena.alloc(Cmap, n);
-                for (m, 0..) |*e, i| e.* = .{ .comp = be16(b, 4 * i), .palette = b[4 * i + 2] == 1, .column = b[4 * i + 3] };
-                jp2.cmap = m;
-            },
-            box_cdef => if (jp2.cdef == null and b.len >= 2) {
-                const n = @min(be16(b, 0), (b.len - 2) / 6);
-                const c = try arena.alloc(Cdef, n);
-                for (c, 0..) |*e, i| e.* = .{ .channel = be16(b, 2 + 6 * i), .typ = be16(b, 4 + 6 * i), .assoc = be16(b, 6 + 6 * i) };
-                jp2.cdef = c;
-            },
-            else => {},
-        }
-    }
 }
 
 fn parsePalette(arena: Allocator, b: []const u8) Allocator.Error!?Palette {
@@ -4571,8 +4783,17 @@ const Source = struct {
     comp: usize,
     /// Palette column values, already unsigned and at most 16 bits.
     lut: ?[]const u32 = null,
+    /// Precision of the values (at most 16), and of the channel itself.
     prec: u8,
+    full: u8,
+    signed: bool,
 };
+
+/// How assemble turns the colour channels into those of its Space.
+const Conv = enum { none, sycc, invert, cmy, ycc, ycck, photo, lab, romm, esrgb };
+
+/// YCbCr to RGB: the luma weights of red and blue and the range.
+const YccParams = struct { kr: f64 = 0.299, kb: f64 = 0.114, full: bool = true };
 
 fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
     const size = d.reducedSize(d.reduce);
@@ -4597,22 +4818,33 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
                     if (pal.signed[e.column]) raw ^= @as(u64, 1) << @intCast(bits - 1);
                     v.* = @intCast(if (bits > 16) raw >> @intCast(bits - 16) else raw);
                 }
-                try srcs.append(a, .{ .comp = e.comp, .lut = lut, .prec = @min(bits, 16) });
+                try srcs.append(a, .{ .comp = e.comp, .lut = lut, .prec = @min(bits, 16), .full = bits, .signed = pal.signed[e.column] });
             } else {
-                try srcs.append(a, .{ .comp = e.comp, .prec = @min(outs[e.comp].depth.prec, 16) });
+                const dep = outs[e.comp].depth;
+                try srcs.append(a, .{ .comp = e.comp, .prec = @min(dep.prec, 16), .full = dep.prec, .signed = dep.signed });
             }
         }
     }
     if (srcs.items.len == 0) {
-        for (outs, 0..) |o, i| try srcs.append(a, .{ .comp = i, .prec = @min(o.depth.prec, 16) });
+        for (outs, 0..) |o, i| try srcs.append(a, .{ .comp = i, .prec = @min(o.depth.prec, 16), .full = o.depth.prec, .signed = o.depth.signed });
     }
     const nsrc = srcs.items.len;
+    const src = srcs.items;
 
-    // Channel definitions: colour channels by association, and opacity.
+    // Channel definitions or an opacity box: colour channels by
+    // association, and opacity, straight, premultiplied or keyed.
     var sel: std.ArrayList(usize) = .empty;
     var alpha: Alpha = .none;
     var alpha_src: usize = 0;
-    if (jp2.cdef) |cdef| {
+    var key: ?[]const u32 = null;
+    if (jp2.opacity) |o| {
+        if (o.typ < 2 and nsrc >= 2) {
+            alpha = if (o.typ == 1) .premultiplied else .straight;
+            alpha_src = nsrc - 1;
+        } else if (o.typ == 2 and o.nch == nsrc) {
+            key = try chromaKey(a, o.key, src);
+        }
+    } else if (jp2.cdef) |cdef| {
         for (1..nsrc + 1) |assoc| {
             for (cdef) |e| {
                 if (e.typ == 0 and e.assoc == assoc and e.channel < nsrc) {
@@ -4638,26 +4870,102 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
     const ncolor = sel.items.len;
     if (ncolor == 0 or ncolor > max_components) return error.InvalidJpx;
     if (alpha != .none) try sel.append(a, alpha_src);
-    const nout = sel.items.len;
+    if (key != null) alpha = .straight;
     const ch = sel.items;
-    const src = srcs.items;
+    const nsel = ch.len;
+    const nout = nsel + @intFromBool(key != null);
 
+    // The colour space, and the conversion that gets there.
     var space: Space = .unknown;
-    var sycc = false;
-    switch (jp2.method) {
-        1 => switch (jp2.enumcs) {
-            12 => space = .cmyk,
+    var conv: Conv = .none;
+    var ycc: YccParams = .{};
+    var lab: Lab = .{};
+    if (jp2.colour) |c| switch (c.method) {
+        1 => switch (c.enumcs) {
             16 => space = .srgb,
-            17 => space = .gray,
-            18 => if (ncolor >= 3) {
-                space = .srgb;
-                sycc = true;
+            15, 17 => space = .gray,
+            0 => {
+                space = .gray;
+                conv = .invert;
             },
-            else => {},
+            12 => space = .cmyk,
+            13 => if (ncolor >= 4) {
+                space = .cmyk;
+                conv = .ycck;
+            },
+            else => if (ncolor >= 3) {
+                space = .srgb;
+                switch (c.enumcs) {
+                    18 => conv = .sycc,
+                    11 => conv = .cmy,
+                    // YCbCr(2): BT.601 at full range; YCbCr(1) and (3) and
+                    // YPbPr(1250/50) its video range; YPbPr(1125/60) BT.709.
+                    3 => conv = .ycc,
+                    1, 4, 23 => {
+                        conv = .ycc;
+                        ycc.full = false;
+                    },
+                    22 => {
+                        conv = .ycc;
+                        ycc = .{ .kr = 0.2126, .kb = 0.0722, .full = false };
+                    },
+                    9 => conv = .photo,
+                    14 => {
+                        conv = .lab;
+                        lab = Lab.init(c.ep, .{ src[ch[0]].full, src[ch[1]].full, src[ch[2]].full }, .{ src[ch[0]].prec, src[ch[1]].prec, src[ch[2]].prec });
+                    },
+                    20 => conv = .esrgb,
+                    21 => {
+                        conv = .romm;
+                        lab = Lab.init(&.{}, .{ 8, 8, 8 }, .{ 8, 8, 8 });
+                    },
+                    else => space = .unknown,
+                }
+            },
         },
         2, 3 => space = .icc,
+        5 => if (ncolor >= 3) {
+            space = .srgb;
+            ycc.full = c.full_range;
+            switch (c.matrix) {
+                0, 2 => if (!c.full_range) {
+                    conv = .ycc;
+                    ycc = .{ .kr = 0, .kb = 0, .full = false };
+                },
+                1 => {
+                    conv = .ycc;
+                    ycc.kr = 0.2126;
+                    ycc.kb = 0.0722;
+                },
+                4 => {
+                    conv = .ycc;
+                    ycc.kr = 0.30;
+                    ycc.kb = 0.11;
+                },
+                7 => {
+                    conv = .ycc;
+                    ycc.kr = 0.212;
+                    ycc.kb = 0.087;
+                },
+                9, 10 => {
+                    conv = .ycc;
+                    ycc.kr = 0.2627;
+                    ycc.kb = 0.0593;
+                },
+                else => conv = .ycc,
+            }
+        } else if (ncolor == 1) {
+            space = .gray;
+        },
         else => {},
-    }
+    };
+    // Channels the conversion writes, at the precision of the first.
+    const nconv: usize = switch (conv) {
+        .none => 0,
+        .invert => 1,
+        .ycck => 4,
+        else => 3,
+    };
 
     var bits: u8 = 1;
     for (ch) |si| bits = @max(bits, src[si].prec);
@@ -4670,7 +4978,7 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
     // Nearest component sample for every output column, per channel.
     const x0r = ceilShr(d.siz.x0, d.reduce);
     const y0r = ceilShr(d.siz.y0, d.reduce);
-    const xmaps = try a.alloc([]u32, nout);
+    const xmaps = try a.alloc([]u32, nsel);
     for (xmaps, ch) |*m, si| {
         const c = src[si].comp;
         const dx = outs[c].dx;
@@ -4681,9 +4989,11 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
             v.* = @intCast(std.math.clamp(@as(i64, @intCast(cx)) - @as(i64, @intCast(cx0)), 0, d.plane_w[c] - 1));
         }
     }
+    var precs: [4]u8 = .{ 8, 8, 8, 8 };
+    for (0..@min(nconv, nsel)) |o| precs[o] = src[ch[o]].prec;
     const row = try a.alloc(u32, @as(usize, width) * nout);
     for (0..height) |y| {
-        for (0..nout) |o| {
+        for (0..nsel) |o| {
             const s = src[ch[o]];
             const c = s.comp;
             const dy = outs[c].dy;
@@ -4697,14 +5007,25 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
                 for (0..width) |x| row[x * nout + o] = prow[xm[x]];
             }
         }
-        if (sycc) yccToRgb(row, nout, src[ch[0]].prec, src[ch[1]].prec, src[ch[2]].prec);
+        if (key) |k| {
+            var i: usize = 0;
+            while (i < row.len) : (i += nout) {
+                const px = row[i..][0..nsel];
+                row[i + nsel] = if (std.mem.eql(u32, px, k)) 0 else out_max;
+            }
+        }
+        switch (conv) {
+            .none => {},
+            .sycc => yccToRgb(row, nout, precs[0], precs[1], precs[2]),
+            else => convertRow(conv, ycc, &lab, row, nout, precs),
+        }
         const out = data[y * width * nout * @as(usize, if (wide) 2 else 1) ..];
         for (0..nout) |o| {
-            const p = if (sycc and o < 3) src[ch[0]].prec else src[ch[o]].prec;
+            const p = if (o >= nsel) bits else if (o < nconv) precs[0] else src[ch[o]].prec;
             const in_max: u32 = (@as(u32, 1) << @intCast(p)) - 1;
             var x: usize = o;
             while (x < row.len) : (x += nout) {
-                var v = row[x];
+                var v = @min(row[x], in_max);
                 if (in_max != out_max) v = @intCast((@as(u64, v) * out_max + in_max / 2) / in_max);
                 if (wide) {
                     out[2 * x] = @intCast(v >> 8);
@@ -4721,9 +5042,220 @@ fn assemble(gpa: Allocator, d: *Decoder, jp2: *const Jp2) Error!Image {
         .bits = @intCast(bits),
         .data = data,
         .space = space,
-        .icc = if (space == .icc) jp2.icc else null,
+        .icc = if (space == .icc) jp2.colour.?.icc else null,
         .reduced = d.reduce,
     };
+}
+
+/// The chroma key of an Opacity box as the unsigned values of the
+/// channels: each value is padded to whole bytes, signed ones with the
+/// sign bit (M.11.7.6); null when the box is short.
+fn chromaKey(a: Allocator, b: []const u8, src: []const Source) Allocator.Error!?[]const u32 {
+    const out = try a.alloc(u32, src.len);
+    var pos: usize = 0;
+    for (src, out) |s, *o| {
+        const n: usize = (@as(usize, s.full) + 7) / 8;
+        if (b.len - pos < n) return null;
+        var raw: u64 = 0;
+        for (b[pos..][0..n]) |byte| raw = raw << 8 | byte;
+        pos += n;
+        const p: u6 = @intCast(s.full);
+        raw &= (@as(u64, 1) << p) - 1;
+        if (s.signed) raw ^= @as(u64, 1) << (p - 1);
+        if (p > 16) raw = if (s.lut != null) raw >> (p - 16) else @min((raw + (@as(u64, 1) << (p - 17))) >> (p - 16), 0xFFFF);
+        o.* = @intCast(raw);
+    }
+    return out;
+}
+
+/// CIELab (M.11.7.4.1) and ROMM-RGB to sRGB: the ranges and offsets of
+/// the code values, and the matrix from XYZ under the illuminant to linear
+/// sRGB (Bradford adaptation to D65).
+const Lab = struct {
+    range: [3]f64 = .{ 100, 170, 200 },
+    offset: [3]f64 = .{ 0, 0, 0 },
+    white: [3]f64 = d50,
+    /// From the stored values (at most 16 bits) to code values, and the
+    /// largest code value, per channel.
+    scale: [3]f64 = .{ 1, 1, 1 },
+    code_max: [3]f64 = .{ 255, 255, 255 },
+    to_srgb: [3][3]f64 = undefined,
+
+    const d50: [3]f64 = .{ 0.9642, 1.0, 0.8249 };
+    const d65: [3]f64 = .{ 0.95047, 1.0, 1.08883 };
+
+    /// `full`: the depths of the L, a and b channels; `stored`: those of
+    /// their values in the planes.
+    fn init(ep: []const u8, full: [3]u8, stored: [3]u8) Lab {
+        var l: Lab = .{};
+        for (0..3) |i| {
+            l.scale[i] = std.math.ldexp(@as(f64, 1), @as(i32, full[i]) - stored[i]);
+            l.code_max[i] = std.math.ldexp(@as(f64, 1), full[i]) - 1;
+        }
+        const fa: f64 = std.math.ldexp(@as(f64, 1), @as(i32, full[1]) - 1);
+        const fb: f64 = std.math.ldexp(@as(f64, 1), @as(i32, full[2]) - 2) + std.math.ldexp(@as(f64, 1), @as(i32, full[2]) - 3);
+        l.offset = .{ 0, fa, fb };
+        if (ep.len >= 24) {
+            for (0..3) |i| {
+                const r: f64 = @floatFromInt(be32(ep, 8 * i));
+                if (r > 0) l.range[i] = r;
+                l.offset[i] = @floatFromInt(be32(ep, 8 * i + 4));
+            }
+        }
+        if (ep.len >= 28) l.white = switch (be32(ep, 24)) {
+            0x00443635 => d65,
+            0x00443735 => .{ 0.94972, 1.0, 1.22638 },
+            0x00005341 => .{ 1.09850, 1.0, 0.35585 },
+            0x00005343 => .{ 0.98074, 1.0, 1.18232 },
+            0x00004632 => .{ 0.99186, 1.0, 0.67393 },
+            0x00004637 => .{ 0.95041, 1.0, 1.08747 },
+            0x00463131 => .{ 1.00962, 1.0, 0.64350 },
+            else => d50,
+        };
+        // Bradford cone responses of the source and D65 whites.
+        const m: [3][3]f64 = .{ .{ 0.8951, 0.2664, -0.1614 }, .{ -0.7502, 1.7135, 0.0367 }, .{ 0.0389, -0.0685, 1.0296 } };
+        const mi: [3][3]f64 = .{ .{ 0.9869929, -0.1470543, 0.1599627 }, .{ 0.4323053, 0.5183603, 0.0492912 }, .{ -0.0085287, 0.0400428, 0.9684867 } };
+        const srgb: [3][3]f64 = .{ .{ 3.2404542, -1.5371385, -0.4985314 }, .{ -0.9692660, 1.8760108, 0.0415560 }, .{ 0.0556434, -0.2040259, 1.0572252 } };
+        const cs = mul(m, l.white);
+        const cd = mul(m, d65);
+        var adapt: [3][3]f64 = undefined;
+        for (0..3) |i| for (0..3) |j| {
+            var sum: f64 = 0;
+            for (0..3) |k| sum += mi[i][k] * (cd[k] / cs[k]) * m[k][j];
+            adapt[i][j] = sum;
+        };
+        for (0..3) |i| for (0..3) |j| {
+            var sum: f64 = 0;
+            for (0..3) |k| sum += srgb[i][k] * adapt[k][j];
+            l.to_srgb[i][j] = sum;
+        };
+        return l;
+    }
+
+    fn mul(m: [3][3]f64, v: [3]f64) [3]f64 {
+        var out: [3]f64 = undefined;
+        for (0..3) |i| out[i] = m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2];
+        return out;
+    }
+
+    /// Linear XYZ under the illuminant to gamma-encoded sRGB.
+    fn rgb(l: *const Lab, xyz: [3]f64) [3]f64 {
+        var out = mul(l.to_srgb, xyz);
+        for (&out) |*c| {
+            const v = std.math.clamp(c.*, 0, 1);
+            c.* = if (v <= 0.0031308) 12.92 * v else 1.055 * std.math.pow(f64, v, 1.0 / 2.4) - 0.055;
+        }
+        return out;
+    }
+};
+
+/// The conversions of Conv but sYCC, for the first channels of a row
+/// whose precisions are `precs`; results at the first one's precision.
+fn convertRow(conv: Conv, ycc: YccParams, lab: *const Lab, row: []u32, n: usize, precs: [4]u8) void {
+    var max: [4]f64 = undefined;
+    for (&max, precs) |*m, p| m.* = std.math.ldexp(@as(f64, 1), p) - 1;
+    const out_max = max[0];
+    var i: usize = 0;
+    while (i + n <= row.len) : (i += n) {
+        var v: [4]f64 = undefined;
+        const k = switch (conv) {
+            .invert => @as(usize, 1),
+            .ycck => 4,
+            else => 3,
+        };
+        for (0..k) |c| v[c] = @floatFromInt(row[i + c]);
+        var o: [4]f64 = .{ 0, 0, 0, 0 };
+        switch (conv) {
+            .invert => o[0] = 1 - v[0] / max[0],
+            .cmy => for (0..3) |c| {
+                o[c] = 1 - v[c] / max[c];
+            },
+            .ycc, .ycck => {
+                var y: f64 = undefined;
+                var cb: f64 = undefined;
+                var cr: f64 = undefined;
+                if (ycc.full) {
+                    y = v[0] / max[0];
+                    cb = (v[1] - (max[1] + 1) / 2) / max[1];
+                    cr = (v[2] - (max[2] + 1) / 2) / max[2];
+                } else {
+                    // Video range: black at 16, white at 235, chroma 16-240
+                    // (scaled to the depth).
+                    const s0 = (max[0] + 1) / 256;
+                    y = (v[0] - 16 * s0) / (219 * s0);
+                    if (ycc.kr == 0 and ycc.kb == 0) {
+                        // RGB at video range.
+                        for (0..3) |c| o[c] = (v[c] - 16 * (max[c] + 1) / 256) / (219 * (max[c] + 1) / 256);
+                        writeConv(row[i..], o, 3, out_max);
+                        continue;
+                    }
+                    cb = (v[1] - (max[1] + 1) / 2) / (224 * (max[1] + 1) / 256);
+                    cr = (v[2] - (max[2] + 1) / 2) / (224 * (max[2] + 1) / 256);
+                }
+                const r = y + 2 * (1 - ycc.kr) * cr;
+                const b = y + 2 * (1 - ycc.kb) * cb;
+                const g = (y - ycc.kr * r - ycc.kb * b) / (1 - ycc.kr - ycc.kb);
+                o = .{ r, g, b, 0 };
+                if (conv == .ycck) {
+                    o = .{ 1 - r, 1 - g, 1 - b, v[3] / max[3] };
+                }
+            },
+            .photo => {
+                // Kodak PhotoYCC, in 8-bit code values.
+                const y8 = v[0] * 255 / max[0];
+                const c1 = v[1] * 255 / max[1] - 156;
+                const c2 = v[2] * 255 / max[2] - 137;
+                const l = 1.3584 * y8;
+                const c1s = 2.2179 * c1;
+                const c2s = 1.8215 * c2;
+                o = .{ (l + c2s) / 255, (l - 0.194 * c1s - 0.509 * c2s) / 255, (l + c1s) / 255, 0 };
+            },
+            .lab => {
+                var e: [3]f64 = undefined;
+                for (0..3) |c| {
+                    // Code values in the channel's own depth.
+                    e[c] = (v[c] * lab.scale[c] - lab.offset[c]) * lab.range[c] / lab.code_max[c];
+                }
+                const fy = (e[0] + 16) / 116;
+                const f: [3]f64 = .{ fy + e[1] / 500, fy, fy - e[2] / 200 };
+                var xyz: [3]f64 = undefined;
+                for (0..3) |c| {
+                    const t = f[c];
+                    xyz[c] = lab.white[c] * (if (t > 6.0 / 29.0) t * t * t else 3 * (6.0 / 29.0) * (6.0 / 29.0) * (t - 4.0 / 29.0));
+                }
+                const rgb = lab.rgb(xyz);
+                o = .{ rgb[0], rgb[1], rgb[2], 0 };
+            },
+            .romm => {
+                // ROMM-RGB (ISO 22028-2): gamma 1.8 with a linear toe.
+                var lin: [3]f64 = undefined;
+                for (0..3) |c| {
+                    const e = v[c] / max[c];
+                    lin[c] = if (e < 16.0 / 512.0) e / 16 else std.math.pow(f64, e, 1.8);
+                }
+                const romm: [3][3]f64 = .{ .{ 0.7976749, 0.1351917, 0.0313534 }, .{ 0.2880402, 0.7118741, 0.0000857 }, .{ 0, 0, 0.8252100 } };
+                const rgb = lab.rgb(Lab.mul(romm, lin));
+                o = .{ rgb[0], rgb[1], rgb[2], 0 };
+            },
+            .esrgb => for (0..3) |c| {
+                // e-sRGB (PIMA 7667): 255·2^(n-9)·R' + 3·2^(n-3) at n ≥ 10 bits.
+                const nb: i32 = precs[c];
+                o[c] = if (nb >= 10)
+                    (v[c] - 3 * std.math.ldexp(@as(f64, 1), nb - 3)) / (255 * std.math.ldexp(@as(f64, 1), nb - 9))
+                else
+                    v[c] / max[c];
+            },
+            .none, .sycc => {},
+        }
+        writeConv(row[i..], o, k, out_max);
+    }
+}
+
+fn writeConv(px: []u32, o: [4]f64, k: usize, max: f64) void {
+    for (0..k) |c| {
+        const v = std.math.clamp(if (std.math.isNan(o[c])) 0 else o[c], 0, 1);
+        px[c] = @intFromFloat(@round(v * max));
+    }
 }
 
 /// sYCC to sRGB in place for the first three channels of a row, the way
@@ -4886,6 +5418,26 @@ test "JP2 colour specifications, palettes and channel definitions" {
         .{ .file = "abgr.jp2", .space = .srgb, .color = 3, .alpha = .straight },
         .{ .file = "palette.jp2", .space = .srgb, .color = 3 },
         .{ .file = "palette12.jp2", .space = .gray, .color = 1 },
+        // JPX: an ICC profile outranking sRGB (and two unsupported
+        // specifications) by precedence; the first compositing layer's
+        // colour group, palette and opacity; a chroma key; an ICC profile
+        // and a palette put together from cross-referenced fragments.
+        .{ .file = "frag.jpx", .space = .icc, .color = 3 },
+        .{ .file = "layer.jpx", .space = .srgb, .color = 3, .alpha = .straight },
+        .{ .file = "key.jpx", .space = .srgb, .color = 3, .alpha = .straight },
+        .{ .file = "cref.jpx", .space = .icc, .color = 3 },
+        .{ .file = "bilevel.jpx", .space = .gray, .color = 1 },
+        .{ .file = "ycck.jpx", .space = .cmyk, .color = 4 },
+        .{ .file = "cmy.jpx", .space = .srgb, .color = 3 },
+        .{ .file = "ycc601.jpx", .space = .srgb, .color = 3 },
+        .{ .file = "ycc601v.jpx", .space = .srgb, .color = 3 },
+        .{ .file = "ypbpr709.jpx", .space = .srgb, .color = 3 },
+        .{ .file = "cicp709.jpx", .space = .srgb, .color = 3 },
+        .{ .file = "photoycc.jpx", .space = .srgb, .color = 3 },
+        .{ .file = "lab.jpx", .space = .srgb, .color = 3 },
+        .{ .file = "lab_ep.jpx", .space = .srgb, .color = 3 },
+        .{ .file = "romm.jpx", .space = .srgb, .color = 3 },
+        .{ .file = "esrgb.jpx", .space = .srgb, .color = 3 },
     };
     for (cases) |c| {
         const bytes = try readFixture(dir, c.file);
@@ -4913,6 +5465,67 @@ test "JP2 colour specifications, palettes and channel definitions" {
     for (0..img.height) |y| for (0..img.width) |x| {
         try testing.expectEqual((x * 3 / 4 + y / 2) % 40, img.data[y * img.width + x]);
     };
+}
+
+test "JPX fragment lists: assembly, other files and the copy budget" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const file = "0123456789abcdef";
+    var flst: [2 + 3 * 14]u8 = undefined;
+    std.mem.writeInt(u16, flst[0..2], 3, .big);
+    const frags = [3][3]u32{ .{ 10, 3, 0 }, .{ 0, 2, 0 }, .{ 15, 1, 0 } };
+    for (frags, 0..) |f, i| {
+        const e = flst[2 + 14 * i ..][0..14];
+        std.mem.writeInt(u64, e[0..8], f[0], .big);
+        std.mem.writeInt(u32, e[8..12], f[1], .big);
+        std.mem.writeInt(u16, e[12..14], @intCast(f[2]), .big);
+    }
+    var budget: u64 = 100;
+    try testing.expectEqualStrings("abc01f", (try fragments(arena, file, &flst, &budget)).?);
+    try testing.expectEqual(94, budget);
+    // Over budget: nothing is copied.
+    budget = 5;
+    try testing.expectEqual(null, try fragments(arena, file, &flst, &budget));
+    try testing.expectEqual(5, budget);
+    // A fragment in another file (data reference 1), and one past the end.
+    budget = 100;
+    std.mem.writeInt(u16, flst[2 + 14 + 12 ..][0..2], 1, .big);
+    try testing.expectEqual(null, try fragments(arena, file, &flst, &budget));
+    std.mem.writeInt(u16, flst[2 + 14 + 12 ..][0..2], 0, .big);
+    std.mem.writeInt(u32, flst[2 + 28 + 8 ..][0..4], 2, .big);
+    try testing.expectEqual(null, try fragments(arena, file, &flst, &budget));
+    // A single fragment is a slice of the file.
+    std.mem.writeInt(u16, flst[0..2], 1, .big);
+    const one = (try fragments(arena, file, &flst, &budget)).?;
+    try testing.expectEqual(@intFromPtr(file.ptr) + 10, @intFromPtr(one.ptr));
+}
+
+test "JPX colour specifications: precedence and what is supported" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Method, precedence, approximation, then the method's data.
+    const enum_srgb = "\x01\x00\x01\x00\x00\x00\x10";
+    try testing.expectEqual(16, parseColour(enum_srgb).?.enumcs);
+    try testing.expectEqual(null, parseColour("\x01\x00\x01\x00\x00\x00\x13")); // CIEJab
+    try testing.expectEqual(null, parseColour("\x01\x00\x01\x00\x00\x00\x18")); // e-sYCC
+    try testing.expectEqual(null, parseColour("\x04\x00\x01" ++ &@as([16]u8, @splat(0)))); // vendor
+    try testing.expectEqual(null, parseColour("\x05\x00\x01\x00\x01\x00\x0D\x00\x03\x80")); // YCgCo
+    const cicp = parseColour("\x05\x00\x01\x00\x01\x00\x0D\x00\x01\x80").?;
+    try testing.expectEqual(1, cicp.matrix);
+    try testing.expect(cicp.full_range);
+    try testing.expectEqual(-2, parseColour("\x02\xFE\x01profile").?.prec);
+
+    // The highest precedence wins, the first on a tie (grey at 1, CIEJab
+    // at 5, sRGB at 3, CMYK at 3).
+    const colr = "\x00\x00\x00\x0Fcolr";
+    const hdr = colr ++ "\x01\x01\x01\x00\x00\x00\x11" ++ colr ++ "\x01\x05\x01\x00\x00\x00\x13" ++
+        colr ++ "\x01\x03\x01\x00\x00\x00\x10" ++ colr ++ "\x01\x03\x01\x00\x00\x00\x0C";
+    const file = "\x00\x00\x00\x44jp2h" ++ hdr ++ "\x00\x00\x00\x10jp2c\xFF\x4F\xFF\x51\x00\x00\x00\x00";
+    const f = try parseFile(arena, file);
+    try testing.expectEqual(16, f.jp2.colour.?.enumcs);
+    try testing.expectEqual(3, f.jp2.colour.?.prec);
 }
 
 test "unpremultiply" {
@@ -5368,7 +5981,7 @@ test "truncated files decode what is there" {
     const gpa = testing.allocator;
     var dir = try openFixtureDir();
     defer dir.close(testing.io);
-    for ([_][]const u8{ "rev53.j2k", "irr97.j2k", "tiles.j2k", "ppm.j2k", "tp_order.j2k", "styles.j2k", "rgba.jp2", "palette.jp2", "sub420.j2k", "ht_tiles.j2k", "ht_sets.j2k", "ht_mixed.j2k" }) |name| {
+    for ([_][]const u8{ "rev53.j2k", "irr97.j2k", "tiles.j2k", "ppm.j2k", "tp_order.j2k", "styles.j2k", "rgba.jp2", "palette.jp2", "sub420.j2k", "ht_tiles.j2k", "ht_sets.j2k", "ht_mixed.j2k", "p2_atk.j2k", "p2_tsso.j2k", "p2_mct.j2k", "p2_wmct.j2k", "frag.jpx", "key.jpx" }) |name| {
         const bytes = try readFixture(dir, name);
         defer gpa.free(bytes);
         const cs = std.mem.indexOf(u8, bytes, "\xFF\x4F\xFF\x51").?;
@@ -5376,17 +5989,20 @@ test "truncated files decode what is there" {
         const want = try decode(gpa, bytes, .{});
         var full = want;
         defer full.deinit(gpa);
+        // Part 2 main header segments (CBD, MCO, NLT) change the channels.
+        const main_end = if (std.mem.startsWith(u8, name, "p2_")) std.mem.indexOf(u8, bytes, "\xFF\x90").? else 0;
         var cut: usize = 0;
         while (cut <= bytes.len) : (cut += if (cut < siz_end + 64) 1 else 7) {
             if (decode(gpa, bytes[0..cut], .{})) |img| {
                 var i = img;
                 defer i.deinit(gpa);
+                errdefer std.debug.print("{s} cut at {d}\n", .{ name, cut });
                 try testing.expectEqual(full.width, i.width);
-                try testing.expectEqual(full.data.len, i.data.len);
+                if (cut >= main_end) try testing.expectEqual(full.data.len, i.data.len);
             } else |err| {
                 // Once SIZ is complete there is always an image (the JP2
                 // header boxes may still be cut short).
-                if (cut >= siz_end and !(std.mem.endsWith(u8, name, ".jp2") and err == error.InvalidJpx)) {
+                if (cut >= siz_end and !(!std.mem.endsWith(u8, name, ".j2k") and err == error.InvalidJpx)) {
                     std.debug.print("{s} cut at {d}: {t}\n", .{ name, cut, err });
                     return err;
                 }
@@ -5399,7 +6015,15 @@ test "corrupted fixtures never crash" {
     const gpa = testing.allocator;
     var dir = try openFixtureDir();
     defer dir.close(testing.io);
-    const names = [_][]const u8{ "rev53.j2k", "irr97.j2k", "tiles.j2k", "rpcl.j2k", "ppm.j2k", "ppt.j2k", "tp_order.j2k", "styles.j2k", "styles97.j2k", "coc_qcc.j2k", "roi.j2k", "sub_mixed.j2k", "signed12.j2k", "rgba.jp2", "palette.jp2", "sycc.jp2", "ht_irr.j2k", "ht_tiles.j2k", "ht_refine.j2k", "ht_vsc.j2k", "ht_sets.j2k", "ht_mixed.j2k" };
+    const names = [_][]const u8{
+        "rev53.j2k",      "irr97.j2k",      "tiles.j2k",    "rpcl.j2k",     "ppm.j2k",        "ppt.j2k",
+        "tp_order.j2k",   "styles.j2k",     "styles97.j2k", "coc_qcc.j2k",  "roi.j2k",        "sub_mixed.j2k",
+        "signed12.j2k",   "rgba.jp2",       "palette.jp2",  "sycc.jp2",     "ht_irr.j2k",     "ht_tiles.j2k",
+        "ht_refine.j2k",  "ht_vsc.j2k",     "ht_sets.j2k",  "ht_mixed.j2k", "p2_atk.j2k",     "p2_arb_irr.j2k",
+        "p2_sso_irr.j2k", "p2_tsso.j2k",    "p2_vms.j2k",   "p2_tcq.j2k",   "p2_qpd.j2k",     "p2_roi_irr.j2k",
+        "p2_deep38.j2k",  "p2_mct_irr.j2k", "p2_mct2.j2k",  "p2_wmct.j2k",  "p2_nlt_lut.j2k", "p2_dco.j2k",
+        "frag.jpx",       "layer.jpx",      "key.jpx",      "cref.jpx",     "lab_ep.jpx",     "ycck.jpx",
+    };
     var files: [names.len][]u8 = undefined;
     var header_ends: [names.len]usize = undefined;
     for (names, 0..) |name, i| {
@@ -5409,11 +6033,12 @@ test "corrupted fixtures never crash" {
     defer for (files) |b| gpa.free(b);
     var prng = std.Random.DefaultPrng.init(0x6a7078);
     const rand = prng.random();
-    const special = [_]u8{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x0F, 0x10, 0x20, 0x40, 0x4F, 0x51, 0x52, 0x5C, 0x7F, 0x80, 0x8F, 0x90, 0x91, 0x92, 0x93, 0xD9, 0xFE, 0xFF };
+    // Bytes of marker codes (Part 1, HT and Part 2), style bits and limits.
+    const special = [_]u8{ 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x0F, 0x10, 0x20, 0x40, 0x4F, 0x50, 0x51, 0x52, 0x59, 0x5A, 0x5B, 0x5C, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7F, 0x80, 0x81, 0x8F, 0x90, 0x91, 0x92, 0x93, 0xC0, 0xD9, 0xFE, 0xFF };
     const opts: Options = .{ .max_samples = 1 << 16, .max_pixels = 1 << 16 };
     const work = try gpa.alloc(u8, 1 << 14);
     defer gpa.free(work);
-    for (0..3000) |iter| {
+    for (0..5000) |iter| {
         const which = iter % names.len;
         const src = files[which];
         var len = src.len;

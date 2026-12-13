@@ -3,8 +3,9 @@
 
 usage: make_jpx_fixtures.py [--no-pdf]
 
-Writes tests/fixtures/images/jpx/: codestreams (.j2k) and JP2 files (.jp2)
-with the expected decoding of each next to it (.pam: every channel
+Writes tests/fixtures/images/jpx/: codestreams (.j2k), JP2 files (.jp2)
+and JPX files (.jpx), with the expected decoding of each in
+references.txt (SHA-256 sums) or next to it (.pam: every channel
 interleaved, the way jpx.zig returns images), and tests/fixtures/render/
 jpx.pdf, which draws them on PDF pages. The PDF needs fontTools for its
 labels (see tests/fixtures/render/pdfw.py); --no-pdf skips it.
@@ -32,10 +33,21 @@ opj_decompress cannot decode either decode like a codestream it can
 is the source picture, and the encoder is checked on codestreams
 opj_decompress does decode).
 
+JPEG 2000 Part 2 codestreams (p2_*) come from j2kenc.py too, and one from
+OpenJPH (a float picture with a non-linearity marker segment). Nothing
+available decodes them, so the reference is the source picture when they
+are lossless, and otherwise j2kenc.py's model of the decoding: the
+quantised coefficients through the same dequantisation, inverse wavelets
+and component transforms in Python. JPX files are put together here
+(fragment tables, cross-references, codestream and compositing layer
+headers, colour groups, opacity boxes, enumerated and parameterized
+colour spaces) with references computed from the colour definitions.
+
 Needs OpenJPEG 2.5 (opj_compress, opj_decompress) and OpenJPH 0.x
 (ojph_compress). Output is deterministic for given versions of them.
 """
 import hashlib
+import math
 import os
 import shutil
 import struct
@@ -526,6 +538,12 @@ def layout(cs, chans, reduce=0):
     return w, h, len(chans), bits, data
 
 
+def planes_ref(planes, bits):
+    """The reference of full-size planes, interleaved."""
+    h, w = len(planes[0]), len(planes[0][0])
+    return w, h, len(planes), bits, [p[y][x] for y in range(h) for x in range(w) for p in planes]
+
+
 def ref_bytes(ref):
     w, h, n, bits, data = ref
     return b"".join(struct.pack(">H", v) for v in data) if bits > 8 else bytes(data)
@@ -703,6 +721,445 @@ def make_ht(cs, p, big):
     LOSSLESS["ht_mixed/part1"] = (j2kenc.reversible(p, 8, 3, cblk=0, mct=True, xcb=3, ycb=3, part1=lambda *a: True), p)
 
 
+# ------------------------------------------------- Part 2 codestreams
+
+def rnd(v):
+    """Rounding half away from zero, as jpx.zig rounds."""
+    return int(math.floor(v + 0.5)) if v >= 0 else -int(math.floor(-v + 0.5))
+
+
+def centred(planes, bits):
+    return [[[v - (1 << (bits - 1)) for v in row] for row in p] for p in planes]
+
+
+def shifted(model, bits, off=None):
+    """Model samples (jpx.zig's before the DC level shift) as unsigned
+    samples of `bits`."""
+    top = (1 << bits) - 1
+    off = 1 << (bits - 1) if off is None else off
+    return [[[min(top, max(0, rnd(v + off))) for v in row] for row in p] for p in model]
+
+
+def to16(planes, bits):
+    """Samples deeper than 16 bits as jpx.zig returns them."""
+    return [[[min(0xFFFF, (v + (1 << (bits - 17))) >> (bits - 16)) for v in row] for row in p] for p in planes]
+
+
+def per_pixel(planes, fn):
+    """Planes from fn(list of the samples at a position)."""
+    h, w = len(planes[0]), len(planes[0][0])
+    out = None
+    for y in range(h):
+        for x in range(w):
+            v = fn([p[y][x] for p in planes])
+            if out is None:
+                out = [[[0] * w for _ in range(h)] for _ in v]
+            for i, e in enumerate(v):
+                out[i][y][x] = e
+    return out
+
+
+def solve3(m, v):
+    """x with m x = v for a 3 × 3 matrix (rows of m)."""
+    (a, b, c), (d, e, f), (g, h, i) = m
+    det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    inv = [[(e * i - f * h), -(b * i - c * h), (b * f - c * e)],
+           [-(d * i - f * g), (a * i - c * g), -(a * f - c * d)],
+           [(d * h - e * g), -(a * h - b * g), (a * e - b * d)]]
+    return [sum(inv[r][k] * v[k] for k in range(3)) / det for r in range(3)]
+
+
+def f32(v):
+    return struct.unpack(">f", struct.pack(">f", v))[0]
+
+
+def make_part2():
+    """JPEG 2000 Part 2 codestreams from j2kenc.py, which no other
+    available encoder writes, and one from OpenJPH (a 32-bit float picture
+    with an NLT marker segment). name -> (codestream, [(reduce, planes,
+    bits, exact)]): lossless ones decode to their source; lossy ones to
+    j2kenc.py's model of jpx.zig's dequantisation and inverse transforms."""
+    E = j2kenc
+    W, H = 23, 19
+    g = grey(W, H)
+    p = rgb(W, H)
+    gc = centred(g, 8)
+    out = {}
+
+    def lossless(name, res, planes, bits=8, reduce=None):
+        out[name] = (res[0], [(0, planes, bits, True)] + (reduce or []))
+
+    def lossy(name, res, planes, bits=8):
+        out[name] = (res[0], [(0, planes, bits, False)])
+
+    # Wavelet kernels from ATK marker segments, arbitrary decompositions
+    # (DFS, and ADS in a tile-part header) and code-block anchor points.
+    seg, k = E.atk(2, [{"coefs": [1], "eps": 2, "beta": 2}, {"coefs": [-9, 1], "eps": 4, "beta": 7}], True)
+    cs, m, red = E.encode_p2(gc, [8], 3, kernel=k, transform=2, main_extra=[seg], dfs_d=[1, 2, 3], zxy=(1, 1),
+                             origin=(3, 5), cblk=0, reduce=(1,))
+    lossless("p2_atk", (cs,), g, reduce=[(1, shifted(red[1], 8), 8, True)])
+    seg, k = E.atk(3, [{"coefs": [-1, -1], "off": -1, "eps": 1, "beta": 1}, {"coefs": [1, 2], "off": -1, "eps": 3, "beta": 4}],
+                   True, minit=1, ws=False, ext_ws=False)
+    lossless("p2_atk_arb", E.encode_p2(gc, [8], 2, kernel=k, transform=3, main_extra=[seg], ads_td=([2, 1], [1, 2, 3, 0, 1]),
+                                       cblk=0x40), g)
+    s97 = [{"coefs": [c]} for c in (0.443506852043971, 0.882911075530934, -0.052980118572961, -1.586134342059924)]
+    seg, k = E.atk(4, s97, False, k=1.230174104914001, typ=2)
+    res = E.encode_p2(gc, [8], 4, kernel=k, transform=4, main_extra=[seg], dfs_d=[3, 2], cblk=0x40)
+    lossy("p2_atk_irr", res, shifted(res[1], 8))
+    seg, k = E.atk(5, [{"coefs": [0.25, 0.25], "off": 0}, {"coefs": [-0.5, -0.5], "off": 0}], False, k=1.1, ws=False,
+                   ext_ws=False, typ=3)
+    res = E.encode_p2(gc, [8], 3, kernel=k, transform=5, main_extra=[seg], dfs_d=[1, 3], ads_td=([2], [2, 3, 1]),
+                      zxy=(0, 1), origin=(0, 2), cblk=0)
+    lossy("p2_arb_irr", res, shifted(res[1], 8))
+    # Single sample overlap, within tiles and across them.
+    lossless("p2_sso", E.encode_p2(gc, [8], 3, sso=(2, 3), cblk=0), g)
+    lossless("p2_tsso", E.encode_p2(gc, [8], 2, sso=(1, 2), tsso=(0, 1), tile=(12, 8), cblk=0x40), g)
+    res = E.encode_p2(gc, [8], 3, sso=(3, 2), tsso=(1, 0), tile=(12, 8), kernel=E.K97, cblk=0)
+    lossy("p2_sso_irr", res, shifted(res[1], 8))
+    # Quantisation: deadzones, trellis coding (with every bit-plane, and
+    # approximated for HT code-blocks), visual masking, precinct steps
+    # (QPD with the wider SOT of the PQ capability).
+    for name, kw in (("p2_vsq", dict(steps=-2, vsq=9000, cblk=0)),
+                     ("p2_tcq", dict(steps=-1, tcq=True, cblk=0)),
+                     ("p2_tcq_ht", dict(steps=-1, tcq=True, cblk=0x40)),
+                     ("p2_vms", dict(steps=0, vms=(1, True, 2, 3, 0.75, 0.5), cblk=0)),
+                     ("p2_vms_ht", dict(steps=0, vms=(2, False, 1, 9, 0.6, 0.3), cblk=0x40)),
+                     ("p2_qpd", dict(steps=3, qpd=2, cblk=0, sot12=True))):
+        res = E.encode_p2(gc, [8], 3, kernel=E.K97, **kw)
+        lossy(name, res, shifted(res[1], 8))
+    # Arbitrary regions of interest.
+    lossless("p2_roi", E.encode_p2(gc, [8], 3, rois=[(3, False, 4, 3, 9, 7), (5, True, 15, 11, 6, 5)], cblk=0), g)
+    res = E.encode_p2(gc, [8], 2, rois=[(4, True, 10, 8, 7, 6)], kernel=E.K97, cblk=0x40)
+    lossy("p2_roi_irr", res, shifted(res[1], 8))
+    # Deep and many components.
+    d30 = grey(W, H, 30)
+    lossless("p2_deep30", E.encode_p2(centred(d30, 30), [30], 3, guard=5, cblk=0), to16(d30, 30), 16)
+    res = E.encode_p2(centred(grey(W, H, 38), 38), [38], 3, kernel=E.K97, steps=-10, cblk=0x40)
+    lossy("p2_deep38", res, to16(shifted(res[1], 38), 38), 16)
+    many = [[[(v + 13 * i) % 256 for v in row] for row in grey(9, 7, 8, k=i % 3)[0]] for i in range(70)]
+    lossless("p2_many", E.encode_p2(centred(many, 8), [8] * 70, 1, cblk=0x40), many)
+
+    # Multiple component transforms (Annex J): reversible and irreversible
+    # decorrelation and dependency, wavelet-based, two stages, and three
+    # outputs from two components; with DC offsets; non-linearities (Annex
+    # K).
+    pc = centred(p, 8)
+    T = [0, 1, 1, -1, 1, 2, 1, 1, 1, 1, 0, -1]
+    off = [3, -5, 7]
+    C = per_pixel(pc, lambda w: E.rev_decorrelation_fwd([w[i] - off[i] for i in range(3)], T, 3))
+    extra = [E.mct(1, 1, T, typ=0), E.mct(2, 2, off, typ=1),
+             E.mcc(1, [{"kind": 1, "inputs": [0, 1, 2], "outputs": [0, 1, 2], "matrix": 1, "offset": 2, "reversible": True}]),
+             E.mco([1]), E.cbd([(8, False)] * 3)]
+    lossless("p2_mct", E.encode_p2(C, [11] * 3, 3, mct=2, main_extra=extra, rsiz_bits=0x100, cblk=0), p)
+    Ti = [1.0, 0.0, 1.402, 1.0, -0.344136, -0.714136, 1.0, 1.772, 0.0]
+    offi = [0.5, -1.25, 2.0]
+    Tm = [Ti[0:3], Ti[3:6], Ti[6:9]]
+    C = per_pixel(pc, lambda w: solve3(Tm, [w[i] - offi[i] for i in range(3)]))
+    extra = [E.mct(1, 1, Ti, typ=2), E.mct(2, 2, offi, typ=3),
+             E.mcc(1, [{"kind": 1, "inputs": [0, 1, 2], "outputs": [0, 1, 2], "matrix": 1, "offset": 2}]), E.mco([1])]
+    res = E.encode_p2(C, [8] * 3, 3, kernel=E.K97, mct=2, main_extra=extra, rsiz_bits=0x100, cblk=0x40)
+    T32 = [f32(v) for v in Ti]
+    ref = per_pixel(res[1], lambda c: [sum(T32[i * 3 + j] * c[j] for j in range(3)) + offi[i] for i in range(3)])
+    lossy("p2_mct_irr", res, shifted(ref, 8))
+    Td = [4, 4, 2, 2, 4]
+    offd = [1, 2, -3]
+    C = per_pixel(pc, lambda w: E.rev_dependency_fwd(w, Td, offd))
+    extra = [E.mct(3, 0, Td, typ=1), E.mct(4, 2, offd, typ=0),
+             E.mcc(2, [{"kind": 0, "inputs": [0, 1, 2], "outputs": [0, 1, 2], "matrix": 3, "offset": 4, "reversible": True}]),
+             E.mco([2]), E.cbd([(8, False)] * 3)]
+    lossless("p2_dep", E.encode_p2(C, [10] * 3, 2, mct=2, main_extra=extra, rsiz_bits=0x100, cblk=0x40), p)
+    Tdi = [0.75, -0.5, 0.25]
+    C = per_pixel(pc, lambda w: E.irr_dependency_fwd(w, Tdi, [0, 0, 0]))
+    extra = [E.mct(3, 0, Tdi, typ=3), E.mcc(2, [{"kind": 0, "inputs": [0, 1, 2], "outputs": [0, 1, 2], "matrix": 3}]),
+             E.mco([2]), E.cbd([(8, False)] * 3)]
+    res = E.encode_p2(C, [9] * 3, 2, kernel=E.K97, mct=2, main_extra=extra, rsiz_bits=0x100, cblk=0)
+    lossy("p2_dep_irr", res, shifted(per_pixel(res[1], lambda c: E.irr_dependency_inv(c, Tdi, [0, 0, 0])), 8))
+    five = [[[(v * (i + 1) // 3 + 20 * i) % 256 for v in row] for row in grey(W, H, 8, k=i % 3)[0]] for i in range(5)]
+    C = per_pixel(centred(five, 8), lambda w: E.wavelet_mct_fwd(w, E.K53, 2, 1))
+    extra = [E.mcc(3, [{"kind": 3, "inputs": list(range(5)), "outputs": list(range(5)), "matrix": 1, "levels": 2, "origin": 1}]),
+             E.mco([3]), E.cbd([(8, False)] * 5)]
+    lossless("p2_wmct", E.encode_p2(C, [10] * 5, 2, mct=4, main_extra=extra, rsiz_bits=0x100, cblk=0x40), five)
+    seg, k = E.atk(2, [{"coefs": [0.25]}, {"coefs": [-0.5]}], False, k=1.0, typ=3)
+    Tw = [0.5, 0.25, 0.0, 0.0, 1.0, 0.5, 0.25, 0.0, 1.0]
+    Twm = [Tw[0:3], Tw[3:6], Tw[6:9]]
+    C = per_pixel(centred(five[:4], 8), lambda w: E.wavelet_mct_fwd(solve3(Twm, w[:3]) + [w[3]], k, 1, 0))
+    extra = [seg, E.mcc(1, [{"kind": 3, "inputs": [0, 1, 2, 3], "outputs": [0, 1, 2, 3], "matrix": 2, "levels": 1}]),
+             E.mct(5, 1, Tw, typ=3),
+             E.mcc(2, [{"kind": 1, "inputs": [0, 1, 2], "outputs": [0, 1, 2], "matrix": 5}, {"kind": 1, "inputs": [3], "outputs": [3]}]),
+             E.mco([1, 2]), E.cbd([(8, False)] * 4)]
+    res = E.encode_p2(C, [9] * 4, 2, kernel=E.K97, mct=6, main_extra=extra, rsiz_bits=0x140, cblk=0)
+
+    def two_stages(c):
+        w = E.wavelet_mct_inv(c, k, 1, 0)
+        return [sum(Tw[i * 3 + j] * w[j] for j in range(3)) for i in range(3)] + [w[3]]
+    lossy("p2_mct2", res, shifted(per_pixel(res[1], two_stages), 8))
+    T32b = [1.0, 0.0, 0.0, 1.0, 0.5, 0.5]
+    extra = [E.mct(1, 1, T32b, typ=3), E.mcc(1, [{"kind": 1, "inputs": [0, 1], "outputs": [0, 1, 2], "matrix": 1}]), E.mco([1]),
+             E.cbd([(8, False)] * 3)]
+    res = E.encode_p2(pc[:2], [8, 8], 2, mct=2, main_extra=extra, rsiz_bits=0x100, cblk=0x40)
+    lossy("p2_cbd", res, shifted(per_pixel(res[1], lambda c: [c[0], c[1], 0.5 * c[0] + 0.5 * c[1]]), 8))
+    # DC offsets, with Part 1's RCT and alone.
+    dco_off = [100, -20, 50]
+    C = j2kenc.rct([[[v - o for v in row] for row in q] for q, o in zip(p, dco_off)])
+    lossless("p2_dco", E.encode_p2(C, [8] * 3, 3, mct=1, headroom=2, main_extra=[E.dco(dco_off, 1)], rsiz_bits=0x1, cblk=0x40), p)
+    res = E.encode_p2([[[v - 127.25 for v in row] for row in g[0]]], [8], 3, kernel=E.K97, main_extra=[E.dco([127.25], 3)],
+                      rsiz_bits=0x1, cblk=0)
+    lossy("p2_dco_float", res, shifted(res[1], 8, 127.25))
+    # Non-linearities: gamma and a look-up table on 10-bit samples, and
+    # the binary complement of signed ones.
+    q16 = lambda v: int(v) + round((v - int(v)) * 65535) / 65535.0
+    prm = (2.2, 4.5, 0.081, 1.099, 0.099)
+    e_, s_, t_, a_, b_ = [q16(v) for v in prm]
+
+    def gamma_inv(yv):
+        if yv > t_:
+            return ((yv + b_) / a_) ** (1 / e_)
+        if yv < -t_:
+            return -((-yv + b_) / a_) ** (1 / e_)
+        return yv / s_
+    y10 = [[[max(0, min(1023, rnd((v / 255.0) ** 2 * 1023))) for v in row] for row in g[0]]]
+    cs = E.encode_p2(centred(y10, 10), [10], 3, main_extra=[E.nlt(65535, (8, False), 1, E.nlt_gamma(*prm))],
+                     rsiz_bits=0x200, cblk=0x40)[0]
+    out["p2_nlt_gamma"] = (cs, [(0, [[[max(0, min(255, rnd(gamma_inv(v / 1023.0) * 255))) for v in row] for row in y10[0]]], 8, False)])
+    pts = [int(4095 * (i / 16.0) ** 0.5) for i in range(17)]
+    lut = [v / 4095.0 for v in pts]
+
+    def lut_at(v):
+        yn = min(1.0, max(0.0, v / 1023.0))
+        k_ = min(15, max(0, int(math.floor(yn * 16))))
+        return lut[k_] + (yn - k_ / 16.0) * 16 * (lut[k_ + 1] - lut[k_])
+    cs = E.encode_p2(centred(y10, 10), [10], 3, main_extra=[E.nlt(0, (8, False), 2, E.nlt_lut(0.0, 1.0, 12, pts))],
+                     rsiz_bits=0x200, cblk=0)[0]
+    out["p2_nlt_lut"] = (cs, [(0, [[[max(0, min(255, rnd(lut_at(v) * 255))) for v in row] for row in y10[0]]], 8, False)])
+    sg = [[v * 2 - 256 for v in row] for row in g[0]]
+    coded = [[[(-v - 257 if v < 0 else v) for v in row] for row in sg]]
+    lossless("p2_nlt_cmpl", E.encode_p2(coded, [9], 3, signed=True, main_extra=[E.nlt(0, (9, True), 3)], rsiz_bits=0x200,
+                                        cblk=0x40), [[[v + 256 for v in row] for row in sg]], 9)
+    # OpenJPH: a float picture coded losslessly as 32-bit signed integers
+    # with the binary complement non-linearity.
+    fl = [[math.sin(x * 0.7) * (y - 4) * 3.5 + (0.25 if (x + y) % 3 else -0.125) for x in range(13)] for y in range(9)]
+    src = tmp("float.pfm")
+    with open(src, "wb") as fh:
+        fh.write(b"Pf\n13 9\n-1.0\n")
+        for row in reversed(fl):
+            fh.write(struct.pack("<13f", *row))
+    run(["ojph_compress", "-i", src, "-o", tmp("float.j2c"), "-reversible", "true", "-num_decomps", "2"])
+    with open(tmp("float.j2c"), "rb") as fh:
+        cs = fh.read()
+    bits32 = [[struct.unpack("<i", struct.pack("<f", v))[0] + (1 << 31) for v in row] for row in fl]
+    lossless("p2_ojph_float", (cs,), to16([bits32], 32), 16)
+    return out
+
+
+# ------------------------------------------------------------ JPX files
+
+def jpx_file(boxes, brand=b"jpx "):
+    """A JPX file: signature, file type (JPX baseline compatible) and
+    reader requirements boxes, then `boxes`."""
+    compat = brand + b"jp2 " + (b"jpxb" if brand == b"jpx " else b"")
+    rreq = box(b"rreq", bytes([1, 0x80, 0x80]) + struct.pack(">H", 2) + struct.pack(">HB", 1, 0x80) + struct.pack(">HB", 2, 0x80)
+               + struct.pack(">H", 0))
+    return box(b"jP  ", b"\r\n\x87\n") + box(b"ftyp", brand + struct.pack(">I", 0) + compat) + rreq + b"".join(boxes)
+
+
+def ihdr_of(cs):
+    x0, y0, x1, y1, comps = siz_info(cs)
+    return box(b"ihdr", struct.pack(">IIHBBBB", y1 - y0, x1 - x0, len(comps), (comps[0][0] - 1) | (0x80 if comps[0][1] else 0), 7, 0, 0))
+
+
+def colr_x(meth, prec, approx, data):
+    return box(b"colr", bytes([meth, prec & 0xFF, approx]) + data)
+
+
+def enum(cs_, ep=b""):
+    return struct.pack(">I", cs_) + ep
+
+
+def flst(frags):
+    return box(b"flst", struct.pack(">H", len(frags)) + b"".join(struct.pack(">QIH", o, n, 0) for o, n in frags))
+
+
+def scattered(prefix, data, pieces, then=b""):
+    """The file `prefix` + Media Data boxes holding `data` in `pieces`
+    fragments, stored last to first, + `then`: (file, fragment list)."""
+    size = -(-len(data) // pieces)
+    chunks = [data[i:i + size] for i in range(0, len(data), size)]
+    out = bytearray(prefix)
+    where = {}
+    for i in reversed(range(len(chunks))):
+        where[i] = len(out) + 8
+        out += box(b"mdat", chunks[i])
+    return bytes(out) + then, [(where[i], len(chunks[i])) for i in range(len(chunks))]
+
+
+def ycc_planes(p, kr, kb, full):
+    """8-bit RGB planes to YCbCr."""
+    def f(rgb_):
+        r, g_, b = [v / 255.0 for v in rgb_]
+        y = kr * r + (1 - kr - kb) * g_ + kb * b
+        cb = (b - y) / (2 * (1 - kb))
+        cr = (r - y) / (2 * (1 - kr))
+        if full:
+            return [min(255, max(0, rnd(y * 255))), min(255, max(0, rnd(cb * 255 + 128))), min(255, max(0, rnd(cr * 255 + 128)))]
+        return [min(255, max(0, rnd(16 + 219 * y))), min(255, max(0, rnd(128 + 224 * cb))), min(255, max(0, rnd(128 + 224 * cr)))]
+    return per_pixel(p, f)
+
+
+def ycc_to_rgb(c, kr, kb, full):
+    """jpx.zig's YCbCr to RGB of 8-bit samples (convertRow)."""
+    y, cb, cr = c
+    if full:
+        y, cb, cr = y / 255.0, (cb - 128) / 255.0, (cr - 128) / 255.0
+    else:
+        y, cb, cr = (y - 16) / 219.0, (cb - 128) / 224.0, (cr - 128) / 224.0
+    r = y + 2 * (1 - kr) * cr
+    b = y + 2 * (1 - kb) * cb
+    g_ = (y - kr * r - kb * b) / (1 - kr - kb)
+    return [rnd(min(1.0, max(0.0, v)) * 255) for v in (r, g_, b)]
+
+
+BRADFORD = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]]
+BRADFORD_INV = [[0.9869929, -0.1470543, 0.1599627], [0.4323053, 0.5183603, 0.0492912], [-0.0085287, 0.0400428, 0.9684867]]
+SRGB = [[3.2404542, -1.5371385, -0.4985314], [-0.9692660, 1.8760108, 0.0415560], [0.0556434, -0.2040259, 1.0572252]]
+
+
+def mat(m, v):
+    return [sum(m[i][k] * v[k] for k in range(3)) for i in range(3)]
+
+
+def xyz_to_srgb(xyz, white):
+    cs_, cd = mat(BRADFORD, white), mat(BRADFORD, [0.95047, 1.0, 1.08883])
+    lms = mat(BRADFORD, xyz)
+    lin = mat(SRGB, mat(BRADFORD_INV, [lms[i] * cd[i] / cs_[i] for i in range(3)]))
+    out = []
+    for c in lin:
+        v = min(1.0, max(0.0, c))
+        out.append(rnd((12.92 * v if v <= 0.0031308 else 1.055 * v ** (1 / 2.4) - 0.055) * 255))
+    return out
+
+
+def lab_to_rgb(c, rng, off, white):
+    e = [(c[i] - off[i]) * rng[i] / 255.0 for i in range(3)]
+    fy = (e[0] + 16) / 116
+    f = [fy + e[1] / 500, fy, fy - e[2] / 200]
+    xyz = [white[i] * (f[i] ** 3 if f[i] > 6 / 29 else 3 * (6 / 29) ** 2 * (f[i] - 4 / 29)) for i in range(3)]
+    return xyz_to_srgb(xyz, white)
+
+
+def make_jpx_files():
+    """JPX files: fragmented codestreams, compositing layers, codestream
+    and layer headers, cross-references, colour groups with precedences,
+    opacity boxes, and the enumerated and parameterized colour spaces
+    jpx.zig converts. name -> (file, [(reduce, planes, bits, exact)],
+    expected space and alpha for jpx.zig's test)."""
+    E = j2kenc
+    W, H = 17, 13
+    p = rgb(W, H)
+    g = grey(W, H)
+    out = {}
+    rev = lambda planes, bits=8, **kw: E.encode_p2(centred(planes, bits), [bits] * len(planes), 2, rsiz_bits=0, **kw)[0]
+    # A fragmented codestream with a precedence choice: the ICC profile
+    # outranks sRGB, and a vendor colour and CIEJab are skipped.
+    cs = rev(p, cblk=0)
+    hdr = box(b"jp2h", ihdr_of(cs) + colr_x(1, 0, 1, enum(16)) + colr_x(4, 9, 1, b"\0" * 16) +
+              colr_x(1, 5, 1, enum(19)) + colr_x(2, 3, 2, icc_profile()))
+    head = jpx_file([hdr])
+    # The fragment table goes before the data: its size is known.
+    table_len = 8 + 8 + 2 + 3 * 14
+    body, frags = scattered(head + b"\0" * table_len, cs, 3)
+    data = head + box(b"ftbl", flst(frags)) + body[len(head) + table_len:]
+    out["frag"] = (data, [(0, p, 8, True)], ("icc", "none"))
+    # Two codestreams; the first compositing layer takes the second with
+    # its own header (a palette), a colour group and an opacity box.
+    idx = [[(x * 3 // 4 + y // 2) % 20 for x in range(W)] for y in range(H)]
+    a = [[255 if (x + y) % 5 else 0 for x in range(W)] for y in range(H)]
+    cs1 = rev([idx, a], cblk=0x40)
+    pal = [((i * 37) % 256, (i * 91) % 256, 255 - i * 9) for i in range(20)]
+    jpch0 = box(b"jpch", ihdr_of(cs))
+    jpch1 = box(b"jpch", ihdr_of(cs1) + pclr(pal, [8, 8, 8]) + cmap([(0, 1, 0), (0, 1, 1), (0, 1, 2), (1, 0, 0)]))
+    layer = box(b"jplh", box(b"cgrp", colr_x(1, 0, 1, enum(17)) + colr_x(1, 1, 1, enum(16))) + box(b"opct", b"\0") +
+                box(b"creg", struct.pack(">HHHBBBB", 1, 1, 1, 1, 1, 0, 0)))
+    data = jpx_file([box(b"jp2h", ihdr_of(cs) + colr_x(1, 0, 1, enum(17))), jpch0, jpch1, layer, box(b"jp2c", cs), box(b"jp2c", cs1)])
+    planes = [[[pal[v][c] for v in row] for row in idx] for c in range(3)] + [a]
+    out["layer"] = (data, [(0, planes, 8, True)], ("srgb", "straight"))
+    # A chroma key, and a premultiplied opacity channel through an Opacity
+    # box; header boxes through cross-references.
+    keyed = [[list(row) for row in q] for q in p]
+    for y in range(H):
+        for x in range(W):
+            if (x // 3 + y // 3) % 4 == 0:
+                for c, v in enumerate((10, 200, 30)):
+                    keyed[c][y][x] = v
+    cs = rev(keyed, cblk=0)
+    layer = box(b"jplh", box(b"opct", bytes([2, 3, 10, 200, 30])))
+    alpha = [[0 if (x // 3 + y // 3) % 4 == 0 else 255 for x in range(W)] for y in range(H)]
+    out["key"] = (jpx_file([box(b"jp2h", ihdr_of(cs) + colr_x(1, 0, 1, enum(16))), layer, box(b"jp2c", cs)]),
+                  [(0, keyed + [alpha], 8, True)], ("srgb", "straight"))
+    # Cross-references: the colour group (an ICC profile in two fragments)
+    # and the palette are stored elsewhere in the file.
+    cs = rev([idx], cblk=0)
+    pal_box = pclr(pal, [8, 8, 8])
+    cgrp_body = colr_x(2, 0, 1, icc_profile())
+    head = jpx_file([])
+    store = box(b"free", pal_box[8:] + cgrp_body)
+    base = len(head) + 8
+    pal_frag = [(base, len(pal_box) - 8)]
+    half = len(cgrp_body) // 2
+    cg_frags = [(base + len(pal_box) - 8, half), (base + len(pal_box) - 8 + half, len(cgrp_body) - half)]
+    cref = lambda typ, frags: box(b"cref", typ + flst(frags))
+    data = head + store + box(b"jp2h", ihdr_of(cs) + colr_x(1, 0, 1, enum(17))) + \
+        box(b"jpch", cref(b"pclr", pal_frag) + cmap([(0, 1, 0), (0, 1, 1), (0, 1, 2)])) + \
+        box(b"jplh", cref(b"cgrp", cg_frags)) + box(b"jp2c", cs)
+    out["cref"] = (data, [(0, [[[pal[v][c] for v in row] for row in idx] for c in range(3)], 8, True)], ("icc", "none"))
+
+    # Colour spaces converted to RGB (or CMYK, or inverted grey).
+    def space_file(name, planes, enumcs, ref, space, ep=b"", bits=8, meth=1, methdat=None, brand=b"jpx "):
+        cs_ = E.encode_p2(centred(planes, bits), [bits] * len(planes), 1, rsiz_bits=0, cblk=0x40 if brand == b"jph " else 0)[0]
+        md = methdat if methdat is not None else enum(enumcs, ep)
+        f = jpx_file([box(b"jp2h", ihdr_of(cs_) + colr_x(meth, 0, 1, md)), box(b"jp2c", cs_)], brand)
+        out[name] = (f, [(0, ref, bits, False)], (space, "none"))
+    for name, enumcs, kr, kb, full in (("ycc601", 3, 0.299, 0.114, True), ("ycc601v", 4, 0.299, 0.114, False),
+                                       ("ypbpr709", 22, 0.2126, 0.0722, False)):
+        ycc_ = ycc_planes(p, kr, kb, full)
+        space_file(name, ycc_, enumcs, per_pixel(ycc_, lambda c: ycc_to_rgb(c, kr, kb, full)), "srgb")
+    ycc_ = ycc_planes(p, 0.2126, 0.0722, False)
+    space_file("cicp709", ycc_, 0, per_pixel(ycc_, lambda c: ycc_to_rgb(c, 0.2126, 0.0722, False)), "srgb", meth=5,
+               methdat=struct.pack(">HHHB", 1, 13, 1, 0), brand=b"jph ")
+    cmy = [[[255 - v for v in row] for row in q] for q in p]
+    space_file("cmy", cmy, 11, p, "srgb")
+    space_file("bilevel", [[[1 if v > 127 else 0 for v in row] for row in g[0]]], 0,
+               [[[0 if v > 127 else 1 for v in row] for row in g[0]]], "gray", bits=1)
+    kk = [[(x * 11 + y * 7) % 256 for x in range(W)] for y in range(H)]
+    ycc_ = ycc_planes(p, 0.299, 0.114, True)
+
+    def ycck(c):
+        r, g_, b = ycc_to_rgb(c[:3], 0.299, 0.114, True)
+        return [255 - r, 255 - g_, 255 - b, c[3]]
+    space_file("ycck", ycc_ + [kk], 13, per_pixel(ycc_ + [kk], ycck), "cmyk")
+    photo = per_pixel(p, lambda c: [min(255, rnd(0.6 * c[1] + 40)), 156 + (c[2] - 128) // 3, 137 + (c[0] - 128) // 3])
+
+    def photo_rgb(c):
+        l_, c1, c2 = 1.3584 * c[0], 2.2179 * (c[1] - 156), 1.8215 * (c[2] - 137)
+        return [rnd(min(1.0, max(0.0, v / 255)) * 255) for v in (l_ + c2, l_ - 0.194 * c1 - 0.509 * c2, l_ + c1)]
+    space_file("photoycc", photo, 9, per_pixel(photo, photo_rgb), "srgb")
+    lab = per_pixel(p, lambda c: [rnd(c[1] * 0.9 + 10), 128 + (c[0] - c[1]) // 3, 96 + (c[1] - c[2]) // 4])
+    d50 = [0.9642, 1.0, 0.8249]
+    space_file("lab", lab, 14, per_pixel(lab, lambda c: lab_to_rgb(c, [100, 170, 200], [0, 128, 96], d50)), "srgb")
+    ep = struct.pack(">7I", 100, 0, 255, 128, 255, 128, 0x00443635)
+    space_file("lab_ep", lab, 14, per_pixel(lab, lambda c: lab_to_rgb(c, [100, 255, 255], [0, 128, 128], [0.95047, 1.0, 1.08883])),
+               "srgb", ep=ep)
+
+    def romm(c):
+        lin = [(v / 255.0) / 16 if v / 255.0 < 16 / 512 else (v / 255.0) ** 1.8 for v in c]
+        m = [[0.7976749, 0.1351917, 0.0313534], [0.2880402, 0.7118741, 0.0000857], [0, 0, 0.8252100]]
+        return xyz_to_srgb(mat(m, lin), d50)
+    space_file("romm", p, 21, per_pixel(p, romm), "srgb")
+    e10 = per_pixel(p, lambda c: [min(1023, 510 * v // 255 + 384) for v in c])
+    space_file("esrgb", e10, 20, per_pixel(e10, lambda c: [rnd(min(1.0, max(0.0, (v - 384) / 510.0)) * 1023) for v in c]),
+               "srgb", bits=10)
+    return out
+
+
 # Codestreams opj_decompress cannot decode: their (lossless) source planes,
 # or codestreams it can decode that decode the same.
 SOURCES = {}
@@ -792,7 +1249,7 @@ def main():
     try:
         os.makedirs(OUT, exist_ok=True)
         for f in os.listdir(OUT):
-            if f.endswith((".j2k", ".jp2", ".pam", ".txt")):
+            if f.endswith((".j2k", ".jp2", ".jpx", ".pam", ".txt")):
                 os.remove(os.path.join(OUT, f))
         cs = make_codestreams()
         refs = []
@@ -842,6 +1299,16 @@ def main():
             with open(os.path.join(OUT, name + ".jp2"), "wb") as fh:
                 fh.write(data)
             save(name + ".jp2", 0, jp2_reference(name, data, kind, inner), kind != "opj" and not irreversible(inner))
+        for name, (data, checks) in sorted(make_part2().items()):
+            with open(os.path.join(OUT, name + ".j2k"), "wb") as fh:
+                fh.write(data)
+            for reduce, planes, bits, exact in checks:
+                save(name + ".j2k", reduce, planes_ref(planes, bits), exact)
+        for name, (data, checks, _) in sorted(make_jpx_files().items()):
+            with open(os.path.join(OUT, name + ".jpx"), "wb") as fh:
+                fh.write(data)
+            for reduce, planes, bits, exact in checks:
+                save(name + ".jpx", reduce, planes_ref(planes, bits), exact)
         with open(os.path.join(OUT, "references.txt"), "w") as fh:
             fh.write("# Written by scripts/make_jpx_fixtures.py. The decoding of each file,\n"
                      "# reduced by some resolution levels: width, height, channels, bits per\n"
