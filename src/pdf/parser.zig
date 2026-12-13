@@ -250,6 +250,27 @@ pub const Parser = struct {
     }
 };
 
+test "large dictionaries parse in linear time, later keys win" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var src: std.ArrayList(u8) = .empty;
+    try src.appendSlice(a, "<<");
+    const n = 100_000;
+    for (0..n) |i| try src.print(a, "/K{d} {d} ", .{ i, i });
+    // Duplicates: the later value replaces the earlier one in place; a
+    // null value leaves the key as it was.
+    try src.appendSlice(a, "/K5 /five /K7 null /K99999 (last) >>");
+    var p = Parser.init(a, src.items);
+    const o = try p.parseObject();
+    const d = o.asDict().?;
+    try std.testing.expectEqual(@as(usize, n), d.count());
+    try std.testing.expectEqualStrings("five", d.getName("K5").?);
+    try std.testing.expectEqual(@as(?i64, 7), d.getInt("K7"));
+    try std.testing.expectEqualStrings("K5", d.entries.items[5].key);
+    try std.testing.expectEqualStrings("last", d.get("K99999").?.asString().?);
+}
+
 test "endstream cache" {
     const data = "a endstream b c endstream d";
     var c: EndstreamCache = .{};

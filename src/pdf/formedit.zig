@@ -656,9 +656,7 @@ fn renameState(doc: *Document, field: *Dict, w: *Dict, new: []const u8) !void {
     const ap = (try doc.getDict(w, "AP")).?;
     for ([_][]const u8{ "N", "D" }) |key| {
         const states = (try doc.getDict(ap, key)) orelse continue;
-        for (states.entries.items) |*e| if (std.mem.eql(u8, e.key, old)) {
-            e.key = try a.dupe(u8, new);
-        };
+        states.renameKey(old, try a.dupe(u8, new));
     }
     if (try doc.getName(w, "AS")) |as| if (std.mem.eql(u8, as, old)) try w.put(a, "AS", .{ .name = new });
     for ([_][]const u8{ "V", "DV" }) |key| {
