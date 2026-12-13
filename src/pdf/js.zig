@@ -6338,6 +6338,18 @@ pub const Context = struct {
         return ctx;
     }
 
+    /// Copy the data the context's scripts keep into `a` (see Saved).
+    pub fn save(ctx: *Context, a: Allocator, limits: Saved.Limits) error{OutOfMemory}!Saved {
+        return saveContext(ctx, a, limits);
+    }
+
+    /// Put back data `save` copied: variables and properties of the global
+    /// object get their values back (new ones, in the context's memory),
+    /// those that are data and came since are dropped.
+    pub fn restore(ctx: *Context, saved: *const Saved) Error!void {
+        return restoreContext(ctx, saved);
+    }
+
     /// Run a parsed script in the context's global scope, `this` from the
     /// host; its value and errors as for `run`.
     pub fn run(ctx: *Context, script: Script) Error!HValue {
@@ -6367,6 +6379,260 @@ pub const Context = struct {
         };
     }
 };
+
+// Saving and restoring a context's data
+
+/// The data a context's scripts keep, copied out of it (`save`): the
+/// values of its global variables and of the global object's own
+/// enumerable properties, where they are data (undefined, null, booleans,
+/// numbers, strings, dates, and arrays and plain objects of them). Other
+/// values (functions, host objects, regular expressions, objects made by
+/// constructors) are not copied: put back (`restore`), they stay as they
+/// are. For hosts that take a context back to an earlier state (undo).
+pub const Saved = struct {
+    /// By name.
+    vars: []const Entry = &.{},
+    props: []const Entry = &.{},
+
+    pub const Entry = struct { name: []const u8, value: Data, enumerable: bool = true };
+    pub const Data = union(enum) {
+        undefined,
+        null,
+        boolean: bool,
+        number: f64,
+        string: []const u8,
+        date: f64,
+        array: []const Data,
+        object: []const Entry,
+        /// Not copied: left as it is.
+        other,
+    };
+    /// Most values and bytes (of strings and property names) one save
+    /// copies, and how deep; past them, values are left as they are.
+    pub const Limits = struct { values: usize = 4096, bytes: usize = 64 * 1024, depth: usize = 32 };
+
+    /// The same data (`a` and `b` saved from the same context).
+    pub fn eql(a: Saved, b: Saved) bool {
+        return entriesEql(a.vars, b.vars) and entriesEql(a.props, b.props);
+    }
+
+    fn find(entries: []const Entry, name: []const u8) ?*const Entry {
+        var lo: usize = 0;
+        var hi = entries.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            switch (std.mem.order(u8, entries[mid].name, name)) {
+                .eq => return &entries[mid],
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        return null;
+    }
+};
+
+fn entriesEql(a: []const Saved.Entry, b: []const Saved.Entry) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| if (x.enumerable != y.enumerable or !std.mem.eql(u8, x.name, y.name) or !dataEql(x.value, y.value)) return false;
+    return true;
+}
+
+fn dataEql(a: Saved.Data, b: Saved.Data) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .undefined, .null, .other => true,
+        .boolean => |x| x == b.boolean,
+        .number => |x| x == b.number or (std.math.isNan(x) and std.math.isNan(b.number)),
+        .date => |x| x == b.date or (std.math.isNan(x) and std.math.isNan(b.date)),
+        .string => |x| std.mem.eql(u8, x, b.string),
+        .array => |x| x.len == b.array.len and for (x, b.array) |p, q| {
+            if (!dataEql(p, q)) break false;
+        } else true,
+        .object => |x| entriesEql(x, b.object),
+    };
+}
+
+const Saver = struct {
+    it: *Interp,
+    a: Allocator,
+    values: usize,
+    bytes: usize,
+    depth: usize,
+
+    fn text(sv: *Saver, t: []const u8) !?[]const u8 {
+        if (t.len > sv.bytes) return null;
+        sv.bytes -= t.len;
+        return try sv.a.dupe(u8, t);
+    }
+
+    /// A value whose place was counted.
+    fn data(sv: *Saver, v: Value, depth: usize) error{OutOfMemory}!Saved.Data {
+        return switch (v) {
+            .undefined => .undefined,
+            .null => .null,
+            .boolean => |b| .{ .boolean = b },
+            .number => |x| .{ .number = x },
+            .string => |t| if (try sv.text(t)) |c| .{ .string = c } else .other,
+            .object => |o| try sv.object(o, depth),
+        };
+    }
+
+    fn object(sv: *Saver, o: *Object, depth: usize) !Saved.Data {
+        if (depth >= sv.depth or o.fun != null or o.ref != null or o.refs.len > 0 or o.re != null or o.natives.len > 0) return .other;
+        const it = sv.it;
+        switch (o.class) {
+            .date => return if (o.proto != null and o.proto == it.protos[@backingInt(Proto.date)] and o.prim == .number) .{ .date = o.prim.number } else .other,
+            .array => {
+                if (o.props.items.len > 0 or o.proto == null or o.proto != it.protos[@backingInt(Proto.array)]) return .other;
+                const n = o.items.items.len;
+                if (n > sv.values) return .other;
+                sv.values -= n;
+                const items = try sv.a.alloc(Saved.Data, n);
+                for (o.items.items, items) |x, *d| d.* = try sv.data(x, depth + 1);
+                return .{ .array = items };
+            },
+            .object => {
+                if (o.proto == null or o.proto != it.protos[@backingInt(Proto.object)]) return .other;
+                const n = o.props.items.len;
+                if (n > sv.values) return .other;
+                sv.values -= n;
+                const props = try sv.a.alloc(Saved.Entry, n);
+                for (o.props.items, props) |p, *e| {
+                    const name = (try sv.text(p.key)) orelse return .other;
+                    e.* = .{ .name = name, .value = try sv.data(p.value, depth + 1), .enumerable = p.enumerable };
+                }
+                return .{ .object = props };
+            },
+            else => return .other,
+        }
+    }
+
+    fn entry(sv: *Saver, name: []const u8, v: Value, enumerable: bool) !?Saved.Entry {
+        if (sv.values == 0) return null;
+        sv.values -= 1;
+        const n = (try sv.text(name)) orelse return null;
+        return .{ .name = n, .value = try sv.data(v, 0), .enumerable = enumerable };
+    }
+};
+
+fn byName(_: void, x: Saved.Entry, y: Saved.Entry) bool {
+    return std.mem.order(u8, x.name, y.name) == .lt;
+}
+
+/// The value saved as `d`, made in the context; `cur` is the value there
+/// now, kept for what was not saved and when it is the same.
+fn putBack(it: *Interp, d: Saved.Data, cur: Value) Err!Value {
+    if (sameData(it, d, cur, 0)) return cur;
+    return switch (d) {
+        .other => cur,
+        .undefined => .undefined,
+        .null => .null,
+        .boolean => |b| .{ .boolean = b },
+        .number => |x| .{ .number = x },
+        .string => |t| .{ .string = try it.a.dupe(u8, t) },
+        .date => |t| .{ .object = try newDate(it, t) },
+        .array => |items| blk: {
+            const o = try it.newArray(&.{});
+            const old: []const Value = if (cur == .object and cur.object.class == .array) cur.object.items.items else &.{};
+            try o.items.ensureTotalCapacity(it.a, items.len);
+            for (items, 0..) |x, k| o.items.appendAssumeCapacity(try putBack(it, x, if (k < old.len) old[k] else .undefined));
+            break :blk .{ .object = o };
+        },
+        .object => |props| blk: {
+            const o = try it.newObject(.object);
+            const old: ?*Object = if (cur == .object and cur.object.class == .object) cur.object else null;
+            for (props) |p| {
+                const was: Value = if (old) |c| (if (c.findProp(p.name)) |q| q.value else .undefined) else .undefined;
+                try o.addProp(it.a, try it.a.dupe(u8, p.name), try putBack(it, p.value, was), p.enumerable);
+            }
+            break :blk .{ .object = o };
+        },
+    };
+}
+
+/// `cur` holds the data `d` (what was not saved counts as the same).
+fn sameData(it: *Interp, d: Saved.Data, cur: Value, depth: usize) bool {
+    if (depth > 64) return false;
+    return switch (d) {
+        .other => true,
+        .undefined => cur == .undefined,
+        .null => cur == .null,
+        .boolean => |b| cur == .boolean and cur.boolean == b,
+        .number => |x| cur == .number and (cur.number == x or (std.math.isNan(x) and std.math.isNan(cur.number))),
+        .string => |t| cur == .string and std.mem.eql(u8, cur.string, t),
+        .date => |t| cur == .object and cur.object.class == .date and cur.object.prim == .number and cur.object.prim.number == t,
+        .array => |items| cur == .object and cur.object.class == .array and cur.object.items.items.len == items.len and for (items, cur.object.items.items) |x, v| {
+            if (!sameData(it, x, v, depth + 1)) break false;
+        } else true,
+        .object => |props| cur == .object and cur.object.class == .object and cur.object.props.items.len == props.len and for (props, cur.object.props.items) |p, q| {
+            if (!std.mem.eql(u8, p.name, q.key) or !sameData(it, p.value, q.value, depth + 1)) break false;
+        } else true,
+    };
+}
+
+/// Whether `v` is data a save copies (else it is kept as it is).
+fn isData(it: *Interp, v: Value) bool {
+    if (v != .object) return true;
+    const o = v.object;
+    if (o.fun != null or o.ref != null or o.refs.len > 0 or o.re != null or o.natives.len > 0 or o.proto == null) return false;
+    return switch (o.class) {
+        .date => o.proto == it.protos[@backingInt(Proto.date)],
+        .array => o.proto == it.protos[@backingInt(Proto.array)],
+        .object => o.proto == it.protos[@backingInt(Proto.object)],
+        else => false,
+    };
+}
+
+pub fn saveContext(ctx: *Context, a: Allocator, limits: Saved.Limits) error{OutOfMemory}!Saved {
+    const it = &ctx.it;
+    var sv: Saver = .{ .it = it, .a = a, .values = limits.values, .bytes = limits.bytes, .depth = limits.depth };
+    var vars: std.ArrayList(Saved.Entry) = .empty;
+    for (it.global_env.vars.items) |b| if (try sv.entry(b.name, b.value, true)) |e| try vars.append(a, e);
+    var props: std.ArrayList(Saved.Entry) = .empty;
+    for (it.global.props.items) |p| if (p.enumerable) if (try sv.entry(p.key, p.value, true)) |e| try props.append(a, e);
+    std.mem.sort(Saved.Entry, vars.items, {}, byName);
+    std.mem.sort(Saved.Entry, props.items, {}, byName);
+    return .{ .vars = vars.items, .props = props.items };
+}
+
+pub fn restoreContext(ctx: *Context, saved: *const Saved) Error!void {
+    const it = &ctx.it;
+    restoreImpl(it, saved) catch |e| return switch (e) {
+        error.Throw => error.ScriptError,
+        else => |x| x,
+    };
+}
+
+fn restoreImpl(it: *Interp, saved: *const Saved) Err!void {
+    const env = it.global_env;
+    // Variables: their values back; those declared since are undefined
+    // (unless they hold what is not data, a function).
+    for (env.vars.items) |*b| {
+        if (Saved.find(saved.vars, b.name)) |e| {
+            b.value = try putBack(it, e.value, b.value);
+        } else if (isData(it, b.value)) b.value = .undefined;
+    }
+    for (saved.vars) |e| if (env.own(e.name) == null) {
+        try env.vars.append(it.a, .{ .name = try it.a.dupe(u8, e.name), .value = try putBack(it, e.value, .undefined) });
+    };
+    // The global object's properties: those added since (data) go.
+    var i: usize = 0;
+    while (i < it.global.props.items.len) {
+        const p = &it.global.props.items[i];
+        if (p.enumerable) {
+            if (Saved.find(saved.props, p.key)) |e| {
+                p.value = try putBack(it, e.value, p.value);
+            } else if (isData(it, p.value)) {
+                _ = try it.global.removeProp(it.a, p.key);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    for (saved.props) |e| if (it.global.findProp(e.name) == null) {
+        try it.global.addProp(it.a, try it.a.dupe(u8, e.name), try putBack(it, e.value, .undefined), true);
+    };
+}
 
 // Tests
 
@@ -6904,4 +7170,34 @@ test "context and structured host values" {
     budget.begin();
     const after = try ctx.run(try parse(arena.allocator(), "inc()", &pd));
     try testing.expectEqual(@as(f64, 4), after.number);
+}
+
+test "a context's data saved and put back" {
+    var nh: sandbox.NullHost = .{};
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var budget: sandbox.Budget = .{};
+    var d: Diag = .{};
+    const ctx = try Context.init(a, nh.host(), &budget, &d);
+    var pd: Diag = .{};
+    budget.begin();
+    _ = try ctx.run(try parse(a, "var n = 1, s = 'a', when = new Date(5), lib = {a: [1, 'x'], f: function () { return 2; }}; g = 5; function inc() { return ++n; }", &pd));
+    var saved_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer saved_arena.deinit();
+    const saved = try ctx.save(saved_arena.allocator(), .{});
+    budget.begin();
+    _ = try ctx.run(try parse(a, "inc(); s += 'b'; when = 0; lib.a.push(3); lib.k = 1; g = 6; h = 7; var m = 9;", &pd));
+    var again_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer again_arena.deinit();
+    try testing.expect(!saved.eql(try ctx.save(again_arena.allocator(), .{})));
+    try ctx.restore(&saved);
+    budget.begin();
+    const v = try ctx.run(try parse(a, "[n, s, when.getTime(), lib.a.length, lib.k, g, typeof h, typeof m, lib.f(), inc()].join()", &pd));
+    try testing.expectEqualStrings("1,a,5,2,,5,undefined,undefined,2,2", v.string);
+    // Within limits: what is past them stays as it is.
+    var small: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer small.deinit();
+    const few = try ctx.save(small.allocator(), .{ .values = 3 });
+    try testing.expect(few.vars.len <= 3);
 }
