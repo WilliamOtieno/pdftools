@@ -11,6 +11,7 @@
 
 const std = @import("std");
 const pdf = @import("pdf");
+const images = @import("images.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
@@ -187,6 +188,9 @@ pub const Session = struct {
     /// cross-reference data was damaged, so it could not be updated
     /// incrementally): signatures that verified before no longer do.
     rewritten: bool = false,
+    /// Images its XFA form names by relative paths: under the directory
+    /// of a file serve opened, and uploaded ones.
+    images: images.Images = .{},
     /// Signature report (JSON) of an encrypted file as opened: the session
     /// keeps a decrypted rewrite, on which the signatures no longer verify.
     opened_signatures: ?[]u8 = null,
@@ -467,6 +471,7 @@ pub const Session = struct {
 
     fn destroy(s: *Session, gpa: Allocator) void {
         s.dropCache();
+        s.images.deinit(gpa);
         for (s.undo.items) |snap| snap.free(gpa);
         for (s.redo.items) |snap| snap.free(gpa);
         s.endScripts();

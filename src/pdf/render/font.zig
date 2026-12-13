@@ -176,6 +176,14 @@ pub const Font = struct {
         };
     }
 
+    /// The glyph id the program draws a code with; null when there is
+    /// none, or the program is name-keyed (Type 1).
+    pub fn glyphIndex(f: *const Font, c: Code) ?u32 {
+        const id = f.glyphId(c) orelse return null;
+        if (id.name != null) return null;
+        return id.gid;
+    }
+
     fn programAdvance(f: *Font, c: Code) ?f32 {
         const gid = f.glyphId(c) orelse return null;
         const w: ?f64 = switch (f.prog.*) {

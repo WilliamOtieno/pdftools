@@ -79,13 +79,14 @@ class App {
       const bytes = await api.pdfBytes(id, inf.version);
       // PDF.js takes the bytes it is given (to its worker): a copy for the
       // XFA layout.
-      // A template that names fragment files is drawn from a copy with
-      // what they hold put in: PDF.js reads only the PDF, and fails on a
-      // reference to another file.
-      const fragments = inf.xfa?.fragments_read > 0 || inf.xfa?.missing_fragments?.length > 0;
+      // A template that names fragment files, or images by href (or has
+      // image fields), is drawn from a copy with what they hold put in:
+      // PDF.js reads only the PDF, fails on a reference to another file,
+      // and draws no image it would have to fetch.
+      const copy = inf.xfa?.fragments_read > 0 || inf.xfa?.missing_fragments?.length > 0 || inf.xfa?.view_images;
       const xfaBytes = !this.xfaView.wants(inf)
         ? null
-        : fragments
+        : copy
           ? await api.pdfBytes(id, inf.version, { xfaView: true })
           : bytes.slice(0);
       const pdf = await loadPdf(bytes);

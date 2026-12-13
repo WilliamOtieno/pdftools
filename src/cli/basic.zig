@@ -22,12 +22,14 @@ pub const rotate_usage =
     \\usage: pdftools rotate <in.pdf> <90|180|270|-90> [--pages RANGES] [--absolute] -o out.pdf
 ;
 pub const stamp_usage =
-    \\usage: pdftools stamp <in.pdf> <stamp.pdf|image.png|image.jpg> -o out.pdf
+    \\usage: pdftools stamp <in.pdf> <stamp.pdf|image> -o out.pdf
     \\         [--pages RANGES] [--multi] [--rect 'x y w h'] [--stretch] [--alpha-off]
+    \\An image is a PNG, JPEG, GIF, BMP or TIFF file.
 ;
 pub const background_usage =
-    \\usage: pdftools background <in.pdf> <bg.pdf|image.png|image.jpg> -o out.pdf
+    \\usage: pdftools background <in.pdf> <bg.pdf|image> -o out.pdf
     \\         [--pages RANGES] [--multi] [--rect 'x y w h'] [--stretch] [--alpha-off]
+    \\An image is a PNG, JPEG, GIF, BMP or TIFF file.
 ;
 pub const meta_usage =
     \\usage: pdftools meta <in.pdf>                         (print info, bookmarks, labels)
@@ -327,7 +329,7 @@ fn overlay(ctx: *Ctx, args: []const []const u8, mode: pdf.ops.OverlayMode, usage
     const pages = try pageIndices(ctx, doc, pages_spec);
 
     switch (pdf.image.detectFormat(ov_bytes)) {
-        .png, .jpeg => {
+        .png, .jpeg, .gif, .bmp, .tiff => {
             const img = pdf.image.embedImage(doc, ov_bytes, .{ .alpha_off = alpha_off }) catch |err|
                 return ctx.fail("cannot read image '{s}': {s}", .{ a.positional.items[1], @errorName(err) });
             for (pages) |p| {

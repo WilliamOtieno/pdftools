@@ -19,6 +19,24 @@ const TABS = [
   ['signatures', 'Signatures', 'seal'],
 ];
 const STANDARD_KEYS = ['Title', 'Author', 'Subject', 'Keywords', 'Creator', 'Producer'];
+// Files an XFA form names that could not be read, listed in the Form tab
+// with an Upload button each (renderMissingFiles).
+const MISSING_FILES = {
+  fragments: {
+    key: 'missing_fragments',
+    upload: (id, name, f) => api.fragment(id, name, f),
+    accept: '.xdp,.xml,application/xml,text/xml',
+    what: 'file',
+    note: 'This XFA form takes parts of its template from files that could not be read, so those parts are left out. Upload them to complete the form; the PDF is not changed.',
+  },
+  images: {
+    key: 'missing_images',
+    upload: (id, name, f) => api.image(id, name, f),
+    accept: 'image/png,image/jpeg,image/gif,image/bmp,image/tiff',
+    what: 'image',
+    note: 'This XFA form shows images from files that could not be read, so they are left out of its pages. Upload them to complete the form; the PDF is not changed.',
+  },
+};
 const DATE_KEYS = new Set(['CreationDate', 'ModDate']);
 
 function pdfDate(s) {
@@ -240,7 +258,8 @@ export class Panels {
   // Form fields
 
   renderFields(info) {
-    this.renderMissingFragments(info);
+    this.renderMissingFiles(info, 'fragments');
+    this.renderMissingFiles(info, 'images');
     const widgets = this.widgets(info);
     const byName = new Map();
     for (const a of widgets) {
@@ -314,21 +333,23 @@ export class Panels {
     this.body.append(list);
   }
 
-  /** Fragment files the XFA form takes parts of its template from
-   *  (usehref="lib.xdp#...") that could not be read: each can be uploaded
-   *  for this document, which is then read again. */
-  renderMissingFragments(info) {
-    const missing = info.xfa?.missing_fragments;
+  /** Files the XFA form names that could not be read (MISSING_FILES):
+   *  fragment files of its template (usehref="lib.xdp#..."), whose parts
+   *  are left out, or images (href="logo.png"), left out of its pages.
+   *  Each can be uploaded for this document, which is then read again. */
+  renderMissingFiles(info, kind) {
+    const k = MISSING_FILES[kind];
+    const missing = info.xfa?.[k.key];
     if (!missing?.length) return;
-    const list = el('ul', { class: 'fragments' });
+    const list = el('ul', { class: 'missing-files' });
     for (const name of missing) {
       // URLs and absolute paths are never read.
       const local = !/[:<>"|?*]|^[\\/]/.test(name);
       const upload = async () => {
-        const f = await pickFile('.xdp,.xml,application/xml,text/xml');
+        const f = await pickFile(k.accept);
         if (!f) return;
         try {
-          const inf = await api.fragment(info.id, name, f);
+          const inf = await k.upload(info.id, name, f);
           await this.app.load(info.id, { keepScroll: true, info: inf });
           toast(`Read ${name}`, 'ok', 2000);
         } catch (e) {
@@ -339,19 +360,12 @@ export class Panels {
         el(
           'li',
           {},
-          el('span', { class: 'fragment-name' }, name),
-          local ? el('button', { type: 'button', class: 'btn', title: `Upload the file ${name}`, onclick: upload }, 'Upload…') : el('span', { class: 'muted' }, 'not a local file'),
+          el('span', { class: 'missing-file-name' }, name),
+          local ? el('button', { type: 'button', class: 'btn', title: `Upload the ${k.what} ${name}`, onclick: upload }, 'Upload…') : el('span', { class: 'muted' }, 'not a local file'),
         ),
       );
     }
-    this.body.append(
-      el(
-        'div',
-        { class: 'empty warn' },
-        'This XFA form takes parts of its template from files that could not be read, so those parts are left out. Upload them to complete the form; the PDF is not changed.',
-      ),
-      list,
-    );
+    this.body.append(el('div', { class: 'empty warn' }, k.note), list);
   }
 
   /** The fields of an XFA-only form, by subform instance. A value sent

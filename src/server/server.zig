@@ -14,6 +14,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const pdf = @import("pdf");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const http = std.http;
@@ -46,6 +47,10 @@ pub const Options = struct {
     /// Host names accepted in the Host header besides localhost and IP
     /// addresses (`--allow-host`), for a name of this machine on the network.
     allow_hosts: []const []const u8 = &.{},
+    /// The system's fonts XFA forms' text may draw characters no font of
+    /// the PDF has from (one index and font cache for every document and
+    /// thread); null: none.
+    system_fonts: ?*pdf.sysfonts.Cache = null,
     head_timeout: Io.Duration = head_timeout,
     body_timeout: Io.Duration = body_timeout,
     /// Memory the form scripts of all open documents may take at once.
@@ -768,5 +773,6 @@ test {
     _ = annots;
     _ = api;
     _ = assets;
+    _ = @import("images.zig");
     _ = @import("secret.zig");
 }

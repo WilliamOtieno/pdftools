@@ -37,6 +37,8 @@ pub const usage =
     \\                    the scripts of the documents used least recently are
     \\                    unloaded, and loaded again when needed
     \\  --quiet           do not log requests
+    \\  --no-system-fonts draw characters of XFA forms that no font of the PDF
+    \\                    has as boxes, not from the system's fonts
     \\  --dev-assets DIR  serve the UI from DIR (src/server/assets) instead of
     \\                    the embedded copy (for UI development)
     \\
@@ -80,6 +82,8 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             opts.assets_dir = try a.value(ctx, flag);
         } else if (eql(flag, "--quiet") or eql(flag, "-q")) {
             opts.log_requests = false;
+        } else if (eql(flag, "--no-system-fonts")) {
+            ctx.no_system_fonts = true;
         } else if (eql(flag, "--help") or eql(flag, "-h")) {
             try ctx.stdout.writeAll(usage);
             return;
@@ -89,6 +93,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     }
 
     opts.allow_hosts = allow_hosts.items;
+    opts.system_fonts = ctx.systemFonts();
     var srv: server.Server = .init(ctx.gpa, ctx.io, opts);
     defer srv.deinit();
     srv.store.fragments_root = ctx.fragments;
@@ -115,6 +120,8 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
         const place = common.fragmentPlace(ctx.io, ctx.arena, ctx.environ, ctx.fragments, path);
         try s.fragments.setPlace(ctx.gpa, ctx.io, place.root, place.base orelse "");
         try ctx.stderr.print("loaded {s} (id {s})\n", .{ path, s.idSlice() });
+        // Images its XFA form names by relative paths: under its directory.
+        try s.images.setBase(ctx.gpa, ctx.io, std.fs.path.dirname(path) orelse ".");
     }
 
     srv.listen() catch |err| {

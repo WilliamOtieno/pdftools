@@ -1,9 +1,9 @@
 // What PDF.js 6.5 takes from the JavaScript engine beyond node 22, for the
-// scripts that run the editor's copy of PDF.js in node (xfahtml.mjs):
-// Promise.try, Uint8Array toHex and fromBase64, Map and WeakMap
-// getOrInsert and getOrInsertComputed, and Math.sumPrecise. Each is added
-// only when node lacks it, so a newer node runs PDF.js on its own. Browsers
-// that run the editor have them; nothing here is served.
+// scripts that run the editor's copy of PDF.js in node (xfahtml.mjs,
+// xfa_layout.mjs): Promise.try, Uint8Array toHex and fromBase64, Map and
+// WeakMap getOrInsert and getOrInsertComputed, and Math.sumPrecise. Each is
+// added only when node lacks it, so a newer node runs PDF.js on its own.
+// Browsers that run the editor have them; nothing here is served.
 
 if (typeof Promise.try !== 'function') {
   Object.defineProperty(Promise, 'try', {

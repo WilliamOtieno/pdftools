@@ -21,10 +21,12 @@
 // form has an AcroForm /DR (its font finder comes from there) and the
 // JavaScript engine has Math.sumPrecise: this gives PDF.js a copy of the
 // form with an empty /DR added (an incremental update, in memory), and
-// Math.sumPrecise when node lacks it. PDF.js itself is not changed.
+// what node lacks of what PDF.js takes from it (pdfjs_node.mjs). PDF.js
+// itself is not changed.
 import { readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, resolve } from 'node:path';
+import './pdfjs_node.mjs';
 
 const args = process.argv.slice(2);
 let tolerance = 2;
@@ -42,14 +44,6 @@ if (pos.length < 1 || pos.length > 2 || !(tolerance >= 0) || skips.some((s) => !
   process.exit(2);
 }
 const skipped = (path) => skips.some((s) => path === s || path.startsWith(s + '.'));
-
-if (typeof Math.sumPrecise !== 'function') {
-  Math.sumPrecise = (values) => {
-    let sum = 0;
-    for (const v of values) sum += v;
-    return sum;
-  };
-}
 
 // The form with `/DR << /Font << >> >>` in its AcroForm when it has none:
 // an incremental update of the AcroForm object (classic cross-reference

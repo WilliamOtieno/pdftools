@@ -42,7 +42,7 @@ export const api = {
     const res = await check(await fetch(url, { method: 'POST', body: file, headers: { 'content-type': 'application/pdf' } }));
     return res.json();
   },
-  /** The PDF; `xfaView`: for PDF.js's XFA layer, with the template's fragment files put in. */
+  /** The PDF; `xfaView`: for PDF.js's XFA layer, with the template's fragment files and images put in. */
   async pdfBytes(id, version, { xfaView = false } = {}) {
     const res = await check(await fetch(`/api/docs/${id}/pdf?v=${version}${xfaView ? '&xfa_view=1' : ''}`, { cache: 'no-store' }));
     return new Uint8Array(await res.arrayBuffer());
@@ -78,6 +78,11 @@ export const api = {
       ? json('POST', `/api/docs/${id}/signatures?online=1`, { password })
       : json('GET', `/api/docs/${id}/signatures${online ? '?online=1' : ''}`),
   sign: (id, body) => json('POST', `/api/docs/${id}/sign`, body),
+  /** An image the XFA form names by a relative path (`name`, as info.xfa.missing_images lists it); returns the document info. */
+  async image(id, name, file) {
+    const res = await check(await fetch(`/api/docs/${id}/images?name=${enc(name)}`, { method: 'POST', body: file }));
+    return res.json();
+  },
   attachmentUrl: (id, index) => `/api/docs/${id}/attachments/${index}`,
   /** A fragment file of the XFA template, for usehref references to `name`; returns the document info. */
   async fragment(id, name, file) {

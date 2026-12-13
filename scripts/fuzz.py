@@ -6,7 +6,8 @@ uncompressed by pdftools itself) and runs the read-only commands, plus
 merge/split/rotate/flatten/unpack into a temporary directory, on each mutant.
 --kind content mutates the same seeds and lists and edits their page
 content (content --delete, --move, --transform, --set-text).
---kind image mutates the PNG and JPEG fixtures for convert and stamp,
+--kind image mutates the PNG, JPEG, GIF, BMP and TIFF fixtures for
+convert and stamp,
 --kind data FDF and XFDF exported from the form fixtures (and a JSON
 sample) for fill, --kind pem the DER inside the signing fixtures'
 certificates and keys for sign and signatures --trust, --kind keyfile
@@ -212,6 +213,22 @@ DER_TOKENS = [b"\x30\x80", b"\x24\x80", b"\x00\x00", b"\x30\x84\xff\xff\xff\xff"
               b"\x02\x09\x7f\xff\xff\xff\xff\xff\xff\xff\xff", b"\x02\x01\x00",
               b"\x06\x03\x55\x1d\x13", b"\x01\x01\xff", b"\x03\x01\x00", b"\x04\x00",
               b"\xa0\x03\x02\x01\x7f", b"\x17\x0d991231235959Z"]
+
+# GIF blocks, BMP header fields and TIFF entries (tag, type, count) with
+# extreme values, for --kind image.
+IMAGE_TOKENS = [b"\x21\xf9\x04\x01\x00\x00\x00\x00", b"\x2c\x00\x00\x00\x00\xff\xff\xff\xff\x40",
+                b"\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x87", b"\x0c", b"\x3b", b"\xff\x00",
+                b"\x28\x00\x00\x00", b"\x7c\x00\x00\x00", b"\x0c\x00\x00\x00", b"\x01\x00\x20\x00\x03\x00\x00\x00",
+                b"\x01\x00\x08\x00\x01\x00\x00\x00", b"\x00\x00\x00\xff", b"\x00\x02\xff\xff",
+                b"\x03\x01\x03\x00\x01\x00\x00\x00\x05\x00\x00\x00",
+                b"\x03\x01\x03\x00\x01\x00\x00\x00\x07\x00\x00\x00",
+                b"\x16\x01\x04\x00\x01\x00\x00\x00\x01\x00\x00\x00",
+                b"\x42\x01\x03\x00\x01\x00\x00\x00\x10\x00\x00\x00",
+                b"\x15\x01\x03\x00\x01\x00\x00\x00\x04\x00\x00\x00",
+                b"\x1c\x01\x03\x00\x01\x00\x00\x00\x02\x00\x00\x00",
+                b"\x3d\x01\x03\x00\x01\x00\x00\x00\x02\x00\x00\x00",
+                b"\x11\x01\x04\x00\xff\xff\x00\x00\x08\x00\x00\x00",
+                b"\xff\xff\xff\xff", b"\x7f\xff\xff\xff", b"\x00\x00\x00\x80", b"\x00\x00", b"\x01\x00"]
 
 # JPEG 2000 markers (some with plausible lengths), box types and extremes.
 JPX_TOKENS = [b"\xff\x4f", b"\xff\x51", b"\xff\x52\x00\x0c", b"\xff\x53\x00\x09", b"\xff\x5c\x00\x05",
@@ -536,6 +553,10 @@ LAYOUT_ATTR_RE = re.compile(rb'\b(w|h|x|y|minW|minH|maxW|maxH|columnWidths|colSp
                             rb'reserve|size|thickness|radius|startAngle|sweepAngle|targetType|target|startNew|min|max|initial|'
                             rb'hAlign|vAlign|lineHeight|textIndent|spaceAbove|topInset|leftInset|multiLine|short|long|'
                             rb'orientation|relation|pagePosition|oddOrEven|intact|next|previous|typeface|aspect|'
+                            rb'numberOfCells|maxChars|type|moduleWidth|moduleHeight|dataRowCount|dataColumnCount|'
+                            rb'errorCorrectionLevel|textLocation|checksum|wideNarrowRatio|startChar|endChar|upsMode|rate|href|'
+                            rb'contentType|letterSpacing|baselineShift|fontHorizontalScale|fontVerticalScale|kerningMode|'
+                            rb'underline|lineThrough|overline|radixOffset|tabDefault|tabStops|weight|posture|style|'
                             rb'rotate|orphans|widows|leader|trailer|bookendLeader|bookendTrailer|overflowLeader|overflowTrailer|'
                             rb'blankOrNotBlank|break)="[^"]*"')
 LAYOUT_VALUES = [b"0", b"-1", b"1", b"2", b"1in", b"-5in", b"1e9in", b"99999in", b"0.0001mm", b"nan", b"inf", b"",
@@ -543,6 +564,14 @@ LAYOUT_VALUES = [b"0", b"-1", b"1", b"2", b"1in", b"-5in", b"1e9in", b"99999in",
                  b"hidden", b"invisible", b"inactive", b"pageArea", b"contentArea", b"pageOdd", b"#Page1", b"Page1",
                  b"1in 2in -1", b"-1 -1 -1", b"0 0 0 0 0", b"duplexPaginated", b"simplexPaginated", b"rest", b"even",
                  b"landscape", b"Times New Roman Bold", b"ZapfDingbats", b"bottom", b"inline",
+                 b"justify", b"justifyAll", b"radix", b"QRCode", b"pdf417", b"dataMatrix", b"code128C", b"ean13",
+                 b"upcE", b"codabar", b"code3Of9extended", b"aztec", b"code49", b"maxicode", b"upsMaxicode",
+                 b"rss14Expanded", b"rss14StackedOmni", b"rfid", b"usCarrier", b"secureSymbol", b"toEdge", b"toCenter", b"crossHatch",
+                 b"belowEmbedded", b"aboveEmbedded", b"none", b"1mod10", b"3:1", b"99:0", b"bold", b"italic",
+                 b"data:image/png;base64,iVBORw0KGgo=", b"data:,%zz%", b"../x.png", b"/etc/passwd", b"C:x.png",
+                 b"http://127.0.0.1/x.png", b"image/gif", b"left 1in center 2in decimal 3in", b"-1in 1e9in",
+                 b"font-size:9999pt;letter-spacing:-9in;margin-left:9in;text-indent:-9in;line-height:-1pt;tab-stops:right 1in",
+                 b"vertical-align:-99pt;text-decoration:underline line-through;color:#zzz",
                  b"90", b"-90", b"270", b"45", b"3600", b"#OrdersHead", b"#Head #Foot nothing", b"Head", b"Table.Head[0]",
                  b"$template.form1.#subform[0]", b"#form1", b"pageEven", b"first", b"last", b"only", b"blank", b"notBlank", b"open",
                  b"36000"]
@@ -563,6 +592,24 @@ LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakA
                  b'<ui><checkButton size="99in" shape="round" mark="star"/></ui>', b'<font size="0pt"/>', b'<font size="9999pt"/>',
                  b'<para lineHeight="-5pt" textIndent="-9in" marginLeft="9in"/>', b'<medium short="0" long="1e9in"/>',
                  b' presence="hidden"', b' presence="invisible"', b' minH="20in"', b' maxW="0.1pt"', b' anchorType="bottomRight"',
+                 b'<ui><textEdit><comb numberOfCells="9999"/></textEdit></ui>', b'<comb numberOfCells="0"/>',
+                 b'<ui><barcode type="QRCode" errorCorrectionLevel="3"/></ui>', b'<ui><barcode type="pdf417" dataRowCount="90"/></ui>',
+                 b'<ui><barcode type="dataMatrix" moduleWidth="0.0001mm"/></ui>', b'<ui><barcode type="code128" textLocation="aboveEmbedded"/></ui>',
+                 b'<ui><barcode type="ean13" checksum="none" moduleWidth="9in"/></ui>', b'<ui><barcode type="codabar" startChar="Q"/></ui>',
+                 b'<ui><barcode type="code49" moduleHeight="-1in"/></ui>', b'<ui><barcode type="rss14Expanded" moduleHeight="99in"/></ui>',
+                 b'<ui><barcode type="upsMaxicode" upsMode="internationalCarrier"/></ui>', b'<ui><barcode type="maxicode" moduleWidth="9in"/></ui>',
+                 b'<value><text>[)>\x1e01\x1d961Z\x1d999\x1d9\x1dZ</text></value>', b'<value><text>(01)98898765432106(3202)012345</text></value>',
+                 b'<value><text>' + b"\xe4\xb8\xad\xe2\x82\xac" * 40 + b'0123456789</text></value>',
+                 b'<ui><signature/></ui>', b'<ui><signature><border><edge stroke="lowered"/></border></signature></ui>',
+                 b'<fill><radial type="toCenter"/></fill>', b'<fill><pattern type="crossDiagonal"/></fill>', b'<fill><stipple rate="101"/></fill>',
+                 b'<value><image href="data:image/png;base64,iVBORw0KGgo="/></value>', b'<value><image href="../../x.png"/></value>',
+                 b'<value><image href="http://127.0.0.1/never.png"/></value>', b'<value><image href="checker.png"/></value>',
+                 b'<para hAlign="radix" radixOffset="9in" tabStops="decimal 1in right 2in center -1in" tabDefault="0"/>',
+                 b'<font typeface="Symbol" letterSpacing="-9in" baselineShift="99in" fontHorizontalScale="0%" kerningMode="pair" underline="2" lineThrough="1"/>',
+                 b'<exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml"><p style="text-align:justify;tab-stops:left 1in">'
+                 b'a<span style="xfa-tab-count:999">\t</span><span style="font-size:0pt">b</span><sup>c</sup>'
+                 b'<span xfa:embed="#nope" xfa:embedType="som" xfa:embedMode="raw" xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"/>'
+                 b'<ol><li><ul><li>d</li></ul></li></ol><br/></p></body></exData>',
                  b' rotate="90"', b' rotate="-270"', b'<keep intact="none"/>', b'<keep intact="pageArea" previous="contentArea"/>',
                  b'<para orphans="9" widows="9"/>', b'<border break="open"><edge thickness="2pt"/></border>',
                  b'<overflow leader="#Head" trailer="#Foot"/>', b'<overflow leader="" trailer=""/>',
@@ -1003,7 +1050,7 @@ def dss_bases(fixtures):
 def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem,
     and (globals, (width, height)) for --kind jbig2."""
-    exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
+    exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff"), "data": (".pdf",),
             "script": (".pdf",), "xfa": (".pdf",), "acrojs": (".pdf",), "pem": (".pem", ".key"), "keyfile": (".p12", ".pfx", ".key"), "jpx": (".j2k", ".jp2", ".jpx"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
     files = []
     for s in dirs:
@@ -1252,6 +1299,8 @@ def run_one(args):
 
 
 def main():
+    # The same on every machine: XFA text draws nothing from system fonts.
+    os.environ.setdefault("PDFTOOLS_NO_SYSTEM_FONTS", "1")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bin", default="zig-out/fuzz/bin/pdftools")
     ap.add_argument("--kind", choices=sorted(KINDS), default="pdf", help="what to mutate")
@@ -1285,7 +1334,7 @@ def main():
     seeds = load_seeds(args.kind, binary, args.seeds or [args.fixtures], work)
     if not seeds:
         sys.exit("no seeds found")
-    tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS,
+    tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS + IMAGE_TOKENS, "data": DATA_TOKENS + TOKENS,
               "script": SCRIPT_TOKENS, "xfa": LAYOUT_TOKENS, "acrojs": ACROJS_TOKENS, "pem": DER_TOKENS, "keyfile": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
     bases = dss_bases(args.fixtures) if args.kind == "revocation" else []
     raw = [d for _, d in seeds]

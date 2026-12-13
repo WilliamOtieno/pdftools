@@ -6,6 +6,10 @@ const Ctx = common.Ctx;
 const Args = common.Args;
 const forms = pdf.forms;
 const xfa = pdf.xfa;
+const assets = @import("../server/assets.zig");
+
+/// The bundled fonts XFA forms are drawn with where the PDF has none.
+const std_fonts = assets.renderFonts();
 
 /// Help for --fragments, shared by the commands that load XFA forms.
 pub const fragments_help =
@@ -22,7 +26,8 @@ pub const fields_usage =
 pub const fill_usage =
     \\usage: pdftools fill <in.pdf> <data.fdf|data.xfdf|data.json|-> [-o out.pdf] [--flatten]
     \\         [--need-appearances] [--drop-xfa] [--no-scripts] [--answers JSON] [--click FIELD]
-    \\         [--import-data FILE] [--export-data FILE] [--fragments DIR] [--password PW]
+    \\         [--import-data FILE] [--export-data FILE] [--fragments DIR] [--no-system-fonts]
+    \\         [--password PW]
     \\  data format is detected from content; JSON: {"name": "text" | true | false | ["a","b"]}
     \\  the form's scripts run, sandboxed, with notes on stderr; --no-scripts skips them
     \\  AcroForm JavaScript: the document's scripts first; each value goes through its
@@ -54,16 +59,21 @@ pub const fill_usage =
 ++ fragments_help;
 pub const fdf_usage = "usage: pdftools fdf <in.pdf> [-o out.fdf] [--xfdf] [--password PW]";
 pub const flatten_usage =
-    \\usage: pdftools flatten <in.pdf> [-o out.pdf] [--no-scripts] [--fragments DIR] [--password PW]
+    \\usage: pdftools flatten <in.pdf> [-o out.pdf] [--no-scripts] [--fragments DIR] [--no-system-fonts]
+    \\         [--password PW]
     \\  draws the form fields into the pages and removes the form; an XFA-only form is
     \\  laid out and its pages are drawn in place of its placeholder page (after the
-    \\  scripts that run when it opens, unless --no-scripts), without the XFA
+    \\  scripts that run when it opens, unless --no-scripts), without the XFA; images it
+    \\  names by file are read from the PDF's folder, never from the network; characters
+    \\  no font of the PDF has come from the system's fonts (not with --no-system-fonts
+    \\  or PDFTOOLS_NO_SYSTEM_FONTS=1)
     \\
 ++ fragments_help;
 pub const xfa_usage =
     \\usage: pdftools xfa export <in.pdf> [-o data.xml] [--xdp] [--fragments DIR] [--password PW]
     \\       pdftools xfa import <in.pdf> <data.xml|-> [-o out.pdf] [--no-scripts] [--fragments DIR] [--password PW]
-    \\       pdftools xfa layout <in.pdf> [-o boxes.json] [--no-scripts] [--fragments DIR] [--password PW]
+    \\       pdftools xfa layout <in.pdf> [-o boxes.json] [--no-scripts] [--fragments DIR] [--no-system-fonts]
+    \\         [--password PW]
     \\  export writes the XFA form data (the datasets packet); --xdp writes all packets as XDP
     \\  import replaces the form data with a datasets packet, an XDP file or a data record
     \\  (as Acrobat exports it), runs the form's scripts (unless --no-scripts) and sets the
@@ -109,10 +119,24 @@ pub fn runFields(ctx: *Ctx, args: []const []const u8) anyerror!void {
 /// Draw the pages of an XFA-only form in place of its placeholder page
 /// ("Please wait..."), and remove the XFA. False when `doc` is not an
 /// XFA-only form; errors when its XFA cannot be laid out.
-pub fn drawXfaPages(ctx: *Ctx, doc: *pdf.Document, scripts: bool) !bool {
+/// `path` is the PDF's (images the form names by a relative path are
+/// read from its directory); null or "-" when it has none.
+pub fn drawXfaPages(ctx: *Ctx, doc: *pdf.Document, scripts: bool, path: ?[]const u8) !bool {
     if (!(xfa.isXfaOnly(doc) catch false)) return false;
     const now = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
-    const res = (try pdf.xfapages.drawForm(doc, ctx.gpa, .{ .scripts = scripts, .now = now })) orelse return error.NoXfa;
+    var dir: ?std.Io.Dir = null;
+    defer if (dir) |d| d.close(ctx.io);
+    if (path) |p| if (!common.eql(p, "-")) {
+        dir = std.Io.Dir.cwd().openDir(ctx.io, std.fs.path.dirname(p) orelse ".", .{}) catch null;
+    };
+    const res = (try pdf.xfapages.drawForm(doc, ctx.gpa, .{
+        .scripts = scripts,
+        .now = now,
+        .std_fonts = &std_fonts,
+        .base_dir = dir,
+        .io = ctx.io,
+        .system_fonts = ctx.systemFonts(),
+    })) orelse return error.NoXfa;
     printNotes(ctx, res.script_notes);
     for (res.notes) |n| ctx.warn("XFA layout: {s}", .{n});
     return true;
@@ -120,8 +144,8 @@ pub fn drawXfaPages(ctx: *Ctx, doc: *pdf.Document, scripts: bool) !bool {
 
 /// Flattening an XFA-only form draws its pages: they exist only in the
 /// XFA template, so flattening alone would leave the placeholder page.
-fn flattenXfa(ctx: *Ctx, doc: *pdf.Document, cmd: []const u8, scripts: bool) !void {
-    _ = drawXfaPages(ctx, doc, scripts) catch |err|
+fn flattenXfa(ctx: *Ctx, doc: *pdf.Document, cmd: []const u8, scripts: bool, path: []const u8) !void {
+    _ = drawXfaPages(ctx, doc, scripts, path) catch |err|
         return ctx.fail("{s}: cannot lay out the XFA-only form: {s}", .{ cmd, xfa.describe(err) });
 }
 
@@ -145,6 +169,8 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
             // The XFA is kept (and filled) by default; accepted for older scripts.
         } else if (common.eql(f, "--no-scripts")) {
             opts.scripts = false;
+        } else if (common.eql(f, "--no-system-fonts")) {
+            ctx.no_system_fonts = true;
         } else if (common.eql(f, "--click")) {
             opts.click = try a.value(ctx, f);
         } else if (common.eql(f, "--import-data")) {
@@ -216,7 +242,7 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
         },
         .print => {},
     };
-    if (draw_xfa) try flattenXfa(ctx, doc, "fill", opts.scripts);
+    if (draw_xfa) try flattenXfa(ctx, doc, "fill", opts.scripts, a.positional.items[0]);
     try ctx.savePdf(doc, output, .{});
 }
 
@@ -273,6 +299,8 @@ pub fn runFlatten(ctx: *Ctx, args: []const []const u8) anyerror!void {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--no-scripts")) {
             scripts = false;
+        } else if (common.eql(f, "--no-system-fonts")) {
+            ctx.no_system_fonts = true;
         } else if (common.eql(f, "--fragments")) {
             try ctx.setFragments(try a.value(ctx, f));
         } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
@@ -282,7 +310,7 @@ pub fn runFlatten(ctx: *Ctx, args: []const []const u8) anyerror!void {
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{flatten_usage});
     const doc = try ctx.openPdf(a.positional.items[0], password);
     defer doc.deinit();
-    try flattenXfa(ctx, doc, "flatten", scripts);
+    try flattenXfa(ctx, doc, "flatten", scripts, a.positional.items[0]);
     forms.flatten(doc, ctx.gpa) catch |err| return ctx.fail("flatten: {s}", .{@errorName(err)});
     try ctx.savePdf(doc, output, .{});
 }
@@ -300,6 +328,8 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
             whole = true;
         } else if (common.eql(f, "--no-scripts")) {
             scripts = false;
+        } else if (common.eql(f, "--no-system-fonts")) {
+            ctx.no_system_fonts = true;
         } else if (common.eql(f, "--fragments")) {
             try ctx.setFragments(try a.value(ctx, f));
         } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
@@ -325,7 +355,10 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
         const now = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
         const view = (xfa.formView(doc, arena.allocator(), .{ .scripts = scripts, .now = now, .gpa = ctx.gpa }) catch |err|
             return ctx.fail("xfa: {s}", .{xfa.describe(err)})) orelse return ctx.fail("xfa: '{s}' has no XFA form", .{pos[1]});
-        const res = pdf.xfalayout.layout(arena.allocator(), view, .{}) catch |err|
+        const book = try pdf.xfafont.Book.init(arena.allocator(), doc, &std_fonts);
+        book.useSystemFonts(ctx.systemFonts());
+        defer book.deinit();
+        const res = pdf.xfalayout.layout(arena.allocator(), view, .{ .fonts = book }) catch |err|
             return ctx.fail("xfa: cannot lay out the form: {s}", .{xfa.describe(err)});
         var aw: std.Io.Writer.Allocating = .init(arena.allocator());
         try pdf.xfalayout.writeJson(res, &aw.writer);

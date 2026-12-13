@@ -5,6 +5,8 @@
 #
 #   scripts/smoke.sh [path/to/pdftools]
 set -euo pipefail
+# Characters no bundled font has are drawn as boxes, as on any machine.
+export PDFTOOLS_NO_SYSTEM_FONTS=1
 
 bin=${1:-zig-out/bin/pdftools}
 [ -f "$bin.exe" ] && bin="$bin.exe"
@@ -437,6 +439,10 @@ expect "convert stdin" 1 "$(pages "$out/sig.pdf")"
 "$bin" "$fx/images/jpeg/gs_rgb.jpg" "$out/photo.pdf"
 expect "convert image" 1 "$(pages "$out/photo.pdf")"
 
+"$bin" convert "$fx/images/raster/g89_trans.gif" "$fx/images/raster/b32_alpha.bmp" \
+    "$fx/images/raster/t_g4.tif" "$fx/images/raster/t_jpeg.tif" -o "$out/raster.pdf"
+expect "convert gif bmp tiff" 4 "$(pages "$out/raster.pdf")"
+
 # Rendering: PNG signature and IHDR size (US Letter at 50 dpi is 425x550).
 png_head() { od -An -tx1 -N24 "$1" | tr -d ' \r\n'; }
 letter50=89504e470d0a1a0a0000000d49484452000001a900000226
@@ -691,6 +697,48 @@ curl -sf -H "$json" -d "{\"op\":\"xfa_import\",\"blob\":\"$blob\"}" "$url/api/do
 grep -q '<Name>Imported</Name>' <<< "$(curl -sf "$url/api/docs/$id/xfa?xdp=1")" || fail "serve xfa_import: data not imported"
 grep -q 'message: Goodbye' <<< "$(curl -sf -X DELETE "$url/api/docs/$id")" || fail "serve close: docClose not run"
 echo "ok   serve XFA form events, import and export"
+
+# Images an uploaded XFA form names by file are listed as missing; an
+# upload stands in for one. URLs and absolute paths are never read.
+fills=$fx/xfa/layout-fills.pdf
+id=$(curl -sf --data-binary "@$fills" "$url/api/docs?name=fills.pdf" | json_str id)
+[ -n "$id" ] || fail "serve: fills upload returned no id"
+grep -q '"missing_images":\["layout-fills-image.png","http://example.org/never-fetched.png"\]' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve: missing images not listed"
+resp=$(curl -sf --data-binary "@$fx/xfa/layout-fills-image.png" "$url/api/docs/$id/images?name=layout-fills-image.png")
+grep -q '"missing_images":\["http://example.org/never-fetched.png"\]' <<< "$resp" || fail "serve images: upload not used"
+expect "serve images (URL)" 400 "$(status --data-binary "@$fx/xfa/layout-fills-image.png" "$url/api/docs/$id/images?name=http://example.org/never-fetched.png")"
+expect "serve images (outside)" 400 "$(status --data-binary "@$fx/xfa/layout-fills-image.png" "$url/api/docs/$id/images?name=../x.png")"
+expect "serve images (not an image)" 422 "$(status --data-binary "@$book" "$url/api/docs/$id/images?name=layout-fills-image.png")"
+curl -sf "$url/api/docs/$id/render?page=0&dpi=72" -o "$out/served-fills.png"
+"$bin" render "$fills" -o "$out/fills.png"
+expect "serve images drawn" "$(cksum < "$out/fills.png")" "$(cksum < "$out/served-fills.png")"
+# The copy for PDF.js's XFA layer (the editor's live view) has the images
+# put in, those of image fields' data too, once they can be read: PDF.js
+# fetches nothing, and draws image fields' images only when embedded.
+views=$fx/xfa/view-images.pdf
+id=$(curl -sf --data-binary "@$views" "$url/api/docs?name=views.pdf" | json_str id)
+info=$(curl -sf "$url/api/docs/$id")
+grep -q '"missing_images":\["layout-fills-image.png"\]' <<< "$info" || fail "serve images: data images not listed as missing"
+grep -q '"view_images":true' <<< "$info" || fail "serve images: no view copy asked for"
+curl -sf "$url/api/docs/$id/pdf?xfa_view=1" -o "$out/view_images0.pdf"
+curl -sf --data-binary "@$fx/xfa/layout-fills-image.png" "$url/api/docs/$id/images?name=layout-fills-image.png" > /dev/null
+curl -sf "$url/api/docs/$id/pdf?xfa_view=1" -o "$out/view_images.pdf"
+expect "serve images: view copy names no files" 0 "$("$bin" xfa export "$out/view_images.pdf" --xdp | grep -c 'href=' || true)"
+curl -sf "$url/api/docs/$id/pdf" -o "$out/served_views.pdf"
+expect "serve images: the PDF unchanged" "$(cksum < "$views")" "$(cksum < "$out/served_views.pdf")"
+if command -v node > /dev/null; then
+	drawn=$(node scripts/xfahtml.mjs "$out/view_images.pdf" 2> /dev/null | tr -d '\r') && status_drawn=0 || status_drawn=$?
+	if [ "$status_drawn" = 2 ]; then
+		echo "skip serve images: drawn by PDF.js (${drawn#skip })"
+	else
+		expect "serve images: drawn by PDF.js" "Logo Photo Shot Inline Default" "$(sed -n 's/^image //p' <<< "$drawn" | paste -sd' ' -)"
+		drawn=$(node scripts/xfahtml.mjs "$out/view_images0.pdf" 2> /dev/null | tr -d '\r') || fail "serve images: PDF.js fails on the copy without the file"
+		expect "serve images: drawn by PDF.js without the file" "Inline Default" "$(sed -n 's/^image //p' <<< "$drawn" | paste -sd' ' -)"
+	fi
+else
+	echo "skip serve images: drawn by PDF.js (node is not installed)"
+fi
+echo "ok   serve XFA images"
 
 # The Form panel's fields follow presence and access as the scripts left them.
 id=$(curl -sf --data-binary "@$state" "$url/api/docs?name=state.pdf" | json_str id)

@@ -109,6 +109,7 @@ Usage: python3 scripts/make_xfa_fixtures.py [out-dir]
 """
 import os
 import sys
+import struct
 
 OUT = sys.argv[1] if len(sys.argv) > 1 else "tests/fixtures/xfa"
 
@@ -1576,6 +1577,446 @@ def layout_draws():
     xfa_only("layout-draws.pdf", "XFA layout: draws and fields", [layout_draws_template(), LAYOUT_DRAWS_DATASETS])
 
 
+
+# layout-text.pdf: text as XFA draws it. Typefaces (the PDF's own font
+# for Arial, held in the AcroForm /DR as a TrueType program; the bundled
+# substitutes for the others, Symbol and ZapfDingbats included), Unicode
+# beyond WinAnsi, the nine hAlign/vAlign combinations, justify and
+# justifyAll, radix alignment, font properties (underline, double and
+# by word, line-through, overline, baselineShift, letterSpacing,
+# horizontal and vertical scale, pair kerning), tab stops, rich text
+# (paragraph margins, indent, line height, alignment, spans with family,
+# size, weight, style, colour, decorations, super- and subscript, tabs, a
+# field reference), comb fields and an unsigned signature field.
+#
+# layout-barcodes.pdf: a barcode field of each type drawn, with its value.
+#
+# layout-fills.pdf: linear, radial, pattern and stipple fills, and images
+# by href (a data: URI, an image the PDF holds under /XFAImages, a file
+# next to the PDF) and inline GIF, BMP and TIFF images.
+
+def tdraw(name, w, h, text, x, y, font='<font typeface="Helvetica" size="10pt"/>', para="", extra=""):
+    hh = (' h="%s"' % h) if h else ""
+    return ('<draw name="%s" x="%s" y="%s" w="%s"%s>%s%s%s<value><text>%s</text></value></draw>'
+            % (name, x, y, w, hh, font, para, extra, text))
+
+
+BOX = '<border><edge thickness="0.5pt"><color value="160,160,160"/></edge></border>'
+
+LOREM = ("The quick brown fox jumps over the lazy dog while the five boxing wizards "
+         "jump quickly and a sphinx of black quartz judges my vow.")
+
+
+def layout_text_template():
+    t = []
+    t.append(tdraw("Title", "7.5in", "0.4in", "Text, fonts and rich text", "0in", "0in",
+                   font='<font typeface="Times New Roman" size="16pt" weight="bold"/>', para='<para hAlign="center"/>'))
+    faces = [
+        ("Helv", '<font typeface="Helvetica" size="11pt"/>', "Helvetica AVATAR"),
+        ("TimesBI", '<font typeface="Times New Roman" size="11pt" weight="bold" posture="italic"/>', "Times bold italic"),
+        ("CourierI", '<font typeface="Courier New" size="11pt" posture="italic"/>', "Courier New italic"),
+        ("Arial", '<font typeface="Arial" size="11pt"/>', "Arial from the PDF"),
+        ("Myriad", '<font typeface="Myriad Pro" size="11pt" weight="bold"/>', "Myriad Pro bold"),
+        ("Sym", '<font typeface="Symbol" size="11pt"/>', "abgdp &#x2211;&#x221E;"),
+        ("Zapf", '<font typeface="ZapfDingbats" size="11pt"/>', "&#x2714;&#x2718;&#x2605;&#x260E;"),
+        ("Uni", '<font typeface="Helvetica" size="11pt"/>', "&#x0395;&#x03BB;&#x03BB;&#x03B7;&#x03BD;&#x03B9;&#x03BA;&#x03AC; "
+         "&#x041A;&#x0438;&#x0440;&#x0438;&#x043B;&#x043B;&#x0438;&#x0446;&#x0430; &#x20AC;&#x2030; &#x2014; &#x4E2D;"),
+    ]
+    for i, (name, font, text) in enumerate(faces):
+        t.append(tdraw(name, "1.8in", None, text, "%.2fin" % (1.9 * (i % 4)), "%.2fin" % (0.5 + 0.35 * (i // 4)), font=font))
+    # The nine alignments.
+    for i, v in enumerate(("top", "middle", "bottom")):
+        for j, h in enumerate(("left", "center", "right")):
+            t.append(tdraw("Al%s%s" % (v[0], h[0]), "1.2in", "0.55in", "%s %s" % (v, h), "%.2fin" % (1.25 * j), "%.2fin" % (1.3 + 0.6 * i),
+                           para='<para hAlign="%s" vAlign="%s"/>' % (h, v), extra=BOX))
+    t.append(tdraw("Justify", "3.6in", None, LOREM, "3.9in", "1.3in", para='<para hAlign="justify"/>', extra=BOX))
+    t.append(tdraw("JustifyAll", "3.6in", None, "Spread all of these lines, the last as well.", "3.9in", "2.05in",
+                   para='<para hAlign="justifyAll"/>', extra=BOX))
+    for k, v in enumerate(("12.5", "1234.75", "7")):
+        t.append('<field name="Amount%d" x="3.9in" y="%.2fin" w="1.6in" h="0.22in"><ui><numericEdit><border><edge/></border></numericEdit></ui>'
+                 '<font typeface="Helvetica" size="10pt"/><para hAlign="radix" radixOffset="0.4in"/><value><decimal>%s</decimal></value></field>'
+                 % (k, 2.45 + 0.24 * k, v))
+    props = [
+        ("Under", 'underline="1"', "Underlined text"),
+        ("Double", 'underline="2"', "Double underline"),
+        ("Words", 'underline="1" underlinePeriod="word"', "Words only underlined"),
+        ("Strike", 'lineThrough="1"', "Struck through"),
+        ("Over", 'overline="1"', "Overlined text"),
+        ("Shift", 'baselineShift="4pt"', "Raised by 4pt"),
+        ("Spaced", 'letterSpacing="2pt"', "Letter spacing"),
+        ("Wide", 'fontHorizontalScale="150"', "Wide 150%"),
+        ("Tall", 'fontVerticalScale="150"', "Tall 150%"),
+        ("Kerned", 'kerningMode="pair"', "AVATAR WAVE To"),
+    ]
+    for i, (name, attrs, text) in enumerate(props):
+        t.append(tdraw(name, "1.8in", "0.3in", text, "%.2fin" % (1.9 * (i % 4)), "%.2fin" % (3.3 + 0.32 * (i // 4)),
+                       font='<font typeface="Helvetica" size="11pt" %s/>' % attrs))
+    t.append(tdraw("Tabs", "7.5in", "0.3in", "Left\tCentre\tRight\t12.75", "0in", "4.35in",
+                   para='<para tabStops="left 0.5in center 2.5in right 4.5in decimal 6in"/>', extra=BOX))
+    rich = ('<exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml" '
+            'xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/" xfa:APIVersion="Acroform:2.7.0.0" xfa:spec="2.1">'
+            '<p style="margin-top:2pt;margin-bottom:4pt;text-align:center;font-size:12pt">'
+            'Dear <span xfa:embed="Name" xfa:embedType="som" xfa:embedMode="formatted"/>, this is <b>bold</b>, '
+            '<i>italic</i>, <span style="color:#c00000">red</span> and '
+            '<span style="font-family:\'Times New Roman\';font-size:14pt">Times 14pt</span>.</p>'
+            '<p style="margin-left:0.3in;text-indent:-0.2in;line-height:15pt;text-align:justify">'
+            + LOREM + ' <span style="text-decoration:underline">Underlined</span>, '
+            '<span style="text-decoration:line-through">struck</span>, E = mc<sup>2</sup> and H<sub>2</sub>O.</p>'
+            '<p style="tab-stops:right 3in;text-align:left">Total<span style="xfa-tab-count:1"/>42.00</p>'
+            '<p style="text-align:right;letter-spacing:1pt"><span style="font-weight:bold">Right</span> aligned last paragraph</p>'
+            '</body></exData>')
+    t.append('<draw name="Rich" x="0in" y="4.75in" w="4.4in" h="1.9in"><font typeface="Helvetica" size="10pt"/>'
+             + BOX + '<margin topInset="1mm" leftInset="1mm" rightInset="1mm" bottomInset="1mm"/><value>' + rich + '</value></draw>')
+    t.append('<field name="Name" x="4.6in" y="4.75in" w="2.9in" h="0.3in"><ui><textEdit><border><edge/></border></textEdit></ui>'
+             '<font typeface="Helvetica" size="10pt"/><para vAlign="middle"/><caption reserve="0.6in"><para vAlign="middle"/>'
+             '<value><text>Name</text></value></caption></field>')
+    t.append('<field name="Memo" x="4.6in" y="5.15in" w="2.9in" h="0.6in"><ui><textEdit multiLine="1" allowRichText="1">'
+             '<border><edge/></border></textEdit></ui><font typeface="Helvetica" size="10pt"/><value><exData contentType="text/html">'
+             '<body xmlns="http://www.w3.org/1999/xhtml"><p>A rich <b>default</b> value in <span style="color:#0000ff">blue</span>.</p></body>'
+             '</exData></value></field>')
+    t.append('<field name="Code" x="0in" y="6.8in" w="2.4in" h="0.35in"><ui><textEdit><border><edge/></border><comb numberOfCells="8"/></textEdit></ui>'
+             '<font typeface="Courier New" size="14pt"/><para hAlign="left" vAlign="middle"/></field>')
+    t.append('<field name="Pin" x="2.6in" y="6.8in" w="1.5in" h="0.35in"><ui><textEdit><border><edge thickness="1pt"><color value="0,0,160"/></edge></border>'
+             '<comb/></textEdit></ui><font typeface="Helvetica" size="12pt"/><para hAlign="right" vAlign="middle"/>'
+             '<value><text maxChars="6"/></value></field>')
+    t.append('<field name="Signature" x="4.3in" y="6.8in" w="3.2in" h="0.6in"><ui><signature><border><edge stroke="lowered"/></border></signature></ui>'
+             '<font typeface="Helvetica" size="9pt"/><caption reserve="0.8in"><para vAlign="middle"/><value><text>Sign here</text></value></caption></field>')
+    return ('<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>\n'
+            '<subform name="form1" locale="en_US">\n'
+            '<pageSet><pageArea name="Page1" id="Page1"><medium stock="letter" short="8.5in" long="11in"/>'
+            '<contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>\n'
+            + "\n".join(t) + '\n</subform>\n</template>')
+
+
+LAYOUT_TEXT_DATASETS = (
+    '<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>'
+    '<Name>Ada Lovelace</Name><Code>KE123</Code><Pin>4711</Pin>'
+    '</form1></xfa:data></xfa:datasets>'
+)
+
+BARCODES = [
+    ("code128", "PDFTOOLS-128"), ("code128A", "ABC123"), ("code128B", "Hello 128"), ("code128C", "12345678"),
+    ("code3Of9", "CODE39"), ("code3Of9extended", "Code39ext"), ("codabar", "40156"), ("code2Of5Interleaved", "1234567890"),
+    ("ean8", "9638507"), ("ean13", "590123412345"), ("upcA", "03600029145"), ("upcE", "0425261"),
+    ("QRCode", "https://example.org/pdftools"), ("dataMatrix", "pdftools data matrix"), ("pdf417", "PDF417 test 1234567890"),
+    ("aztec", "Aztec pdftools"), ("ean13add5", "978020137962+51995"), ("postUSIMB", "01234567094987654321"),
+]
+
+
+def layout_barcodes_template():
+    t = []
+    for i, (kind, _) in enumerate(BARCODES):
+        square = kind in ("QRCode", "dataMatrix", "aztec")
+        extra = ' startChar="A" endChar="B"' if kind == "codabar" else ""
+        w, h = ("1.4in", "1.4in") if square else ("2.3in", "1.1in")
+        if kind == "pdf417":
+            w, h = "3in", "1.1in"
+        if kind.startswith("post"):
+            h = "0.5in"
+        x = "%.2fin" % (2.5 * (i % 3))
+        y = "%.2fin" % (0.4 + 1.6 * (i // 3))
+        t.append('<field name="B%d" x="%s" y="%s" w="%s" h="%s"><ui><barcode type="%s"%s/></ui>'
+                 '<font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/>'
+                 '<value><text>%s</text></value></caption></field>' % (i, x, y, w, h, kind, extra, kind))
+    return ('<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>\n'
+            '<subform name="form1" locale="en_US">\n'
+            '<pageSet><pageArea name="Page1" id="Page1"><medium stock="letter" short="8.5in" long="11in"/>'
+            '<contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>\n'
+            + tdraw("Title", "7.5in", "0.3in", "Barcodes", "0in", "0in", font='<font typeface="Helvetica" size="14pt" weight="bold"/>')
+            + "\n" + "\n".join(t) + '\n</subform>\n</template>')
+
+
+def layout_barcodes_datasets():
+    return ('<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>'
+            + "".join("<B%d>%s</B%d>" % (i, v, i) for i, (_, v) in enumerate(BARCODES))
+            + '</form1></xfa:data></xfa:datasets>')
+
+
+# layout-barcodes2.pdf: stacked symbols, DataBar Expanded, MaxiCode (one
+# UPS carrier message made by a script, as its control characters cannot
+# be in XML) and a linear symbol with a moduleHeight.
+UPS_SCRIPT = ('<calculate><script contentType="application/x-javascript">'
+              '"[)&gt;\\u001e01\\u001d96152382802\\u001d840\\u001d001\\u001d1Z12345678\\u001dUPSN\\u001e\\u0004"'
+              '</script></calculate>')
+BARCODES2 = [
+    # caption, kind, value, x, y, w, h, barcode attributes, field children
+    ("code49", "code49", "CODE 49 pdftools", 0, 0.4, 2.3, 1.1, "", ""),
+    ("rss14Stacked", "rss14Stacked", "0950110153000", 2.5, 0.4, 2.3, 1.1, "", ""),
+    ("rss14StackedOmni", "rss14StackedOmni", "0950110153000", 5.0, 0.4, 2.3, 1.1, "", ""),
+    ("rss14Expanded", "rss14Expanded", "(01)98898765432106(3202)012345(15)991231", 0, 2.0, 4.8, 0.9, "", ""),
+    ("codabar, moduleHeight 0.4in", "codabar", "40156", 5.0, 2.0, 2.3, 1.1, ' startChar="A" endChar="B" moduleHeight="0.4in"', ""),
+    ("maxicode", "maxicode", "MaxiCode pdftools 0123456789", 0, 3.6, 1.4, 1.4, "", ""),
+    ("upsMaxicode standard", "upsMaxicode", "UPS standard symbol", 2.5, 3.6, 1.4, 1.4, ' upsMode="standardSymbol"', ""),
+    ("upsMaxicode usCarrier", "upsMaxicode", "", 5.0, 3.6, 1.4, 1.4, "", UPS_SCRIPT),
+]
+
+
+def layout_barcodes2_template():
+    t = []
+    for i, (label, kind, _, x, y, w, h, attrs, children) in enumerate(BARCODES2):
+        t.append('<field name="B%d" x="%.2fin" y="%.2fin" w="%.2fin" h="%.2fin"><ui><barcode type="%s"%s/></ui>'
+                 '<font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/>'
+                 '<value><text>%s</text></value></caption>%s</field>' % (i, x, y, w, h, kind, attrs, label, children))
+    return ('<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>\n'
+            '<subform name="form1" locale="en_US">\n'
+            '<pageSet><pageArea name="Page1" id="Page1"><medium stock="letter" short="8.5in" long="11in"/>'
+            '<contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>\n'
+            + tdraw("Title", "7.5in", "0.3in", "Barcodes 2", "0in", "0in", font='<font typeface="Helvetica" size="14pt" weight="bold"/>')
+            + "\n" + "\n".join(t) + '\n</subform>\n</template>')
+
+
+def layout_barcodes2_datasets():
+    return ('<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>'
+            + "".join("<B%d>%s</B%d>" % (i, b[2], i) for i, b in enumerate(BARCODES2) if b[2])
+            + '</form1></xfa:data></xfa:datasets>')
+
+
+def tiny_bmp():
+    """A 2 x 2 24-bit BMP: green, white / white, green (bottom-up rows)."""
+    import struct
+    rows = b""
+    for y in range(2):
+        row = b""
+        for x in range(2):
+            row += b"\x00\xc0\x00" if (x + y) % 2 == 0 else b"\xff\xff\xff"
+        rows += row + b"\x00\x00"
+    header = struct.pack("<IiiHHIIiiII", 40, 2, 2, 1, 24, 0, len(rows), 2835, 2835, 0, 0)
+    return b"BM" + struct.pack("<IHHI", 14 + len(header) + len(rows), 0, 0, 14 + len(header)) + header + rows
+
+
+def tiny_gif():
+    """A 2 x 2 GIF: orange, white / white, orange (LZW, 2-bit codes)."""
+    # Clear=4, end=5. Every pixel goes out as its own code; the table the
+    # decoder builds reaches 8 entries before the last pixel, which with
+    # the end code is written 4 bits wide.
+    codes = [(4, 3), (0, 3), (1, 3), (1, 3), (0, 4), (5, 4)]
+    bits = 0
+    n = 0
+    out = bytearray()
+    for c, width in codes:
+        bits |= c << n
+        n += width
+        while n >= 8:
+            out.append(bits & 0xFF)
+            bits >>= 8
+            n -= 8
+    if n:
+        out.append(bits & 0xFF)
+    return (b"GIF89a" + b"\x02\x00\x02\x00" + b"\x80\x00\x00" + b"\xff\x80\x00" + b"\xff\xff\xff"
+            + b"," + b"\x00\x00\x00\x00\x02\x00\x02\x00\x00" + b"\x02" + bytes([len(out)]) + bytes(out) + b"\x00;")
+
+
+def tiny_tiff():
+    """A 2 x 2 uncompressed RGB TIFF: purple, white / white, purple."""
+    import struct
+    data = b"\x80\x00\x80\xff\xff\xff\xff\xff\xff\x80\x00\x80"
+    entries = [(256, 3, 1, 2), (257, 3, 1, 2), (258, 3, 1, 8), (259, 3, 1, 1), (262, 3, 1, 2),
+               (273, 4, 1, 8), (277, 3, 1, 3), (278, 3, 1, 2), (279, 4, 1, len(data))]
+    # BitsPerSample with 3 values needs an offset; 8 for each sample is the
+    # default reading of a single value by most readers, so give all three.
+    ifd_off = 8 + len(data)
+    bps_off = ifd_off + 2 + 12 * len(entries) + 4
+    out = b"II*\x00" + struct.pack("<I", ifd_off) + data
+    ifd = struct.pack("<H", len(entries))
+    for tag, typ, count, val in entries:
+        if tag == 258:
+            ifd += struct.pack("<HHII", tag, typ, 3, bps_off)
+        elif typ == 3:
+            ifd += struct.pack("<HHIHH", tag, typ, count, val, 0)
+        else:
+            ifd += struct.pack("<HHII", tag, typ, count, val)
+    ifd += struct.pack("<I", 0)
+    return out + ifd + struct.pack("<HHH", 8, 8, 8)
+
+
+def layout_fills_template():
+    import base64
+    png = base64.b64encode(tiny_png()).decode("ascii")
+    t = [tdraw("Title", "7.5in", "0.3in", "Fills and images", "0in", "0in", font='<font typeface="Helvetica" size="14pt" weight="bold"/>')]
+    fills = [
+        ("LinRight", '<linear type="toRight"><color value="0,0,255"/></linear>'),
+        ("LinLeft", '<linear type="toLeft"><color value="0,0,255"/></linear>'),
+        ("LinTop", '<linear type="toTop"><color value="0,160,0"/></linear>'),
+        ("LinBottom", '<linear type="toBottom"><color value="0,160,0"/></linear>'),
+        ("RadEdge", '<radial type="toEdge"><color value="200,0,0"/></radial>'),
+        ("RadCenter", '<radial type="toCenter"><color value="200,0,0"/></radial>'),
+        ("Cross", '<pattern type="crossHatch"><color value="0,0,0"/></pattern>'),
+        ("CrossDiag", '<pattern type="crossDiagonal"><color value="0,0,128"/></pattern>'),
+        ("DiagLeft", '<pattern type="diagonalLeft"><color value="128,0,0"/></pattern>'),
+        ("DiagRight", '<pattern type="diagonalRight"><color value="0,128,0"/></pattern>'),
+        ("Horizontal", '<pattern type="horizontal"><color value="0,0,0"/></pattern>'),
+        ("Vertical", '<pattern type="vertical"><color value="0,0,0"/></pattern>'),
+        ("Stipple", '<stipple rate="30"><color value="0,0,0"/></stipple>'),
+    ]
+    for i, (name, f) in enumerate(fills):
+        t.append(ldraw(name, "1.7in", "0.9in", '<rectangle><edge thickness="1pt"/><fill><color value="255,255,255"/>%s</fill></rectangle>' % f,
+                       x="%.2fin" % (1.9 * (i % 4)), y="%.2fin" % (0.4 + 1.0 * (i // 4))))
+    t.append(ldraw("Oval", "1.7in", "0.9in", '<arc><edge thickness="1pt"/><fill><color value="255,255,0"/>'
+                   '<radial type="toEdge"><color value="255,128,0"/></radial></fill></arc>', x="1.9in", y="3.4in"))
+    images = [
+        ("DataUri", '<image contentType="image/png" href="data:image/png;base64,%s"/>' % png),
+        ("Named", '<image contentType="image/png" href="checker.png"/>'),
+        ("File", '<image contentType="image/png" href="layout-fills-image.png"/>'),
+        ("Gif", '<image contentType="image/gif">%s</image>' % base64.b64encode(tiny_gif()).decode("ascii")),
+        ("Bmp", '<image contentType="image/bmp">%s</image>' % base64.b64encode(tiny_bmp()).decode("ascii")),
+        ("Tiff", '<image contentType="image/tiff">%s</image>' % base64.b64encode(tiny_tiff()).decode("ascii")),
+        ("Remote", '<image contentType="image/png" href="http://example.org/never-fetched.png"/>'),
+    ]
+    for i, (name, img) in enumerate(images):
+        t.append(ldraw(name, "1in", "1in", img, x="%.2fin" % (1.05 * i), y="4.6in", extra=BOX))
+    return ('<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>\n'
+            '<subform name="form1" locale="en_US">\n'
+            '<pageSet><pageArea name="Page1" id="Page1"><medium stock="letter" short="8.5in" long="11in"/>'
+            '<contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>\n'
+            + "\n".join(t) + '\n</subform>\n</template>')
+
+
+def solid_png(r, g, b):
+    """A 3 x 3 PNG of one colour."""
+    import struct
+    import zlib
+    rows = b"".join(b"\x00" + bytes([r, g, b]) * 3 for _ in range(3))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 3, 3, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+
+
+def xfa_only_extra(name, title, packets, fonts=None, images=None):
+    """xfa_only, with fonts in the AcroForm /DR (name -> font dictionary
+    body using %(file)d for its font file object) and images in the
+    /XFAImages name tree (name -> bytes)."""
+    p = Pdf()
+    cat = p.add()
+    pages = p.add()
+    page = p.add()
+    helv = p.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    content = "BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL\n" + "".join("%s Tj T*\n" % pstr(line) for line in PLEASE_WAIT) + "ET\n"
+    contents = p.add(p.stream(content))
+    p.set(page, "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> >> /Contents %d 0 R >>" % (pages, helv, contents))
+    p.set(pages, "<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % page)
+    xdp = '<?xml version="1.0" encoding="UTF-8"?>\n' + PREAMBLE + "\n" + CONFIG + "\n" + "\n".join(packets) + "\n" + POSTAMBLE + "\n"
+    xfa = p.add(p.stream(xdp))
+    dr = " /DR << /Font << >> >>"
+    if fonts:
+        entries = []
+        for fname, (body, data) in fonts.items():
+            ff = p.add(p.stream(data, "/Length1 %d" % len(data)))
+            entries.append("/%s %d 0 R" % (fname, p.add(body % {"file": ff})))
+        dr = " /DR << /Font << %s >> >>" % " ".join(entries)
+    af = p.add("<< /Fields [] /XFA %d 0 R%s >>" % (xfa, dr))
+    names = ""
+    if images:
+        kids = " ".join("%s %d 0 R" % (pstr(n), p.add(p.stream(data))) for n, data in sorted(images.items()))
+        names = " /Names << /XFAImages << /Names [%s] >> >>" % kids
+    p.set(cat, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R /NeedsRendering true%s >>" % (pages, af, names))
+    p.write(os.path.join(OUT, name), cat, title)
+
+
+def liberation_sans():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "server", "assets", "pdfjs", "standard_fonts", "LiberationSans-Regular.ttf")
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def ttf_winansi_widths(data):
+    """The /Widths of codes 32..255 of a TrueType font under WinAnsi, from
+    its cmap (format 4) and hmtx tables."""
+    num = struct.unpack(">H", data[4:6])[0]
+    tables = {}
+    for i in range(num):
+        tag, _, off, ln = struct.unpack(">4sIII", data[12 + 16 * i:28 + 16 * i])
+        tables[tag] = (off, ln)
+    upem = struct.unpack(">H", data[tables[b"head"][0] + 18:tables[b"head"][0] + 20])[0]
+    hhea = tables[b"hhea"][0]
+    nmetrics = struct.unpack(">H", data[hhea + 34:hhea + 36])[0]
+    hmtx = tables[b"hmtx"][0]
+    cmap = tables[b"cmap"][0]
+    sub = None
+    for i in range(struct.unpack(">H", data[cmap + 2:cmap + 4])[0]):
+        plat, enc, off = struct.unpack(">HHI", data[cmap + 4 + 8 * i:cmap + 12 + 8 * i])
+        if plat == 3 and enc == 1:
+            sub = cmap + off
+    segs = struct.unpack(">H", data[sub + 6:sub + 8])[0] // 2
+    arr = lambda k: struct.unpack(">%dH" % segs, data[sub + 14 + k * 2 * segs + (2 if k else 0):sub + 14 + (k + 1) * 2 * segs + (2 if k else 0)])
+    ends, starts, deltas, ranges = arr(0), arr(1), arr(2), arr(3)
+    ro = sub + 16 + 6 * segs
+
+    def gid(cp):
+        for i in range(segs):
+            if starts[i] <= cp <= ends[i]:
+                if ranges[i] == 0:
+                    return (cp + deltas[i]) & 0xFFFF
+                at = ro + 2 * i + ranges[i] + 2 * (cp - starts[i])
+                g = struct.unpack(">H", data[at:at + 2])[0]
+                return (g + deltas[i]) & 0xFFFF if g else 0
+        return 0
+
+    out = []
+    for code in range(32, 256):
+        ch = bytes([code]).decode("cp1252", errors="ignore")
+        g = gid(ord(ch)) if ch else 0
+        g = min(g, nmetrics - 1)
+        adv = struct.unpack(">H", data[hmtx + 4 * g:hmtx + 4 * g + 2])[0] if ch else 0
+        out.append(str(round(adv * 1000 / upem)))
+    return " ".join(out)
+
+
+def layout_text():
+    # Arial as Designer embeds it: TrueType, WinAnsi, the program in FontFile2
+    # (here Liberation Sans, which has Arial's metrics).
+    program = liberation_sans()
+    widths = ttf_winansi_widths(program)
+    arial = ("<< /Type /Font /Subtype /TrueType /BaseFont /Arial /FirstChar 32 /LastChar 255 /Widths [%s] "
+             "/Encoding /WinAnsiEncoding /FontDescriptor << /Type /FontDescriptor /FontName /Arial /FontFamily (Arial) "
+             "/FontWeight 400 /FontStretch /Normal /Flags 32 "
+             "/FontBBox [-1166 -638 2260 1050] /ItalicAngle 0 /Ascent 905 /Descent -212 /CapHeight 716 /StemV 80 "
+             "/FontFile2 %%(file)d 0 R >> >>" % widths)
+    xfa_only_extra("layout-text.pdf", "XFA layout: text, fonts and rich text", [layout_text_template(), LAYOUT_TEXT_DATASETS],
+                   fonts={"Arial": (arial, program)})
+
+
+def layout_barcodes():
+    xfa_only_extra("layout-barcodes.pdf", "XFA layout: barcodes", [layout_barcodes_template(), layout_barcodes_datasets()])
+    xfa_only_extra("layout-barcodes2.pdf", "XFA layout: barcodes 2", [layout_barcodes2_template(), layout_barcodes2_datasets()])
+
+
+def layout_fills():
+    xfa_only_extra("layout-fills.pdf", "XFA layout: fills and images", [layout_fills_template()],
+                   images={"checker.png": tiny_png()})
+    with open(os.path.join(OUT, "layout-fills-image.png"), "wb") as f:
+        f.write(solid_png(0, 128, 255))
+    print("wrote", os.path.join(OUT, "layout-fills-image.png"))
+
+
+# view-images.pdf: images named by href in a form PDF.js can lay out, for
+# the editor's live view (the copy /api/docs/:id/pdf?xfa_view=1 serves
+# PDF.js has them put in): a draw whose image is the file
+# layout-fills-image.png, image fields bound to data that names it (by
+# href, and as content), one whose data holds a PNG, and one with a PNG
+# as its default value.
+def view_images():
+    import base64
+    png = base64.b64encode(tiny_png()).decode("ascii")
+
+    def ifield(name, x, value=""):
+        return ('<field name="%s" x="%s" y="0.5in" w="1in" h="1in"><ui><imageEdit/></ui>%s%s</field>'
+                % (name, x, value, BOX))
+    t = ('<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">\n'
+         '<subform name="form1" locale="en_US">\n'
+         '<pageSet><pageArea name="Page1" id="Page1"><medium stock="letter" short="8.5in" long="11in"/>'
+         '<contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>\n'
+         + ldraw("Logo", "1in", "1in", '<image contentType="image/png" href="layout-fills-image.png"/>', x="0in", y="0in", extra=BOX)
+         + ifield("Photo", "1.2in") + ifield("Shot", "2.4in") + ifield("Inline", "3.6in")
+         + ifield("Default", "4.8in", '<value><image contentType="image/png">%s</image></value>' % png)
+         + '\n</subform>\n</template>')
+    d = ('<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>'
+         '<Photo xfa:contentType="image/png" href="layout-fills-image.png"/><Shot>layout-fills-image.png</Shot>'
+         '<Inline xfa:contentType="image/png">%s</Inline></form1></xfa:data></xfa:datasets>' % png)
+    xfa_only("view-images.pdf", "XFA images named by href", [t, d])
+
+
 # Pagination and placement fixtures (XFA 3.3 chapters 8 and 9). Sizes are
 # fixed, and multi-line text is set in lines of its own, so that where
 # things go can be worked out by hand.
@@ -1893,6 +2334,10 @@ prototypes()
 layout_flow()
 layout_table()
 layout_draws()
+layout_text()
+layout_barcodes()
+layout_fills()
+view_images()
 fragments()
 layout_overflow()
 layout_leaders()

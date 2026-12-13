@@ -44,9 +44,11 @@
 //! form never asked for. Blank pages for occur minimums and page parity
 //! are kept.
 //!
-//! Text is measured with the Standard 14 font metrics (std14.zig):
-//! Times for serif typefaces, Courier for monospaced ones, Helvetica for
-//! the rest. Measurements without a unit are inches (font sizes points).
+//! Text (plain and rich) is laid out by xfatext.zig, measured with the
+//! fonts that draw it (xfafont.zig: the PDF's own fonts, else the bundled
+//! substitutes), or with the Standard 14 metrics when no font programs
+//! are given (Options.fonts). Measurements without a unit are inches
+//! (font sizes points).
 //!
 //! Templates are untrusted: nesting, node count, pages, text and work are
 //! all bounded, and every number is clamped to a finite range.
@@ -55,6 +57,9 @@ const Allocator = std.mem.Allocator;
 const xml = @import("xml.zig");
 const xfa = @import("xfa.zig");
 const std14 = @import("std14.zig");
+const xfatext = @import("xfatext.zig");
+const xfafont = @import("xfafont.zig");
+const barcode = @import("barcode.zig");
 
 pub const Error = error{ OutOfMemory, TooComplex };
 
@@ -309,22 +314,7 @@ fn breakOf(el: *const xml.Node) ?Break {
 
 // Look: fonts, paragraphs, borders, captions, widgets and draw content
 
-pub const Font = struct {
-    metrics: *const std14.Metrics = &std14.courier,
-    size: f64 = 10,
-    color: Color = black,
-    underline: u2 = 0,
-    line_through: u2 = 0,
-
-    pub fn width(f: Font, bytes: []const u8) f64 {
-        return @as(f64, @floatFromInt(f.metrics.textWidth(bytes))) * f.size / 1000;
-    }
-
-    /// The descent below the baseline, in points.
-    pub fn descent(f: Font) f64 {
-        return @as(f64, @floatFromInt(@abs(f.metrics.descent))) * f.size / 1000;
-    }
-};
+pub const Font = xfatext.Font;
 
 fn lowerContains(hay: []const u8, needle: []const u8) bool {
     if (needle.len > hay.len) return false;
@@ -335,47 +325,53 @@ fn lowerContains(hay: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// The Standard 14 font drawn for an XFA typeface.
+/// The Standard 14 font drawn for an XFA typeface (without font programs).
 pub fn faceMetrics(face: []const u8, bold: bool, italic: bool) *const std14.Metrics {
-    const f = face[0..@min(face.len, 128)];
-    if (std.ascii.eqlIgnoreCase(f, "Symbol")) return &std14.symbol;
-    if (lowerContains(f, "zapf") or lowerContains(f, "dingbat")) return &std14.zapfdingbats;
-    const mono = lowerContains(f, "courier") or lowerContains(f, "mono") or lowerContains(f, "consol") or lowerContains(f, "lucida console") or lowerContains(f, "ocr");
-    const serif = !mono and !lowerContains(f, "sans") and (lowerContains(f, "times") or lowerContains(f, "serif") or lowerContains(f, "georgia") or
-        lowerContains(f, "garamond") or lowerContains(f, "minion") or lowerContains(f, "palatino") or lowerContains(f, "cambria") or
-        lowerContains(f, "book") or lowerContains(f, "century") or lowerContains(f, "baskerville") or lowerContains(f, "caslon"));
-    if (mono) return if (bold and italic) &std14.courier_boldoblique else if (bold) &std14.courier_bold else if (italic) &std14.courier_oblique else &std14.courier;
-    if (serif) return if (bold and italic) &std14.times_bolditalic else if (bold) &std14.times_bold else if (italic) &std14.times_italic else &std14.times_roman;
-    return if (bold and italic) &std14.helvetica_boldoblique else if (bold) &std14.helvetica_bold else if (italic) &std14.helvetica_oblique else &std14.helvetica;
+    return xfafont.std14For(xfafont.classify(face), bold, italic);
 }
 
-/// A `<font>` element: its own attributes, with XFA's defaults (Courier 10pt).
-fn parseFont(el: *const xml.Node) Font {
-    const bold = eql(el.attr("weight") orelse "", "bold");
-    const italic = eql(el.attr("posture") orelse "", "italic");
-    var f: Font = .{ .metrics = faceMetrics(el.attr("typeface") orelse "Courier", bold, italic) };
+/// A `<font>` element: its own attributes, with XFA's defaults (Courier
+/// 10pt); its face from `faces`.
+fn parseFont(el: *const xml.Node, faces: ?xfatext.FaceFn) Error!Font {
+    var f: Font = .{
+        .typeface = std.mem.trim(u8, el.attr("typeface") orelse "Courier", " \t\r\n\"'"),
+        .bold = eql(el.attr("weight") orelse "", "bold"),
+        .italic = eql(el.attr("posture") orelse "", "italic"),
+    };
+    if (f.typeface.len == 0) f.typeface = "Courier";
     if (measureIn(el.attr("size"), 1)) |s| f.size = if (s > 0) @min(s, 1000) else 10;
     if (el.child("fill")) |fill| f.color = parseColor(fill.child("color"), black);
-    f.underline = @intCast(std.math.clamp(parseInt(el.attr("underline")) orelse 0, 0, 2));
-    f.line_through = @intCast(std.math.clamp(parseInt(el.attr("lineThrough")) orelse 0, 0, 2));
+    const deco = struct {
+        fn get(v: ?[]const u8) u2 {
+            return @intCast(std.math.clamp(parseInt(v) orelse 0, 0, 2));
+        }
+    }.get;
+    f.underline = deco(el.attr("underline"));
+    f.line_through = deco(el.attr("lineThrough"));
+    f.overline = deco(el.attr("overline"));
+    f.underline_word = eql(el.attr("underlinePeriod") orelse "", "word");
+    f.line_through_word = eql(el.attr("lineThroughPeriod") orelse "", "word");
+    f.overline_word = eql(el.attr("overlinePeriod") orelse "", "word");
+    f.baseline_shift = std.math.clamp(measureIn(el.attr("baselineShift"), 1) orelse 0, -1000, 1000);
+    f.letter_spacing = std.math.clamp(xfatext.cssLength(el.attr("letterSpacing") orelse "0", f.size) orelse 0, -100, 1000);
+    const scale = struct {
+        fn get(v: ?[]const u8) f64 {
+            const p = parseInt(v) orelse return 1;
+            return if (p <= 0) 1 else @as(f64, @floatFromInt(@min(p, 1000))) / 100;
+        }
+    }.get;
+    f.h_scale = scale(el.attr("fontHorizontalScale"));
+    f.v_scale = scale(el.attr("fontVerticalScale"));
+    f.kerning = eql(el.attr("kerningMode") orelse "", "pair");
+    try xfatext.resolve(&f, faces);
     return f;
 }
 
-pub const HAlign = enum { left, center, right };
-pub const VAlign = enum { top, middle, bottom };
+pub const HAlign = xfatext.HAlign;
+pub const VAlign = xfatext.VAlign;
+pub const Para = xfatext.Para;
 
-pub const Para = struct {
-    h_align: HAlign = .left,
-    v_align: VAlign = .top,
-    margin_left: f64 = 0,
-    margin_right: f64 = 0,
-    space_above: f64 = 0,
-    space_below: f64 = 0,
-    indent: f64 = 0,
-    line_height: ?f64 = null,
-};
-
-fn parsePara(el: ?*const xml.Node) Para {
+fn parsePara(a: Allocator, el: ?*const xml.Node) Error!Para {
     const p = el orelse return .{};
     const h = p.attr("hAlign") orelse "left";
     const v = p.attr("vAlign") orelse "top";
@@ -384,8 +380,10 @@ fn parsePara(el: ?*const xml.Node) Para {
             return std.math.clamp(measureIn(n.attr(name), 1) orelse 0, -10_000, 10_000);
         }
     }.f;
-    return .{
-        .h_align = if (eql(h, "center")) .center else if (eql(h, "right") or eql(h, "radix")) .right else .left,
+    const aligns = [_]struct { []const u8, HAlign }{
+        .{ "center", .center }, .{ "right", .right }, .{ "justify", .justify }, .{ "justifyAll", .justify_all }, .{ "radix", .radix },
+    };
+    var out: Para = .{
         .v_align = if (eql(v, "middle")) .middle else if (eql(v, "bottom")) .bottom else .top,
         .margin_left = @max(0, len(p, "marginLeft")),
         .margin_right = @max(0, len(p, "marginRight")),
@@ -393,7 +391,14 @@ fn parsePara(el: ?*const xml.Node) Para {
         .space_below = @max(0, len(p, "spaceBelow")),
         .indent = len(p, "textIndent"),
         .line_height = if (positive(measureIn(p.attr("lineHeight"), 1))) |lh| @min(lh, 1000) else null,
+        .radix_offset = len(p, "radixOffset"),
+        .tab_default = if (nonNeg(measureIn(p.attr("tabDefault"), 1))) |t| @min(t, 10_000) else null,
     };
+    for (aligns) |al| if (eql(h, al[0])) {
+        out.h_align = al[1];
+    };
+    if (p.attr("tabStops")) |ts| out.tab_stops = try xfatext.parseTabStops(a, ts, 10);
+    return out;
 }
 
 pub const Stroke = enum { solid, dashed, dotted, dash_dot, dash_dot_dot, lowered, raised, etched, embossed };
@@ -425,11 +430,18 @@ fn parseEdge(el: *const xml.Node) Edge {
 
 pub const Gradient = enum { none, to_right, to_left, to_top, to_bottom, to_edge, to_center };
 
+pub const Hatch = enum { cross_hatch, cross_diagonal, diagonal_left, diagonal_right, horizontal, vertical };
+
 pub const Fill = struct {
     color: Color = white,
-    /// The other colour of a gradient.
+    /// The other colour of a gradient, pattern or stipple.
     end: Color = black,
     gradient: Gradient = .none,
+    /// Lines of the other colour over the fill colour.
+    pattern: ?Hatch = null,
+    /// Dots of the other colour over the fill colour, covering this share
+    /// of it (0 to 1).
+    stipple: ?f64 = null,
 };
 
 fn parseFill(el: ?*const xml.Node) ?Fill {
@@ -443,6 +455,21 @@ fn parseFill(el: ?*const xml.Node) ?Fill {
     } else if (f.child("radial")) |rad| {
         out.gradient = if (eql(rad.attr("type") orelse "toEdge", "toCenter")) .to_center else .to_edge;
         out.end = parseColor(rad.child("color"), black);
+    } else if (f.child("pattern")) |pat| {
+        const t = pat.attr("type") orelse "crossHatch";
+        const kinds = [_]struct { []const u8, Hatch }{
+            .{ "crossDiagonal", .cross_diagonal }, .{ "diagonalLeft", .diagonal_left }, .{ "diagonalRight", .diagonal_right },
+            .{ "horizontal", .horizontal },        .{ "vertical", .vertical },
+        };
+        out.pattern = .cross_hatch;
+        for (kinds) |k| if (eql(t, k[0])) {
+            out.pattern = k[1];
+        };
+        out.end = parseColor(pat.child("color"), black);
+    } else if (f.child("stipple")) |st| {
+        const rate = parseInt(st.attr("rate")) orelse 50;
+        out.stipple = @as(f64, @floatFromInt(std.math.clamp(rate, 0, 100))) / 100;
+        out.end = parseColor(st.child("color"), black);
     }
     return out;
 }
@@ -496,7 +523,10 @@ fn parseBorder(el: ?*const xml.Node) ?Border {
 pub const Placement = enum { left, right, top, bottom, inline_ };
 
 pub const Caption = struct {
+    /// Plain text (rich text without its styles).
     text: []const u8,
+    /// Rich text (exData text/html).
+    rich: ?*const xfatext.Rich = null,
     font: Font,
     para: Para,
     margin: Insets,
@@ -535,10 +565,58 @@ pub const Arc = struct {
 pub const Aspect = enum { fit, actual, width, height, none };
 
 pub const Image = struct {
-    /// Base64 text.
+    /// The image's text: base64, or the image bytes themselves
+    /// (transferEncoding none).
     data: []const u8,
     aspect: Aspect = .fit,
+    /// Where the image is when not in `data`: a data: URI, a file name
+    /// (relative to the PDF), or the name of an image the PDF holds.
+    href: ?[]const u8 = null,
+    content_type: ?[]const u8 = null,
+    base64: bool = true,
 };
+
+/// The image of an image field bound to data (xfa.ViewNode.image_data),
+/// in place of its template's; null when the data element is empty.
+pub fn fieldImage(a: Allocator, n: *const Node) Error!?Image {
+    const v = n.view orelse return null;
+    const el = v.image_data orelse return null;
+    const aspect: Aspect = if (n.look) |l| switch (l.content) {
+        .image => |im| im.aspect,
+        else => .fit,
+    } else .fit;
+    return dataImage(a, el, aspect);
+}
+
+/// The image a data element holds (XFA 3.3 "Images" in the data): what
+/// its href names (`href=""`: none), else its content, base64 unless
+/// xfa:transferEncoding says otherwise. Content that cannot be base64
+/// ("logo.png", "file:pic.jpg") names an image as an href does. Null for
+/// an empty element.
+pub fn dataImage(a: Allocator, el: *const xml.Node, aspect: Aspect) Error!?Image {
+    const ct = nonEmpty(el.attrLocal("contentType"));
+    if (try xfa.dataImageHref(a, el)) |href| return .{ .data = "", .href = href, .content_type = ct, .aspect = aspect };
+    const enc = el.attrLocal("transferEncoding") orelse "base64";
+    const data = try el.textContent(a);
+    if (std.mem.trim(u8, data, " \t\r\n").len == 0) return null;
+    return .{ .data = data, .content_type = ct, .base64 = !eql(enc, "none") and !eql(enc, "cdata"), .aspect = aspect };
+}
+
+/// A barcode field: how its value is drawn as bars.
+pub const Barcode = struct {
+    kind: barcode.Kind,
+    opts: barcode.Options = .{},
+    /// Narrow bar width (points); null: the type's default.
+    module_width: ?f64 = null,
+    /// moduleHeight (points): the bars' height of linear and stacked
+    /// symbols (null: they grow with the field), PDF417's row height.
+    module_height: ?f64 = null,
+    text_location: TextLocation = .below,
+    /// Deflate the value before encoding it (dataPrep flateCompress).
+    compress: bool = false,
+};
+
+pub const TextLocation = enum { below, above, below_embedded, above_embedded, none };
 
 pub const Content = union(enum) {
     none,
@@ -566,6 +644,13 @@ pub const Look = struct {
     items: []const []const u8 = &.{},
     /// Draws: what the value draws. Fields: an image value.
     content: Content = .none,
+    /// Draws: rich text (exData text/html); content.text holds its text.
+    rich: ?*const xfatext.Rich = null,
+    /// Comb fields: the cells the value is drawn in (0: not a comb).
+    comb: u32 = 0,
+    /// The value's maxChars (0: no limit).
+    max_chars: u32 = 0,
+    barcode: ?Barcode = null,
 };
 
 /// Plain text of a `<value>`'s content element: `text` keeps its line
@@ -642,12 +727,25 @@ fn contentText(a: Allocator, value: ?*const xml.Node) Error![]const u8 {
     return valueText(a, c);
 }
 
-fn parseCaption(a: Allocator, el: *const xml.Node, font: Font) Error!Caption {
+/// The XHTML of a `<value>` holding rich text (exData text/html).
+fn richElement(value: ?*const xml.Node) ?*const xml.Node {
+    const v = value orelse return null;
+    const c = v.firstElement() orelse return null;
+    if (!c.is(null, "exData")) return null;
+    const ct = c.attr("contentType") orelse "";
+    if (!lowerContains(ct, "html") and !(ct.len == 0 and c.hasElementChildren())) return null;
+    return c;
+}
+
+fn parseCaption(a: Allocator, el: *const xml.Node, font: Font, ctx: *const Ctx) Error!Caption {
     const p = el.attr("placement") orelse "left";
+    const cfont = if (el.child("font")) |f| try parseFont(f, ctx.faces) else font;
+    const para = try parsePara(a, el.child("para"));
     return .{
         .text = try contentText(a, el.child("value")),
-        .font = if (el.child("font")) |f| parseFont(f) else font,
-        .para = parsePara(el.child("para")),
+        .rich = if (richElement(el.child("value"))) |x| try xfatext.parseRich(a, x, cfont, para, ctx.faces, ctx.resolver) else null,
+        .font = cfont,
+        .para = para,
         .margin = parseInsets(el.child("margin")),
         .placement = if (eql(p, "right")) .right else if (eql(p, "top")) .top else if (eql(p, "bottom")) .bottom else if (eql(p, "inline")) .inline_ else .left,
         .reserve = positive(measure(el.attr("reserve"))),
@@ -655,13 +753,22 @@ fn parseCaption(a: Allocator, el: *const xml.Node, font: Font) Error!Caption {
     };
 }
 
-fn parseLook(a: Allocator, el: *const xml.Node, radio: bool) Error!Look {
+/// What looks are parsed with: the fonts, and the values of the fields
+/// rich text shows (xfa:embed).
+const Ctx = struct {
+    faces: ?xfatext.FaceFn = null,
+    resolver: ?xfatext.Resolver = null,
+};
+
+fn parseLook(a: Allocator, el: *const xml.Node, radio: bool, ctx: *const Ctx) Error!Look {
     var look: Look = .{};
     const is_draw = el.is(null, "draw");
-    if (el.child("font")) |f| look.font = parseFont(f);
-    look.para = parsePara(el.child("para"));
+    if (el.child("font")) |f| {
+        look.font = try parseFont(f, ctx.faces);
+    } else try xfatext.resolve(&look.font, ctx.faces);
+    look.para = try parsePara(a, el.child("para"));
     look.border = parseBorder(el.child("border"));
-    if (el.child("caption")) |c| look.caption = try parseCaption(a, c, look.font);
+    if (el.child("caption")) |c| look.caption = try parseCaption(a, c, look.font, ctx);
     look.multi_line = is_draw;
     if (el.child("ui")) |ui| for (ui.children.items) |w| {
         if (w.kind != .element) continue;
@@ -678,6 +785,12 @@ fn parseLook(a: Allocator, el: *const xml.Node, radio: bool) Error!Look {
         look.ui = kind;
         look.ui_border = parseBorder(w.child("border"));
         look.ui_margin = parseInsets(w.child("margin"));
+        if (w.child("comb")) |cb| {
+            // numberOfCells 0: as many cells as the value's maxChars.
+            look.comb = @intCast(std.math.clamp(parseInt(cb.attr("numberOfCells")) orelse 0, 0, 1000));
+            if (look.comb == 0) look.comb = std.math.maxInt(u32);
+        }
+        if (kind == .barcode) look.barcode = parseBarcode(w);
         if (w.attr("multiLine")) |ml| look.multi_line = eql(ml, "1");
         if (kind == .choice) {
             const open = w.attr("open") orelse "";
@@ -717,6 +830,7 @@ fn parseLook(a: Allocator, el: *const xml.Node, radio: bool) Error!Look {
     }
     if (el.child("value")) |v| if (v.firstElement()) |c| {
         const local = c.localName();
+        if (parseInt(c.attr("maxChars"))) |mc| look.max_chars = @intCast(std.math.clamp(mc, 0, 1 << 20));
         if (eql(local, "rectangle")) {
             if (is_draw) {
                 var r = parseBorder(c) orelse Border{ .edges = @splat(.{ .visible = false }) };
@@ -742,12 +856,74 @@ fn parseLook(a: Allocator, el: *const xml.Node, radio: bool) Error!Look {
             look.content = .{ .image = .{
                 .data = try c.textContent(a),
                 .aspect = if (eql(asp, "actual")) .actual else if (eql(asp, "width")) .width else if (eql(asp, "height")) .height else if (eql(asp, "none")) .none else .fit,
+                .href = nonEmpty(c.attr("href")),
+                .content_type = nonEmpty(c.attr("contentType")),
+                .base64 = !eql(c.attr("transferEncoding") orelse "base64", "none"),
             } };
         } else if (is_draw) {
             look.content = .{ .text = try valueText(a, c) };
+            if (richElement(v)) |x| look.rich = try xfatext.parseRich(a, x, look.font, look.para, ctx.faces, ctx.resolver);
         }
     };
+    if (look.comb == std.math.maxInt(u32)) look.comb = @min(look.max_chars, 1000);
     return look;
+}
+
+/// A `<barcode>` widget; null for types not drawn as bars.
+fn parseBarcode(w: *const xml.Node) ?Barcode {
+    const kind = barcode.kindFromXfa(w.attr("type") orelse "") orelse return null;
+    var b: Barcode = .{ .kind = kind };
+    const o = &b.opts;
+    o.checksum = barcode.checksumFromXfa(w.attr("checksum") orelse "auto");
+    const count = struct {
+        fn get(v: ?[]const u8, max: i64) ?u32 {
+            const n = parseInt(v) orelse return null;
+            if (n < 0) return null;
+            return @intCast(@min(n, max));
+        }
+    }.get;
+    // XFA's default level is 0 (the encoder's own default for PDF417 is
+    // the level ISO 15438 recommends for the data).
+    o.ec_level = count(w.attr("errorCorrectionLevel"), 8) orelse switch (kind) {
+        .pdf417, .pdf417macro => 0,
+        else => null,
+    };
+    o.data_rows = count(w.attr("dataRowCount"), 1000);
+    o.data_columns = count(w.attr("dataColumnCount"), 1000);
+    if (count(w.attr("dataLength"), 10_000)) |n| o.data_length = n;
+    o.row_column_ratio = ratio(w.attr("rowColumnRatio"));
+    if (w.attr("startChar")) |sc| if (sc.len > 0) {
+        o.start_char = sc[0];
+    };
+    if (w.attr("endChar")) |ec| if (ec.len > 0) {
+        o.end_char = ec[0];
+    };
+    o.truncate = eql(w.attr("truncate") orelse "", "1");
+    o.print_check_digit = eql(w.attr("printCheckDigit") orelse "", "1");
+    if (ratio(w.attr("wideNarrowRatio"))) |r| o.wide_ratio = r;
+    o.ups_mode = barcode.upsModeFromXfa(w.attr("upsMode") orelse "");
+    b.module_width = positive(measureIn(w.attr("moduleWidth"), 1));
+    b.module_height = positive(measureIn(w.attr("moduleHeight"), 1));
+    const loc = w.attr("textLocation") orelse "below";
+    const locs = [_]struct { []const u8, TextLocation }{
+        .{ "above", .above }, .{ "belowEmbedded", .below_embedded }, .{ "aboveEmbedded", .above_embedded }, .{ "none", .none },
+    };
+    for (locs) |l| if (eql(loc, l[0])) {
+        b.text_location = l[1];
+    };
+    b.compress = eql(w.attr("dataPrep") orelse "", "flateCompress");
+    return b;
+}
+
+/// "3:1" (or "3") as 3.
+fn ratio(s0: ?[]const u8) ?f64 {
+    const s = std.mem.trim(u8, s0 orelse return null, " \t\r\n");
+    if (s.len == 0 or s.len > 32) return null;
+    const colon = std.mem.indexOfScalar(u8, s, ':');
+    const num = std.fmt.parseFloat(f64, s[0 .. colon orelse s.len]) catch return null;
+    const den = if (colon) |c| std.fmt.parseFloat(f64, s[c + 1 ..]) catch return null else 1;
+    if (!std.math.isFinite(num) or !std.math.isFinite(den) or den <= 0 or num <= 0) return null;
+    return std.math.clamp(num / den, 0.01, 100);
 }
 
 // The layout tree
@@ -802,9 +978,17 @@ pub const Node = struct {
     border: ?*const Border = null,
     /// Fields and draws.
     look: ?*const Look = null,
+    /// Rich text a field's value or a draw shows.
+    rich: ?*const xfatext.Rich = null,
 
     pub fn takesSpace(n: *const Node) bool {
         return n.presence == .visible or n.presence == .invisible;
+    }
+
+    /// The node shows some text.
+    pub fn hasText(n: *const Node) bool {
+        if (n.rich) |r| return !r.isEmpty();
+        return n.text().len > 0;
     }
 
     /// Whether the node may split over content areas when its parent
@@ -856,8 +1040,21 @@ const Builder = struct {
     /// What each target names, from where.
     targets: std.AutoHashMapUnmanaged(TargetKey, ?*const xml.Node) = .empty,
     bad_target: bool = false,
+    faces: ?xfatext.FaceFn = null,
+    embeds: ?*Embeds = null,
 
     const TargetKey = struct { from: *const xml.Node, spec: usize, len: usize };
+
+    /// How looks in `scope` (a field, or the container of a draw) are parsed.
+    fn ctx(b: *Builder, scope: *const xfa.ViewNode) Error!Ctx {
+        var c: Ctx = .{ .faces = b.faces };
+        if (b.embeds) |e| {
+            const sc = try b.a.create(Embeds.Scope);
+            sc.* = .{ .embeds = e, .scope = scope.som };
+            c.resolver = .{ .ctx = sc, .resolve = Embeds.resolve };
+        }
+        return c;
+    }
 
     /// One more node: against max_nodes, and the form's memory.
     fn counted(b: *Builder) Error!void {
@@ -874,11 +1071,14 @@ const Builder = struct {
         return p;
     }
 
-    fn look(b: *Builder, el: *const xml.Node, radio: bool) Error!*const Look {
+    fn look(b: *Builder, el: *const xml.Node, radio: bool, scope: *const xfa.ViewNode) Error!*const Look {
         if (b.looks.get(el)) |l| return l;
+        const c = try b.ctx(scope);
         const l = try b.a.create(Look);
-        l.* = try parseLook(b.a, el, radio);
-        try b.looks.put(b.a, el, l);
+        l.* = try parseLook(b.a, el, radio, &c);
+        // Rich text showing other fields' values is the instance's own.
+        const embeds = (if (l.rich) |r| r.embeds else false) or (if (l.caption) |cap| (if (cap.rich) |r| r.embeds else false) else false);
+        if (!embeds) try b.looks.put(b.a, el, l);
         return l;
     }
 
@@ -896,7 +1096,12 @@ const Builder = struct {
         const n = try b.newNode(.{ .kind = kind, .el = el, .view = v });
         if (v.presence) |p| n.presence = presenceOf(p);
         if (kind == .field) {
-            n.look = try b.look(el, radio);
+            const lk = try b.look(el, radio, v);
+            n.look = lk;
+            if (v.rich) |x| {
+                const c = try b.ctx(v);
+                n.rich = try xfatext.parseRich(b.a, x, lk.font, lk.para, c.faces, c.resolver);
+            }
         } else {
             n.children = try b.children(v, depth + 1);
             if (kind == .subform) n.children = try b.bookends(el, n.children, depth);
@@ -927,7 +1132,8 @@ const Builder = struct {
             const local = c.localName();
             if (eql(local, "draw")) {
                 const n = try b.newNode(.{ .kind = .draw, .el = c });
-                n.look = try b.look(c, false);
+                n.look = try b.look(c, false, v);
+                n.rich = n.look.?.rich;
                 try out.append(b.a, n);
                 continue;
             }
@@ -1372,122 +1578,126 @@ fn props(a: Allocator, n: *Node) Error!void {
     }
 }
 
-// Text
+// Text: measured through these few functions (laid out by xfatext.zig).
 
-pub const TextLine = struct {
-    /// Encoded for the font (WinAnsi, or the symbol font's own codes).
-    text: []const u8,
-    width: f64,
-    /// Offset from the left of the text area (paragraph margin, indent).
-    x: f64,
-    /// Line height; the baseline lies `descent` above its bottom.
-    h: f64,
-};
+pub const TextLine = xfatext.Line;
+pub const TextBlock = xfatext.Block;
 
-pub const TextBlock = struct {
-    lines: []const TextLine = &.{},
-    /// Widest line, with the paragraph margins.
-    w: f64 = 0,
-    /// All lines, with the space above and below.
-    h: f64 = 0,
-};
+/// Lay out `text` (UTF-8) in one font in lines no wider than `wrap_w`
+/// (null: one line per paragraph). Lines break at spaces, or inside words
+/// too long for a line.
+pub fn layoutText(a: Allocator, font: Font, para: Para, text: []const u8, wrap_w: ?f64) Error!TextBlock {
+    const f = try a.create(Font);
+    f.* = font;
+    return xfatext.layout(a, try xfatext.plain(a, f, para, text), wrap_w);
+}
 
-/// UTF-8 text in the bytes a Standard 14 font shows: WinAnsi for text
-/// fonts (characters it lacks become '?'), ASCII for the symbol fonts.
-/// Tabs become spaces; other control characters but '\n' are dropped.
-pub fn encodeText(a: Allocator, font: Font, text: []const u8) Error![]const u8 {
-    const t = text[0..@min(text.len, max_text)];
-    const symbolic = font.metrics.isSymbolic();
-    var out: std.ArrayList(u8) = .empty;
-    try out.ensureTotalCapacity(a, t.len);
-    const view = std.unicode.Utf8View.init(t) catch std.unicode.Utf8View.initUnchecked("");
-    var it = view.iterator();
-    const valid = std.unicode.utf8ValidateSlice(t);
-    if (!valid) {
-        for (t) |c| try out.append(a, if (c == '\t') ' ' else if (c < 0x20 and c != '\n') continue else c);
+/// A caption's text laid out.
+pub fn captionText(a: Allocator, cap: *const Caption, wrap_w: ?f64) Error!TextBlock {
+    if (cap.rich) |r| return xfatext.layout(a, r, wrap_w);
+    return layoutText(a, cap.font, cap.para, cap.text, wrap_w);
+}
+
+/// A field's value (as `shown`) or a draw's text laid out: rich text
+/// when it has some.
+pub fn nodeText(a: Allocator, n: *const Node, shown: []const u8, wrap_w: ?f64) Error!TextBlock {
+    if (n.rich) |r| return xfatext.layout(a, r, wrap_w);
+    const look = n.look orelse return .{};
+    return layoutText(a, look.font, look.para, shown, wrap_w);
+}
+
+/// Values of the form's fields, for rich text that shows them (xfa:embed).
+pub const Embeds = struct {
+    a: Allocator,
+    root: *const xfa.ViewNode,
+    /// Fields and exclusion groups by SOM path without "[0]" (made when
+    /// first needed).
+    entries: ?[]const Entry = null,
+
+    const Entry = struct { path: []const u8, node: *const xfa.ViewNode };
+
+    pub const Scope = struct { embeds: *Embeds, scope: []const u8 };
+
+    fn list(e: *Embeds) Error![]const Entry {
+        if (e.entries) |l| return l;
+        var out: std.ArrayList(Entry) = .empty;
+        var stack: std.ArrayList(*const xfa.ViewNode) = .empty;
+        try stack.append(e.a, e.root);
+        while (stack.pop()) |v| {
+            if (out.items.len >= max_nodes) break;
+            if (v.kind == .field or v.kind == .excl_group) try out.append(e.a, .{ .path = try normalSom(e.a, v.som), .node = v });
+            for (v.children) |c| try stack.append(e.a, c);
+        }
+        e.entries = out.items;
         return out.items;
     }
-    while (it.nextCodepoint()) |cp| {
-        if (cp == '\t') {
-            try out.append(a, ' ');
-        } else if (cp == '\n') {
-            try out.append(a, '\n');
-        } else if (cp < 0x20) {
-            continue;
-        } else if (symbolic) {
-            try out.append(a, if (cp < 0x80) @intCast(cp) else '?');
-        } else {
-            try out.append(a, std14.unicodeToWinAnsi(cp) orelse std14.fallbackChar(cp) orelse '?');
+
+    /// The value `ref` names: a SOM expression (relative to the scope:
+    /// the nearest match wins) or, for embedType uri, "#id".
+    pub fn resolve(ctx: *const anyopaque, ref0: []const u8, uri: bool, raw: bool) ?[]const u8 {
+        const sc: *const Scope = @ptrCast(@alignCast(ctx));
+        const entries = sc.embeds.list() catch return null;
+        var ref = std.mem.trim(u8, ref0, " \t\r\n");
+        var best: ?*const xfa.ViewNode = null;
+        if (uri) {
+            if (std.mem.startsWith(u8, ref, "#")) ref = ref[1..];
+            for (entries) |en| if (eql(en.node.el.attr("id") orelse "", ref)) {
+                best = en.node;
+                break;
+            };
         }
+        if (best == null) {
+            for ([_][]const u8{ "xfa.form.", "$form.", "$." }) |pre| if (std.mem.startsWith(u8, ref, pre)) {
+                ref = ref[pre.len..];
+            };
+            if (ref.len == 0 or ref[0] == '$' or ref.len > 1024) return null;
+            var buf: [1024]u8 = undefined;
+            const want = normalSomBuf(&buf, ref);
+            var score: usize = 0;
+            for (entries) |en| {
+                const p = en.path;
+                const hit = eql(p, want) or (p.len > want.len and std.mem.endsWith(u8, p, want) and p[p.len - want.len - 1] == '.');
+                if (!hit) continue;
+                const common = std.mem.indexOfDiff(u8, p, sc.scope) orelse p.len;
+                if (best == null or common > score) {
+                    best = en.node;
+                    score = common;
+                }
+            }
+        }
+        const v = best orelse return null;
+        if (raw or v.display.len == 0) return v.value;
+        return v.display;
+    }
+};
+
+fn normalSom(a: Allocator, som: []const u8) Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < som.len) {
+        if (std.mem.startsWith(u8, som[i..], "[0]")) {
+            i += 3;
+            continue;
+        }
+        try out.append(a, som[i]);
+        i += 1;
     }
     return out.items;
 }
 
-/// The height of a font's first line (no leading above it) and of the
-/// lines after it (as PDF.js measures XFA text).
-fn lineHeights(font: Font, para: Para) [2]f64 {
-    return .{ font.size, para.line_height orelse 1.2 * font.size };
-}
-
-/// Lay out `text` (UTF-8) in lines no wider than `wrap_w` (null: one line
-/// per paragraph). Lines break at spaces, or inside words too long for a line.
-pub fn layoutText(a: Allocator, font: Font, para: Para, text: []const u8, wrap_w: ?f64) Error!TextBlock {
-    const enc = try encodeText(a, font, text);
-    var lines: std.ArrayList(TextLine) = .empty;
-    const heights = lineHeights(font, para);
-    var maxw: f64 = 0;
-    var h: f64 = para.space_above;
-    var paras = std.mem.splitScalar(u8, enc, '\n');
-    var first = true;
-    outer: while (paras.next()) |p| {
-        var start: usize = 0;
-        var para_first = true;
-        while (true) {
-            if (lines.items.len >= max_lines) break :outer;
-            const indent = if (para_first) para.indent else 0;
-            const x = @max(0, para.margin_left + indent);
-            const avail: ?f64 = if (wrap_w) |ww| @max(0, ww - x - para.margin_right) else null;
-            const end = breakLine(font, p, start, avail);
-            var shown = p[start..end];
-            while (shown.len > 0 and shown[shown.len - 1] == ' ') shown = shown[0 .. shown.len - 1];
-            const lh = if (first) heights[0] else heights[1];
-            const w = font.width(shown);
-            try lines.append(a, .{ .text = shown, .width = w, .x = x, .h = lh });
-            maxw = @max(maxw, x + w + para.margin_right);
-            h += lh;
-            first = false;
-            para_first = false;
-            // The spaces where the line broke start no line.
-            var next = end;
-            while (next < p.len and p[next] == ' ') next += 1;
-            if (next >= p.len) break;
-            start = next;
+fn normalSomBuf(buf: []u8, som: []const u8) []const u8 {
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < som.len and n < buf.len) {
+        if (std.mem.startsWith(u8, som[i..], "[0]")) {
+            i += 3;
+            continue;
         }
+        buf[n] = som[i];
+        n += 1;
+        i += 1;
     }
-    h += para.space_below;
-    return .{ .lines = lines.items, .w = maxw, .h = h };
-}
-
-/// The end of the line starting at `start`: after the last word that
-/// fits in `avail`, or inside the first word when none does.
-fn breakLine(font: Font, p: []const u8, start: usize, avail: ?f64) usize {
-    const limit = avail orelse return p.len;
-    const scale = font.size / 1000;
-    var w: f64 = 0;
-    var last_break: ?usize = null;
-    var i = start;
-    while (i < p.len) : (i += 1) {
-        const c = p[i];
-        if (c == ' ') {
-            last_break = i;
-        }
-        w += @as(f64, @floatFromInt(font.metrics.widths[c])) * scale;
-        if (w > limit + 0.001 and c != ' ') {
-            if (last_break) |lb| if (lb > start) return lb;
-            return if (i > start) i else i + 1;
-        }
-    }
-    return p.len;
+    return buf[0..n];
 }
 
 // Field regions
@@ -1527,7 +1737,7 @@ pub fn fieldRegions(a: Allocator, n: *const Node, content: Rect) Error!Regions {
     if (cap.reserve) |r| {
         size = r;
     } else {
-        const tb = try layoutText(a, cap.font, cap.para, cap.text, if (side) null else @max(0, content.w - cap.margin.horizontal()));
+        const tb = try captionText(a, &cap, if (side) null else @max(0, content.w - cap.margin.horizontal()));
         size = if (side) tb.w + cap.margin.horizontal() else tb.h + cap.margin.vertical();
     }
     size = @max(0, @min(size, if (side) content.w else content.h));
@@ -1640,7 +1850,14 @@ pub const Result = struct {
 
 pub const Options = struct {
     max_pages: usize = max_pages,
+    /// The fonts text is measured with; null: the Standard 14 metrics.
+    fonts: ?*xfafont.Book = null,
 };
+
+fn bookFace(ctx: *anyopaque, typeface: []const u8, bold: bool, italic: bool) xfatext.Error!?*xfafont.Face {
+    const book: *xfafont.Book = @ptrCast(@alignCast(ctx));
+    return try book.face(typeface, bold, italic);
+}
 
 /// The page set's relation: page areas in order, or chosen by position
 /// and parity (simplex: every page is odd).
@@ -2160,12 +2377,17 @@ const Layouter = struct {
         const look = n.look orelse return .{};
         var area: Rect = (Rect{ .w = w, .h = h }).inset(n.margin);
         var wrap: ?f64 = area.w;
-        const text = n.text();
         if (n.kind == .field) {
+            // One line of comb cells, or of asterisks: nothing to split.
+            if (look.ui == .password or (look.comb > 0 and !look.multi_line and n.rich == null)) return .{};
             area = (try fieldRegions(L.a, n, area)).widget.inset(look.ui_margin);
             wrap = if (look.multi_line) area.w else null;
         } else if (look.content != .text) return .{};
-        const block = try layoutText(L.a, look.font, look.para, text, wrap);
+        const shown = n.text();
+        try L.spend(1 + shown.len / 64);
+        // As xfapages.zig lays it out: rich text when there is some, in
+        // the fonts that draw it.
+        const block = try nodeText(L.a, n, shown, wrap);
         if (block.lines.len == 0) return .{};
         const top = switch (look.para.v_align) {
             .top => area.y,
@@ -2173,30 +2395,15 @@ const Layouter = struct {
             .bottom => area.y + area.h - block.h,
         };
         const bottoms = try L.a.alloc(f64, block.lines.len);
-        var y = top + look.para.space_above;
-        for (block.lines, bottoms) |ln, *bt| {
+        const ends = try L.a.alloc(bool, block.lines.len);
+        var y = top;
+        for (block.lines, bottoms, ends, 0..) |ln, *bt, *e, k| {
+            y += if (k < block.above.len) block.above[k] else 0;
             y += ln.h;
             bt.* = y;
+            e.* = ln.last;
         }
-        // The paragraphs: each laid out alone has as many lines.
-        const ends = try L.a.alloc(bool, block.lines.len);
-        @memset(ends, false);
-        var it = std.mem.splitScalar(u8, text[0..@min(text.len, max_text)], '\n');
-        var count: usize = 0;
-        var ok = true;
-        while (it.next()) |p| {
-            try L.spend(1 + p.len / 64);
-            count += @max(1, (try layoutText(L.a, look.font, look.para, p, wrap)).lines.len);
-            if (count > ends.len) {
-                ok = false;
-                break;
-            }
-            ends[count - 1] = true;
-        }
-        if (!ok or count != ends.len) {
-            @memset(ends, false);
-            ends[ends.len - 1] = true;
-        }
+        ends[ends.len - 1] = true;
         return .{ .bottoms = bottoms, .ends = ends };
     }
 
@@ -2639,7 +2846,7 @@ const Layouter = struct {
             placement = cap.placement;
             const side = placement != .top and placement != .bottom;
             const wrap: f64 = if (side) (cap.reserve orelse outer) else outer;
-            const tb = try layoutText(L.a, cap.font, cap.para, cap.text, @max(0, wrap - cap.margin.horizontal()));
+            const tb = try captionText(L.a, &cap, @max(0, wrap - cap.margin.horizontal()));
             cap_w = tb.w + cap.margin.horizontal();
             cap_h = if (cap.text.len > 0) tb.h + cap.margin.vertical() else 0;
             if (cap.reserve) |r| {
@@ -2661,10 +2868,9 @@ const Layouter = struct {
             else => {
                 const side_cap = if (placement == .top or placement == .bottom) 0 else cap_w;
                 const wrap: ?f64 = if (look.multi_line and fixed_w != null) @max(0, outer - side_cap - look.ui_margin.horizontal()) else null;
-                const shown = n.text();
-                const tb = try layoutText(L.a, look.font, look.para, shown, wrap);
+                const tb = try nodeText(L.a, n, n.text(), wrap);
                 ui_w = tb.w;
-                ui_h = if (shown.len > 0) tb.h else look.font.size;
+                ui_h = if (n.hasText()) tb.h else look.font.size;
             },
         }
         if (look.ui_border) |ub| {
@@ -2697,7 +2903,7 @@ const Layouter = struct {
             if (look.content == .text) {
                 const m = n.margin;
                 const wrap = @max(0, (w orelse (n.max_w orelse avail_w)) - m.horizontal());
-                const tb = try layoutText(L.a, look.font, look.para, look.content.text, wrap);
+                const tb = try nodeText(L.a, n, look.content.text, wrap);
                 nat = .{ tb.w + m.horizontal(), tb.h + m.vertical() };
             }
             if (w == null) w = grow(nat[0], n.min_w, n.max_w);
@@ -3194,6 +3400,10 @@ pub fn layout(a0: Allocator, view: xfa.View, opts: Options) Error!Result {
     const a = view.allocator(a0);
     var notes: std.ArrayList([]const u8) = .empty;
     var b: Builder = .{ .a = a, .notes = &notes, .template = view.template, .form_view = view };
+    if (opts.fonts) |book| b.faces = .{ .ctx = book, .face = bookFace };
+    const embeds = try a.create(Embeds);
+    embeds.* = .{ .a = a, .root = view.root };
+    b.embeds = embeds;
     const root = try b.view(view.root, 0, false);
     var areas: std.ArrayList(PageArea) = .empty;
     var set_min: usize = 0;
@@ -3471,8 +3681,8 @@ test "text wraps at spaces, and inside words too long for a line" {
     // "aaaa" is 22.24pt wide in Helvetica 10pt.
     const tb = try layoutText(a, font, .{}, "aaaa aaaa aaaa", 50);
     try testing.expectEqual(@as(usize, 2), tb.lines.len);
-    try testing.expectEqualStrings("aaaa aaaa", tb.lines[0].text);
-    try testing.expectEqualStrings("aaaa", tb.lines[1].text);
+    try testing.expectEqual(@as(usize, 9), tb.lines[0].items.len);
+    try testing.expectEqual(@as(usize, 4), tb.lines[1].items.len);
     // The first line is the font size high, the next ones 1.2 times it.
     try testing.expectApproxEqAbs(@as(f64, 22), tb.h, 1e-9);
     const long = try layoutText(a, font, .{}, "aaaaaaaaaa", 20);
@@ -3481,9 +3691,9 @@ test "text wraps at spaces, and inside words too long for a line" {
     const paras = try layoutText(a, font, .{ .space_above = 2, .space_below = 3, .line_height = 15 }, "a\nb\r\nc", null);
     try testing.expectEqual(@as(usize, 3), paras.lines.len);
     try testing.expectApproxEqAbs(@as(f64, 2 + 10 + 15 + 15 + 3), paras.h, 1e-9);
-    // Characters WinAnsi lacks become '?'; tabs are spaces.
-    const enc = try encodeText(a, font, "\u{20AC}\u{4E2D}\tx");
-    try testing.expectEqualSlices(u8, "\x80? x", enc);
+    // Without font programs, characters WinAnsi lacks are drawn as '?'.
+    try testing.expectEqual(@as(u32, 0x80), font.glyph(0x20AC).key);
+    try testing.expectEqual(@as(u32, '?'), font.glyph(0x4E2D).key);
 }
 
 test "typefaces map to the Standard 14 fonts" {

@@ -111,7 +111,7 @@ pub const sign_usage =
     \\  --page N   page of a new field (default 1)
     \\  --rect     makes the new field visible: x, y, width and height from the page's bottom-left
     \\             corner, in points (or with a unit: 2cm, 1in); without it the field is invisible
-    \\  --image    PNG or JPEG shown in the field instead of the signer's name and the date
+    \\  --image    PNG, JPEG, GIF, BMP or TIFF shown in the field instead of the signer's name and the date
     \\  --name     signer name to show and store (default: the certificate's common name)
     \\  --key      the private key: RSA 2048-4096 bits or EC P-256/P-384, as PEM or DER
     \\             (PKCS #1, SEC1 or PKCS #8), password-protected PEM (ENCRYPTED PRIVATE

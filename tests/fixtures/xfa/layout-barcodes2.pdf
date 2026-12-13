@@ -1,0 +1,90 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 7 0 R /NeedsRendering true >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<<  /Length 241 >>
+stream
+BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL
+(Please wait...) Tj T*
+() Tj T*
+(If this message is not eventually replaced by the proper contents of the document, your PDF) Tj T*
+(viewer may not be able to display this type of document.) Tj T*
+ET
+
+endstream
+endobj
+6 0 obj
+<<  /Length 3832 >>
+stream
+<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/" timeStamp="2024-05-02T09:30:00Z" uuid="6c1f8a6e-3f0b-4a7d-9c42-1d2f3e4a5b6c">
+<config xmlns="http://www.xfa.org/schema/xci/3.1/">
+<agent name="designer">
+   <destination>pdf</destination>
+   <pdf>
+      <fontInfo/>
+   </pdf>
+</agent>
+<present>
+   <pdf>
+      <version>1.7</version>
+      <adobeExtensionLevel>8</adobeExtensionLevel>
+   </pdf>
+   <common/>
+   <xdp>
+      <packets>*</packets>
+   </xdp>
+</present>
+</config>
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" locale="en_US">
+<pageSet><pageArea name="Page1" id="Page1"><medium stock="letter" short="8.5in" long="11in"/><contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>
+<draw name="Title" x="0in" y="0in" w="7.5in" h="0.3in"><font typeface="Helvetica" size="14pt" weight="bold"/><value><text>Barcodes 2</text></value></draw>
+<field name="B0" x="0.00in" y="0.40in" w="2.30in" h="1.10in"><ui><barcode type="code49"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>code49</text></value></caption></field>
+<field name="B1" x="2.50in" y="0.40in" w="2.30in" h="1.10in"><ui><barcode type="rss14Stacked"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>rss14Stacked</text></value></caption></field>
+<field name="B2" x="5.00in" y="0.40in" w="2.30in" h="1.10in"><ui><barcode type="rss14StackedOmni"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>rss14StackedOmni</text></value></caption></field>
+<field name="B3" x="0.00in" y="2.00in" w="4.80in" h="0.90in"><ui><barcode type="rss14Expanded"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>rss14Expanded</text></value></caption></field>
+<field name="B4" x="5.00in" y="2.00in" w="2.30in" h="1.10in"><ui><barcode type="codabar" startChar="A" endChar="B" moduleHeight="0.4in"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>codabar, moduleHeight 0.4in</text></value></caption></field>
+<field name="B5" x="0.00in" y="3.60in" w="1.40in" h="1.40in"><ui><barcode type="maxicode"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>maxicode</text></value></caption></field>
+<field name="B6" x="2.50in" y="3.60in" w="1.40in" h="1.40in"><ui><barcode type="upsMaxicode" upsMode="standardSymbol"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>upsMaxicode standard</text></value></caption></field>
+<field name="B7" x="5.00in" y="3.60in" w="1.40in" h="1.40in"><ui><barcode type="upsMaxicode"/></ui><font typeface="Courier New" size="8pt"/><caption placement="top" reserve="0.2in"><font typeface="Helvetica" size="8pt"/><value><text>upsMaxicode usCarrier</text></value></caption><calculate><script contentType="application/x-javascript">"[)&gt;\u001e01\u001d96152382802\u001d840\u001d001\u001d1Z12345678\u001dUPSN\u001e\u0004"</script></calculate></field>
+</subform>
+</template>
+<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1><B0>CODE 49 pdftools</B0><B1>0950110153000</B1><B2>0950110153000</B2><B3>(01)98898765432106(3202)012345(15)991231</B3><B4>40156</B4><B5>MaxiCode pdftools 0123456789</B5><B6>UPS standard symbol</B6></form1></xfa:data></xfa:datasets>
+</xdp:xdp>
+
+endstream
+endobj
+7 0 obj
+<< /Fields [] /XFA 6 0 R /DR << /Font << >> >> >>
+endobj
+8 0 obj
+<< /Title (XFA layout: barcodes 2) /Producer (pdftools make_xfa_fixtures.py) >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000015 00000 n 
+0000000101 00000 n 
+0000000158 00000 n 
+0000000284 00000 n 
+0000000381 00000 n 
+0000000674 00000 n 
+0000004559 00000 n 
+0000004624 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R /Info 8 0 R >>
+startxref
+4719
+%%EOF

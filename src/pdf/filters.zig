@@ -110,7 +110,8 @@ pub fn flateDecode(alloc: Allocator, data: []const u8) Error![]u8 {
     return flateDecodeLimited(alloc, data, std.math.maxInt(usize));
 }
 
-fn flateDecodeLimited(alloc: Allocator, data: []const u8, limit: usize) Error![]u8 {
+/// flateDecode, failing as corrupt past `limit` bytes of output.
+pub fn flateDecodeLimited(alloc: Allocator, data: []const u8, limit: usize) Error![]u8 {
     const zlib_try = try inflate(alloc, data, .zlib, limit);
     if (zlib_try.ok or zlib_try.out.len > 0) return zlib_try.out;
     alloc.free(zlib_try.out);

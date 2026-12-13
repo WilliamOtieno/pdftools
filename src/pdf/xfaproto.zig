@@ -634,31 +634,24 @@ fn dirOf(p: []const u8) []const u8 {
 }
 
 /// Read fragment file `sub_path` (from resolvePath) under directory
-/// `root`, at most `limit` bytes: a `Fragments.readFn` over a directory.
-/// Only regular files are read, and only when their real path (links
-/// followed, as the opened file has it) is under the root's real path:
-/// a link inside the root that points outside it gives error.Outside, as
-/// does a system that cannot tell the real path.
+/// `root`, at most `limit` bytes: a `Fragments.readFn` over a directory,
+/// by readUnder.
 pub fn readFile(io: std.Io, root: []const u8, sub_path: []const u8, a: Allocator, limit: usize) ReadError![]const u8 {
     var d = std.Io.Dir.cwd().openDir(io, if (root.len == 0) "." else root, .{}) catch return error.NotFound;
     defer d.close(io);
-    // Checked before opening: opening a FIFO could wait for a writer.
-    const st = d.statFile(io, sub_path, .{}) catch return error.NotFound;
-    if (st.kind != .file) return error.NotFound;
-    if (st.size > limit) return error.TooLarge;
-    var file = d.openFile(io, sub_path, .{}) catch return error.NotFound;
+    return readUnder(io, d, sub_path, a, limit);
+}
+
+/// Read file `sub_path` (a relative path, as resolvePath gives it) under
+/// directory `dir`, at most `limit` bytes. The one way local files named
+/// by a form are read (template fragments here, images in xfapages.zig):
+/// only regular files, and only when their real path (links followed, as
+/// the opened file has it) is under the directory's real path. A link
+/// inside the directory that points outside it gives error.Outside, as
+/// does a system that cannot tell the real path.
+pub fn readUnder(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, a: Allocator, limit: usize) ReadError![]u8 {
+    var file = try openUnder(io, dir, sub_path, a, limit);
     defer file.close(io);
-    const fst = file.stat(io) catch return error.NotFound;
-    if (fst.kind != .file) return error.NotFound;
-    if (fst.size > limit) return error.TooLarge;
-    // Containment on the real paths, of the file opened (no race with a
-    // link changed in between).
-    const buf = try a.alloc(u8, 2 * std.Io.Dir.max_path_bytes);
-    defer a.free(buf);
-    const root_real = buf[0 .. d.realPath(io, buf[0..std.Io.Dir.max_path_bytes]) catch return error.Outside];
-    const file_buf = buf[std.Io.Dir.max_path_bytes..];
-    const file_real = file_buf[0 .. file.realPath(io, file_buf) catch return error.Outside];
-    if (!within(root_real, file_real)) return error.Outside;
     var rbuf: [4096]u8 = undefined;
     var r = file.reader(io, &rbuf);
     return r.interface.allocRemaining(a, .limited(limit + 1)) catch |err| switch (err) {
@@ -666,6 +659,28 @@ pub fn readFile(io: std.Io, root: []const u8, sub_path: []const u8, a: Allocator
         error.StreamTooLong => error.TooLarge,
         else => error.NotFound,
     };
+}
+
+/// The file readUnder would read, opened (the caller closes it).
+pub fn openUnder(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, a: Allocator, limit: usize) ReadError!std.Io.File {
+    // Checked before opening: opening a FIFO could wait for a writer.
+    const st = dir.statFile(io, sub_path, .{}) catch return error.NotFound;
+    if (st.kind != .file) return error.NotFound;
+    if (st.size > limit) return error.TooLarge;
+    var file = dir.openFile(io, sub_path, .{}) catch return error.NotFound;
+    errdefer file.close(io);
+    const fst = file.stat(io) catch return error.NotFound;
+    if (fst.kind != .file) return error.NotFound;
+    if (fst.size > limit) return error.TooLarge;
+    // Containment on the real paths, of the file opened (no race with a
+    // link changed in between).
+    const max = std.Io.Dir.max_path_bytes;
+    const buf = try a.alloc(u8, 2 * max);
+    defer a.free(buf);
+    const dir_real = buf[0 .. dir.realPath(io, buf[0..max]) catch return error.Outside];
+    const file_real = buf[max..][0 .. file.realPath(io, buf[max..]) catch return error.Outside];
+    if (!within(dir_real, file_real)) return error.Outside;
+    return file;
 }
 
 /// Is real path `p` under directory `dir` (both absolute, as the system
