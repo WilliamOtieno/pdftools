@@ -290,6 +290,11 @@ expect sign "2 signature field(s), 2 signed, 0 broken" "$(tail -n 1 "$out/signed
 expect "sign integrity" 2 "$(grep -c '^  Integrity: *ok' "$out/signed.txt")"
 expect "sign earlier signature" 1 "$(grep -c '^  Coverage: *warning.*1 incremental update' "$out/signed.txt")"
 expect "sign the empty field" "Signature field: Approval (page 1)" "$(head -n 1 "$out/signed.txt")"
+# Without trusted roots (a system with no root store) the chain is still
+# named, from the signature's certificates.
+json=$("$bin" signatures "$out/signed1.pdf" --no-system-trust --json 2> /dev/null | tr -d '\r\n' | tr -s ' ' || true)
+grep -qF '"trust": { "status": "unknown", "message": "no trusted root certificates given", "chain": [ "O=pdftools tests, CN=Grace Hopper", "O=pdftools tests, CN=pdftools Test Intermediate" ] }' <<< "$json" || fail "signatures without roots: no chain: $json"
+echo "ok   signatures without roots"
 
 # Password-protected keys: PKCS #12 (OpenSSL 3 and legacy) and encrypted
 # PEM, the password from the environment or a file, never the command line.
@@ -495,7 +500,8 @@ lid=$(curl -sf --data-binary "@$letter" "$url/api/docs?name=letter.pdf" | sed -n
 sign_body "$out/sign-new.json" "$(testkey signer-ec.key)" "$sign/signer-ec.pem" ",\"chain\":\"$(b64 "$sign/intermediate.pem")\",\"page\":0"
 expect "serve sign new field" 200 "$(sign_req "$lid" "$out/sign-new.json")"
 grep -q '"signedField":"Signature1"' "$out/sign-reply.json" || fail "serve sign: new field name"
-grep -q '"chain":\["O=pdftools tests, CN=Grace Hopper","O=pdftools tests, CN=pdftools Test Intermediate"' <<< "$(curl -sf "$url/api/docs/$lid/signatures")" || fail "serve sign: chain"
+report=$(curl -sf "$url/api/docs/$lid/signatures")
+grep -q '"chain":\["O=pdftools tests, CN=Grace Hopper","O=pdftools tests, CN=pdftools Test Intermediate"' <<< "$report" || fail "serve sign: chain: $report"
 # A visible signature with an image, from a legacy PKCS#12 file and its
 # password (the certificates come from the file); an encrypted PEM key.
 printf '{"key":"%s","key_password":"secret","page":0,"rect":[300,100,480,160],"field":"Visible","image":"%s"}' \

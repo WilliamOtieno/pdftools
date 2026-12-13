@@ -11,6 +11,7 @@
 //! (see revocation.zig).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const obj = @import("object.zig");
@@ -188,6 +189,9 @@ pub const Options = struct {
     now: ?i64 = null,
 };
 
+const other_root_files_linux = [_][]const u8{"/data/data/com.termux/files/usr/etc/tls/cert.pem"};
+const other_root_files_freebsd = [_][]const u8{"/usr/local/share/certs/ca-root-nss.crt"};
+
 /// Trusted root certificates: the operating system's store and/or PEM
 /// files. Expired roots are kept, since signatures are checked at their
 /// signing time.
@@ -201,10 +205,13 @@ pub const Roots = struct {
         var r: Roots = .{};
         errdefer r.bundle.deinit(gpa);
         const epoch: std.Io.Timestamp = .{ .nanoseconds = 0 };
-        if (system) r.bundle.rescan(gpa, io, epoch) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => r.problem = "the system's trusted certificates could not be read",
-        };
+        if (system) {
+            r.bundle.rescan(gpa, io, epoch) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => r.problem = "the system's trusted certificates could not be read",
+            };
+            if (r.bundle.map.count() == 0) try r.addOtherStores(gpa, io, epoch);
+        }
         for (files) |f| r.addFile(gpa, io, f) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -218,6 +225,29 @@ pub const Roots = struct {
             r.problem = if (system) "no trusted root certificates found on this system" else "no trusted root certificates given";
         }
         return r;
+    }
+
+    /// Root stores std does not look in: Termux's (its packages live under
+    /// the app's prefix, not /etc), and on FreeBSD the ca_root_nss bundle
+    /// without its /etc/ssl/cert.pem link, then the base system's certctl
+    /// directory (FreeBSD 14 has no /etc/ssl/cert.pem of its own).
+    fn addOtherStores(r: *Roots, gpa: Allocator, io: std.Io, epoch: std.Io.Timestamp) Allocator.Error!void {
+        const files: []const []const u8 = switch (builtin.os.tag) {
+            .linux => &other_root_files_linux,
+            .freebsd => &other_root_files_freebsd,
+            else => &.{},
+        };
+        for (files) |f| {
+            r.bundle.addCertsFromFilePathAbsolute(gpa, io, epoch, f) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            if (r.bundle.map.count() > 0) return;
+        }
+        if (builtin.os.tag == .freebsd) r.bundle.addCertsFromDirPathAbsolute(gpa, io, epoch, "/etc/ssl/certs") catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {},
+        };
     }
 
     /// The certificates of a PEM (or DER) file.
@@ -780,7 +810,10 @@ const Ctx = struct {
                 const tr = try x509.evaluateTrust(a, cert, pool, roots, now);
                 s.trust = .{ .status = if (tr.trusted) .ok else .failed, .message = tr.message };
                 s.chain = tr.chain;
-            } else s.trust = .{ .status = .unknown, .message = c.opts.roots_unavailable };
+            } else {
+                s.trust = .{ .status = .unknown, .message = c.opts.roots_unavailable };
+                s.chain = try chainNames(a, cert, pool);
+            }
             return;
         };
         const range = try std.fmt.allocPrint(a, "{s} to {s}", .{ try der.formatTime(a, cert.not_before), try der.formatTime(a, cert.not_after) });
@@ -802,7 +835,18 @@ const Ctx = struct {
             s.chain = tr.chain;
         } else {
             s.trust = .{ .status = .unknown, .message = c.opts.roots_unavailable };
+            s.chain = try chainNames(a, cert, pool);
         }
+    }
+
+    /// The subjects from the signer up through the signature's certificates,
+    /// for the report when there are no trusted roots to check them against
+    /// (a system without a root store, say).
+    fn chainNames(a: Allocator, cert: *const x509.Certificate, pool: []const x509.Certificate) ![]const []const u8 {
+        const chain = try x509.buildChain(a, cert, pool, null);
+        const names = try a.alloc([]const u8, chain.certs.len);
+        for (chain.certs, names) |*c, *n| n.* = try x509.formatName(a, c.subject);
+        return names;
     }
 
     /// Add the certificates an incomplete chain lacks from the URLs its
@@ -1697,6 +1741,26 @@ fn verifyFixture(a: Allocator, name: []const u8, password: []const u8, bytes_in:
     var roots = Roots.load(t.allocator, t.io, false, &.{"tests/fixtures/sign/ca.pem"}, &failed) catch return error.SkipZigTest;
     defer roots.deinit(t.allocator);
     return verify(doc, a, bytes, roots.options());
+}
+
+test "the chain is reported without trusted roots" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A system with no root store (Termux, FreeBSD 14 without ca_root_nss)
+    // leaves trust unknown, but the signature's certificates still name
+    // the signer's issuers: here up to the root CA, which this file's
+    // validation data includes.
+    const bytes = @import("keys.zig").readFixture(a, "revocation-chain.pdf") orelse return error.SkipZigTest;
+    const doc = try Document.open(t.allocator, bytes, .{ .borrow = true });
+    defer doc.deinit();
+    const s = (try verify(doc, a, bytes, .{}))[0];
+    try t.expectEqual(Status.unknown, s.trust.status);
+    try t.expectEqual(@as(usize, 3), s.chain.len);
+    try t.expectEqualStrings("O=pdftools tests, CN=Grace Hopper", s.chain[0]);
+    try t.expectEqualStrings("O=pdftools tests, CN=pdftools Test Intermediate", s.chain[1]);
+    try t.expectEqualStrings("O=pdftools tests, CN=pdftools Test CA", s.chain[2]);
 }
 
 test "verify signatures made by other implementations" {

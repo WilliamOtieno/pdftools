@@ -506,6 +506,8 @@ export class Tools {
     };
     input.addEventListener('change', send);
     input.addEventListener('blur', send);
+    // Whether the input holds text the field does not have yet (focusedField).
+    input.unsent = () => value() !== sent;
   }
 
   /** Highlight fields: a tint under every field, below the selection boxes of the Select tool. */
@@ -522,11 +524,14 @@ export class Tools {
     }
   }
 
-  /** The Fill form input of page `v` that has the focus, with its unsent text. */
+  /** The Fill form input of page `v` that has the focus, with its unsent text.
+   *  Text is kept only when something was typed that the field does not have
+   *  yet: otherwise the rebuilt input shows the field's value, which a script
+   *  may just have set, and leaving it must not send the old text back. */
   focusedField(v) {
     const e = document.activeElement;
     if (!e?.matches?.('.form-input') || !v.formLayer.contains(e)) return null;
-    const text = e.matches('input:not([type="checkbox"], [type="radio"]), textarea, select');
+    const text = e.matches('input:not([type="checkbox"], [type="radio"]), textarea, select') && (e.unsent?.() ?? true);
     const caret = text && e.tagName !== 'SELECT';
     return {
       index: e.dataset.index,
