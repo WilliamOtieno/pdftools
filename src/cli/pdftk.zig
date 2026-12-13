@@ -18,7 +18,7 @@ pub const usage =
     \\           [allow <perms...>] [owner_pw <pw>] [user_pw <pw>]
     \\           [flatten] [need_appearances] [compress | uncompress]
     \\           [keep_first_id | keep_final_id] [drop_xfa] [drop_xmp] [verbose]
-    \\           [fragments <dir>]
+    \\           [dont_ask | do_ask] [fragments <dir>]
     \\
     \\operations: cat, shuffle, burst, rotate, generate_fdf, fill_form,
     \\  background, multibackground, stamp, multistamp, dump_data, dump_data_utf8,
@@ -27,6 +27,14 @@ pub const usage =
     \\
     \\page ranges: [handle][begin[-end[even|odd]]][north|south|east|west|left|right|down][~excl]
     \\  e.g. 1-5  A  B3-end  1-endodd  r1  5-1  A2east  1-end~3-5
+    \\
+    \\passwords: PROMPT in place of a password (input_pw PROMPT, A=PROMPT, owner_pw PROMPT,
+    \\  user_pw PROMPT) asks for it on the terminal, without echo; a new password is asked
+    \\  for twice. stdin must be a terminal then.
+    \\encryption: owner_pw or user_pw without an encrypt_* keyword encrypts with AES-256
+    \\  (pdftk uses RC4 128-bit); allow defaults to no permissions
+    \\unpack_files: a file that exists already in the output directory is not replaced
+    \\  (nothing is written then) unless dont_ask is given
     \\
     \\fragments <dir> (or --fragments <dir>; a pdftools addition): read the XFA
     \\  template fragments the forms name (usehref="lib.xdp#...") under <dir>
@@ -82,6 +90,8 @@ const Command = struct {
     drop_xfa: bool = false,
     drop_xmp: bool = false,
     verbose: bool = false,
+    /// dont_ask: unpack_files replaces existing files.
+    dont_ask: bool = false,
     /// `fragments DIR`: where XFA template fragments are read.
     fragments: ?[]const u8 = null,
 };
@@ -93,6 +103,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     }
     var cmd = try parse(ctx, args);
     defer for (cmd.inputs.items) |in| if (in.doc) |d| d.deinit();
+    try askPasswords(ctx, &cmd, common.promptPassword);
     try execute(ctx, &cmd);
 }
 
@@ -189,13 +200,48 @@ fn parse(ctx: *Ctx, args: []const []const u8) !Command {
             if (i >= args.len) return ctx.fail("missing directory after '{s}'", .{kw});
             cmd.fragments = args[i];
             i += 1;
-        } else if (common.eql(kw, "dont_ask") or common.eql(kw, "do_ask")) {
-            // never prompts
+        } else if (common.eql(kw, "dont_ask")) {
+            cmd.dont_ask = true;
+        } else if (common.eql(kw, "do_ask")) {
+            cmd.dont_ask = false;
         } else {
             return ctx.fail("unexpected argument '{s}'", .{kw});
         }
     }
     return cmd;
+}
+
+/// pdftk's keyword for a password to be asked for.
+const prompt_keyword = "PROMPT";
+
+/// Replace the passwords given as PROMPT with ones asked for by `ask`
+/// (common.promptPassword: on the terminal, without echo): an input's
+/// once, a new owner or user password twice. `ask` returns null when it
+/// cannot ask (stdin is not a terminal), which is an error.
+fn askPasswords(ctx: *Ctx, cmd: *Command, comptime ask: anytype) !void {
+    for (cmd.inputs.items) |*in| if (in.password) |pw| if (common.eql(pw, prompt_keyword)) {
+        const label = if (common.eql(in.path, "-")) "stdin" else in.path;
+        const prompt = try std.fmt.allocPrint(ctx.arena, "Password for '{s}': ", .{label});
+        in.password = try askOnce(ctx, ask, prompt, "input_pw");
+    };
+    if (cmd.owner_pw) |pw| if (common.eql(pw, prompt_keyword)) {
+        cmd.owner_pw = try askNew(ctx, ask, "Owner password for the output: ", "owner_pw");
+    };
+    if (cmd.user_pw) |pw| if (common.eql(pw, prompt_keyword)) {
+        cmd.user_pw = try askNew(ctx, ask, "User password for the output: ", "user_pw");
+    };
+}
+
+fn askOnce(ctx: *Ctx, comptime ask: anytype, prompt: []const u8, keyword: []const u8) ![]const u8 {
+    return (try ask(ctx, prompt)) orelse
+        ctx.fail("{s} PROMPT asks for the password on the terminal, but stdin is not a terminal", .{keyword});
+}
+
+fn askNew(ctx: *Ctx, comptime ask: anytype, prompt: []const u8, keyword: []const u8) ![]const u8 {
+    const pw = try askOnce(ctx, ask, prompt, keyword);
+    const again = try askOnce(ctx, ask, "Repeat it: ", keyword);
+    if (!common.eql(pw, again)) return ctx.fail("{s}: the passwords do not match", .{keyword});
+    return pw;
 }
 
 fn applyPermission(ctx: *Ctx, p: *pdf.crypt.Permissions, name: []const u8) !void {
@@ -276,7 +322,8 @@ fn saveOptions(ctx: *Ctx, cmd: *const Command) pdf.SaveOptions {
     }
     if (cmd.encrypt != null or cmd.owner_pw != null or cmd.user_pw != null) {
         opts.encrypt = .{
-            .method = cmd.encrypt orelse .rc4_128, // pdftk default
+            // pdftk's default is RC4 128-bit; pdftools encrypt's and the editor's is AES-256.
+            .method = cmd.encrypt orelse .aes_256,
             .user_password = cmd.user_pw orelse "",
             .owner_password = cmd.owner_pw orelse "",
             .permissions = cmd.perms orelse .none,
@@ -418,12 +465,9 @@ fn execute(ctx: *Ctx, cmd: *Command) !void {
     if (common.eql(op, "unpack_files")) {
         const dir = cmd.output orelse ".";
         const atts = try pdf.attach.list(first, ctx.arena);
-        for (atts) |att| {
-            const name = (try pdf.attach.safeFileName(ctx.arena, att.name)) orelse continue;
-            const path = try std.fs.path.join(ctx.arena, &.{ dir, name });
-            try ctx.writeExtracted(path, att.data);
-            if (cmd.verbose) try ctx.stdout.print("unpacked {s}\n", .{path});
-        }
+        // As pdftk, dont_ask lets existing files be replaced.
+        const written = try common.extractAttachments(ctx, atts, dir, cmd.dont_ask, "dont_ask");
+        if (cmd.verbose) for (written) |path| try ctx.stdout.print("unpacked {s}\n", .{path});
         return;
     }
     return ctx.fail("operation '{s}' is not supported", .{op});
@@ -469,6 +513,7 @@ fn runBurst(ctx: *Ctx, cmd: *Command) !void {
     const gpa = ctx.gpa;
     const src = cmd.inputs.items[0].doc.?;
     const pattern = cmd.output orelse "pg_%04d.pdf";
+    try checkPattern(ctx, pattern);
     const n = try src.pageCount();
     for (0..n) |p| {
         const out = try pdf.ops.assemble(gpa, &.{src}, &.{.{ .page = @intCast(p) }});
@@ -485,7 +530,20 @@ fn runBurst(ctx: *Ctx, cmd: *Command) !void {
     try ctx.writeOutput(try std.fs.path.join(ctx.arena, &.{ dir, "doc_data.txt" }), aw.written());
 }
 
-/// Expand a printf-style %d / %0Nd in `pattern` with `n`.
+/// The widest a pattern's number may be padded (%0255d): a longer name
+/// cannot be made on common file systems.
+pub const max_pattern_width = 255;
+
+/// Fails when `pattern` pads its number wider than max_pattern_width.
+pub fn checkPattern(ctx: *Ctx, pattern: []const u8) !void {
+    _ = formatPattern(ctx.arena, pattern, 1) catch |err| switch (err) {
+        error.PatternTooWide => return ctx.fail("the output name pattern '{s}' pads its number to more than {d} characters", .{ pattern, max_pattern_width }),
+        else => |e| return e,
+    };
+}
+
+/// Expand a printf-style %d / %0Nd in `pattern` with `n`
+/// (error.PatternTooWide for a width over max_pattern_width).
 pub fn formatPattern(alloc: std.mem.Allocator, pattern: []const u8, n: usize) ![]u8 {
     const pct = std.mem.indexOfScalar(u8, pattern, '%') orelse
         return std.fmt.allocPrint(alloc, "{s}_{d:0>4}.pdf", .{ std.mem.trimEnd(u8, pattern, ".pdf"), n });
@@ -496,8 +554,9 @@ pub fn formatPattern(alloc: std.mem.Allocator, pattern: []const u8, n: usize) ![
         j += 1;
     }
     var width: usize = 0;
-    while (j < pattern.len and std.ascii.isDigit(pattern[j])) : (j += 1) width = @min(width * 10 + (pattern[j] - '0'), 1 << 12);
+    while (j < pattern.len and std.ascii.isDigit(pattern[j])) : (j += 1) width = @min(width * 10 + (pattern[j] - '0'), max_pattern_width + 1);
     if (j >= pattern.len or pattern[j] != 'd') return alloc.dupe(u8, pattern);
+    if (width > max_pattern_width) return error.PatternTooWide;
     var num_buf: [32]u8 = undefined;
     const digits = std.fmt.bufPrint(&num_buf, "{d}", .{n}) catch unreachable;
     var out: std.ArrayList(u8) = .empty;
@@ -597,8 +656,155 @@ test "formatPattern" {
     const t = try formatPattern(a, "page%d.pdf", 12);
     defer a.free(t);
     try std.testing.expectEqualStrings("page12.pdf", t);
-    // A huge width neither overflows nor allocates gigabytes.
-    const u = try formatPattern(a, "%99999999999999999999999d", 1);
+    // A huge width neither overflows nor allocates: it is refused.
+    try std.testing.expectError(error.PatternTooWide, formatPattern(a, "%99999999999999999999999d", 1));
+    try std.testing.expectError(error.PatternTooWide, formatPattern(a, "%0256d.pdf", 1));
+    const u = try formatPattern(a, "%0255d", 1);
     defer a.free(u);
-    try std.testing.expectEqual(@as(usize, 1 << 12), u.len);
+    try std.testing.expectEqual(@as(usize, 255), u.len);
+    // Not a %d: kept as it is, whatever the digits.
+    const v = try formatPattern(a, "%999999999x.pdf", 1);
+    defer a.free(v);
+    try std.testing.expectEqualStrings("%999999999x.pdf", v);
+}
+
+/// A password made at run time, for tests.
+fn testPassword(a: std.mem.Allocator) ![]const u8 {
+    var raw: [8]u8 = undefined;
+    std.testing.io.random(&raw);
+    return std.fmt.allocPrint(a, "{x}", .{&raw});
+}
+
+/// Answers for askPasswords in tests, in order; null: not a terminal.
+const TestAnswers = struct {
+    var answers: []const ?[]const u8 = &.{};
+    var asked: usize = 0;
+
+    fn set(list: []const ?[]const u8) void {
+        answers = list;
+        asked = 0;
+    }
+
+    fn ask(_: *Ctx, _: []const u8) !?[]const u8 {
+        defer asked += 1;
+        return answers[asked];
+    }
+};
+
+test "PROMPT asks for the passwords; a new one twice" {
+    const t = std.testing;
+    var tc: common.TestCtx = undefined;
+    tc.init();
+    defer tc.deinit();
+    const ctx = &tc.ctx;
+    const a = ctx.arena;
+    const in_pw = try testPassword(a);
+    const owner = try testPassword(a);
+    const user = try testPassword(a);
+
+    var cmd = try parse(ctx, &.{ "A=in.pdf", "B=b.pdf", "input_pw", "A=PROMPT", "output", "o.pdf", "owner_pw", "PROMPT", "user_pw", "PROMPT" });
+    TestAnswers.set(&.{ in_pw, owner, owner, user, user });
+    try askPasswords(ctx, &cmd, TestAnswers.ask);
+    try t.expectEqual(@as(usize, 5), TestAnswers.asked);
+    try t.expectEqualStrings(in_pw, cmd.inputs.items[0].password.?);
+    try t.expect(cmd.inputs.items[1].password == null);
+    try t.expectEqualStrings(owner, cmd.owner_pw.?);
+    try t.expectEqualStrings(user, cmd.user_pw.?);
+
+    // In input order, too.
+    cmd = try parse(ctx, &.{ "in.pdf", "input_pw", "PROMPT", "cat", "output", "o.pdf" });
+    TestAnswers.set(&.{in_pw});
+    try askPasswords(ctx, &cmd, TestAnswers.ask);
+    try t.expectEqualStrings(in_pw, cmd.inputs.items[0].password.?);
+
+    // Only PROMPT itself asks.
+    cmd = try parse(ctx, &.{ "in.pdf", "input_pw", "prompt", "output", "o.pdf", "user_pw", "PROMPTS" });
+    TestAnswers.set(&.{});
+    try askPasswords(ctx, &cmd, TestAnswers.ask);
+    try t.expectEqualStrings("prompt", cmd.inputs.items[0].password.?);
+    try t.expectEqualStrings("PROMPTS", cmd.user_pw.?);
+
+    // A new password typed differently the second time is refused.
+    cmd = try parse(ctx, &.{ "in.pdf", "output", "o.pdf", "user_pw", "PROMPT" });
+    TestAnswers.set(&.{ user, owner });
+    try t.expectError(error.CommandFailed, askPasswords(ctx, &cmd, TestAnswers.ask));
+    try t.expect(std.mem.indexOf(u8, tc.errors(), "do not match") != null);
+
+    // Without a terminal it fails rather than use "PROMPT" as the password.
+    cmd = try parse(ctx, &.{ "in.pdf", "output", "o.pdf", "owner_pw", "PROMPT" });
+    TestAnswers.set(&.{null});
+    try t.expectError(error.CommandFailed, askPasswords(ctx, &cmd, TestAnswers.ask));
+    try t.expect(std.mem.indexOf(u8, tc.errors(), "owner_pw PROMPT asks for the password on the terminal") != null);
+}
+
+test "a password without encrypt_* encrypts with AES-256" {
+    const t = std.testing;
+    var tc: common.TestCtx = undefined;
+    tc.init();
+    defer tc.deinit();
+    const ctx = &tc.ctx;
+    const pw = try testPassword(ctx.arena);
+    const cases = [_]struct { ?[]const u8, pdf.crypt.Method }{
+        .{ null, .aes_256 },
+        .{ "encrypt_40bit", .rc4_40 },
+        .{ "encrypt_128bit", .rc4_128 },
+        .{ "encrypt_aes128", .aes_128 },
+        .{ "encrypt_aes256", .aes_256 },
+    };
+    for (cases) |c| for ([_][]const u8{ "owner_pw", "user_pw" }) |kw| {
+        var args: std.ArrayList([]const u8) = .empty;
+        try args.appendSlice(ctx.arena, &.{ "in.pdf", "output", "o.pdf", kw, pw });
+        if (c[0]) |e| try args.append(ctx.arena, e);
+        const cmd = try parse(ctx, args.items);
+        try t.expectEqual(c[1], saveOptions(ctx, &cmd).encrypt.?.method);
+    };
+    // No password, no encryption keyword: not encrypted.
+    const plain = try parse(ctx, &.{ "in.pdf", "output", "o.pdf" });
+    try t.expect(saveOptions(ctx, &plain).encrypt == null);
+}
+
+test "unpack_files keeps existing files unless dont_ask" {
+    const t = std.testing;
+    var tc: common.TestCtx = undefined;
+    tc.init();
+    defer tc.deinit();
+    const ctx = &tc.ctx;
+    const a = ctx.arena;
+    const io = t.io;
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try a.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
+
+    const base = try pdf.document.buildTestPdf(t.allocator, 1);
+    defer t.allocator.free(base);
+    const doc = try Document.open(t.allocator, base, .{});
+    defer doc.deinit();
+    try pdf.attach.add(doc, ".bashrc", "evil", .{});
+    try pdf.attach.add(doc, "notes.txt", "notes", .{});
+    const bytes = try pdf.writer.saveToBytes(doc, t.allocator, .{});
+    defer t.allocator.free(bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "in.pdf", .data = bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".bashrc", .data = "# mine" });
+    const in = try std.fs.path.join(a, &.{ root, "in.pdf" });
+
+    // Refused before anything is written.
+    try t.expectError(error.CommandFailed, run(ctx, &.{ in, "unpack_files", "output", root }));
+    try t.expect(std.mem.indexOf(u8, tc.errors(), "dont_ask") != null);
+    try t.expectEqualStrings("# mine", try tmp.dir.readFileAlloc(io, ".bashrc", a, .limited(64)));
+    try t.expectError(error.FileNotFound, tmp.dir.statFile(io, "notes.txt", .{}));
+
+    try run(ctx, &.{ in, "unpack_files", "output", root, "dont_ask" });
+    try t.expectEqualStrings("evil", try tmp.dir.readFileAlloc(io, ".bashrc", a, .limited(64)));
+    try t.expectEqualStrings("notes", try tmp.dir.readFileAlloc(io, "notes.txt", a, .limited(64)));
+}
+
+test "burst refuses a pattern padded wider than a file name" {
+    var tc: common.TestCtx = undefined;
+    tc.init();
+    defer tc.deinit();
+    try std.testing.expectError(error.CommandFailed, checkPattern(&tc.ctx, "%999999999d.pdf"));
+    try std.testing.expect(std.mem.indexOf(u8, tc.errors(), "more than 255 characters") != null);
+    try checkPattern(&tc.ctx, "pg_%04d.pdf");
+    try checkPattern(&tc.ctx, "no-number.pdf");
 }

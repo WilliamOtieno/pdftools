@@ -27,6 +27,7 @@ const type1 = @import("type1.zig");
 const cff = @import("cff.zig");
 const truetype = @import("truetype.zig");
 const cmap_mod = @import("cmap.zig");
+const rangemap = @import("../rangemap.zig");
 pub const CMap = cmap_mod.CMap;
 pub const Code = cmap_mod.Code;
 
@@ -80,20 +81,29 @@ pub const Font = struct {
     cid_to_gid: ?[]const u8 = null,
     cid_widths: std.AutoHashMapUnmanaged(u32, f32) = .empty,
     cid_ranges: []const WRange = &.{},
+    /// `cid_ranges` resolved for lookups (the first range of a CID wins).
+    cid_segs: []const rangemap.Seg = &.{},
     dw: f32 = 1,
     vertical: bool = false,
     /// Vertical metrics: default [vy w1y] (DW2) in em units.
     dw2: [2]f32 = .{ 0.88, -1 },
-    w2: std.AutoHashMapUnmanaged(u32, [3]f32) = .empty,
+    /// /W2 entries, single CIDs and ranges in file order; the last one
+    /// that covers a CID applies (through `w2_segs`).
+    w2: []const W2 = &.{},
+    w2_segs: []const rangemap.Seg = &.{},
     // Type3
     char_procs: ?*Dict = null,
     font_matrix: geom.Matrix = .{ .a = 0.001, .d = 0.001 },
     resources: ?*Dict = null,
 
     cache: std.AutoHashMapUnmanaged(u32, Glyph) = .empty,
+    /// Simple and Type 3 fonts: advances by code, once computed (finding
+    /// a program's glyph may search a long cmap).
+    advances: [256]?f32 = @splat(null),
     arena: Allocator,
 
     pub const WRange = struct { lo: u32, hi: u32, w: f32 };
+    pub const W2 = struct { lo: u32, hi: u32, m: [3]f32 };
 
     /// The next character code in a string.
     pub fn nextCode(f: *const Font, bytes: []const u8, pos: *usize) ?Code {
@@ -115,6 +125,25 @@ pub const Font = struct {
         switch (f.kind) {
             .simple, .type3 => {
                 const code: u8 = @truncate(c.code);
+                if (f.advances[code]) |w| return w;
+                const w = f.simpleAdvance(c);
+                f.advances[code] = w;
+                return w;
+            },
+            .type0 => {
+                const cid = f.cidOf(c);
+                if (f.cid_widths.get(cid)) |w| return w;
+                if (rangemap.find(f.cid_segs, cid)) |i| return f.cid_ranges[i].w;
+                return f.dw;
+            },
+        }
+    }
+
+    fn simpleAdvance(f: *Font, c: Code) f32 {
+        switch (f.kind) {
+            .type0 => unreachable,
+            .simple, .type3 => {
+                const code: u8 = @truncate(c.code);
                 if (f.has_width[code]) return f.widths[code];
                 if (f.std_metrics) |m| {
                     if (m.isSymbolic()) return @as(f32, @floatFromInt(m.widths[code])) / 1000;
@@ -132,21 +161,13 @@ pub const Font = struct {
                 }
                 return 0.5;
             },
-            .type0 => {
-                const cid = f.cidOf(c);
-                if (f.cid_widths.get(cid)) |w| return w;
-                for (f.cid_ranges) |r| {
-                    if (cid >= r.lo and cid <= r.hi) return r.w;
-                }
-                return f.dw;
-            },
         }
     }
 
     /// Vertical writing: [w1y, vx, vy] in em units for a code.
     pub fn verticalMetrics(f: *Font, c: Code) [3]f32 {
         const cid = f.cidOf(c);
-        if (f.w2.get(cid)) |m| return m;
+        if (rangemap.find(f.w2_segs, cid)) |i| return f.w2[i].m;
         return .{ f.dw2[1], f.advance(c) / 2, f.dw2[0] };
     }
 
@@ -382,6 +403,11 @@ pub const Loader = struct {
     warn: Warn,
     substitutes: [14]?*const Program = @splat(null),
     none_program: Program = .none,
+    /// Embedded programs by font file stream (and key, see `embedded`),
+    /// null when unusable: font dictionaries that share a font file parse
+    /// it once. Twenty dictionaries naming one font with a huge table
+    /// directory took 16 seconds.
+    programs: std.AutoHashMapUnmanaged(usize, ?*const Program) = .empty,
 
     pub const Error = document.Error;
 
@@ -420,7 +446,7 @@ pub const Loader = struct {
         if (try doc.getArray(d, "Widths")) |warr| {
             const first = (try doc.getInt(d, "FirstChar")) orelse 0;
             for (warr.items, 0..) |it, i| {
-                const code = first + @as(i64, @intCast(i));
+                const code = first +| @as(i64, @intCast(i));
                 if (code < 0 or code > 255) continue;
                 const w = (try doc.resolve(it)).asNumber() orelse continue;
                 f.widths[@intCast(code)] = @floatCast(w / 1000);
@@ -487,10 +513,10 @@ pub const Loader = struct {
                     const v = try doc.resolve(it);
                     switch (v) {
                         .integer => |n| code = n,
-                        .real => |r| code = @intFromFloat(std.math.clamp(r, -1, 256)),
+                        .real => |r| code = if (std.math.isNan(r)) -1 else @intFromFloat(std.math.clamp(r, -1, 256)),
                         .name => |n| {
                             if (code >= 0 and code <= 255) f.names[@intCast(code)] = n;
-                            code += 1;
+                            code +|= 1;
                         },
                         else => {},
                     }
@@ -514,7 +540,7 @@ pub const Loader = struct {
         if (try doc.getArray(d, "Widths")) |warr| {
             const first = (try doc.getInt(d, "FirstChar")) orelse 0;
             for (warr.items, 0..) |it, i| {
-                const code = first + @as(i64, @intCast(i));
+                const code = first +| @as(i64, @intCast(i));
                 if (code < 0 or code > 255) continue;
                 const w = (try doc.resolve(it)).asNumber() orelse continue;
                 // Glyph space -> text space through the font matrix.
@@ -531,7 +557,7 @@ pub const Loader = struct {
                         .integer => |n| code = n,
                         .name => |n| {
                             if (code >= 0 and code <= 255) f.names[@intCast(code)] = n;
-                            code += 1;
+                            code +|= 1;
                         },
                         else => {},
                     }
@@ -601,7 +627,7 @@ pub const Loader = struct {
             if (second.asArray()) |list| {
                 for (list.items, 0..) |it, k| {
                     const wv = (try doc.resolve(it)).asNumber() orelse continue;
-                    const cid = first + @as(i64, @intCast(k));
+                    const cid = first +| @as(i64, @intCast(k));
                     if (cid < 0 or cid > std.math.maxInt(u32)) continue;
                     try f.cid_widths.put(l.arena, @intCast(cid), @floatCast(wv / 1000));
                     count += 1;
@@ -619,10 +645,19 @@ pub const Loader = struct {
             }
         }
         f.cid_ranges = ranges.items;
+        f.cid_segs = try rangemap.build(l.arena, ranges.items.len, ranges.items, struct {
+            fn get(rs: []const Font.WRange, k: usize) [2]u64 {
+                return .{ rs[k].lo, rs[k].hi };
+            }
+        }.get, .first);
     }
 
+    /// /W2 entries are kept as ranges (one per CID of the list form), not
+    /// expanded per CID: thousands of 65536-CID ranges took most of a
+    /// minute to load.
     fn loadCidW2(l: *Loader, f: *Font, w: *object.Array) Error!void {
         const doc = l.doc;
+        var entries: std.ArrayList(Font.W2) = .empty;
         var i: usize = 0;
         const items = w.items;
         while (i < items.len) {
@@ -632,12 +667,11 @@ pub const Loader = struct {
             if (second.asArray()) |list| {
                 var k: usize = 0;
                 while (k + 2 < list.items.len) : (k += 3) {
-                    const cid = first + @as(i64, @intCast(k / 3));
-                    if (cid < 0 or cid > std.math.maxInt(u32)) break;
+                    const cid = std.math.cast(u32, first +| @as(i64, @intCast(k / 3))) orelse break;
                     const a = (try doc.resolve(list.items[k])).asNumber() orelse 0;
                     const b = (try doc.resolve(list.items[k + 1])).asNumber() orelse 0;
                     const c = (try doc.resolve(list.items[k + 2])).asNumber() orelse 0;
-                    try f.w2.put(l.arena, @intCast(cid), .{ @floatCast(a / 1000), @floatCast(b / 1000), @floatCast(c / 1000) });
+                    try entries.append(l.arena, .{ .lo = cid, .hi = cid, .m = .{ @floatCast(a / 1000), @floatCast(b / 1000), @floatCast(c / 1000) } });
                 }
                 i += 2;
             } else {
@@ -646,52 +680,68 @@ pub const Loader = struct {
                 const a = (try doc.resolve(items[i + 2])).asNumber() orelse 0;
                 const b = (try doc.resolve(items[i + 3])).asNumber() orelse 0;
                 const c = (try doc.resolve(items[i + 4])).asNumber() orelse 0;
-                if (first >= 0 and last >= first and last - first < 1 << 16) {
-                    var cid = first;
-                    while (cid <= last) : (cid += 1) try f.w2.put(l.arena, @intCast(cid), .{ @floatCast(a / 1000), @floatCast(b / 1000), @floatCast(c / 1000) });
+                if (first >= 0 and last >= first and last - first < 1 << 16 and last <= std.math.maxInt(u32)) {
+                    try entries.append(l.arena, .{ .lo = @intCast(first), .hi = @intCast(last), .m = .{ @floatCast(a / 1000), @floatCast(b / 1000), @floatCast(c / 1000) } });
                 }
                 i += 5;
             }
         }
+        f.w2 = entries.items;
+        f.w2_segs = try rangemap.build(l.arena, entries.items.len, entries.items, struct {
+            fn get(es: []const Font.W2, k: usize) [2]u64 {
+                return .{ es[k].lo, es[k].hi };
+            }
+        }.get, .last);
     }
 
-    /// Parse the embedded font program of a font descriptor.
+    /// The embedded font program of a font descriptor, parsed once per
+    /// font file stream; null when there is none or it is unusable.
     fn embedded(l: *Loader, fd: *Dict) !?*const Program {
         const doc = l.doc;
+        inline for (.{ "FontFile", "FontFile2", "FontFile3" }, 0..) |key, kind| {
+            if (try doc.getStream(fd, key)) |s| {
+                // Streams are bigger than 3 bytes: one key per stream and kind.
+                const id = @intFromPtr(s) + kind;
+                if (l.programs.get(id)) |p| return p;
+                const p: ?*const Program = l.parseProgram(s, kind) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+                try l.programs.put(l.arena, id, p);
+                return p;
+            }
+        }
+        return null;
+    }
+
+    /// Parse the program of a /FontFile (kind 0), /FontFile2 (1) or
+    /// /FontFile3 (2) stream.
+    fn parseProgram(l: *Loader, s: *const object.Stream, kind: usize) !*const Program {
+        const data = try l.doc.decodeStream(s);
         const p = try l.arena.create(Program);
-        if (try doc.getStream(fd, "FontFile")) |s| {
-            const data = try doc.decodeStream(s);
+        switch (kind) {
             // Some producers put CFF or TrueType data under /FontFile.
-            if (looksLikeCff(data)) {
+            0 => if (looksLikeCff(data)) {
                 p.* = .{ .cff = try cff.Font.parse(l.arena, data) };
             } else if (looksLikeSfnt(data)) {
                 p.* = try sfntProgram(l.arena, data);
             } else {
                 p.* = .{ .type1 = try type1.Font.parse(l.arena, data) };
-            }
-            return p;
-        }
-        if (try doc.getStream(fd, "FontFile2")) |s| {
-            const data = try doc.decodeStream(s);
-            if (looksLikeCff(data)) {
+            },
+            1 => if (looksLikeCff(data)) {
                 p.* = .{ .cff = try cff.Font.parse(l.arena, data) };
             } else {
                 p.* = try sfntProgram(l.arena, data);
-            }
-            return p;
-        }
-        if (try doc.getStream(fd, "FontFile3")) |s| {
-            const data = try doc.decodeStream(s);
-            if (looksLikeSfnt(data)) {
+            },
+            else => if (looksLikeSfnt(data)) {
                 p.* = try sfntProgram(l.arena, data);
             } else if (looksLikeCff(data)) {
                 p.* = .{ .cff = try cff.Font.parse(l.arena, data) };
             } else {
                 p.* = .{ .type1 = try type1.Font.parse(l.arena, data) };
-            }
-            return p;
+            },
         }
-        return null;
+        return p;
     }
 
     /// Choose and parse a bundled substitute for a non-embedded font.
@@ -774,4 +824,163 @@ fn sfntProgram(arena: Allocator, data: []const u8) !Program {
         }
     }
     return .{ .truetype = t };
+}
+
+const testing = std.testing;
+
+fn testIgnoreWarning(_: *anyopaque, _: []const u8) void {}
+
+/// A document whose objects 5, 6, ... are `objs` ("/Length L" in a stream
+/// dictionary stands for the length of its data); it has no xref and is
+/// repaired on opening.
+fn testDoc(gpa: Allocator, objs: []const []const u8) !*Document {
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try buf.appendSlice(gpa, "%PDF-1.7\n1 0 obj\n<</Type/Catalog/Pages 2 0 R>>\nendobj\n2 0 obj\n<</Type/Pages/Kids[]/Count 0>>\nendobj\n");
+    for (objs, 5..) |o, n| {
+        if (std.mem.indexOf(u8, o, "/Length L>>\nstream\n")) |at| {
+            const data_start = at + "/Length L>>\nstream\n".len;
+            const data_end = std.mem.lastIndexOf(u8, o, "\nendstream").?;
+            try buf.print(gpa, "{d} 0 obj\n{s}/Length {d}{s}\nendobj\n", .{ n, o[0..at], data_end - data_start, o[at + "/Length L".len ..] });
+        } else try buf.print(gpa, "{d} 0 obj\n{s}\nendobj\n", .{ n, o });
+    }
+    try buf.appendSlice(gpa, "trailer\n<</Root 1 0 R>>\n%%EOF\n");
+    return Document.open(gpa, buf.items, .{});
+}
+
+fn testLoad(l: *Loader, num: u32) !*Font {
+    const d = (try l.doc.get(.{ .num = num })).asDict().?;
+    return l.load(d);
+}
+
+test "font dictionaries with numbers at the integer limits" {
+    const gpa = testing.allocator;
+    const doc = try testDoc(gpa, &.{
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/FirstChar 9223372036854775807/Widths[500 600]>>",
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica/FirstChar -9223372036854775808/Widths[500 600]/Encoding<</Differences[9223372036854775807/a/b 255/c/d]>>>>",
+        "<</Type/Font/Subtype/Type3/FontMatrix[0.001 0 0 0.001 0 0]/CharProcs<<>>/FirstChar 9223372036854775807/Widths[1 2]/Encoding<</Differences[9223372036854775807/a/b]>>>>",
+        "<</Type/Font/Subtype/Type0/BaseFont/X/Encoding 9 0 R/DescendantFonts[10 0 R]>>",
+        "<</Length L>>\nstream\n1 begincodespacerange <00> <FF> endcodespacerange\n1 begincidrange <00> <FF> 4294967295 endcidrange\nendstream",
+        "<</Type/Font/Subtype/CIDFontType2/BaseFont/X/W[9223372036854775807[1 2] 4294967295[3 4] 4294967290 9223372036854775807 5]" ++
+            "/W2[4294967296 4294967296 1 2 3 9223372036854775807[1 2 3 4 5 6] 4294967295[7 8 9 10 11 12]]>>",
+    });
+    defer doc.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var l: Loader = .{ .doc = doc, .arena = arena.allocator(), .std_fonts = null, .warn = .{ .ctx = doc, .warnFn = testIgnoreWarning } };
+    const f1 = try testLoad(&l, 5);
+    try testing.expect(!f1.has_width['A']);
+    const f2 = try testLoad(&l, 6);
+    try testing.expectEqualStrings("c", f2.names[255].?);
+    const f3 = try testLoad(&l, 7);
+    try testing.expectEqual(@as(?[]const u8, null), f3.names['a']);
+    const f4 = try testLoad(&l, 8);
+    // CID 4294967295 + 1 is past the CIDs: CID 0.
+    try testing.expectEqual(@as(u32, 4294967295), f4.cidOf(.{ .code = 0, .len = 1 }));
+    try testing.expectEqual(@as(u32, 0), f4.cidOf(.{ .code = 1, .len = 1 }));
+    try testing.expectEqual(@as(f32, 0.003), f4.advance(.{ .code = 0, .len = 1 }));
+    try testing.expectEqual(@as(f32, 1), f4.advance(.{ .code = 1, .len = 1 }));
+    // The W2 range past 32-bit CIDs is dropped; so are list entries past them.
+    try testing.expectEqual([3]f32{ 0.007, 0.008, 0.009 }, f4.verticalMetrics(.{ .code = 0, .len = 1 }));
+    try testing.expectEqual(@as(usize, 1), f4.w2.len);
+}
+
+test "W and W2: lists and ranges, which definition applies" {
+    const gpa = testing.allocator;
+    const doc = try testDoc(gpa, &.{
+        "<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/Identity-V/DescendantFonts[6 0 R]>>",
+        "<</Type/Font/Subtype/CIDFontType2/BaseFont/X/DW 900/W[10 20 500 15 25 600 12[700] 40 30 1]/W2[10 20 1 2 3 15[4 5 6] 18 30 7 8 9]>>",
+    });
+    defer doc.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var l: Loader = .{ .doc = doc, .arena = arena.allocator(), .std_fonts = null, .warn = .{ .ctx = doc, .warnFn = testIgnoreWarning } };
+    const f = try testLoad(&l, 5);
+    const adv = struct {
+        fn of(font: *Font, cid: u32) f32 {
+            return font.advance(.{ .code = cid, .len = 2 });
+        }
+    }.of;
+    // /W: single CIDs first, then the first range that covers the CID.
+    try testing.expectEqual(@as(f32, 0.7), adv(f, 12));
+    try testing.expectEqual(@as(f32, 0.5), adv(f, 16));
+    try testing.expectEqual(@as(f32, 0.6), adv(f, 22));
+    try testing.expectEqual(@as(f32, 0.9), adv(f, 26));
+    try testing.expectEqual(@as(f32, 0.9), adv(f, 35)); // 40 30: empty
+    // /W2: the last entry that covers the CID.
+    const vm = struct {
+        fn of(font: *Font, cid: u32) [3]f32 {
+            return font.verticalMetrics(.{ .code = cid, .len = 2 });
+        }
+    }.of;
+    try testing.expectEqual([3]f32{ 0.001, 0.002, 0.003 }, vm(f, 12));
+    try testing.expectEqual([3]f32{ 0.004, 0.005, 0.006 }, vm(f, 15));
+    try testing.expectEqual([3]f32{ 0.007, 0.008, 0.009 }, vm(f, 19));
+    try testing.expectEqual([3]f32{ 0.007, 0.008, 0.009 }, vm(f, 30));
+    try testing.expectEqual([3]f32{ -1, 0.45, 0.88 }, vm(f, 31));
+}
+
+test "thousands of W and W2 ranges load and look up quickly" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 5000 W2 ranges of 65536 CIDs each were expanded into a table of
+    // every CID (most of a minute); 50000 W ranges were scanned per glyph.
+    var cid_font: std.ArrayList(u8) = .empty;
+    try cid_font.appendSlice(a, "<</Type/Font/Subtype/CIDFontType2/BaseFont/X/W2[");
+    for (0..5000) |i| try cid_font.print(a, "{d} {d} -1000 500 880 ", .{ i * 10, i * 10 + 65535 });
+    try cid_font.appendSlice(a, "]/W[");
+    for (0..50_000) |i| try cid_font.print(a, "{d} {d} {d} ", .{ 2 * i, 2 * i + 1, i % 1000 });
+    try cid_font.appendSlice(a, "]>>");
+    const doc = try testDoc(gpa, &.{ "<</Type/Font/Subtype/Type0/BaseFont/X/Encoding/Identity-V/DescendantFonts[6 0 R]>>", cid_font.items });
+    defer doc.deinit();
+    var l: Loader = .{ .doc = doc, .arena = a, .std_fonts = null, .warn = .{ .ctx = doc, .warnFn = testIgnoreWarning } };
+    const f = try testLoad(&l, 5);
+    var sum: f64 = 0;
+    for (0..200_000) |i| {
+        const c: Code = .{ .code = @intCast(i % 100_000), .len = 2 };
+        sum += f.advance(c) + f.verticalMetrics(c)[1];
+    }
+    try testing.expect(sum > 0);
+    try testing.expectEqual(@as(f32, 0.345), f.advance(.{ .code = 2 * 12345, .len = 2 }));
+}
+
+test "font dictionaries that share a font file parse it once" {
+    const gpa = testing.allocator;
+    // An sfnt with an empty cmap table, as hex.
+    const sfnt = "\x00\x01\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00cmap\x00\x00\x00\x00\x00\x00\x00\x1c\x00\x00\x00\x00";
+    const hex = comptime blk: {
+        var h: [2 * sfnt.len]u8 = undefined;
+        for (sfnt, 0..) |b, i| {
+            h[2 * i] = "0123456789ABCDEF"[b >> 4];
+            h[2 * i + 1] = "0123456789ABCDEF"[b & 15];
+        }
+        break :blk h;
+    };
+    const font_file = "<</Filter/ASCIIHexDecode/Length L>>\nstream\n" ++ hex ++ ">\nendstream";
+    const doc = try testDoc(gpa, &.{
+        "<</Type/Font/Subtype/TrueType/BaseFont/A/FontDescriptor 9 0 R>>",
+        "<</Type/Font/Subtype/TrueType/BaseFont/B/FontDescriptor 10 0 R>>",
+        "<</Type/Font/Subtype/TrueType/BaseFont/C/FontDescriptor 12 0 R>>",
+        "<</Type/Font/Subtype/TrueType/BaseFont/D/FontDescriptor 13 0 R>>",
+        "<</Type/FontDescriptor/FontName/A/Flags 32/FontFile2 11 0 R>>",
+        "<</Type/FontDescriptor/FontName/B/Flags 32/FontFile2 11 0 R>>",
+        font_file,
+        "<</Type/FontDescriptor/FontName/C/Flags 32/FontFile2 14 0 R>>",
+        "<</Type/FontDescriptor/FontName/D/Flags 32/FontFile2 14 0 R>>",
+        "<</Length L>>\nstream\nnot a font\nendstream",
+    });
+    defer doc.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var l: Loader = .{ .doc = doc, .arena = arena.allocator(), .std_fonts = null, .warn = .{ .ctx = doc, .warnFn = testIgnoreWarning } };
+    const fa = try testLoad(&l, 5);
+    const fb = try testLoad(&l, 6);
+    try testing.expect(fa.prog.* == .truetype);
+    try testing.expectEqual(fa.prog, fb.prog);
+    const fc = try testLoad(&l, 7);
+    const fd = try testLoad(&l, 8);
+    try testing.expect(fc.prog.* == .none and fd.prog.* == .none);
+    try testing.expectEqual(@as(u32, 2), l.programs.count());
 }
