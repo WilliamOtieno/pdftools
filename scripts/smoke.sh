@@ -399,7 +399,9 @@ expect "pdfjam nup" 5 "$(pages "$out/nup.pdf")"
 "$bin" "$letter" background "$out/scaled.pdf" output "$out/signed.pdf"
 expect "pdftk background" 1 "$(pages "$out/signed.pdf")"
 
-# Web server, on a free port that it picks and prints.
+# Web server, on a free port that it picks and prints. The log exists
+# before the loop reads it: the server's shell creates it only once it runs.
+: > "$out/serve.log"
 "$bin" serve --host 127.0.0.1 --port 0 --quiet > "$out/serve.log" 2>&1 &
 server=$!
 trap 'kill $server 2>/dev/null || true' EXIT
