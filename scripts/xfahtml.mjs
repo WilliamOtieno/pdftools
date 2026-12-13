@@ -11,6 +11,15 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import './pdfjs_node.mjs';
 
+// An error PDF.js throws outside a promise this script awaits: one line,
+// since node would print the minified source line, longer than CI keeps.
+for (const event of ['uncaughtException', 'unhandledRejection']) {
+  process.on(event, (e) => {
+    console.log(`error node ${process.versions.node}: ${e?.stack ?? e}`);
+    process.exit(1);
+  });
+}
+
 const dir = resolve(dirname(fileURLToPath(import.meta.url)), '../src/server/assets/pdfjs');
 if (Number(process.versions.node.split('.')[0]) < 22) {
   console.log(`skip node ${process.versions.node} is older than 22`);
