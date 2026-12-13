@@ -1039,11 +1039,41 @@ const Builder = struct {
     added: std.AutoHashMapUnmanaged(*const xml.Node, ?*Node) = .empty,
     /// What each target names, from where.
     targets: std.AutoHashMapUnmanaged(TargetKey, ?*const xml.Node) = .empty,
+    /// The child each SOM name names under each element (somChild),
+    /// and the elements those lookups looked at (max_target_scan).
+    som_children: std.HashMapUnmanaged(SomKey, ?*const xml.Node, SomKey.Context, std.hash_map.default_max_load_percentage) = .empty,
+    scanned: usize = 0,
     bad_target: bool = false,
     faces: ?xfatext.FaceFn = null,
     embeds: ?*Embeds = null,
 
     const TargetKey = struct { from: *const xml.Node, spec: usize, len: usize };
+
+    const SomKey = struct {
+        el: *const xml.Node,
+        seg: []const u8,
+
+        const Context = struct {
+            pub fn hash(_: Context, k: SomKey) u64 {
+                var h = std.hash.Wyhash.init(@intFromPtr(k.el));
+                h.update(k.seg);
+                return h.final();
+            }
+            pub fn eql(_: Context, x: SomKey, y: SomKey) bool {
+                return x.el == y.el and std.mem.eql(u8, x.seg, y.seg);
+            }
+        };
+    };
+
+    /// somChild, once for each element and name: the leaders of many
+    /// siblings look the same names up among the same ancestors' children.
+    fn somChildOf(b: *Builder, el: *const xml.Node, seg: []const u8) Error!?*const xml.Node {
+        const key: SomKey = .{ .el = el, .seg = seg };
+        if (b.som_children.get(key)) |hit| return hit;
+        const hit = try somChild(el, seg, 0, &b.scanned);
+        try b.som_children.put(b.a, key, hit);
+        return hit;
+    }
 
     /// How looks in `scope` (a field, or the container of a draw) are parsed.
     fn ctx(b: *Builder, scope: *const xfa.ViewNode) Error!Ctx {
@@ -1346,7 +1376,7 @@ const Builder = struct {
             while (up) |u| : (up = u.parent) {
                 steps += 1;
                 if (steps > max_depth * 4) return null;
-                if (somChild(u, seg, 0)) |c| {
+                if (try b.somChildOf(u, seg)) |c| {
                     cur = c;
                     break;
                 }
@@ -1356,8 +1386,8 @@ const Builder = struct {
                 }
                 if (u.is(null, "template")) break;
             }
-        } else cur = somChild(cur.?, seg, 0);
-        while (segs.next()) |s| cur = somChild(cur orelse return null, s, 0);
+        } else cur = try b.somChildOf(cur.?, seg);
+        while (segs.next()) |s| cur = try b.somChildOf(cur orelse return null, s);
         const el = cur orelse return null;
         return if (el.is(null, "subform")) el else null;
     }
@@ -1396,10 +1426,16 @@ fn somName(seg: []const u8) []const u8 {
     return if (std.mem.indexOfScalar(u8, seg, '[')) |i| seg[0..i] else seg;
 }
 
+/// Elements the target lookups of one layout may look at.
+const max_target_scan = 1 << 24;
+
 /// The child a SOM name names: by its name (or class), the index-th one,
 /// looking through nameless subforms, subform sets, areas and protos.
-fn somChild(el: *const xml.Node, seg: []const u8, depth: usize) ?*const xml.Node {
+/// The children looked at count in `scanned` (max_target_scan).
+fn somChild(el: *const xml.Node, seg: []const u8, depth: usize, scanned: *usize) Error!?*const xml.Node {
     if (depth > 8) return null;
+    scanned.* +|= el.children.items.len + 1;
+    if (scanned.* > max_target_scan) return error.TooComplex;
     var want: usize = 0;
     if (std.mem.indexOfScalar(u8, seg, '[')) |i| {
         const close = std.mem.indexOfScalarPos(u8, seg, i, ']') orelse seg.len;
@@ -1416,7 +1452,7 @@ fn somChild(el: *const xml.Node, seg: []const u8, depth: usize) ?*const xml.Node
         const local = c.localName();
         const nameless = c.attr("name") == null or eql(local, "proto");
         if (nameless and (eql(local, "subform") or eql(local, "subformSet") or eql(local, "area") or eql(local, "proto")))
-            if (somChild(c, seg, depth + 1)) |hit| return hit;
+            if (try somChild(c, seg, depth + 1, scanned)) |hit| return hit;
     }
     return null;
 }
@@ -1607,16 +1643,46 @@ pub fn nodeText(a: Allocator, n: *const Node, shown: []const u8, wrap_w: ?f64) E
 }
 
 /// Values of the form's fields, for rich text that shows them (xfa:embed).
+/// The fields are indexed once (by the last step of their path, and by
+/// id); each reference is looked up once from each scope, and the lookups
+/// count against max_embed_work: a value with thousands of references
+/// shown by thousands of fields is refused rather than taking minutes.
 pub const Embeds = struct {
     a: Allocator,
     root: *const xfa.ViewNode,
     /// Fields and exclusion groups by SOM path without "[0]" (made when
-    /// first needed).
+    /// first needed), in document order.
     entries: ?[]const Entry = null,
+    /// The entries whose path ends in each step, in order.
+    by_last: std.StringHashMapUnmanaged(std.ArrayList(u32)) = .empty,
+    /// The first entry of each id, and the first without one.
+    by_id: std.StringHashMapUnmanaged(u32) = .empty,
+    no_id: ?u32 = null,
+    /// What each SOM reference named from each scope.
+    found: std.HashMapUnmanaged([2][]const u8, ?*const xfa.ViewNode, PairContext, std.hash_map.default_max_load_percentage) = .empty,
+    /// Lookups, and the entries looked at (max_embed_work).
+    work: usize = 0,
 
     const Entry = struct { path: []const u8, node: *const xfa.ViewNode };
 
-    pub const Scope = struct { embeds: *Embeds, scope: []const u8 };
+    /// Where references are looked up from: a field, or the container of
+    /// a draw.
+    pub const Scope = struct {
+        embeds: *Embeds,
+        scope: []const u8,
+    };
+
+    const PairContext = struct {
+        pub fn hash(_: PairContext, k: [2][]const u8) u64 {
+            var h = std.hash.Wyhash.init(k[0].len);
+            h.update(k[0]);
+            h.update(k[1]);
+            return h.final();
+        }
+        pub fn eql(_: PairContext, x: [2][]const u8, y: [2][]const u8) bool {
+            return std.mem.eql(u8, x[0], y[0]) and std.mem.eql(u8, x[1], y[1]);
+        }
+    };
 
     fn list(e: *Embeds) Error![]const Entry {
         if (e.entries) |l| return l;
@@ -1628,48 +1694,91 @@ pub const Embeds = struct {
             if (v.kind == .field or v.kind == .excl_group) try out.append(e.a, .{ .path = try normalSom(e.a, v.som), .node = v });
             for (v.children) |c| try stack.append(e.a, c);
         }
+        for (out.items, 0..) |en, k| {
+            const i: u32 = @intCast(k);
+            const gop = try e.by_last.getOrPut(e.a, lastStep(en.path));
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(e.a, i);
+            const id = en.node.el.attr("id") orelse "";
+            if (id.len == 0) {
+                if (e.no_id == null) e.no_id = i;
+            } else if (!e.by_id.contains(id)) try e.by_id.put(e.a, id, i);
+        }
         e.entries = out.items;
         return out.items;
     }
 
+    fn spend(e: *Embeds, n: usize) Error!void {
+        e.work +|= n;
+        if (e.work > max_embed_work) return error.TooComplex;
+    }
+
     /// The value `ref` names: a SOM expression (relative to the scope:
     /// the nearest match wins) or, for embedType uri, "#id".
-    pub fn resolve(ctx: *const anyopaque, ref0: []const u8, uri: bool, raw: bool) ?[]const u8 {
-        const sc: *const Scope = @ptrCast(@alignCast(ctx));
-        const entries = sc.embeds.list() catch return null;
+    pub fn resolve(ctx: *anyopaque, ref0: []const u8, uri: bool, raw: bool) Error!?[]const u8 {
+        const sc: *Scope = @ptrCast(@alignCast(ctx));
+        const e = sc.embeds;
+        try e.spend(1);
+        const entries = try e.list();
         var ref = std.mem.trim(u8, ref0, " \t\r\n");
         var best: ?*const xfa.ViewNode = null;
         if (uri) {
+            // "#id", else a SOM expression.
             if (std.mem.startsWith(u8, ref, "#")) ref = ref[1..];
-            for (entries) |en| if (eql(en.node.el.attr("id") orelse "", ref)) {
-                best = en.node;
-                break;
-            };
+            const hit = if (ref.len == 0) e.no_id else e.by_id.get(ref);
+            if (hit) |i| best = entries[i].node;
         }
         if (best == null) {
-            for ([_][]const u8{ "xfa.form.", "$form.", "$." }) |pre| if (std.mem.startsWith(u8, ref, pre)) {
-                ref = ref[pre.len..];
-            };
-            if (ref.len == 0 or ref[0] == '$' or ref.len > 1024) return null;
-            var buf: [1024]u8 = undefined;
-            const want = normalSomBuf(&buf, ref);
-            var score: usize = 0;
-            for (entries) |en| {
-                const p = en.path;
-                const hit = eql(p, want) or (p.len > want.len and std.mem.endsWith(u8, p, want) and p[p.len - want.len - 1] == '.');
-                if (!hit) continue;
-                const common = std.mem.indexOfDiff(u8, p, sc.scope) orelse p.len;
-                if (best == null or common > score) {
-                    best = en.node;
-                    score = common;
-                }
+            if (e.found.get(.{ sc.scope, ref })) |hit| {
+                best = hit;
+            } else {
+                best = try e.bySom(entries, ref, sc.scope);
+                try e.found.put(e.a, .{ sc.scope, try e.a.dupe(u8, ref) }, best);
             }
         }
         const v = best orelse return null;
         if (raw or v.display.len == 0) return v.value;
         return v.display;
     }
+
+    /// The field a SOM reference names from `scope`: of those whose path
+    /// is the reference or ends with it, the one sharing the most of the
+    /// scope's path (the first of those).
+    fn bySom(e: *Embeds, entries: []const Entry, ref0: []const u8, scope: []const u8) Error!?*const xfa.ViewNode {
+        var ref = ref0;
+        for ([_][]const u8{ "xfa.form.", "$form.", "$." }) |pre| if (std.mem.startsWith(u8, ref, pre)) {
+            ref = ref[pre.len..];
+        };
+        if (ref.len == 0 or ref[0] == '$' or ref.len > 1024) return null;
+        var buf: [1024]u8 = undefined;
+        const want = normalSomBuf(&buf, ref);
+        const candidates = e.by_last.get(lastStep(want)) orelse return null;
+        var best: ?*const xfa.ViewNode = null;
+        var score: usize = 0;
+        for (candidates.items) |i| {
+            const p = entries[i].path;
+            // Comparing costs by the path's length.
+            try e.spend(1 + p.len / 16);
+            const hit = eql(p, want) or (p.len > want.len and std.mem.endsWith(u8, p, want) and p[p.len - want.len - 1] == '.');
+            if (!hit) continue;
+            const common = std.mem.indexOfDiff(u8, p, scope) orelse p.len;
+            if (best == null or common > score) {
+                best = entries[i].node;
+                score = common;
+            }
+        }
+        return best;
+    }
 };
+
+/// Lookups of embedded values, and fields looked at (a unit for each 16
+/// bytes of their paths), in one layout.
+const max_embed_work = 1 << 24;
+
+/// The last step of a SOM path.
+fn lastStep(path: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, path, '.')) |i| path[i + 1 ..] else path;
+}
 
 fn normalSom(a: Allocator, som: []const u8) Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -4131,6 +4240,82 @@ test "leaders and trailers: targets, counts and hostile ones" {
         if (try l.find(p, "f.L.Lead", 0) != null) leads += 1;
     }
     try testing.expect(leads <= 3);
+}
+
+test "leaders and trailers: a name looked up once under each element, the lookups bounded" {
+    const gpa = testing.allocator;
+    const head = "<subform name=\"f\" layout=\"tb\"><pageSet><pageArea name=\"P\"><contentArea w=\"100pt\" h=\"100pt\"/></pageArea></pageSet>";
+    // 6,000 subforms naming a leader no subform has: each looks among
+    // the 6,000 children of f for it, once for all.
+    {
+        var t: std.ArrayList(u8) = .empty;
+        defer t.deinit(gpa);
+        try t.appendSlice(gpa, head);
+        for (0..6000) |_| try t.appendSlice(gpa, "<subform layout=\"tb\"><bookend leader=\"nomatch\"/></subform>");
+        try t.appendSlice(gpa, "</subform>");
+        const l = try Laid.xdp(t.items, .{});
+        defer l.deinit();
+        try testing.expectEqual(@as(usize, 1), l.res.pages.len);
+    }
+    // A leader list of 6,000 names none has, among 3,000 children: too
+    // much looking.
+    {
+        var t: std.ArrayList(u8) = .empty;
+        defer t.deinit(gpa);
+        try t.appendSlice(gpa, head);
+        for (0..3000) |_| try t.appendSlice(gpa, "<field w=\"1pt\" h=\"1pt\"/>");
+        try t.appendSlice(gpa, "<subform layout=\"tb\"><bookend leader=\"");
+        for (0..6000) |i| try t.print(gpa, "n{d} ", .{i});
+        try t.appendSlice(gpa, "\"/></subform></subform>");
+        try testing.expectError(error.TooComplex, Laid.xdp(t.items, .{}));
+    }
+}
+
+test "embedded values: by name and id, each looked up once from each place, the lookups bounded" {
+    const gpa = testing.allocator;
+    const head = "<subform name=\"f\" layout=\"tb\"><pageSet><pageArea name=\"P\"><contentArea w=\"600pt\" h=\"700pt\"/></pageArea></pageSet>";
+    const ns = "xmlns:xfa=\"http://www.xfa.org/schema/xfa-data/1.0/\"";
+    {
+        const l = try Laid.xdp(head ++
+            \\<subform name="S" layout="tb"><field name="A" id="idA" w="10pt" h="10pt"><value><text>Ada</text></value></field></subform>
+            \\<draw name="D" w="300pt" h="20pt"><value><exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml"><p>
+        ++ "<span " ++ ns ++ " xfa:embed=\"A\" xfa:embedType=\"som\" xfa:embedMode=\"raw\"/> and <span " ++ ns ++ " xfa:embed=\"#idA\" xfa:embedType=\"uri\" xfa:embedMode=\"raw\"/>" ++
+            \\</p></body></exData></value></draw></subform>
+        , .{});
+        defer l.deinit();
+        const rich = boxOf(l, 0, "f.D", 0).?.node.rich.?;
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(gpa);
+        for (rich.paras[0].runs) |r| try text.appendSlice(gpa, r.text);
+        try testing.expectEqualStrings("Ada and Ada", text.items);
+    }
+    // 3,000 fields named V; 300 draws showing V 50 times each: V is
+    // looked up once.
+    var t: std.ArrayList(u8) = .empty;
+    defer t.deinit(gpa);
+    try t.appendSlice(gpa, head);
+    for (0..3000) |_| try t.appendSlice(gpa, "<subform name=\"S\"><field name=\"V\" w=\"1pt\" h=\"1pt\"/></subform>");
+    const fields = t.items.len;
+    for (0..300) |_| {
+        try t.appendSlice(gpa, "<draw w=\"10pt\" h=\"1pt\"><value><exData contentType=\"text/html\"><body xmlns=\"http://www.w3.org/1999/xhtml\"><p>");
+        for (0..50) |_| try t.appendSlice(gpa, "<span " ++ ns ++ " xfa:embed=\"V\"/>");
+        try t.appendSlice(gpa, "</p></body></exData></value></draw>");
+    }
+    try t.appendSlice(gpa, "</subform>");
+    {
+        const l = try Laid.xdp(t.items, .{});
+        defer l.deinit();
+    }
+    // Three draws naming each of the 3,000 in turn ("S[k].V"), from
+    // three places: too much looking.
+    t.shrinkRetainingCapacity(fields);
+    for (0..3) |_| {
+        try t.appendSlice(gpa, "<subform name=\"W\"><draw w=\"10pt\" h=\"1pt\"><value><exData contentType=\"text/html\"><body xmlns=\"http://www.w3.org/1999/xhtml\"><p>");
+        for (0..3000) |k| try t.print(gpa, "<span " ++ ns ++ " xfa:embed=\"S[{d}].V\"/>", .{k});
+        try t.appendSlice(gpa, "</p></body></exData></value></draw></subform>");
+    }
+    try t.appendSlice(gpa, "</subform>");
+    try testing.expectError(error.TooComplex, Laid.xdp(t.items, .{}));
 }
 
 test "split fixture: text by lines, orphans and widows, consensus and keeps" {

@@ -63,6 +63,8 @@ pub const Options = struct {
     scripts: bool = true,
     now: i64 = 0,
     max_pages: usize = lay.max_pages,
+    /// Text laid out to paint the form, at most (error.TooComplex past it).
+    max_paint_text: usize = max_paint_text,
     /// The bundled fonts: text the PDF's own fonts cannot draw is drawn
     /// with these. Null: the Standard 14 fonts stand in for them.
     std_fonts: ?*const xfafont.StdFonts = null,
@@ -104,13 +106,25 @@ pub const Result = struct {
 pub fn drawForm(doc: *Document, gpa: Allocator, opts: Options) Error!?Result {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
-    const a = arena.allocator();
-    const view = (try xfa.formView(doc, a, .{ .scripts = opts.scripts, .now = opts.now, .gpa = gpa })) orelse return null;
-    const book = try xfafont.Book.init(a, doc, opts.std_fonts);
+    const a0 = arena.allocator();
+    const view = (try xfa.formView(doc, a0, .{ .scripts = opts.scripts, .now = opts.now, .gpa = gpa })) orelse return null;
+    const book = try xfafont.Book.init(a0, doc, opts.std_fonts);
     book.useSystemFonts(opts.system_fonts);
     defer book.deinit();
-    const laid = try lay.layout(a, view, .{ .max_pages = opts.max_pages, .fonts = book });
-    var res: Resources = .{ .doc = doc, .a = a, .opts = opts, .emb = .{ .doc = doc, .a = a } };
+    const laid = try lay.layout(a0, view, .{ .max_pages = opts.max_pages, .fonts = book });
+    // What painting keeps counts against the form's memory limit, as its
+    // layout does; text is laid out again in scratch memory given back
+    // after each block (max_paint_text bounds the work).
+    const a = view.allocator(a0);
+    var res: Resources = .{
+        .doc = doc,
+        .a = a,
+        .gpa = gpa,
+        .view = view,
+        .opts = opts,
+        .emb = .{ .doc = doc, .a = a0 },
+        .images = .{ .doc = doc, .a = a0, .opts = opts },
+    };
     const refs = try a.alloc(Ref, laid.pages.len);
     for (laid.pages, refs) |p, *r| r.* = try paintPage(a, &res, p);
     try res.emb.finish();
@@ -137,18 +151,27 @@ fn dropXfa(doc: *Document) Error!void {
     if (fields == null or fields.?.items.len == 0) _ = cat.remove("AcroForm");
 }
 
-/// Fonts and images shared by the pages.
+/// Fonts and images shared by the pages, and what painting them has
+/// spent.
 const Resources = struct {
     doc: *Document,
+    /// Counted against the form's memory (xfa.max_bytes).
     a: Allocator,
+    /// Scratch memory, given back after each text block.
+    gpa: Allocator,
+    view: xfa.View,
     opts: Options,
     fonts: [std14.all.len]?Ref = @splat(null),
     emb: fontembed.Embedder,
-    /// Images by what holds them, the look or the data element (null:
-    /// not decodable).
-    images: std.AutoHashMapUnmanaged(usize, ?image.EmbeddedImage) = .empty,
-    /// Images by href.
-    named: std.StringHashMapUnmanaged(?image.EmbeddedImage) = .empty,
+    images: ImageSource,
+    /// Images embedded, by the bytes they were read as (null: not
+    /// decodable): an image is embedded once however many draws,
+    /// fields, hrefs or names show it.
+    embedded: std.AutoHashMapUnmanaged([2]usize, ?image.EmbeddedImage) = .empty,
+    /// Bytes of text laid out to paint (max_paint_text), and of the
+    /// pages' content written (max_content_bytes).
+    painted: usize = 0,
+    content: usize = 0,
 
     fn font(r: *Resources, i: usize) Error!Ref {
         if (r.fonts[i]) |ref| return ref;
@@ -170,7 +193,24 @@ fn fontIndex(m: *const std14.Metrics) usize {
     return 0;
 }
 
+/// Longest image text (base64 content, a data: URI) and largest image
+/// read or decoded.
 const max_image_text = 48 << 20;
+/// Most bytes of images one drawing, or one copy for viewing
+/// (inlineImages), reads and decodes in all (ImageSource): files, uploads,
+/// the PDF's named images, base64 content and data: URIs, each counted
+/// once however often the form shows it. Room for dozens of photos; a
+/// name tree whose names all lead to one Flate bomb, or a hundred copies
+/// of a large image, stop here instead of taking GBs.
+pub const max_image_bytes: usize = 128 << 20;
+/// Most bytes of text one drawing lays out to paint it (each text block
+/// at most xfatext.max_text, and a byte for each block): the layout does
+/// not measure what has a fixed size, so 50,000 copies of a draw with
+/// 60 KB of text would otherwise take minutes and GBs. Some forty times
+/// what a 1,000-page form of dense text paints.
+pub const max_paint_text: usize = 32 << 20;
+/// Most bytes of page content one drawing writes.
+pub const max_content_bytes: usize = 256 << 20;
 
 fn paintPage(a: Allocator, res: *Resources, p: lay.Page) Error!Ref {
     const doc = res.doc;
@@ -179,6 +219,7 @@ fn paintPage(a: Allocator, res: *Resources, p: lay.Page) Error!Ref {
     var P: Painter = .{ .a = a, .res = res, .w = &aw.writer, .page_h = p.h };
     if (p.master) |m| try P.box(m, 0, 0, 0);
     for (p.content) |pl| try P.box(pl.box, pl.x, pl.y, 0);
+    res.content += aw.written().len;
     const contents = try doc.addStream(null, aw.written());
 
     const resources = try Dict.create(da);
@@ -249,6 +290,25 @@ const Painter = struct {
 
     fn put(P: *Painter, comptime fmt: []const u8, args: anytype) Error!void {
         P.w.print(fmt, args) catch return error.OutOfMemory;
+    }
+
+    /// Before each box: the form's memory (painting counts against it,
+    /// as layout does) and the content written.
+    fn check(P: *const Painter) Error!void {
+        if (P.res.view.tooLarge()) return error.TooComplex;
+        if (P.res.content +| P.w.end > max_content_bytes) return error.TooComplex;
+    }
+
+    /// Text about to be laid out (`n` bytes, at most a block's), against
+    /// max_paint_text.
+    fn spendText(P: *Painter, n: usize) Error!void {
+        P.res.painted +|= @min(n, xfatext.max_text) + 1;
+        if (P.res.painted > P.res.opts.max_paint_text) return error.TooComplex;
+    }
+
+    /// Scratch memory for one text block, given back after it.
+    fn scratch(P: *const Painter) std.heap.ArenaAllocator {
+        return .init(P.res.gpa);
     }
 
     fn num(P: *Painter, v: f64) Error!void {
@@ -538,13 +598,29 @@ const Painter = struct {
     /// unless `wrap` is false; clipped to `r` when `clip`.
     fn text(P: *Painter, font: lay.Font, para: lay.Para, s: []const u8, r: Rect, wrap: bool, clip: bool) Error!void {
         if (s.len == 0) return;
-        const tb = try lay.layoutText(P.a, font, para, s, if (wrap) r.w else null);
-        try P.block(tb, para.v_align, r, clip);
+        try P.spendText(s.len);
+        var sc = P.scratch();
+        defer sc.deinit();
+        const sa = sc.allocator();
+        const tb = try lay.layoutText(sa, font, para, s, if (wrap) r.w else null);
+        try P.block(sa, tb, para.v_align, r, clip);
+    }
+
+    /// Rich text laid out in lines no wider than `wrap_w` and drawn in `r`
+    /// (block).
+    fn richText(P: *Painter, rich: *const xfatext.Rich, wrap_w: ?f64, v_align: lay.VAlign, r: Rect, clip: bool) Error!void {
+        try P.spendText(richBytes(rich));
+        var sc = P.scratch();
+        defer sc.deinit();
+        const sa = sc.allocator();
+        const tb = try xfatext.layout(sa, rich, wrap_w);
+        try P.block(sa, tb, v_align, r, clip);
     }
 
     /// Laid out text in `r`: each line aligned by its paragraph, the
-    /// block by `v_align`; clipped to `r` when `clip`.
-    fn block(P: *Painter, b: lay.TextBlock, v_align: lay.VAlign, r: Rect, clip: bool) Error!void {
+    /// block by `v_align`; clipped to `r` when `clip` (lines it hides are
+    /// left out). `sa` is scratch memory.
+    fn block(P: *Painter, sa: Allocator, b: lay.TextBlock, v_align: lay.VAlign, r: Rect, clip: bool) Error!void {
         if (b.lines.len == 0) return;
         const top = switch (v_align) {
             .top => r.y,
@@ -566,13 +642,22 @@ const Painter = struct {
                 y += ln.h;
                 continue;
             };
+            // Clipped: the lines above the box are not drawn, nor any
+            // below it.
+            if (clip) {
+                if (y > r.y + r.h + 0.01) break;
+                if (y + ln.h < r.y - 0.01) {
+                    y += ln.h;
+                    continue;
+                }
+            }
             const avail = r.w - ln.x - ln.right;
             const pl = xfatext.place(ln, avail);
-            const xs = try xfatext.positions(P.a, ln, pl);
+            const xs = try xfatext.positions(sa, ln, pl);
             const base = y + ln.h - ln.descent;
             const x0 = r.x + ln.x;
-            try P.glyphs(ln.items, xs, x0, base);
-            try decorations(P.a, &decos, ln.items, xs, x0, base);
+            try P.glyphs(sa, ln.items, xs, x0, base);
+            try decorations(sa, &decos, ln.items, xs, x0, base);
             y += ln.h;
         }
         try P.op("ET");
@@ -588,7 +673,7 @@ const Painter = struct {
 
     /// Glyphs at `x0 + xs[i]` on the baseline `base` (XFA y), as runs of
     /// one font and style, inside BT ... ET.
-    fn glyphs(P: *Painter, items: []const xfatext.Item, xs: []const f64, x0: f64, base: f64) Error!void {
+    fn glyphs(P: *Painter, sa: Allocator, items: []const xfatext.Item, xs: []const f64, x0: f64, base: f64) Error!void {
         var i: usize = 0;
         while (i < items.len) {
             const it = items[i];
@@ -609,9 +694,9 @@ const Painter = struct {
                 if (g.font != f and !sameStyle(g.font, f)) break;
                 const tj = if (j == i) t0 else try P.target(g);
                 if (!sameTarget(tj.t, t0.t)) break;
-                try codes.append(P.a, tj.code);
-                try run_xs.append(P.a, x0 + xs[j]);
-                try advs.append(P.a, g.g.adv);
+                try codes.append(sa, tj.code);
+                try run_xs.append(sa, x0 + xs[j]);
+                try advs.append(sa, g.g.adv);
             }
             try P.run(t0.t, f, codes.items, run_xs.items, advs.items, base);
             i = j;
@@ -708,6 +793,7 @@ const Painter = struct {
 
     fn box(P: *Painter, b: *const lay.Box, ox: f64, oy: f64, depth: usize) Error!void {
         if (depth > 200) return;
+        try P.check();
         const n = b.node;
         if (n.presence != .visible) return;
         if (n.rotate == 0) return P.paint(b, .{ .x = ox + b.x, .y = oy + b.y, .w = b.w, .h = b.h }, depth);
@@ -769,8 +855,8 @@ const Painter = struct {
     }
 
     fn caption(P: *Painter, cap: *const lay.Caption, r: Rect, clip: bool) Error!void {
-        const tb = try lay.captionText(P.a, cap, r.w);
-        try P.block(tb, cap.para.v_align, r, clip);
+        if (cap.rich) |rich| return P.richText(rich, r.w, cap.para.v_align, r, clip);
+        try P.text(cap.font, cap.para, cap.text, r, true, clip);
     }
 
     fn field(P: *Painter, n: *const lay.Node, r: Rect) Error!void {
@@ -800,8 +886,8 @@ const Painter = struct {
                 const inner = wr.inset(look.ui_margin);
                 // The data's image, else the template's.
                 if (try lay.fieldImage(P.a, n)) |img| {
-                    try P.picture(@intFromPtr(n.view.?.image_data.?), img, inner, look.para);
-                } else if (look.content == .image) try P.picture(@intFromPtr(look), look.content.image, inner, look.para);
+                    try P.picture(img, inner, look.para);
+                } else if (look.content == .image) try P.picture(look.content.image, inner, look.para);
             },
             .signature => try P.signature(look, wr),
             .barcode => {
@@ -820,17 +906,18 @@ const Painter = struct {
     /// A field's value as text in its widget: comb cells, or lines.
     fn value(P: *Painter, n: *const lay.Node, look: *const lay.Look, wr: Rect) Error!void {
         var shown = n.text();
+        var sc = P.scratch();
+        defer sc.deinit();
         if (look.ui == .password) {
-            const stars = try P.a.alloc(u8, @min(std.unicode.utf8CountCodepoints(shown) catch shown.len, lay.max_text));
+            // A star a character, of as much as a field shows.
+            const head = shown[0..@min(shown.len, lay.max_text)];
+            const stars = try sc.allocator().alloc(u8, std.unicode.utf8CountCodepoints(head) catch head.len);
             @memset(stars, '*');
             shown = stars;
         }
         const inner = wr.inset(look.ui_margin);
         if (look.comb > 0 and !look.multi_line and n.rich == null) return P.comb(look, wr, inner, shown);
-        if (n.rich) |rich| {
-            const tb = try xfatext.layout(P.a, rich, if (look.multi_line) inner.w else null);
-            return P.block(tb, look.para.v_align, inner, true);
-        }
+        if (n.rich) |rich| return P.richText(rich, if (look.multi_line) inner.w else null, look.para.v_align, inner, true);
         try P.text(look.font, look.para, shown, inner, look.multi_line, true);
     }
 
@@ -857,7 +944,11 @@ const Painter = struct {
             try P.op("S Q");
         };
         const f = &look.font;
-        const all = try xfatext.shape(P.a, f, shown);
+        try P.spendText(shown.len);
+        var sc = P.scratch();
+        defer sc.deinit();
+        const sa = sc.allocator();
+        const all = try xfatext.shape(sa, f, shown);
         const items = all[0..@min(all.len, cells)];
         if (items.len == 0) return;
         const free = cells - items.len;
@@ -873,14 +964,14 @@ const Painter = struct {
             .bottom => inner.y + inner.h - lh,
         };
         const base = top + lh - f.descent();
-        const xs = try P.a.alloc(f64, items.len);
+        const xs = try sa.alloc(f64, items.len);
         for (items, xs, 0..) |it, *x, k| x.* = cw * (@as(f64, @floatFromInt(first + k)) + 0.5) - it.adv / 2;
         try P.op("q");
         try P.rectPath(wr);
         try P.op("W n");
         try P.beginText();
         // One glyph at a time: each is placed in its cell.
-        for (items, 0..) |_, k| try P.glyphs(items[k .. k + 1], xs[k .. k + 1], wr.x, base);
+        for (items, 0..) |_, k| try P.glyphs(sa, items[k .. k + 1], xs[k .. k + 1], wr.x, base);
         try P.op("ET Q");
     }
 
@@ -942,11 +1033,14 @@ const Painter = struct {
         para.v_align = .middle;
         para.space_above = 0;
         para.space_below = 0;
+        var sc = P.scratch();
+        defer sc.deinit();
+        const picked = try chosenLines(sc.allocator(), n);
         var y = r.y;
         for (items) |item| {
             if (y + row_h > r.y + r.h + 0.5) break;
             const row: Rect = .{ .x = r.x, .y = y, .w = r.w, .h = row_h };
-            if (chosen(n, item)) {
+            if (picked.contains(item)) {
                 try P.op("q");
                 try P.fillColor(.{ 0.6, 0.75, 1 });
                 try P.rectPath(row);
@@ -957,13 +1051,16 @@ const Painter = struct {
         }
     }
 
-    fn chosen(n: *const lay.Node, item: []const u8) bool {
-        const v = n.view orelse return false;
+    /// The lines of a list's value and display text (the items chosen),
+    /// looked at once for all its items: of as much as a field shows.
+    fn chosenLines(sa: Allocator, n: *const lay.Node) Error!std.StringHashMapUnmanaged(void) {
+        var set: std.StringHashMapUnmanaged(void) = .empty;
+        const v = n.view orelse return set;
         for ([_][]const u8{ v.display, v.value }) |s| {
-            var it = std.mem.splitScalar(u8, s, '\n');
-            while (it.next()) |ln| if (ln.len > 0 and std.mem.eql(u8, ln, item)) return true;
+            var it = std.mem.splitScalar(u8, s[0..@min(s.len, lay.max_text)], '\n');
+            while (it.next()) |ln| if (ln.len > 0) try set.put(sa, ln, {});
         }
-        return false;
+        return set;
     }
 
     fn alignX(h: lay.HAlign, r: Rect, w: f64) f64 {
@@ -1064,14 +1161,13 @@ const Painter = struct {
             .none => {},
             .text => |t| {
                 if (n.rich) |rich| {
-                    const tb = try xfatext.layout(P.a, rich, c.w);
-                    try P.block(tb, look.para.v_align, c, false);
+                    try P.richText(rich, c.w, look.para.v_align, c, false);
                 } else try P.text(look.font, look.para, t, c, true, false);
             },
             .rect => |rc| try P.border(rc, c),
             .line => |lv| try P.line(lv, c),
             .arc => |ac| try P.arc(ac, c),
-            .image => |img| try P.picture(@intFromPtr(look), img, c, look.para),
+            .image => |img| try P.picture(img, c, look.para),
         }
     }
 
@@ -1133,9 +1229,8 @@ const Painter = struct {
     // Images
 
     /// An embedded image in `c`, sized by its aspect.
-    /// An image in `c`; `key` is what holds it (for the image cache).
-    fn picture(P: *Painter, key: usize, img: lay.Image, c: Rect, para: lay.Para) Error!void {
-        const emb = (try P.embed(key, img)) orelse return;
+    fn picture(P: *Painter, img: lay.Image, c: Rect, para: lay.Para) Error!void {
+        const emb = (try P.embed(img)) orelse return;
         const iw = @as(f64, @floatFromInt(emb.width)) * 72 / @max(1, emb.dpi_x);
         const ih = @as(f64, @floatFromInt(emb.height)) * 72 / @max(1, emb.dpi_y);
         if (iw <= 0 or ih <= 0 or c.w <= 0 or c.h <= 0) return;
@@ -1172,42 +1267,26 @@ const Painter = struct {
         try P.put("cm /Im{d} Do Q\n", .{name});
     }
 
-    /// The image of a look, embedded once; null when it cannot be read.
-    fn embed(P: *Painter, key: usize, img: lay.Image) Error!?image.EmbeddedImage {
+    /// The image of a look or a field's data, embedded once; null when
+    /// it cannot be read: what its href names (one the PDF holds by that
+    /// name, a data: URI, or a file next to the PDF; nothing from the
+    /// network), else what it holds.
+    fn embed(P: *Painter, img: lay.Image) Error!?image.EmbeddedImage {
         if (img.href) |href| {
-            const emb = P.res.named.get(href) orelse blk: {
-                const e = try P.embedBytes(try P.hrefBytes(href));
-                try P.res.named.put(P.a, href, e);
-                break :blk e;
-            };
             // An href that names nothing readable falls back to the data.
-            if (emb != null) return emb;
+            if (try P.res.images.href(href, max_image_text)) |b| if (try P.embedBytes(b)) |e| return e;
         }
-        if (P.res.images.get(key)) |e| return e;
-        const emb = try P.embedBytes(try P.inlineBytes(img));
-        try P.res.images.put(P.a, key, emb);
-        return emb;
+        return P.embedBytes((try P.res.images.content(img.data, img.base64)) orelse return null);
     }
 
-    fn embedBytes(P: *Painter, bytes: ?[]const u8) Error!?image.EmbeddedImage {
-        const b = bytes orelse return null;
-        return image.embedImage(P.res.doc, b, .{}) catch |e| switch (e) {
+    fn embedBytes(P: *Painter, b: []const u8) Error!?image.EmbeddedImage {
+        const gop = try P.res.embedded.getOrPut(P.a, .{ @intFromPtr(b.ptr), b.len });
+        if (gop.found_existing) return gop.value_ptr.*;
+        gop.value_ptr.* = image.embedImage(P.res.doc, b, .{}) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => null,
         };
-    }
-
-    /// The image the element holds: base64, or its bytes as they are.
-    fn inlineBytes(P: *Painter, img: lay.Image) Error!?[]const u8 {
-        if (img.data.len == 0 or img.data.len > max_image_text) return null;
-        if (!img.base64) return img.data;
-        return decodeBase64(P.a, img.data);
-    }
-
-    /// The image an href names: one the PDF holds by that name, a data:
-    /// URI, or a file next to the PDF. Nothing from the network.
-    fn hrefBytes(P: *Painter, href: []const u8) Error!?[]const u8 {
-        return imageBytes(P.res.doc, P.a, P.res.opts, href);
+        return gop.value_ptr.*;
     }
 
     // Barcodes
@@ -1218,8 +1297,16 @@ const Painter = struct {
         const v = n.view orelse return;
         var data: []const u8 = v.value;
         if (data.len == 0 or r.w <= 0 or r.h <= 0) return;
-        if (bc.compress) data = try filters.flateEncode(P.a, data, .default);
-        const sym = barcode.encode(P.a, bc.kind, data, bc.opts) catch |e| switch (e) {
+        // No barcode holds more than barcode.max_input bytes; compressed,
+        // a value no longer than text a field shows is tried.
+        const most: usize = if (bc.compress) lay.max_text else barcode.max_input;
+        if (data.len > most) return;
+        try P.spendText(data.len);
+        var sc = P.scratch();
+        defer sc.deinit();
+        const sa = sc.allocator();
+        if (bc.compress) data = try filters.flateEncode(sa, data, .default);
+        const sym = barcode.encode(sa, bc.kind, data, bc.opts) catch |e| switch (e) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return,
         };
@@ -1514,6 +1601,16 @@ fn decorations(a: Allocator, out: *std.ArrayList(Deco), items: []const xfatext.I
     }
 }
 
+/// The bytes of a rich text's runs (what laying it out costs).
+fn richBytes(r: *const xfatext.Rich) usize {
+    var n: usize = 0;
+    for (r.paras) |p| {
+        n +|= 1;
+        for (p.runs) |run| n +|= run.text.len + 1;
+    }
+    return n;
+}
+
 fn numArray(a: Allocator, vs: []const f64) Error!Object {
     const arr = try a.create(object.Array);
     arr.* = .empty;
@@ -1561,43 +1658,174 @@ fn namedImage(doc: *Document, href: []const u8) Error!?*object.Stream {
     };
 }
 
-/// The bytes of the image an href names: one the PDF holds by that name
-/// (/XFAImages), a data: URI, or a file named by a relative path (no
-/// URLs, no absolute paths, nothing that leaves the directory): one
-/// given for the form (opts.images), else under opts.base_dir by its
-/// real path. Nothing from the network; null when none of these has it.
-pub fn imageBytes(doc: *Document, a: Allocator, opts: Options, href0: []const u8) xfa.Error!?[]const u8 {
-    const href = std.mem.trim(u8, href0, " \t\r\n");
-    if (href.len == 0 or href.len > max_image_text) return null;
-    if (try namedImage(doc, href)) |st| {
-        if (doc.decodeStream(st)) |b| return b else |e| if (e == error.OutOfMemory) return error.OutOfMemory;
+/// The images a form names, read for one drawing or one copy for viewing:
+/// each read (or decoded) once, within max_image_bytes in all, and kept
+/// in `a` until the drawing is done. What an href names is found once
+/// for the href (copies of an element share it); what it leads to once
+/// for the stream of /XFAImages that holds it (any number of names may
+/// lead to one stream) and once for the file path; content (base64) once
+/// for the text that holds it.
+pub const ImageSource = struct {
+    doc: *Document,
+    a: Allocator,
+    /// opts.images, opts.base_dir and opts.io.
+    opts: Options,
+    /// Bytes still to be read or decoded.
+    left: usize = max_image_bytes,
+    streams: std.AutoHashMapUnmanaged(*const object.Stream, ?[]const u8) = .empty,
+    files: std.StringHashMapUnmanaged(?[]const u8) = .empty,
+    /// By the address and length of an href or of an image's content.
+    held: std.AutoHashMapUnmanaged([2]usize, ?[]const u8) = .empty,
+
+    /// Take `n` bytes from what is left; false when there is not as much.
+    fn take(s: *ImageSource, n: usize) bool {
+        if (n > s.left) return false;
+        s.left -= n;
+        return true;
     }
-    if (std.ascii.startsWithIgnoreCase(href, "data:")) return dataUri(a, href[5..]);
-    const path = (try localImagePath(a, href)) orelse return null;
-    if (opts.images) |im| if (try im.readFn(im.ctx, a, path)) |b| return b;
-    const dir = opts.base_dir orelse return null;
-    const io = opts.io orelse return null;
-    return xfaproto.readUnder(io, dir, path, a, max_image_text) catch |e| switch (e) {
+
+    /// The bytes of the image `href0` names, at most `limit`: one the PDF
+    /// holds by that name (/XFAImages), a data: URI, or a file named by
+    /// a relative path (no URLs, no absolute paths, nothing that leaves
+    /// the directory): one given for the form (opts.images), else an
+    /// image file (PNG, JPEG, GIF, BMP, TIFF) under opts.base_dir by its
+    /// real path. Nothing from the network; null when none of these has
+    /// it, or past the limits. The same href (the same text) gives the
+    /// same bytes.
+    pub fn href(s: *ImageSource, href0: []const u8, limit: usize) xfa.Error!?[]const u8 {
+        const gop = try s.held.getOrPut(s.a, .{ @intFromPtr(href0.ptr), href0.len });
+        if (gop.found_existing) return gop.value_ptr.*;
+        gop.value_ptr.* = null;
+        const b = try s.readHref(href0, @min(limit, max_image_text));
+        try s.held.put(s.a, .{ @intFromPtr(href0.ptr), href0.len }, b);
+        return b;
+    }
+
+    fn readHref(s: *ImageSource, href0: []const u8, limit: usize) xfa.Error!?[]const u8 {
+        const ref = std.mem.trim(u8, href0, " \t\r\n");
+        if (ref.len == 0 or ref.len > max_image_text) return null;
+        if (try namedImage(s.doc, ref)) |st| {
+            const b = s.streams.get(st) orelse blk: {
+                const d = try s.decode(st, limit);
+                try s.streams.put(s.a, st, d);
+                break :blk d;
+            };
+            // A stream that cannot be decoded: the href read as another kind.
+            if (b) |x| return x;
+        }
+        if (std.ascii.startsWithIgnoreCase(ref, "data:")) {
+            // What a data: URI decodes to is no longer than it.
+            if (ref.len > limit or !s.take(ref.len)) return null;
+            return dataUri(s.a, ref[5..]);
+        }
+        const path = (try localImagePath(s.a, ref)) orelse return null;
+        const gop = try s.files.getOrPut(s.a, path);
+        if (gop.found_existing) return gop.value_ptr.*;
+        gop.value_ptr.* = null;
+        const b = try s.readFile(path, limit);
+        try s.files.put(s.a, path, b);
+        return b;
+    }
+
+    /// The decoded bytes of an /XFAImages stream, at most `limit` (and
+    /// what is left): null past them, or when it cannot be decoded.
+    fn decode(s: *ImageSource, st: *const object.Stream, limit: usize) xfa.Error!?[]const u8 {
+        const max = @min(limit, s.left);
+        const specs = s.doc.streamFilters(st.dict) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
+        var cur = st.data;
+        for (specs) |spec| {
+            if (spec.filter.isImageCodec()) return null;
+            cur = switch (spec.filter) {
+                // Stopped at the limit, not decoded in full first.
+                .flate => blk: {
+                    const out = filters.flateDecodeLimited(s.a, cur, max) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
+                    const p = spec.parms orelse break :blk out;
+                    break :blk filters.applyPredictor(s.a, out, p) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null;
+                },
+                // Only when all they could expand to fits: LZW gives up to
+                // 4,096 bytes a code, run-length 128 a pair of bytes.
+                .lzw, .run_length => blk: {
+                    const most = if (spec.filter == .lzw) cur.len *| 4096 else cur.len *| 64;
+                    if (most > max) return null;
+                    break :blk (filters.decodeChain(s.a, cur, &.{spec}) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null).data;
+                },
+                // Hex, ASCII85: shorter than what they decode.
+                else => (filters.decodeChain(s.a, cur, &.{spec}) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else null).data,
+            };
+            if (cur.len > max) return null;
+        }
+        if (cur.len > max or !s.take(cur.len)) return null;
+        return cur;
+    }
+
+    /// The file at `path` (localImagePath): given for the form, else an
+    /// image file under opts.base_dir.
+    fn readFile(s: *ImageSource, path: []const u8, limit: usize) xfa.Error!?[]const u8 {
+        if (s.opts.images) |im| if (try im.readFn(im.ctx, s.a, path)) |b| {
+            return if (b.len <= limit and s.take(b.len)) b else null;
+        };
+        const dir = s.opts.base_dir orelse return null;
+        const io = s.opts.io orelse return null;
+        const b = readImageUnder(io, dir, path, s.a, @min(limit, s.left)) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        } orelse return null;
+        return if (s.take(b.len)) b else null;
+    }
+
+    /// The image `data` holds: base64 (decoded once for the text that
+    /// holds it, which the copies of an element share), or its bytes as
+    /// they are.
+    pub fn content(s: *ImageSource, data: []const u8, base64: bool) xfa.Error!?[]const u8 {
+        if (data.len == 0 or data.len > max_image_text) return null;
+        const gop = try s.held.getOrPut(s.a, .{ @intFromPtr(data.ptr), data.len });
+        if (gop.found_existing) return gop.value_ptr.*;
+        gop.value_ptr.* = null;
+        if (!s.take(data.len)) return null;
+        const b = if (base64) try decodeBase64(s.a, data) else data;
+        try s.held.put(s.a, .{ @intFromPtr(data.ptr), data.len }, b);
+        return b;
+    }
+};
+
+/// An image file (PNG, JPEG, GIF, BMP or TIFF, by its signature) under
+/// `dir`, read as xfaproto.readUnder reads it, at most `limit` bytes; null
+/// when the file is not an image (only its first bytes are read then).
+fn readImageUnder(io: std.Io, dir: std.Io.Dir, path: []const u8, a: Allocator, limit: usize) xfaproto.ReadError!?[]u8 {
+    var file = try xfaproto.openUnder(io, dir, path, a, limit);
+    defer file.close(io);
+    if (!isImageFile(io, file)) return null;
+    var rbuf: [4096]u8 = undefined;
+    var r = file.reader(io, &rbuf);
+    return r.interface.allocRemaining(a, .limited(limit + 1)) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
-        else => null,
+        error.StreamTooLong => error.TooLarge,
+        else => error.NotFound,
     };
 }
 
+/// Whether an opened file starts as an image file (xfa.imageType).
+fn isImageFile(io: std.Io, file: std.Io.File) bool {
+    var head: [8]u8 = undefined;
+    const n = file.readPositionalAll(io, &head, 0) catch return false;
+    return xfa.imageType(head[0..n]) != null;
+}
+
 /// Put the images the form names by href into `doc`, a copy meant for
-/// viewing (xfa.inlineImages), read as drawForm reads them (imageBytes
+/// viewing (xfa.inlineImages), read as drawForm reads them (ImageSource,
 /// with opts.images, opts.base_dir and opts.io). false when nothing
 /// changed.
 pub fn inlineImages(doc: *Document, gpa: Allocator, opts: Options) xfa.Error!bool {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var src: ImageSource = .{ .doc = doc, .a = arena.allocator(), .opts = opts };
     const Reader = struct {
-        doc: *Document,
-        opts: Options,
-        fn read(ctx: *anyopaque, a: Allocator, href: []const u8) xfa.Error!?[]const u8 {
-            const r: *@This() = @ptrCast(@alignCast(ctx));
-            return imageBytes(r.doc, a, r.opts, href);
+        fn read(ctx: *anyopaque, _: Allocator, ref: []const u8, limit: usize) xfa.Error!?[]const u8 {
+            const s: *ImageSource = @ptrCast(@alignCast(ctx));
+            return s.href(ref, limit);
         }
     };
-    var r: Reader = .{ .doc = doc, .opts = opts };
-    return xfa.inlineImages(doc, gpa, .{ .ctx = &r, .readFn = Reader.read });
+    return xfa.inlineImages(doc, gpa, .{ .ctx = &src, .readFn = Reader.read });
 }
 
 /// The relative path an image href names a local file by, as
@@ -1672,9 +1900,10 @@ const Missing = struct {
         const path = (try localImagePath(a, href)) orelse return m.out.append(a, href);
         if (m.opts.images) |im| if (im.hasFn(im.ctx, path)) return;
         if (m.opts.base_dir) |dir| if (m.opts.io) |io| {
+            // A file that is there but is no image is missing too.
             if (xfaproto.openUnder(io, dir, path, a, max_image_text)) |f| {
-                f.close(io);
-                return;
+                defer f.close(io);
+                if (isImageFile(io, f)) return;
             } else |e| if (e == error.OutOfMemory) return error.OutOfMemory;
         };
         try m.out.append(a, path);
@@ -2308,4 +2537,155 @@ fn openTemplate(gpa: Allocator, body: []const u8) !*Document {
     try af.put(a, "XFA", .{ .ref = try doc.addStream(null, xdp) });
     try (try doc.catalog()).put(a, "AcroForm", .{ .dict = af });
     return doc;
+}
+
+/// The decoded content of page `i` of `doc`.
+fn pageContent(doc: *Document, i: usize) ![]const u8 {
+    const page = (try doc.get((try doc.pages())[i])).asDict().?;
+    const st = switch (try doc.resolve(page.get("Contents").?)) {
+        .stream => |st| st,
+        else => return error.TestUnexpectedResult,
+    };
+    return doc.decodeStream(st);
+}
+
+/// A draw with `n` copies of a fixed-size draw holding `bytes` of text:
+/// the layout does not measure them.
+fn copiesTemplate(a: Allocator, n: usize, bytes: usize) ![]const u8 {
+    var t: std.ArrayList(u8) = .empty;
+    try t.appendSlice(a, "<subform name=\"form1\" layout=\"tb\"><pageSet><pageArea name=\"P\"><contentArea w=\"8in\" h=\"10in\"/><medium stock=\"letter\"/></pageArea></pageSet>");
+    try t.appendSlice(a, "<proto><draw id=\"T\" w=\"7in\" h=\"0.2in\"><font typeface=\"Helvetica\"/><value><text>");
+    for (0..bytes / 2) |_| try t.appendSlice(a, "x ");
+    try t.appendSlice(a, "</text></value></draw></proto>");
+    for (0..n) |_| try t.appendSlice(a, "<draw use=\"#T\"/>");
+    try t.appendSlice(a, "</subform>");
+    return t.items;
+}
+
+test "painting: text it lays out is bounded, lines a field hides are not drawn" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 400 copies of a draw with 4 KB of text: 1.6 MB laid out to paint.
+    {
+        const doc = try openTemplate(gpa, try copiesTemplate(a, 400, 4096));
+        defer doc.deinit();
+        try testing.expectError(error.TooComplex, drawForm(doc, gpa, .{ .max_paint_text = 1 << 20 }));
+    }
+    {
+        const doc = try openTemplate(gpa, try copiesTemplate(a, 400, 4096));
+        defer doc.deinit();
+        _ = (try drawForm(doc, gpa, .{})).?;
+    }
+    // A field 0.3in high with 3,000 lines of value: the lines it shows.
+    {
+        var body: std.ArrayList(u8) = .empty;
+        try body.appendSlice(a, "<subform name=\"form1\" layout=\"tb\"><pageSet><pageArea name=\"P\"><contentArea w=\"8in\" h=\"10in\"/><medium stock=\"letter\"/></pageArea></pageSet>");
+        try body.appendSlice(a, "<field name=\"F\" w=\"3in\" h=\"0.3in\"><ui><textEdit multiLine=\"1\"/></ui><font typeface=\"Helvetica\"/><value><text>");
+        for (0..3000) |i| try body.print(a, "line {d}\n", .{i});
+        try body.appendSlice(a, "</text></value></field></subform>");
+        const doc = try openTemplate(gpa, body.items);
+        defer doc.deinit();
+        _ = (try drawForm(doc, gpa, .{})).?;
+        const content = try pageContent(doc, 0);
+        try testing.expect(std.mem.count(u8, content, "TJ") <= 4);
+        try testing.expect(std.mem.indexOf(u8, content, "<") != null);
+    }
+}
+
+test "images: read and embedded once however many names lead to them, within the limits" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const png = try std.Io.Dir.cwd().readFileAlloc(io, "tests/fixtures/xfa/layout-fills-image.png", a, .limited(1 << 20));
+    var counts: [2]usize = undefined;
+    for ([_]usize{ 1, 30 }, &counts) |draws, *count| {
+        var body: std.ArrayList(u8) = .empty;
+        try body.appendSlice(a, "<subform name=\"form1\" layout=\"tb\"><pageSet><pageArea name=\"P\"><contentArea w=\"8in\" h=\"10in\"/><medium stock=\"letter\"/></pageArea></pageSet>");
+        for (0..draws) |i| try body.print(a, "<draw w=\"5mm\" h=\"5mm\"><value><image href=\"n{d:0>2}\" contentType=\"image/png\"/></value></draw>", .{i});
+        try body.appendSlice(a, "</subform>");
+        const doc = try openTemplate(gpa, body.items);
+        defer doc.deinit();
+        const da = doc.allocator();
+        // Every name leads to one Flate stream of the PNG; "zbig" to 2 MB
+        // of zeros, "zone" and "ztwo" to 2,000 bytes each.
+        const flate = struct {
+            fn add(d: *Document, bytes: []const u8) !Ref {
+                const al = d.allocator();
+                const sd = try Dict.create(al);
+                try sd.put(al, "Filter", .{ .name = "FlateDecode" });
+                return d.addStream(sd, try filters.flateEncode(al, bytes, .default));
+            }
+        }.add;
+        const img = try flate(doc, png);
+        const zeros = try a.alloc(u8, 2 << 20);
+        @memset(zeros, 0);
+        const big = try flate(doc, zeros);
+        const one = try flate(doc, zeros[0..2000]);
+        const two = try flate(doc, zeros[1..2001]);
+        var names: std.ArrayList(Object) = .empty;
+        for (0..30) |i| {
+            try names.append(da, Object.str(try std.fmt.allocPrint(da, "n{d:0>2}", .{i})));
+            try names.append(da, .{ .ref = img });
+        }
+        for ([_][]const u8{ "zbig", "zone", "ztwo" }, [_]Ref{ big, one, two }) |n, r| {
+            try names.append(da, Object.str(n));
+            try names.append(da, .{ .ref = r });
+        }
+        const tree = try Dict.create(da);
+        try tree.put(da, "Names", try Object.newArray(da, names.items));
+        const nd = try Dict.create(da);
+        try nd.put(da, "XFAImages", .{ .dict = tree });
+        try (try doc.catalog()).put(da, "Names", .{ .dict = nd });
+
+        if (draws == 30) {
+            var src: ImageSource = .{ .doc = doc, .a = a, .opts = .{} };
+            const b0 = (try src.href("n00", max_image_text)).?;
+            const b1 = (try src.href("n17", max_image_text)).?;
+            try testing.expectEqual(b0.ptr, b1.ptr);
+            try testing.expectEqual(max_image_bytes - png.len, src.left);
+            // Decoding stops at the limit.
+            try testing.expect(try src.href("zbig", 1 << 20) == null);
+            try testing.expectEqual(max_image_bytes - png.len, src.left);
+            // What is left of the budget.
+            src.left = 3000;
+            try testing.expect(try src.href("zone", max_image_text) != null);
+            try testing.expect(try src.href("ztwo", max_image_text) == null);
+        }
+        _ = (try drawForm(doc, gpa, .{})).?;
+        const saved = try @import("writer.zig").saveToBytes(doc, gpa, .{});
+        defer gpa.free(saved);
+        count.* = std.mem.count(u8, saved, "/Subtype/Image") + std.mem.count(u8, saved, "/Subtype /Image");
+    }
+    // As many images embedded for 30 draws as for one.
+    try testing.expect(counts[0] > 0);
+    try testing.expectEqual(counts[0], counts[1]);
+}
+
+test "images: files under the directory are read only when they are images" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const png = try std.Io.Dir.cwd().readFileAlloc(io, "tests/fixtures/xfa/layout-fills-image.png", a, .limited(1 << 20));
+    try tmp.dir.writeFile(io, .{ .sub_path = "real.png", .data = png });
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake.png", .data = "<html>not an image</html>" });
+    const doc = try openTemplate(gpa,
+        \\<subform name="form1" layout="tb"><pageSet><pageArea name="P"><contentArea w="8in" h="10in"/><medium stock="letter"/></pageArea></pageSet>
+        \\<draw w="5mm" h="5mm"><value><image href="real.png"/></value></draw><draw w="5mm" h="5mm"><value><image href="fake.png"/></value></draw></subform>
+    );
+    defer doc.deinit();
+    const opts: Options = .{ .base_dir = tmp.dir, .io = io };
+    var src: ImageSource = .{ .doc = doc, .a = a, .opts = opts };
+    try testing.expectEqualSlices(u8, png, (try src.href("real.png", max_image_text)).?);
+    try testing.expect(try src.href("fake.png", max_image_text) == null);
+    const missing = try missingImages(doc, a, opts);
+    try testing.expectEqual(@as(usize, 1), missing.len);
+    try testing.expectEqualStrings("fake.png", missing[0]);
 }
