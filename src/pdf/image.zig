@@ -1,4 +1,5 @@
-//! Raster images (PNG, JPEG) -> PDF image XObjects and image-only PDFs.
+//! Raster images (PNG, JPEG, GIF, BMP, TIFF) -> PDF image XObjects and
+//! image-only PDFs.
 //!
 //! PNG: every colour type and bit depth (1-16), palettes, tRNS (colour-key
 //! /Mask or /SMask), Adam7 interlacing, alpha channels (/SMask, dropped, or
@@ -9,6 +10,14 @@
 //! JPEG: DCTDecode passthrough. SOFn gives size/components, JFIF/EXIF give
 //! the resolution, an Adobe APP14 marker on a 4-component image means
 //! inverted CMYK (/Decode [1 0 1 0 1 0 1 0]).
+//!
+//! GIF, BMP and TIFF are decoded by rasterdec.zig and written compactly:
+//! palette images as /Indexed with as few bits as their colours need,
+//! bilevel images as 1 bit, everything Flate-compressed; a transparent
+//! palette entry as a colour-key /Mask, other alpha as an /SMask (or
+//! dropped, or composited, as for PNG). A TIFF's single JPEG strip goes in
+//! as DCTDecode and its single CCITT strip as CCITTFaxDecode; the PNG or
+//! JPEG inside a BMP goes in as such.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const document = @import("document.zig");
@@ -18,18 +27,23 @@ const Object = object.Object;
 const Dict = object.Dict;
 const Ref = object.Ref;
 const filters = @import("filters.zig");
+const rasterdec = @import("rasterdec.zig");
 
 pub const Error = error{ UnsupportedImageFormat, InvalidImage, ImageTooLarge } || document.Error;
 
 /// Largest PNG accepted, in pixels (16384 x 16384).
 pub const max_pixels: u64 = 1 << 28;
 
-pub const Format = enum { png, jpeg, unknown };
+pub const Format = enum { png, jpeg, gif, bmp, tiff, unknown };
 
 pub fn detectFormat(bytes: []const u8) Format {
     if (std.mem.startsWith(u8, bytes, png_signature)) return .png;
     if (bytes.len >= 3 and bytes[0] == 0xFF and bytes[1] == 0xD8 and bytes[2] == 0xFF) return .jpeg;
-    return .unknown;
+    return switch (rasterdec.detect(bytes) orelse return .unknown) {
+        .gif => .gif,
+        .bmp => .bmp,
+        .tiff => .tiff,
+    };
 }
 
 pub const EmbedOptions = struct {
@@ -46,7 +60,8 @@ pub const EmbeddedImage = struct {
     ref: Ref,
     width: u32,
     height: u32,
-    /// Resolution from the file (PNG pHYs / JPEG JFIF), 72 when unknown.
+    /// Resolution from the file (PNG pHYs, JPEG JFIF, BMP, TIFF), 72 when
+    /// unknown.
     dpi_x: f64 = 72,
     dpi_y: f64 = 72,
     format: Format = .unknown,
@@ -77,11 +92,12 @@ pub const ConvertOptions = struct {
     pub const Fit = enum { fit, shrink };
 };
 
-/// Embed a PNG or JPEG image as an image XObject.
+/// Embed a PNG, JPEG, GIF, BMP or TIFF image as an image XObject.
 pub fn embedImage(doc: *Document, bytes: []const u8, opts: EmbedOptions) !EmbeddedImage {
     return switch (detectFormat(bytes)) {
         .png => embedPng(doc, bytes, opts),
         .jpeg => embedJpeg(doc, bytes),
+        .gif, .bmp, .tiff => |f| embedDecoded(doc, bytes, opts, f),
         .unknown => error.UnsupportedImageFormat,
     };
 }
@@ -286,6 +302,11 @@ fn parseExifDpi(tiff: []const u8) ?[2]f64 {
 }
 
 fn embedJpeg(doc: *Document, bytes: []const u8) !EmbeddedImage {
+    return embedJpegWith(doc, bytes, false);
+}
+
+/// `no_transform`: three components that are RGB, not YCbCr (/ColorTransform 0).
+fn embedJpegWith(doc: *Document, bytes: []const u8, no_transform: bool) !EmbeddedImage {
     const info = try parseJpeg(bytes);
     const a = doc.allocator();
     const d = try Dict.create(a);
@@ -306,6 +327,11 @@ fn embedJpeg(doc: *Document, bytes: []const u8) !EmbeddedImage {
         }));
     }
     try d.put(a, "Filter", .{ .name = "DCTDecode" });
+    if (no_transform and info.components == 3) {
+        const parms = try Dict.create(a);
+        try parms.put(a, "ColorTransform", Object.int(0));
+        try d.put(a, "DecodeParms", .{ .dict = parms });
+    }
     const ref = try doc.addStream(d, try a.dupe(u8, bytes));
     if (info.precision != 8 or info.adobe) requireVersion(doc, 3);
     return .{
@@ -920,6 +946,160 @@ pub fn decodePngPixels(alloc: Allocator, p: PngInfo) Error![]u8 {
     return out;
 }
 
+// GIF, BMP, TIFF
+
+fn embedDecoded(doc: *Document, bytes: []const u8, opts: EmbedOptions, format: Format) !EmbeddedImage {
+    var tmp_state: std.heap.ArenaAllocator = .init(doc.gpa);
+    defer tmp_state.deinit();
+    const tmp = tmp_state.allocator();
+    const dec = rasterdec.decode(tmp, bytes) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.InvalidImage => error.InvalidImage,
+        error.UnsupportedImageFormat => error.UnsupportedImageFormat,
+        error.ImageTooLarge => error.ImageTooLarge,
+    };
+    var img: EmbeddedImage = switch (dec.image) {
+        .raster => |r| try embedRaster(doc, tmp, r, opts),
+        .file => |f| switch (detectFormat(f)) {
+            .png => try embedPng(doc, f, opts),
+            .jpeg => try embedJpeg(doc, f),
+            else => return error.InvalidImage,
+        },
+        .jpeg => |j| try embedJpegWith(doc, j.data, j.no_transform),
+        .fax => |f| try embedFax(doc, f),
+    };
+    if (dec.dpi) |d| {
+        // The container's resolution, unless an embedded PNG or JPEG has its own.
+        if (dec.image != .file or (img.dpi_x == 72 and img.dpi_y == 72)) {
+            img.dpi_x = sanitizeDpi(d[0]);
+            img.dpi_y = sanitizeDpi(d[1]);
+        }
+    }
+    img.format = format;
+    return img;
+}
+
+fn embedFax(doc: *Document, f: rasterdec.Fax) !EmbeddedImage {
+    const a = doc.allocator();
+    const d = try Dict.create(a);
+    try d.put(a, "Type", .{ .name = "XObject" });
+    try d.put(a, "Subtype", .{ .name = "Image" });
+    try d.put(a, "Width", Object.int(f.width));
+    try d.put(a, "Height", Object.int(f.height));
+    try d.put(a, "ColorSpace", .{ .name = "DeviceGray" });
+    try d.put(a, "BitsPerComponent", Object.int(1));
+    if (f.inverted) try d.put(a, "Decode", try Object.newArray(a, &.{ Object.int(1), Object.int(0) }));
+    const parms = try Dict.create(a);
+    try parms.put(a, "K", Object.int(f.k));
+    try parms.put(a, "Columns", Object.int(f.width));
+    try parms.put(a, "Rows", Object.int(f.height));
+    if (f.byte_align) try parms.put(a, "EncodedByteAlign", .{ .boolean = true });
+    try d.put(a, "Filter", .{ .name = "CCITTFaxDecode" });
+    try d.put(a, "DecodeParms", .{ .dict = parms });
+    const ref = try doc.addStream(d, try a.dupe(u8, f.data));
+    return .{ .ref = ref, .width = f.width, .height = f.height };
+}
+
+/// RGB of a raster pixel (CMYK converted naively).
+fn rasterRgb(r: *const rasterdec.Raster, row: []const u8, x: usize) [3]u8 {
+    switch (r.space) {
+        .gray => {
+            const g = scaleTo8(rasterdec.getPacked(row, x, r.bits), r.bits);
+            return .{ g, g, g };
+        },
+        .indexed => {
+            const i: usize = rasterdec.getPacked(row, x, r.bits);
+            if (i * 3 + 3 > r.palette.len) return .{ 0, 0, 0 };
+            return r.palette[i * 3 ..][0..3].*;
+        },
+        .rgb => return row[x * 3 ..][0..3].*,
+        .cmyk => {
+            const p = row[x * 4 ..][0..4];
+            var out: [3]u8 = undefined;
+            for (0..3) |c| out[c] = 255 - @as(u8, @intCast(@min(255, @as(u16, p[c]) + p[3])));
+            return out;
+        },
+    }
+}
+
+fn embedRaster(doc: *Document, tmp: Allocator, r: rasterdec.Raster, opts: EmbedOptions) !EmbeddedImage {
+    const a = doc.allocator();
+    const w: usize = r.width;
+    const h: usize = r.height;
+    const row_bytes = r.rowBytes();
+    const dict = try Dict.create(a);
+    try dict.put(a, "Type", .{ .name = "XObject" });
+    try dict.put(a, "Subtype", .{ .name = "Image" });
+    try dict.put(a, "Width", Object.int(w));
+    try dict.put(a, "Height", Object.int(h));
+    const result: EmbeddedImage = .{ .ref = undefined, .width = r.width, .height = r.height };
+
+    // Alpha: an /SMask, a colour key, dropped, or composited.
+    var alpha: ?[]const u8 = null;
+    if (r.alpha) |al| {
+        if (!allOpaque(al)) alpha = al;
+    }
+    const keyed = r.key != null and r.space == .indexed and alpha == null;
+    if (opts.alpha_off) {
+        alpha = null;
+    } else if (opts.background) |bg| if (alpha != null or keyed) {
+        const out = try tmp.alloc(u8, w * h * 3);
+        for (0..h) |y| {
+            const row = r.data[y * row_bytes ..][0..row_bytes];
+            for (0..w) |x| {
+                const px = rasterRgb(&r, row, x);
+                const al: u32 = if (alpha) |am| am[y * w + x] else if (rasterdec.getPacked(row, x, r.bits) == r.key.?) 0 else 255;
+                for (0..3) |c| {
+                    const v: u32 = (@as(u32, px[c]) * al + @as(u32, bg[c]) * (255 - al) + 127) / 255;
+                    out[(y * w + x) * 3 + c] = @intCast(v);
+                }
+            }
+        }
+        try dict.put(a, "ColorSpace", .{ .name = "DeviceRGB" });
+        try dict.put(a, "BitsPerComponent", Object.int(8));
+        var res = result;
+        res.ref = try putCompressedStream(doc, tmp, dict, out, w * 3, h, 3, 8, w);
+        return res;
+    };
+
+    switch (r.space) {
+        .gray => try dict.put(a, "ColorSpace", .{ .name = "DeviceGray" }),
+        .rgb => try dict.put(a, "ColorSpace", .{ .name = "DeviceRGB" }),
+        .cmyk => try dict.put(a, "ColorSpace", .{ .name = "DeviceCMYK" }),
+        .indexed => {
+            const entries: usize = @max(1, @min(r.palette.len / 3, 256));
+            const pal = try a.alloc(u8, entries * 3);
+            @memset(pal, 0);
+            @memcpy(pal[0..@min(pal.len, r.palette.len)], r.palette[0..@min(pal.len, r.palette.len)]);
+            try dict.put(a, "ColorSpace", try Object.newArray(a, &.{
+                .{ .name = "Indexed" },
+                .{ .name = "DeviceRGB" },
+                Object.int(entries - 1),
+                .{ .string = .{ .bytes = pal, .hex = true } },
+            }));
+        },
+    }
+    try dict.put(a, "BitsPerComponent", Object.int(r.bits));
+    if (keyed and !opts.alpha_off) {
+        try dict.put(a, "Mask", try Object.newArray(a, &.{ Object.int(r.key.?), Object.int(r.key.?) }));
+    }
+    if (alpha) |al| {
+        const sm = try Dict.create(a);
+        try sm.put(a, "Type", .{ .name = "XObject" });
+        try sm.put(a, "Subtype", .{ .name = "Image" });
+        try sm.put(a, "Width", Object.int(w));
+        try sm.put(a, "Height", Object.int(h));
+        try sm.put(a, "ColorSpace", .{ .name = "DeviceGray" });
+        try sm.put(a, "BitsPerComponent", Object.int(8));
+        const sm_ref = try putCompressedStream(doc, tmp, sm, al, w, h, 1, 8, w);
+        try dict.put(a, "SMask", .{ .ref = sm_ref });
+        requireVersion(doc, 4);
+    }
+    var res = result;
+    res.ref = try putCompressedStream(doc, tmp, dict, r.data, row_bytes, h, r.channels(), r.bits, w);
+    return res;
+}
+
 const testing = std.testing;
 
 fn testChunk(out: *std.ArrayList(u8), alloc: Allocator, typ: []const u8, body: []const u8) !void {
@@ -1121,4 +1301,141 @@ test "jpeg header parsing" {
     const content = try doc.pageContents(page);
     // 2x3 px at 300 dpi = 0.48 x 0.72 pt, fit into 80x80 -> 53.333 x 80
     try testing.expect(std.mem.startsWith(u8, content, "q 53.333333 0 0 80 23.333333 10 cm"));
+}
+
+fn readRasterFixture(name: []const u8) ![]u8 {
+    var dir = std.Io.Dir.cwd().openDir(testing.io, "tests/fixtures/images/raster", .{}) catch return error.SkipZigTest;
+    defer dir.close(testing.io);
+    return dir.readFileAlloc(testing.io, name, testing.allocator, .unlimited);
+}
+
+test "gif, bmp and tiff are detected" {
+    try testing.expectEqual(Format.gif, detectFormat("GIF89a\x01\x00\x01\x00"));
+    try testing.expectEqual(Format.bmp, detectFormat("BM\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"));
+    try testing.expectEqual(Format.tiff, detectFormat("II*\x00\x08\x00\x00\x00"));
+    try testing.expectEqual(Format.tiff, detectFormat("MM\x00+\x00\x08\x00\x00"));
+    try testing.expectEqual(Format.unknown, detectFormat("GIF90a\x01\x00"));
+}
+
+test "gif transparent entry: colour key, dropped, or composited" {
+    const gpa = testing.allocator;
+    const gif = try readRasterFixture("g89_trans.gif");
+    defer gpa.free(gif);
+    {
+        const doc = try Document.create(gpa);
+        defer doc.deinit();
+        const img = try embedImage(doc, gif, .{});
+        try testing.expectEqual(Format.gif, img.format);
+        try testing.expectEqual(@as(u32, 13), img.width);
+        const s = (try doc.get(img.ref)).asStream().?;
+        const cs = s.dict.get("ColorSpace").?.asArray().?;
+        try testing.expectEqualStrings("Indexed", cs.items[0].asName().?);
+        try testing.expectEqual(@as(i64, 15), cs.items[2].asInt().?);
+        try testing.expectEqual(@as(i64, 4), s.dict.get("BitsPerComponent").?.asInt().?);
+        const mask = s.dict.get("Mask").?.asArray().?;
+        try testing.expectEqual(@as(i64, 2), mask.items[0].asInt().?);
+        // Row 0 is indexes 0, 1, 2, ... packed two to a byte.
+        const data = try doc.decodeStream(s);
+        try testing.expectEqual(@as(usize, 7 * 19), data.len);
+        try testing.expectEqual(@as(u8, 0x01), data[0]);
+    }
+    {
+        const doc = try Document.create(gpa);
+        defer doc.deinit();
+        const s = (try doc.get((try embedImage(doc, gif, .{ .alpha_off = true })).ref)).asStream().?;
+        try testing.expect(s.dict.get("Mask") == null);
+    }
+    {
+        const doc = try Document.create(gpa);
+        defer doc.deinit();
+        const s = (try doc.get((try embedImage(doc, gif, .{ .background = .{ 1, 2, 3 } })).ref)).asStream().?;
+        try testing.expectEqualStrings("DeviceRGB", s.dict.get("ColorSpace").?.asName().?);
+        const data = try doc.decodeStream(s);
+        // Pixel 2 of row 0 is the transparent entry: the background.
+        try testing.expectEqualSlices(u8, &.{ 1, 2, 3 }, data[6..9]);
+        try testing.expectEqualSlices(u8, &.{ 0, 255, 0 }, data[0..3]);
+    }
+}
+
+test "bmp alpha becomes an smask; resolution and bilevel palettes" {
+    const gpa = testing.allocator;
+    const bmp = try readRasterFixture("b32_alpha.bmp");
+    defer gpa.free(bmp);
+    {
+        const doc = try Document.create(gpa);
+        defer doc.deinit();
+        const s = (try doc.get((try embedImage(doc, bmp, .{})).ref)).asStream().?;
+        try testing.expectEqualStrings("DeviceRGB", s.dict.get("ColorSpace").?.asName().?);
+        const sm = (try doc.getStream(s.dict, "SMask")).?;
+        const alpha = try doc.decodeStream(sm);
+        try testing.expectEqual(@as(usize, 13 * 7), alpha.len);
+        try testing.expectEqual(@as(u8, 20), alpha[1]);
+    }
+    {
+        const doc = try Document.create(gpa);
+        defer doc.deinit();
+        const s = (try doc.get((try embedImage(doc, bmp, .{ .background = .{ 255, 255, 255 } })).ref)).asStream().?;
+        try testing.expect(s.dict.get("SMask") == null);
+        const data = try doc.decodeStream(s);
+        // Pixel 0 has alpha 0: white.
+        try testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, data[0..3]);
+    }
+    const b24 = try readRasterFixture("b24_topdown.bmp");
+    defer gpa.free(b24);
+    const b1 = try readRasterFixture("b1.bmp");
+    defer gpa.free(b1);
+    const doc = try Document.create(gpa);
+    defer doc.deinit();
+    const img = try embedImage(doc, b24, .{});
+    try testing.expectApproxEqAbs(@as(f64, 300), img.dpi_x, 0.1);
+    const one = try embedImage(doc, b1, .{});
+    const s = (try doc.get(one.ref)).asStream().?;
+    try testing.expectEqual(@as(i64, 1), s.dict.get("BitsPerComponent").?.asInt().?);
+    try testing.expectEqual(@as(usize, 2 * 7), (try doc.decodeStream(s)).len);
+}
+
+test "tiff: one CCITT or JPEG strip is passed through" {
+    const gpa = testing.allocator;
+    const g4 = try readRasterFixture("t_g4.tif");
+    defer gpa.free(g4);
+    const g3 = try readRasterFixture("t_g3_fill2.tif");
+    defer gpa.free(g3);
+    const jp = try readRasterFixture("t_jpeg.tif");
+    defer gpa.free(jp);
+    const doc = try Document.create(gpa);
+    defer doc.deinit();
+    {
+        const img = try embedImage(doc, g4, .{});
+        try testing.expectEqual(@as(f64, 150), img.dpi_x);
+        const s = (try doc.get(img.ref)).asStream().?;
+        try testing.expectEqualStrings("CCITTFaxDecode", s.dict.get("Filter").?.asName().?);
+        const parms = s.dict.get("DecodeParms").?.asDict().?;
+        try testing.expectEqual(@as(i64, -1), parms.get("K").?.asInt().?);
+        try testing.expectEqual(@as(i64, 203), parms.get("Columns").?.asInt().?);
+        try testing.expect(s.dict.get("Decode") == null);
+    }
+    {
+        const s = (try doc.get((try embedImage(doc, g3, .{})).ref)).asStream().?;
+        const parms = s.dict.get("DecodeParms").?.asDict().?;
+        try testing.expectEqual(@as(i64, 0), parms.get("K").?.asInt().?);
+        // Fill bits before EOLs are not EncodedByteAlign data.
+        try testing.expect(parms.get("EncodedByteAlign") == null);
+        // BlackIsZero: the coded black runs are white.
+        try testing.expect(s.dict.get("Decode") != null);
+    }
+    {
+        const s = (try doc.get((try embedImage(doc, jp, .{})).ref)).asStream().?;
+        try testing.expectEqualStrings("DCTDecode", s.dict.get("Filter").?.asName().?);
+        try testing.expectEqual(@as(i64, 33), s.dict.get("Width").?.asInt().?);
+        try testing.expect(s.dict.get("DecodeParms") == null);
+    }
+    {
+        // RGB, not YCbCr: /ColorTransform 0 and an Adobe marker.
+        const rgb = try readRasterFixture("t_jpeg_rgb.tif");
+        defer gpa.free(rgb);
+        const s = (try doc.get((try embedImage(doc, rgb, .{})).ref)).asStream().?;
+        const parms = s.dict.get("DecodeParms").?.asDict().?;
+        try testing.expectEqual(@as(i64, 0), parms.get("ColorTransform").?.asInt().?);
+        try testing.expect(std.mem.startsWith(u8, s.data, "\xFF\xD8\xFF\xEE\x00\x0EAdobe"));
+    }
 }
