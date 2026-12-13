@@ -759,6 +759,7 @@ body[data-tool='prepare'] .viewer-inner { padding-top: 66px; }
 .sig-facts dt { overflow-wrap: anywhere; }
 .sig-sub { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); margin: 8px 0 4px; }
 .sig-changes { margin: 0 0 8px; padding-left: 18px; font-size: 12px; overflow-wrap: anywhere; }
+.sig-changes li.not-permitted { color: var(--bad-text); font-weight: 600; }
 .sig-checks { list-style: none; margin: 0 0 8px; padding: 0; font-size: 12px; }
 .sig-checks li { display: grid; grid-template-columns: 10px 72px 1fr; gap: 6px; align-items: baseline; padding: 2px 0; line-height: 16px; overflow-wrap: anywhere; }
 .sig-check-label { color: var(--muted); overflow: hidden; text-overflow: ellipsis; }

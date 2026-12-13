@@ -5,10 +5,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  changeList,
   coverageText,
   formatTime,
   groups,
   hasSignatureFields,
+  lockText,
   looksLikePkcs12,
   ltvText,
   notices,
@@ -186,4 +188,50 @@ test('files for the sign request', () => {
   // PKCS #8 (INTEGER 0) and PEM are not.
   assert.ok(!looksLikePkcs12(Uint8Array.from([0x30, 0x82, 0x04, 0xbe, 0x02, 0x01, 0x00, 0x30])));
   assert.ok(!looksLikePkcs12(new TextEncoder().encode('-----BEGIN PRIVATE KEY-----')));
+});
+
+test('changes a certification or a field lock does not permit make a signature invalid', () => {
+  const rotated = signed({
+    certification: 2,
+    coverage: { ...signed().coverage, status: 'warning', wholeFile: false, laterUpdates: 1, laterChanges: ['1 page'] },
+    modifications: {
+      status: 'failed',
+      message: 'the document was modified in a way the certification does not permit (it allows form filling and signing): page 1 rotated',
+      level: 'other',
+      permitted: 'formFilling',
+      changes: [
+        { level: 'formFilling', change: 'form field Name filled in', count: 1 },
+        { level: 'other', change: 'page 1 rotated', count: 2 },
+      ],
+      notPermitted: ['page 1 rotated (2 times)'],
+      lockedFieldsChanged: [],
+      lock: null,
+    },
+  });
+  const v = verdict(rotated);
+  assert.equal(v.kind, 'invalid');
+  assert.match(v.reasons[0], /^Changes: the document was modified .* page 1 rotated$/);
+  assert.equal(summarize({ signatures: [rotated] }).invalid, 1);
+  assert.deepEqual(changeList(rotated), [
+    { text: 'page 1 rotated (2 times)', allowed: false },
+    { text: 'form field Name filled in', allowed: true },
+  ]);
+
+  const locked = signed({ modifications: { status: 'failed', message: 'a field locked by this signature changed: Name', level: 'formFilling', permitted: null, changes: [{ level: 'formFilling', change: 'form field Name filled in', count: 1 }], notPermitted: [], lockedFieldsChanged: ['Name'], lock: { action: 'include', fields: ['Name'], p: null } } });
+  assert.equal(verdict(locked).kind, 'invalid');
+  assert.equal(changeList(locked)[0].text, 'locked field Name changed');
+  assert.equal(lockText(locked.modifications.lock), 'Name');
+  assert.equal(lockText({ action: 'exclude', fields: ['A', 'B'], p: 2 }), 'every form field except A, B; then form filling and signing allowed');
+  assert.equal(lockText({ action: 'all', fields: [] }), 'every form field');
+  assert.equal(lockText(null), '');
+
+  // An approval signature after which pages changed: valid, with a note.
+  const approval = signed({ modifications: { status: 'warning', message: 'changed since signing beyond form filling, signing and comments: page 1 rotated', level: 'other', permitted: null, changes: [], notPermitted: [], lockedFieldsChanged: [], lock: null } });
+  const av = verdict(approval);
+  assert.equal(av.kind, 'valid');
+  assert.match(av.notes.join('\n'), /^Changes: changed since signing beyond/m);
+
+  // Permitted changes, and older reports without the analysis.
+  assert.equal(verdict(signed({ modifications: { status: 'ok', message: 'changed since signing in ways the certification permits', level: 'formFilling', changes: [], notPermitted: [], lockedFieldsChanged: [] } })).kind, 'valid');
+  assert.deepEqual(changeList(signed({ coverage: { ...signed().coverage, laterChanges: ['1 page'] } })), [{ text: '1 page', allowed: true }]);
 });

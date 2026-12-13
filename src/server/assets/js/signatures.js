@@ -9,6 +9,8 @@ import { promptPassword } from './dialogs.js';
 import {
   CHECKS,
   certificationText,
+  changeList,
+  lockText,
   coverageText,
   formatTime,
   groups,
@@ -256,19 +258,23 @@ export class SignaturesTab {
         ['Location', s.location],
         ['Contact', s.contact],
         ['Certification', certificationText(s.certification)],
+        ['Locks', lockText(s.modifications?.lock)],
         ['Covers', coverageText(s)],
       ]),
     );
 
-    const changes = s.coverage?.laterChanges || [];
+    const changes = changeList(s);
     if (changes.length) {
-      card.append(el('div', { class: 'sig-sub' }, 'Changed after signing'), el('ul', { class: 'sig-changes' }, ...changes.map((c) => el('li', {}, c))));
+      const item = (c) => el('li', c.allowed ? {} : { class: 'not-permitted', title: 'Not permitted by this signature' }, c.text);
+      card.append(el('div', { class: 'sig-sub' }, 'Changed after signing'), el('ul', { class: 'sig-changes' }, ...changes.map(item)));
     }
 
     const checks = el('ul', { class: 'sig-checks' });
     const row = (status, label, text) => el('li', {}, dot(status), el('span', { class: 'sig-check-label' }, label), el('span', {}, text));
     for (const [k, label] of CHECKS) {
       const c = s[k];
+      // Nothing to say about changes: none since signing, and no limits.
+      if (k === 'modifications' && !c?.message) continue;
       if (c) checks.append(row(c.status, label, panelText(c.message) || STATUS_WORD[c.status]));
     }
     if (s.timestamp) checks.append(row(s.timestamp.status, 'Time stamp', s.timestamp.message));

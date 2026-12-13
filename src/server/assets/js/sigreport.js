@@ -6,6 +6,7 @@
 export const CHECKS = [
   ['integrity', 'Integrity'],
   ['coverage', 'Coverage'],
+  ['modifications', 'Changes'],
   ['certificate', 'Certificate'],
   ['trust', 'Trust'],
   ['revocation', 'Revocation'],
@@ -34,9 +35,10 @@ export function signerName(sig) {
 
 /**
  * The verdict on one entry of the report:
- * - `invalid`: the signature does not match the document, a certificate of
- *   its chain was revoked before the signing time, or the signer's
- *   certificate was not valid at that time;
+ * - `invalid`: the signature does not match the document, the document was
+ *   changed in a way its certification or field lock does not permit, a
+ *   certificate of its chain was revoked before the signing time, or the
+ *   signer's certificate was not valid at that time;
  * - `unknown`: intact, but the signer could not be confirmed (an untrusted
  *   or unchecked certificate, an unsupported format);
  * - `valid`: intact, by a trusted signer whose certificate was valid;
@@ -58,6 +60,7 @@ export function verdict(sig) {
     for (const [key, label] of CHECKS.slice(0, 2)) if (check(key).status === 'failed') reasons.push(say(label, check(key)));
     if (!reasons.length) reasons.push(`The ${noun} does not match the document`);
   }
+  if (check('modifications').status === 'failed') reasons.push(say('Changes', check('modifications')));
   if (sig.revoked) reasons.push(say('Revocation', check('revocation')));
   if (check('certificate').status === 'failed') reasons.push(say('Certificate', check('certificate')));
   if (reasons.length) return { kind: 'invalid', label: ts ? 'Invalid time stamp' : 'Invalid', reasons, notes };
@@ -69,6 +72,7 @@ export function verdict(sig) {
 
   // What qualifies it either way.
   if (check('coverage').status === 'warning') notes.push(say('Coverage', check('coverage')));
+  if (check('modifications').status === 'warning') notes.push(say('Changes', check('modifications')));
   if (check('certificate').status === 'warning') notes.push(say('Certificate', check('certificate')));
   const rev = check('revocation');
   if (rev.status !== 'ok' && !sig.revoked) notes.push(say('Revocation', rev));
@@ -132,6 +136,36 @@ export function certificationText(p) {
   if (p === 1) return 'no changes allowed';
   if (p === 3) return 'form filling, signing and annotations allowed';
   return 'form filling and signing allowed';
+}
+
+/** The fields a signature locks (FieldMDP), in words; '' without a lock. */
+export function lockText(lock) {
+  if (!lock) return '';
+  const names = (lock.fields || []).join(', ');
+  let what;
+  if (lock.action === 'all') what = 'every form field';
+  else if (lock.action === 'exclude') what = names ? `every form field except ${names}` : 'every form field';
+  else what = names || 'no fields';
+  return lock.p ? `${what}; then ${certificationText(lock.p)}` : what;
+}
+
+/**
+ * What changed after signing, for the "Changed after signing" list:
+ * `{text, allowed}` items, the ones the signature does not permit first.
+ * Older reports only have the coverage summary.
+ */
+export function changeList(sig) {
+  const m = sig.modifications;
+  if (!m || !Array.isArray(m.changes) || !m.changes.length) {
+    return (sig.coverage?.laterChanges || []).map((text) => ({ text, allowed: true }));
+  }
+  const bad = new Set(m.notPermitted || []);
+  const items = m.changes.map((c) => {
+    const text = c.count > 1 ? `${c.change} (${c.count} times)` : c.change;
+    return { text, allowed: !bad.has(text) };
+  });
+  for (const f of m.lockedFieldsChanged || []) items.push({ text: `locked field ${f} changed`, allowed: false });
+  return [...items.filter((i) => !i.allowed), ...items.filter((i) => i.allowed)];
 }
 
 /** One certificate's revocation verdict, in words. */
