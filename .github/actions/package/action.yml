@@ -1,13 +1,10 @@
 name: Package
-description: Build the release binaries and package them into dist/, with a signed SHA256SUMS (Ubuntu x86_64 runner, Zig set up unless build is 'false')
+description: Package the release binaries in zig-out/release/ into dist/, with a signed SHA256SUMS (Ubuntu x86_64 runner). It runs no compiler and none of the binaries.
 
 inputs:
   signing-key:
     description: Armored private GPG key; signs the .rpm packages and SHA256SUMS, and is imported into GNUPGHOME for scripts/repo.sh
     required: true
-  build:
-    description: Whether to run `zig build release`; 'false' packages the binaries already in zig-out/release/
-    default: 'true'
 
 outputs:
   version:
@@ -53,16 +50,13 @@ runs:
       shell: bash
       run: echo "version=$(sed -n 's/^[[:space:]]*\.version = "\([^"]*\)",.*/\1/p' build.zig.zon)" >> "$GITHUB_OUTPUT"
 
-    - name: Build release binaries
-      if: inputs.build == 'true'
-      shell: bash
-      run: zig build release
-
     - name: Package
       shell: bash
       env:
         FINGERPRINT: ${{ steps.key.outputs.fingerprint }}
       run: |
+        # nfpm reads the key from this file; nothing after this step does.
+        trap 'rm -f "$RUNNER_TEMP/signing-key.asc"' EXIT
         RPM_SIGNING_KEY=$RUNNER_TEMP/signing-key.asc bash scripts/package.sh
         gpg --batch --yes --digest-algo SHA512 --local-user "$FINGERPRINT" --armor --detach-sign -o dist/SHA256SUMS.asc dist/SHA256SUMS
         gpg --batch --verify dist/SHA256SUMS.asc dist/SHA256SUMS

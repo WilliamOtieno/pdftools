@@ -5,12 +5,26 @@ name: Release
 # with a warning while its secret (TAP_TOKEN, AUR_SSH_KEY, WINGET_TOKEN) is
 # not set.
 #
-# The build uses no caches, which other workflows' runs could have filled,
-# and SHA256SUMS is signed and attested.
+# No job restores a cache, which other workflows' runs could have filled.
+# The build job runs the compiler, a Zig tarball checked against the SHA-256
+# below and Zig's signature, and holds no secrets. The jobs that use secrets
+# run in the release environment (tags only), and none of them compiles
+# anything or runs what was built: the sign job packages the binaries, signs
+# the .rpm packages and SHA256SUMS and attests the release files, and the
+# repo job signs the package repositories with a pkg built by the
+# freebsd-pkg job. The pages job publishes them with no secrets.
+#
+# apt refuses the repositories' Release files 30 days after they were signed
+# (Valid-Until), so they are signed again every week: the scheduled run
+# starts a run on the latest release's tag, which only runs the freebsd-pkg,
+# repo and pages jobs. A manual run on a release tag does the same.
 
 on:
   push:
     tags: ['v*']
+  schedule:
+    - cron: '23 5 * * 1'
+  workflow_dispatch:
 
 # Jobs that publish ask for more.
 permissions:
@@ -21,28 +35,22 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  # ZIG_SHA256 is the "shasum" of the x86_64-linux tarball of ZIG_VERSION
+  # in https://ziglang.org/download/index.json: change them together.
   ZIG_VERSION: 0.17.1
+  ZIG_SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
   SITE_URL: https://williamotieno.github.io/pdftools
   GIT_NAME: williamotieno
   GIT_EMAIL: jimmywilliamotieno@gmail.com
 
 jobs:
   build:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
-    outputs:
-      version: ${{ steps.package.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        with:
-          version: ${{ env.ZIG_VERSION }}
-          use-cache: false
       - name: Check the tag
         env:
           GH_TOKEN: ${{ github.token }}
@@ -58,13 +66,48 @@ jobs:
             identical | behind) ;;
             *) echo "::error::tag $GITHUB_REF_NAME is not on master ($status)"; exit 1 ;;
           esac
+      - name: Install Zig
+        run: |
+          bash scripts/get-zig.sh "zig-x86_64-linux-$ZIG_VERSION.tar.xz" "$ZIG_SHA256" "$RUNNER_TEMP/zig"
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
       - run: zig build test
+      - run: zig build release
+      - run: bash scripts/smoke.sh zig-out/release/linux-x86_64/pdftools
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binaries
+          path: zig-out/release/
+          if-no-files-found: error
+
+  sign:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binaries
+          path: zig-out/release
       - id: package
         uses: ./.github/actions/package
         with:
           signing-key: ${{ secrets.PACKAGE_SIGNING_KEY }}
+      - name: Remove the signing key
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/signing-key.asc"
+          gpgconf --kill gpg-agent
+          rm -rf "${GNUPGHOME:-$RUNNER_TEMP/gnupg}"
       - run: bash scripts/manifests.sh
-      - run: bash scripts/smoke.sh zig-out/release/linux-x86_64/pdftools
       - name: Attest the build provenance of the release files
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
@@ -77,7 +120,7 @@ jobs:
           if-no-files-found: error
 
   github:
-    needs: build
+    needs: sign
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -89,29 +132,73 @@ jobs:
         with:
           name: dist
           path: dist
-      - name: Create the release
+      # Releases are immutable: once published, their files can't be added,
+      # replaced or deleted. gh release create uploads every file to a draft
+      # and then publishes it.
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.build.outputs.version }}
+          VERSION: ${{ needs.sign.outputs.version }}
         run: |
           bash scripts/release-notes.sh "$SITE_URL" > notes.txt
           files=(dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/SHA256SUMS dist/SHA256SUMS.asc)
-          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          if ! draft=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2> /dev/null); then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "pdftools $VERSION" --notes-file notes.txt "${files[@]}"
+          elif [ "$draft" = true ]; then
+            # An earlier attempt's draft: finish it.
             gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "pdftools $VERSION" --notes-file notes.txt --draft=false
           else
-            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "pdftools $VERSION" --notes-file notes.txt "${files[@]}"
+            # Published by an earlier attempt: its files must be this run's,
+            # which the later jobs' manifests and repositories describe.
+            assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$GITHUB_REF_NAME" --jq '.assets[] | "\(.digest) \(.name)"')
+            ok=true
+            for f in "${files[@]}"; do
+              if ! grep -qxF "sha256:$(sha256sum "$f" | cut -d' ' -f1) ${f#dist/}" <<< "$assets"; then
+                echo "::error::${f#dist/} is missing from $GITHUB_REF_NAME or differs from this run's"
+                ok=false
+              fi
+            done
+            n=$(grep -c . <<< "$assets" || true)
+            if [ "$n" -ne "${#files[@]}" ]; then
+              echo "::error::$GITHUB_REF_NAME has $n files, this run ${#files[@]}"
+              ok=false
+            fi
+            if [ "$ok" != true ]; then
+              echo "::error::$GITHUB_REF_NAME is published and its files can't be replaced. Re-run only the failed jobs of the run that published it, or release a new version."
+              exit 1
+            fi
+            echo "$GITHUB_REF_NAME is already published with this run's files"
           fi
 
-  pages:
-    needs: github
+  # FreeBSD's pkg, for the repo job, built here: no job with the signing
+  # key compiles anything.
+  freebsd-pkg:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/freebsd-pkg
+        with:
+          use-cache: false
+      - run: tar -C "$HOME/.local" -cf "$RUNNER_TEMP/freebsd-pkg.tar" freebsd-pkg
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: freebsd-pkg
+          path: ${{ runner.temp }}/freebsd-pkg.tar
+          if-no-files-found: error
+
+  # The signed apt, dnf, FreeBSD pkg and Termux repositories, with the
+  # packages of every release: after a release, or on its own.
+  repo:
+    needs: [github, freebsd-pkg]
+    if: >-
+      !cancelled() && needs.freebsd-pkg.result == 'success' &&
+      (needs.github.result == 'success' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    environment: release
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -120,9 +207,13 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq --no-install-recommends dpkg-dev createrepo-c > /dev/null
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: freebsd-pkg
+          path: ${{ runner.temp }}/freebsd-pkg
       - uses: ./.github/actions/freebsd-pkg
         with:
-          use-cache: false
+          tarball: ${{ runner.temp }}/freebsd-pkg/freebsd-pkg.tar
       - name: Import the signing key
         env:
           KEY: ${{ secrets.PACKAGE_SIGNING_KEY }}
@@ -142,6 +233,33 @@ jobs:
                 --pattern '*-freebsd-*.tar.gz' --dir "packages/$tag"
             done
       - run: bash scripts/repo.sh site "$SITE_URL" packages/*
+      - name: Remove the signing key
+        if: always()
+        run: |
+          gpgconf --kill gpg-agent
+          rm -rf "${GNUPGHOME:-$RUNNER_TEMP/gnupg}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: site
+          path: site
+          include-hidden-files: true
+          if-no-files-found: error
+
+  pages:
+    needs: repo
+    if: ${{ !cancelled() && needs.repo.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: site
+          path: site
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site
@@ -149,11 +267,12 @@ jobs:
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
 
   taps:
-    needs: [build, github]
+    needs: [sign, github]
     runs-on: ubuntu-latest
+    environment: release
     env:
       HAS_TAP_TOKEN: ${{ secrets.TAP_TOKEN != '' }}
-      VERSION: ${{ needs.build.outputs.version }}
+      VERSION: ${{ needs.sign.outputs.version }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -180,11 +299,12 @@ jobs:
         run: echo "::warning::TAP_TOKEN is not set; the Homebrew tap and Scoop bucket were not updated"
 
   aur:
-    needs: [build, github]
+    needs: [sign, github]
     runs-on: ubuntu-latest
+    environment: release
     env:
       HAS_AUR_SSH_KEY: ${{ secrets.AUR_SSH_KEY != '' }}
-      VERSION: ${{ needs.build.outputs.version }}
+      VERSION: ${{ needs.sign.outputs.version }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -210,11 +330,12 @@ jobs:
         run: echo "::warning::AUR_SSH_KEY is not set; the AUR package was not updated"
 
   winget:
-    needs: [build, github]
+    needs: [sign, github]
     runs-on: windows-latest
+    environment: release
     env:
       HAS_WINGET_TOKEN: ${{ secrets.WINGET_TOKEN != '' }}
-      VERSION: ${{ needs.build.outputs.version }}
+      VERSION: ${{ needs.sign.outputs.version }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -235,3 +356,26 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - if: env.HAS_WINGET_TOKEN != 'true'
         run: echo "::warning::WINGET_TOKEN is not set; no winget-pkgs pull request was opened"
+
+  # The release environment's secrets are for tags, so the weekly run signs
+  # nothing itself: it starts a run on the latest release's tag, once the
+  # published Release files have a Valid-Until.
+  refresh:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Sign the package repositories again
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          release=$(curl -fsS "$SITE_URL/deb/dists/stable/Release")
+          if ! grep -q '^Valid-Until:' <<< "$release"; then
+            echo "::notice::the apt Release files have no Valid-Until: nothing to sign again"
+            exit 0
+          fi
+          tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref "$tag"
+          echo "::notice::started a run on $tag to sign the package repositories again"

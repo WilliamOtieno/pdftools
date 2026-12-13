@@ -22,7 +22,7 @@ pub const fields_usage =
     \\  default output is pdftk's dump_data_fields format (--utf8: dump_data_fields_utf8)
     \\  an XFA-only form lists its XFA fields, named by SOM path (form1[0].Page1[0].Name[0])
     \\
-++ fragments_help;
+++ fragments_help ++ "\n" ++ common.password_help;
 pub const fill_usage =
     \\usage: pdftools fill <in.pdf> <data.fdf|data.xfdf|data.json|-> [-o out.pdf] [--flatten]
     \\         [--need-appearances] [--drop-xfa] [--no-scripts] [--answers JSON] [--click FIELD]
@@ -56,8 +56,8 @@ pub const fill_usage =
     \\  --flatten on an XFA-only form draws its pages and removes the XFA, as flatten does
     \\  output defaults to stdout
     \\
-++ fragments_help;
-pub const fdf_usage = "usage: pdftools fdf <in.pdf> [-o out.fdf] [--xfdf] [--password PW]";
+++ fragments_help ++ "\n" ++ common.password_help;
+pub const fdf_usage = "usage: pdftools fdf <in.pdf> [-o out.fdf] [--xfdf] [--password PW]\n" ++ common.password_help;
 pub const flatten_usage =
     \\usage: pdftools flatten <in.pdf> [-o out.pdf] [--no-scripts] [--fragments DIR] [--no-system-fonts]
     \\         [--password PW]
@@ -68,7 +68,7 @@ pub const flatten_usage =
     \\  no font of the PDF has come from the system's fonts (not with --no-system-fonts
     \\  or PDFTOOLS_NO_SYSTEM_FONTS=1)
     \\
-++ fragments_help;
+++ fragments_help ++ "\n" ++ common.password_help;
 pub const xfa_usage =
     \\usage: pdftools xfa export <in.pdf> [-o data.xml] [--xdp] [--fragments DIR] [--password PW]
     \\       pdftools xfa import <in.pdf> <data.xml|-> [-o out.pdf] [--no-scripts] [--fragments DIR] [--password PW]
@@ -83,26 +83,25 @@ pub const xfa_usage =
     \\  blank (for occur minimums and page parity) are marked "blank"
     \\  output defaults to stdout
     \\
-++ fragments_help;
+++ fragments_help ++ "\n" ++ common.password_help;
 
 pub fn runFields(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
-    var password: ?[]const u8 = null;
+    var password: common.Secret = .{ .name = "--password", .aliases = &.{"-p"} };
     var utf8 = false;
     var json = false;
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (common.eql(f, "--utf8")) {
             utf8 = true;
         } else if (common.eql(f, "--json")) {
             json = true;
         } else if (common.eql(f, "--fragments")) {
             try ctx.setFragments(try a.value(ctx, f));
-        } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
-            password = try a.value(ctx, f);
         } else return ctx.fail("fields: unknown option {s}", .{f});
     }
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{fields_usage});
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     if (xfa.isXfaOnly(doc) catch false) {
         const fields = xfa.listFields(doc, ctx.gpa) catch |err| return ctx.fail("fields: {s}", .{xfa.describe(err)});
@@ -151,12 +150,13 @@ fn flattenXfa(ctx: *Ctx, doc: *pdf.Document, cmd: []const u8, scripts: bool, pat
 
 pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
-    var password: ?[]const u8 = null;
+    var password: common.Secret = .{ .name = "--password", .aliases = &.{"-p"} };
     var output: []const u8 = "-";
     var opts: forms.FillOptions = .{};
     var import_path: ?[]const u8 = null;
     var export_path: ?[]const u8 = null;
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--flatten")) {
@@ -182,8 +182,6 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
         } else if (common.eql(f, "--answers")) {
             opts.answers = parseAnswers(ctx.arena, try a.value(ctx, f)) catch
                 return ctx.fail("fill: --answers takes a JSON array of answers (\"Yes\", \"No\", \"Cancel\", text or null), at most {d}", .{pdf.acrojs.max_answers});
-        } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
-            password = try a.value(ctx, f);
         } else return ctx.fail("fill: unknown option {s}", .{f});
     }
     opts.now = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
@@ -194,7 +192,7 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
     if (!common.eql(in_path, "-")) opts.file_name = in_path;
     if (common.eql(in_path, "-") and common.eql(data_path, "-")) return ctx.fail("fill: the PDF and the form data cannot both come from stdin", .{});
     const data = try ctx.readInput(data_path);
-    const doc = try ctx.openPdf(in_path, password);
+    const doc = try ctx.openPdf(in_path, password.value);
     defer doc.deinit();
     // An XFA-only form is filled, then its pages are drawn.
     const draw_xfa = opts.flatten and (xfa.isXfaOnly(doc) catch false);
@@ -268,20 +266,19 @@ fn printNotes(ctx: *Ctx, notes: []const xfa.Note) void {
 
 pub fn runFdf(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
-    var password: ?[]const u8 = null;
+    var password: common.Secret = .{ .name = "--password", .aliases = &.{"-p"} };
     var output: []const u8 = "-";
     var xfdf = false;
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--xfdf")) {
             xfdf = true;
-        } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
-            password = try a.value(ctx, f);
         } else return ctx.fail("fdf: unknown option {s}", .{f});
     }
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{fdf_usage});
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     const bytes = (if (xfdf) forms.generateXfdf(doc, ctx.gpa) else forms.generateFdf(doc, ctx.gpa)) catch |err|
         return ctx.fail("fdf: {s}", .{@errorName(err)});
@@ -291,10 +288,11 @@ pub fn runFdf(ctx: *Ctx, args: []const []const u8) anyerror!void {
 
 pub fn runFlatten(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
-    var password: ?[]const u8 = null;
+    var password: common.Secret = .{ .name = "--password", .aliases = &.{"-p"} };
     var output: []const u8 = "-";
     var scripts = true;
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--no-scripts")) {
@@ -303,12 +301,10 @@ pub fn runFlatten(ctx: *Ctx, args: []const []const u8) anyerror!void {
             ctx.no_system_fonts = true;
         } else if (common.eql(f, "--fragments")) {
             try ctx.setFragments(try a.value(ctx, f));
-        } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
-            password = try a.value(ctx, f);
         } else return ctx.fail("flatten: unknown option {s}", .{f});
     }
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{flatten_usage});
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     try flattenXfa(ctx, doc, "flatten", scripts, a.positional.items[0]);
     forms.flatten(doc, ctx.gpa) catch |err| return ctx.fail("flatten: {s}", .{@errorName(err)});
@@ -317,11 +313,12 @@ pub fn runFlatten(ctx: *Ctx, args: []const []const u8) anyerror!void {
 
 pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
-    var password: ?[]const u8 = null;
+    var password: common.Secret = .{ .name = "--password", .aliases = &.{"-p"} };
     var output: []const u8 = "-";
     var whole = false;
     var scripts = true;
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--xdp")) {
@@ -332,13 +329,11 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
             ctx.no_system_fonts = true;
         } else if (common.eql(f, "--fragments")) {
             try ctx.setFragments(try a.value(ctx, f));
-        } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
-            password = try a.value(ctx, f);
         } else return ctx.fail("xfa: unknown option {s}", .{f});
     }
     const pos = a.positional.items;
     if (pos.len == 2 and common.eql(pos[0], "export")) {
-        const doc = try ctx.openPdf(pos[1], password);
+        const doc = try ctx.openPdf(pos[1], password.value);
         defer doc.deinit();
         const bytes = xfa.exportXml(doc, ctx.gpa, whole) catch |err| return switch (err) {
             error.NoXfa => ctx.fail("xfa: '{s}' has no XFA form", .{pos[1]}),
@@ -348,7 +343,7 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
         return ctx.writeOutput(output, bytes);
     }
     if (pos.len == 2 and common.eql(pos[0], "layout") and !whole) {
-        const doc = try ctx.openPdf(pos[1], password);
+        const doc = try ctx.openPdf(pos[1], password.value);
         defer doc.deinit();
         var arena: std.heap.ArenaAllocator = .init(ctx.gpa);
         defer arena.deinit();
@@ -367,7 +362,7 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
     if (pos.len == 3 and common.eql(pos[0], "import") and !whole) {
         if (common.eql(pos[1], "-") and common.eql(pos[2], "-")) return ctx.fail("xfa: the PDF and the data cannot both come from stdin", .{});
         const data = try ctx.readInput(pos[2]);
-        const doc = try ctx.openPdf(pos[1], password);
+        const doc = try ctx.openPdf(pos[1], password.value);
         defer doc.deinit();
         const now = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
         const res = xfa.importXml(doc, ctx.gpa, data, .{ .scripts = scripts, .now = now }) catch |err| return switch (err) {

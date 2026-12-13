@@ -37,17 +37,19 @@ pub const signatures_usage =
     \\  failed), the document was changed in a way a certification or field lock does
     \\  not permit, a certificate was revoked before the signing time (or after an
     \\  untrusted one, for a compromised key), or its time stamp is forged or void
-;
+    \\
+++ common.password_help;
 
 pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
-    var password: ?[]const u8 = null;
+    var password: common.Secret = .{ .name = "--password" };
     var json = false;
     var system = true;
     var trust: std.ArrayList([]const u8) = .empty;
     var online = false;
     var private = false;
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (common.eql(f, "--json")) {
             json = true;
         } else if (common.eql(f, "--online")) {
@@ -58,14 +60,12 @@ pub fn runSignatures(ctx: *Ctx, args: []const []const u8) anyerror!void {
             try trust.append(ctx.arena, try a.value(ctx, f));
         } else if (common.eql(f, "--no-system-trust")) {
             system = false;
-        } else if (common.eql(f, "--password")) {
-            password = try a.value(ctx, f);
         } else return ctx.fail("unknown option '{s}'\n{s}", .{ f, signatures_usage });
     }
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{signatures_usage});
     const path = a.positional.items[0];
     const bytes = try ctx.readInput(path);
-    const doc = try ctx.openPdfBytes(bytes, path, password);
+    const doc = try ctx.openPdfBytes(bytes, path, password.value);
     defer doc.deinit();
 
     var failed: []const u8 = "";
@@ -116,6 +116,9 @@ pub const sign_usage =
     \\         [--field NAME] [--page N] [--rect 'x y w h'] [--image sig.png]
     \\         [--name NAME] [--reason TEXT] [--location TEXT] [--contact TEXT] [--password PW]
     \\         [--tsa URL [--tsa-user USER --tsa-password PW]] [--ltv] [--online-private]
+    \\  --password-env NAME, --password-file FILE and --tsa-password-env NAME,
+    \\  --tsa-password-file FILE give those passwords from an environment variable or the first
+    \\  line of a file instead, out of the process list and shell history
     \\  adds a PAdES signature (ETSI.CAdES.detached, SHA-256) in an incremental update; the
     \\  original bytes and earlier signatures stay intact. Output defaults to stdout.
     \\  --field    an empty signature field to sign, or the name of a new field; without it the
@@ -139,7 +142,8 @@ pub const sign_usage =
     \\  --tsa      an RFC 3161 time-stamping authority (http: or https: URL): the signature
     \\             gets a trusted time stamp (PAdES baseline T). The TSA sees a digest of the
     \\             signature, nothing of the document; two requests are made (the first
-    \\             measures the token)
+    \\             measures the token). --tsa-user and --tsa-password log in to it (HTTP Basic
+    \\             authentication), over https: only
     \\  --ltv      then add the chain's certificates and their revocation data, fetched from
     \\             the CAs' OCSP responders and CRLs (http), to the document's DSS (PAdES
     \\             baseline LT; with --tsa, the time-stamping authority's too); the CAs
@@ -152,7 +156,7 @@ pub const sign_usage =
 
 pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
-    var password: ?[]const u8 = null;
+    var password: common.Secret = .{ .name = "--password" };
     var output: []const u8 = "-";
     var cert_path: ?[]const u8 = null;
     var key_path: ?[]const u8 = null;
@@ -165,6 +169,7 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var tsa: TsaArgs = .{};
     var ltv = false;
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (try tsa.flag(ctx, &a, f)) {
             // taken
         } else if (common.eql(f, "--ltv")) {
@@ -201,8 +206,6 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
             opts.location = try a.value(ctx, f);
         } else if (common.eql(f, "--contact")) {
             opts.contact = try a.value(ctx, f);
-        } else if (common.eql(f, "--password")) {
-            password = try a.value(ctx, f);
         } else return ctx.fail("unknown option '{s}'\n{s}", .{ f, sign_usage });
     }
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{sign_usage});
@@ -213,7 +216,8 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     if (key_pw_env != null and key_pw_file != null) return ctx.fail("give --key-password-env or --key-password-file, not both", .{});
     if (key_pw_env) |name| key_password = try common.passwordFromEnv(ctx, name);
     if (key_pw_file) |p| key_password = try common.passwordFromFile(ctx, p);
-    const key_text = try ctx.readInput(key_file);
+    // Read as it is: the key does not go into the output, so its permissions do not narrow the output's.
+    const key_text = try ctx.readFile(key_file);
     // The key file, its password and the key are wiped when done.
     defer std.crypto.secureZero(u8, key_text);
     defer if (key_pw_file != null) if (key_password) |p| std.crypto.secureZero(u8, @constCast(p));
@@ -259,7 +263,7 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
 
     const path = a.positional.items[0];
     const bytes = try ctx.readInput(path);
-    const doc = try ctx.openPdfBytes(bytes, path, password);
+    const doc = try ctx.openPdfBytes(bytes, path, password.value);
     defer doc.deinit();
     const signed = pdf.sign.sign(doc, ctx.gpa, ctx.io, opts) catch |err| return switch (err) {
         error.InvalidCertificate => ctx.fail("the signer's certificate cannot be parsed", .{}),
@@ -285,7 +289,7 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     defer ctx.gpa.free(signed.bytes);
     if (ltv) {
         var online: pdf.revocation.Online = .{ .fetcher = http.fetcher(), .io = ctx.io, .allow_private = tsa.private };
-        if (try addLtv(ctx, signed.bytes, signed.field, password, &online, opts.time)) |with_dss| {
+        if (try addLtv(ctx, signed.bytes, signed.field, password.value, &online, opts.time)) |with_dss| {
             defer ctx.gpa.free(with_dss);
             return ctx.writeOutput(output, with_dss);
         }
@@ -347,20 +351,19 @@ fn addLtv(ctx: *Ctx, signed: []const u8, field: []const u8, password: ?[]const u
     return out.bytes;
 }
 
-/// --tsa, --tsa-user, --tsa-password and --online-private.
+/// --tsa, --tsa-user, --tsa-password (-env, -file) and --online-private.
 const TsaArgs = struct {
     url: ?[]const u8 = null,
     user: ?[]const u8 = null,
-    password: ?[]const u8 = null,
+    password: common.Secret = .{ .name = "--tsa-password" },
     private: bool = false,
 
     fn flag(t: *TsaArgs, ctx: *Ctx, a: *Args, f: []const u8) !bool {
+        if (try t.password.take(ctx, a, f)) return true;
         if (common.eql(f, "--tsa")) {
             t.url = try a.value(ctx, f);
         } else if (common.eql(f, "--tsa-user")) {
             t.user = try a.value(ctx, f);
-        } else if (common.eql(f, "--tsa-password")) {
-            t.password = try a.value(ctx, f);
         } else if (common.eql(f, "--online-private")) {
             t.private = true;
         } else return false;
@@ -369,21 +372,34 @@ const TsaArgs = struct {
 
     /// Set up `client` when --tsa was given.
     fn client(t: *const TsaArgs, ctx: *Ctx, http: *pdf.net.Http, out: *pdf.tsp.Client) !bool {
+        const password = t.password.value;
         const url = t.url orelse {
-            if (t.user != null or t.password != null) return ctx.fail("--tsa-user and --tsa-password go with --tsa", .{});
+            if (t.user != null or password != null) return ctx.fail("--tsa-user and --tsa-password go with --tsa", .{});
             return false;
         };
         if (!pdf.net.allowedUrl(url, true)) return ctx.fail("--tsa needs an http: or https: URL, got '{s}'", .{url});
-        if (t.password != null and t.user == null) return ctx.fail("--tsa-password needs --tsa-user", .{});
+        if (password != null and t.user == null) return ctx.fail("--tsa-password needs --tsa-user", .{});
         if (t.user) |u| if (std.mem.indexOfScalar(u8, u, ':') != null) return ctx.fail("--tsa-user may not contain ':'", .{});
-        out.* = .{ .fetcher = http.fetcher(), .io = ctx.io, .url = url, .user = t.user, .password = t.password };
+        // HTTP Basic authentication sends them as they are.
+        if (t.user != null and !isHttps(url))
+            return ctx.fail("--tsa-user and --tsa-password are sent over https only, and '{s}' is not an https: URL", .{url});
+        out.* = .{ .fetcher = http.fetcher(), .io = ctx.io, .url = url, .user = t.user, .password = password };
         return true;
     }
 };
 
+fn isHttps(url: []const u8) bool {
+    const uri = std.Uri.parse(url) catch return false;
+    return std.ascii.eqlIgnoreCase(uri.scheme, "https");
+}
+
 pub const timestamp_usage =
     \\usage: pdftools timestamp <in.pdf> --tsa URL [-o out.pdf] [--field NAME]
     \\         [--tsa-user USER --tsa-password PW] [--online-private] [--password PW]
+    \\  --tsa-user and --tsa-password log in to the TSA (HTTP Basic authentication), over
+    \\  https: only; --tsa-password-env NAME, --tsa-password-file FILE, --password-env NAME
+    \\  and --password-file FILE give the passwords from an environment variable or the
+    \\  first line of a file instead, out of the process list and shell history
     \\  adds a document time stamp (ETSI.RFC3161) from an RFC 3161 time-stamping authority
     \\  (http: or https: URL) in an incremental update: it proves the whole file, signatures
     \\  included, existed at that time. The TSA sees a digest, nothing of the document; two
@@ -395,19 +411,18 @@ pub const timestamp_usage =
 
 pub fn runTimestamp(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
-    var password: ?[]const u8 = null;
+    var password: common.Secret = .{ .name = "--password" };
     var output: []const u8 = "-";
     var field: ?[]const u8 = null;
     var tsa: TsaArgs = .{};
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (try tsa.flag(ctx, &a, f)) {
             // taken
         } else if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--field")) {
             field = try a.value(ctx, f);
-        } else if (common.eql(f, "--password")) {
-            password = try a.value(ctx, f);
         } else return ctx.fail("unknown option '{s}'\n{s}", .{ f, timestamp_usage });
     }
     if (a.positional.items.len != 1) return ctx.fail("{s}", .{timestamp_usage});
@@ -419,7 +434,7 @@ pub fn runTimestamp(ctx: *Ctx, args: []const []const u8) anyerror!void {
 
     const path = a.positional.items[0];
     const bytes = try ctx.readInput(path);
-    const doc = try ctx.openPdfBytes(bytes, path, password);
+    const doc = try ctx.openPdfBytes(bytes, path, password.value);
     defer doc.deinit();
     const stamped = pdf.sign.timestamp(doc, ctx.gpa, .{ .tsa = &client, .field = field }) catch |err| return switch (err) {
         error.TimeStampFailed => ctx.fail("cannot time-stamp: {s}", .{client.problem()}),
@@ -455,4 +470,39 @@ test parseRect {
     try t.expect(parseRect("1 2 3") == null);
     try t.expect(parseRect("1 2 3 4 5") == null);
     try t.expect(parseRect("1 2 x 4") == null);
+}
+
+test "TSA credentials go over https only" {
+    const t = std.testing;
+    var tc: common.TestCtx = undefined;
+    tc.init();
+    defer tc.deinit();
+    const ctx = &tc.ctx;
+    var raw: [8]u8 = undefined;
+    t.io.random(&raw);
+    const pw = try std.fmt.allocPrint(ctx.arena, "{x}", .{&raw});
+    try tc.environ.put("PDFTOOLS_TEST_TSA_PW", pw);
+    var http: pdf.net.Http = .{ .gpa = t.allocator, .io = t.io };
+    var client: pdf.tsp.Client = undefined;
+    const Case = struct { args: []const []const u8, ok: bool };
+    const cases = [_]Case{
+        .{ .args = &.{ "--tsa", "https://tsa.example/", "--tsa-user", "me", "--tsa-password-env", "PDFTOOLS_TEST_TSA_PW" }, .ok = true },
+        .{ .args = &.{ "--tsa", "HTTPS://tsa.example/", "--tsa-user", "me" }, .ok = true },
+        .{ .args = &.{ "--tsa", "http://tsa.example/" }, .ok = true },
+        .{ .args = &.{ "--tsa", "http://tsa.example/", "--tsa-user", "me", "--tsa-password-env", "PDFTOOLS_TEST_TSA_PW" }, .ok = false },
+        .{ .args = &.{ "--tsa", "http://tsa.example/", "--tsa-user", "me" }, .ok = false },
+    };
+    for (cases) |c| {
+        var a = Args.init(c.args);
+        var tsa: TsaArgs = .{};
+        while (try a.nextFlag(ctx.arena)) |f| try t.expect(try tsa.flag(ctx, &a, f));
+        if (c.ok) {
+            try t.expect(try tsa.client(ctx, &http, &client));
+            if (tsa.password.value) |v| try t.expectEqualStrings(pw, v);
+            try t.expectEqualStrings(pw, client.password orelse pw);
+        } else {
+            try t.expectError(error.CommandFailed, tsa.client(ctx, &http, &client));
+            try t.expect(std.mem.indexOf(u8, tc.errors(), "sent over https only") != null);
+        }
+    }
 }

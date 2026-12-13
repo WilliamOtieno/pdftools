@@ -22,20 +22,20 @@ pub const usage =
     \\GBK-EUC-H, UniJIS-UTF16-V, ...); vertical forms come out as Unicode
     \\vertical presentation forms, like pdftotext. Embedded TrueType fonts
     \\without an Adobe collection are read through their own cmap table.
-;
+    \\
+++ common.password_help;
 
 pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
     var output: ?[]const u8 = null;
     var pages_spec: ?[]const u8 = null;
-    var password: ?[]const u8 = null;
+    var password: common.Secret = .{ .name = "--password", .aliases = &.{"--pw"} };
     while (try a.nextFlag(ctx.arena)) |f| {
+        if (try password.take(ctx, &a, f)) continue;
         if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--pages") or common.eql(f, "-p") or common.eql(f, "--page")) {
             pages_spec = try a.value(ctx, f);
-        } else if (common.eql(f, "--password") or common.eql(f, "--pw")) {
-            password = try a.value(ctx, f);
         } else return ctx.fail("text: unknown option {s}\n{s}", .{ f, usage });
     }
     if (a.positional.items.len < 1 or a.positional.items.len > 2) return ctx.fail("{s}", .{usage});
@@ -44,7 +44,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
         if (output != null) return ctx.fail("{s}", .{usage});
         output = a.positional.items[1];
     }
-    const doc = try ctx.openPdf(a.positional.items[0], password);
+    const doc = try ctx.openPdf(a.positional.items[0], password.value);
     defer doc.deinit();
     const count = try doc.pageCount();
 

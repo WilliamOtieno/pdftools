@@ -205,7 +205,10 @@ fn printHelp(ctx: *Ctx) !void {
     }
     try w.writeAll(
         \\
-        \\Run 'pdftools help <command>' for details.
+        \\Run 'pdftools help <command>' for details. Commands that open encrypted
+        \\PDFs take --password PW, or --password-env NAME (an environment variable)
+        \\or --password-file FILE (its first line), which keep the password out of
+        \\the process list and the shell's history.
         \\
         \\pdftools replaces pdftk, pdfjam and ImageMagick's convert (image to PDF):
         \\their command lines work unchanged with pdftools as the program name.
