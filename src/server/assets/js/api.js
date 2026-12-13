@@ -73,6 +73,11 @@ export const api = {
     return res.blob();
   },
   attachmentUrl: (id, index) => `/api/docs/${id}/attachments/${index}`,
+  /** A fragment file of the XFA template, for usehref references to `name`; returns the document info. */
+  async fragment(id, name, file) {
+    const res = await check(await fetch(`/api/docs/${id}/fragments?name=${enc(name)}`, { method: 'POST', body: file }));
+    return res.json();
+  },
   async blob(file, name) {
     const res = await check(
       await fetch(`/api/blobs?name=${enc(name || file.name || 'upload')}`, { method: 'POST', body: file }),

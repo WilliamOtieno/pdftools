@@ -85,7 +85,8 @@ zig build release                  # Linux, macOS and Windows binaries in zig-ou
         <p>Start the editor, optionally preloading files, and open
           <a href="/" id="editor-url">http://localhost:8080/</a>:</p>
 <pre>zig-out/bin/pdftools serve contract.pdf form.pdf
-zig-out/bin/pdftools serve --port 0 --open      # pick a free port, open a browser</pre>
+zig-out/bin/pdftools serve --port 0 --open      # pick a free port, open a browser
+zig-out/bin/pdftools serve --fragments forms/   # XFA template fragments under forms/</pre>
         <p>The server binds to 127.0.0.1 unless <code>--host</code> says otherwise. Every edit is
           performed by pdftools; the browser only renders pages with the bundled PDF.js, so the page works
           offline. Documents are kept in the server's memory: download a document to keep your changes, a
@@ -249,12 +250,14 @@ pdftools -density 300 -background white -flatten in.pdf[0] cover.png</pre>
         <p><code>pdftools fill</code>, pdftk's <code>fill_form</code> and the editor's <code>fill</code> op read
           FDF, XFDF and JSON; the format is detected from the content.</p>
 <pre>pdftools fill in.pdf data.json -o out.pdf [--flatten] [--need-appearances] [--drop-xfa] [--no-scripts] [--click FIELD]
-    [--import-data FILE] [--export-data FILE] [--password PW]</pre>
+    [--import-data FILE] [--export-data FILE] [--fragments DIR] [--password PW]</pre>
         <p>Without <code>-o</code> the PDF goes to standard output. Names that match no field are reported on
           standard error. The form's scripts run as the values go in (see <a href="#acroform-js">Form
           scripts</a>); <code>--no-scripts</code> fills without them. The values also go into the data of an
           XFA form, and its scripts run (see <a href="#xfa">XFA forms</a>); <code>--drop-xfa</code> removes the
-          XFA instead. <code>pdftools fdf in.pdf [--xfdf]</code> exports the current values.</p>
+          XFA instead. <code>--fragments DIR</code> says where an XFA form's template fragments are read (see
+          <a href="#xfa-prototypes">prototypes</a>). <code>pdftools fdf in.pdf [--xfdf]</code> exports the
+          current values.</p>
         <p>Field names are fully qualified (<code>person.name.first</code>). For check boxes and radio buttons
           the value is the on-state name (often <code>Yes</code>), or <code>Off</code>. Unlike pdftk, a check box
           also accepts <code>Yes</code>, <code>On</code>, <code>true</code> and <code>1</code> whatever its
@@ -457,8 +460,8 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
           <code>pdftools fields</code> lists the XFA fields of such a form under the same kind of names, and
           <code>pdftools fill</code> fills them from FDF, XFDF or JSON; <code>[0]</code> may be left out
           (<code>form1.Page1.Name</code>). Flattening an XFA-only form draws its pages (see below).</p>
-<pre>pdftools xfa export in.pdf [-o data.xml] [--xdp]
-pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
+<pre>pdftools xfa export in.pdf [-o data.xml] [--xdp] [--fragments DIR]
+pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]</pre>
         <p><code>xfa export</code> writes the form data (the <code>datasets</code> packet), or with
           <code>--xdp</code> the whole XFA form as one XDP document. <code>xfa import</code> replaces the form
           data with a <code>datasets</code> packet, an XDP file or a bare data record (the XML Adobe Reader
@@ -575,8 +578,22 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           <code>usehref="#id"</code> or <code>usehref=".#som(...)"</code>, takes what it does not say itself
           from that element: its attributes, its properties (font, border, caption, ui ...), which may in turn
           say part of it again, and its fields, subforms and events after its own. Prototypes may use other
-          prototypes. Fragments kept in other files (<code>usehref="lib.xdp#Address"</code>) cannot be read,
-          and the element keeps only what it says itself. Attributes of the data are data values too, as XFA
+          prototypes. Fragments kept in other files (<code>usehref="lib.xdp#Address"</code>, or
+          <code>usehref="lib.xdp#som($template.#subform.Address)"</code>) are read from local files only:
+          the path is relative to the file that holds the reference (the PDF's directory for the form, the
+          fragment's own directory for the references in a fragment), and must stay under the fragment root,
+          the PDF's directory unless <code>--fragments DIR</code> names another one (a form in
+          <code>DIR/app/</code> may then use <code>../Fragments/lib.xdp</code>). URLs, absolute paths, drive
+          letters and network shares are never read. A fragment file is an XDP document with a
+          <code>template</code>, or a bare <code>template</code>; the element is found by its
+          <code>id</code> or by the SOM expression from that template, and its own prototypes, in the same
+          file or in further files, apply. A form reads at most 64 fragment files, of 8 MiB each and 32 MiB in
+          all, each once; files that declare XML entities are not used, and references that go round in a
+          circle are left out. A file that cannot be read leaves the element with only what it says itself:
+          the commands that read the form (<code>fields</code>, <code>fill</code>, <code>flatten</code>,
+          <code>xfa</code>, <code>render</code>) warn once for each such file, and the document info lists
+          them as <code>xfa.missing_fragments</code>, as the reference writes them. A PDF read from standard
+          input reads fragments only with <code>--fragments</code>. Attributes of the data are data values too, as XFA
           loads them: a field reaches one through a data reference (<code>&lt;bind match="dataRef"
           ref="$.id"/&gt;</code> for <code>&lt;Customer id="C-42"&gt;</code>) or by being a global field of
           that name (normal binding passes them over), and filling it writes the attribute.</p>
@@ -591,6 +608,14 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           document info lists the fields; the <code>xfa_click</code>, <code>xfa_event</code> and
           <code>xfa_import</code> ops click one, run a form event and import data, and
           <code>GET /api/docs/:id/xfa</code> (<code>?xdp=1</code>) gives the form data.</p>
+        <p id="xfa-fragments-editor">A file preloaded with <code>pdftools serve file.pdf</code> reads its
+          template fragments under its own directory, or under <code>serve --fragments DIR</code>; an uploaded
+          document has no directory and reads them under <code>--fragments DIR</code> only. The Form tab lists
+          the fragment files the form could not read, each with an Upload button that sends the file with
+          <code>POST /api/docs/:id/fragments?name=</code>; the document is then read again with it, for this
+          session (at most 64 files, 8 MiB each, 32 MiB in all), and its PDF bytes do not change. PDF.js's
+          XFA layer draws the form from the PDF's own template, without the fragment files; the Form tab, the
+          rendered pages and printing use them.</p>
         <p>Scripts run in a sandbox: they see only the form (its fields, subforms and data, SOM names,
           <code>xfa.resolveNode</code>, instance managers, script objects, list items, presentation
           properties), cannot reach files or the network, and each run is limited in steps, call depth,
@@ -851,6 +876,7 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>DELETE /api/docs/:id</code></td><td>close the document; an XFA form's <code>docClose</code> scripts run first, and <code>{ok, notes}</code> gives what they reported</td></tr>
             <tr><td><code>GET /api/docs/:id/pdf</code></td><td>the current PDF bytes, inline (header <code>x-pdf-version</code>); with <code>print=1</code>, the PDF to print: an XFA-only form's pages drawn from the form, as <code>pdftools render</code> draws them</td></tr>
             <tr><td><code>GET /api/docs/:id/xfa?xdp=1</code></td><td>an XFA form's data (the <code>datasets</code> packet), or with <code>xdp=1</code> the whole form, as <code>pdftools xfa export</code> writes them</td></tr>
+            <tr><td><code>POST /api/docs/:id/fragments?name=</code></td><td>a template fragment file of the XFA form, sent as the raw request body, for the <code>usehref</code> references that write <code>name</code> (as <code>xfa.missing_fragments</code> lists it; it also answers for that path from the document's directory). It is kept for the session, in place of one of the same name, and the PDF bytes do not change; replies with the document info. 400 <code>BadName</code> for URLs and absolute paths, 422 <code>NotAFragment</code> for a file that is not an XDP with a template or a template, 413 past 8 MiB a file, 32 MiB or 64 files in all (see <a href="#xfa-prototypes">prototypes</a>)</td></tr>
             <tr><td><code>GET /api/docs/:id/download?object_streams=1&amp;uncompress=1&amp;name=</code></td><td>the PDF as an attachment</td></tr>
             <tr><td><code>POST /api/docs/:id/download</code></td><td>JSON <code>{object_streams, uncompress, name, encrypt: {user_password, owner_password, method (rc4_40, rc4_128, aes_128, aes_256), print, print_high, copy, modify, annotate, fill_forms, assemble, accessibility}}</code></td></tr>
             <tr><td><code>POST /api/docs/:id/ops</code></td><td>apply edit operations, see below</td></tr>

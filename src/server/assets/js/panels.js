@@ -1,7 +1,7 @@
 // Right-hand panel: document properties, form fields with the field
 // editor, bookmarks, attachments, and comments with the annotation editor.
 
-import { el, formatBytes, hexToRgb, icon, rgbToHex } from './util.js';
+import { el, formatBytes, hexToRgb, icon, pickFile, rgbToHex, toast } from './util.js';
 import { api } from './api.js';
 import { KIND_LABELS } from './tools.js';
 
@@ -223,6 +223,7 @@ export class Panels {
   // Form fields
 
   renderFields(info) {
+    this.renderMissingFragments(info);
     const widgets = this.widgets(info);
     const byName = new Map();
     for (const a of widgets) {
@@ -288,6 +289,46 @@ export class Panels {
       list.append(el('div', { class: `field-item${current ? ' selected' : ''}` }, head, control));
     }
     this.body.append(list);
+  }
+
+  /** Fragment files the XFA form takes parts of its template from
+   *  (usehref="lib.xdp#...") that could not be read: each can be uploaded
+   *  for this document, which is then read again. */
+  renderMissingFragments(info) {
+    const missing = info.xfa?.missing_fragments;
+    if (!missing?.length) return;
+    const list = el('ul', { class: 'fragments' });
+    for (const name of missing) {
+      // URLs and absolute paths are never read.
+      const local = !/[:<>"|?*]|^[\\/]/.test(name);
+      const upload = async () => {
+        const f = await pickFile('.xdp,.xml,application/xml,text/xml');
+        if (!f) return;
+        try {
+          const inf = await api.fragment(info.id, name, f);
+          await this.app.load(info.id, { keepScroll: true, info: inf });
+          toast(`Read ${name}`, 'ok', 2000);
+        } catch (e) {
+          this.app.error(e);
+        }
+      };
+      list.append(
+        el(
+          'li',
+          {},
+          el('span', { class: 'fragment-name' }, name),
+          local ? el('button', { type: 'button', class: 'btn', title: `Upload the file ${name}`, onclick: upload }, 'Upload…') : el('span', { class: 'muted' }, 'not a local file'),
+        ),
+      );
+    }
+    this.body.append(
+      el(
+        'div',
+        { class: 'empty warn' },
+        'This XFA form takes parts of its template from files that could not be read, so those parts are left out. Upload them to complete the form; the PDF is not changed.',
+      ),
+      list,
+    );
   }
 
   /** The fields of an XFA-only form, by subform instance. A value sent
