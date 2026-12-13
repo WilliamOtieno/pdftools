@@ -23,7 +23,9 @@ dictionaries (/SMaskInData, /ColorSpace overrides, masks), for render,
 and --kind jbig2 the JBIG2 streams of the fixtures (NAME.jb2 with
 globals NAME.glob.jb2 if present), some with a flag flipped that changes
 how a segment is read (MMR, TPGDON, the extended template, colour), each
-mutant wrapped in a one-page PDF for render. Build the binary
+mutant wrapped in a one-page PDF for render, and --kind xfa the layout
+of the XFA fixtures (sizes, layouts, page areas, breaks, occur, draws)
+for render, flatten and xfa layout. Build the binary
 with runtime safety first, so out-of-bounds access and integer overflow
 panic instead of being undefined:
 
@@ -114,6 +116,12 @@ KINDS = {
         ["fill", "{in}", "{xfajson}", "--click", "form1.Send", "-o", "{out}/s.pdf"],
         ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf"],
         ["fields", "{in}"],
+    ]),
+    "xfa": (".pdf", [
+        ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "5"],
+        ["render", "{in}", "-o", "{out}/n.png", "--dpi", "5", "--pages", "1", "--no-scripts"],
+        ["flatten", "{in}", "-o", "{out}/f.pdf"],
+        ["xfa", "layout", "{in}"],
     ]),
     "pem": (".pem", [
         ["sign", "{plain}", "--cert", "{in}", "--key", "{key}", "-o", "{out}/s.pdf"],
@@ -235,6 +243,46 @@ ACTIVITY_RE = re.compile(rb'activity="[^"]*"')
 
 NUM_RE = re.compile(rb"\d+")
 SCRIPT_RE = re.compile(rb"(<script[^>]*>)(.*?)(</script>)", re.S)
+
+# Layout attributes and their values, and elements, for --kind xfa.
+LAYOUT_ATTR_RE = re.compile(rb'\b(w|h|x|y|minW|minH|maxW|maxH|columnWidths|colSpan|layout|anchorType|presence|placement|'
+                            rb'reserve|size|thickness|radius|startAngle|sweepAngle|targetType|target|startNew|min|max|initial|'
+                            rb'hAlign|vAlign|lineHeight|textIndent|spaceAbove|topInset|leftInset|multiLine|short|long|'
+                            rb'orientation|relation|pagePosition|oddOrEven|intact|next|previous|typeface|aspect)="[^"]*"')
+LAYOUT_VALUES = [b"0", b"-1", b"1", b"2", b"1in", b"-5in", b"1e9in", b"99999in", b"0.0001mm", b"nan", b"inf", b"",
+                 b"tb", b"lr-tb", b"rl-tb", b"table", b"row", b"rl-row", b"position", b"middleCenter", b"bottomRight",
+                 b"hidden", b"invisible", b"inactive", b"pageArea", b"contentArea", b"pageOdd", b"#Page1", b"Page1",
+                 b"1in 2in -1", b"-1 -1 -1", b"0 0 0 0 0", b"duplexPaginated", b"simplexPaginated", b"rest", b"even",
+                 b"landscape", b"Times New Roman Bold", b"ZapfDingbats", b"bottom", b"inline"]
+LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakAfter targetType="contentArea" startNew="1"/>',
+                 b'<break before="pageArea" beforeTarget="#Page1" overflowTarget="Page1"/>', b'<overflow target="x"/>',
+                 b'<occur min="200" max="-1" initial="200"/>', b'<occur max="0"/>', b'<keep intact="contentArea" next="pageArea"/>',
+                 b' layout="table" columnWidths="-1 1in -1"', b' layout="row"', b' colSpan="-1"', b'<contentArea w="0" h="0"/>',
+                 b'<contentArea x="-1in" y="9in" w="1in" h="1in"/>', b'<pageArea name="Z"><contentArea w="1in" h="0.1in"/></pageArea>',
+                 b'<draw w="1in"><value><text>' + b"word " * 50 + b'</text></value></draw>', b'<draw><value><arc sweepAngle="1e9"/></value></draw>',
+                 b'<draw w="1in" h="1in"><value><image>iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB</image></value></draw>',
+                 b'<draw><value><exData contentType="text/html"><p><b><i>x</i></b></p></exData></value></draw>',
+                 b'<draw><value><rectangle><corner join="round" radius="9in"/><fill><linear/></fill></rectangle></value></draw>',
+                 b'<border><edge thickness="-3pt"/><edge stroke="lowered"/><corner join="round"/></border>',
+                 b'<caption placement="top" reserve="-1in"><value><text>c</text></value></caption>',
+                 b'<subform layout="lr-tb" w="0.01in"><field w="1in" h="1in"/><field w="2in" h="2in"/></subform>',
+                 b'<subform layout="tb"><subform layout="tb"><subform layout="tb"><field h="11in"/></subform></subform></subform>',
+                 b'<ui><checkButton size="99in" shape="round" mark="star"/></ui>', b'<font size="0pt"/>', b'<font size="9999pt"/>',
+                 b'<para lineHeight="-5pt" textIndent="-9in" marginLeft="9in"/>', b'<medium short="0" long="1e9in"/>',
+                 b' presence="hidden"', b' presence="invisible"', b' minH="20in"', b' maxW="0.1pt"', b' anchorType="bottomRight"']
+
+
+def mutate_layout(rng, xdp, seeds):
+    """A layout attribute given another value, or a token put in."""
+    for _ in range(rng.choice((1, 1, 2, 4))):
+        attrs = list(LAYOUT_ATTR_RE.finditer(xdp))
+        if attrs and rng.randrange(3):
+            m = rng.choice(attrs)
+            xdp = xdp[:m.start()] + m.group(1) + b'="' + rng.choice(LAYOUT_VALUES) + b'"' + xdp[m.end():]
+        else:
+            xdp = mutate(rng, xdp, seeds, LAYOUT_TOKENS)
+    return xdp
+
 
 # Form data filled into XFA mutants (names of the XFA fixtures' fields).
 XFA_JSON = (b'{"form1.Order.Customer": "Acme", "form1.Order.FirstName": "Ada", "form1.Order.Phone": "5551234567", '
@@ -529,7 +577,7 @@ def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem,
     and (globals, (width, height)) for --kind jbig2."""
     exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
-            "script": (".pdf",), "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
+            "script": (".pdf",), "xfa": (".pdf",), "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
     files = []
     for s in dirs:
         for root, _, names in os.walk(s):
@@ -557,6 +605,11 @@ def load_seeds(kind, binary, dirs, work):
             # The XDP of the XFA fixtures that have scripts.
             xdp = xdp_of(data)
             if xdp and SCRIPT_RE.search(xdp):
+                seeds.append((b"", xdp))
+        elif kind == "xfa":
+            # The XDP of every XFA fixture.
+            xdp = xdp_of(data)
+            if xdp:
                 seeds.append((b"", xdp))
         elif kind == "revocation":
             if f.endswith(".pem"):
@@ -659,7 +712,7 @@ def main():
     if not seeds:
         sys.exit("no seeds found")
     tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS,
-              "script": SCRIPT_TOKENS, "pem": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
+              "script": SCRIPT_TOKENS, "xfa": LAYOUT_TOKENS, "pem": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
     bases = dss_bases(args.fixtures) if args.kind == "revocation" else []
     raw = [d for _, d in seeds]
     print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
@@ -676,6 +729,8 @@ def main():
                 label, data = rng.choice(seeds)
                 if args.kind == "script":
                     data = wrap_xdp(mutate_script(rng, data, raw))
+                elif args.kind == "xfa":
+                    data = wrap_xdp(mutate_layout(rng, data, raw))
                 else:
                     if args.kind == "jbig2" and rng.randrange(3) == 0:
                         data = jbig2_flip(rng, data)
