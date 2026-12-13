@@ -389,8 +389,8 @@ fn atobDecodes(text: []const u8) bool {
 fn imageType(b: []const u8) ?[]const u8 {
     const sigs = [_]struct { []const u8, []const u8 }{
         .{ "\x89PNG\r\n\x1a\n", "image/png" }, .{ "\xff\xd8\xff", "image/jpeg" },
-        .{ "GIF87a", "image/gif" },             .{ "GIF89a", "image/gif" },
-        .{ "BM", "image/bmp" },                 .{ "II*\x00", "image/tiff" },
+        .{ "GIF87a", "image/gif" },            .{ "GIF89a", "image/gif" },
+        .{ "BM", "image/bmp" },                .{ "II*\x00", "image/tiff" },
         .{ "MM\x00*", "image/tiff" },
     };
     for (sigs) |sg| if (std.mem.startsWith(u8, b, sg[0])) return sg[1];
