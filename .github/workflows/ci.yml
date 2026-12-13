@@ -37,10 +37,10 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
-      - name: Unit tests
-        run: zig build test --summary all
-      - name: Build
-        run: zig build -Doptimize=ReleaseSafe
+      # One run compiles the Debug unit tests and the ReleaseSafe program at
+      # the same time, then runs the tests.
+      - name: Unit tests and build
+        run: zig build test install -Doptimize=ReleaseSafe -Dtest-optimize=Debug --summary all
       - name: Smoke tests
         shell: bash
         run: bash scripts/smoke.sh
