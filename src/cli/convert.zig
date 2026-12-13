@@ -1,12 +1,12 @@
 //! CLI: image -> PDF conversion, ImageMagick `convert` compatible.
 //!
 //! Friendly form:
-//!   pdftools convert a.png b.jpg -o out.pdf [--page a4|letter|WxH[pt|in|mm|cm]]
+//!   pdftools convert a.png b.jpg scan.tif -o out.pdf [--page a4|letter|WxH[pt|in|mm|cm]]
 //!                    [--margin L] [--dpi N] [--alpha-off] [--background COLOR] [--shrink-only]
 //!
 //! ImageMagick form (also accepted by plain `pdftools`):
 //!   pdftools convert [options] input... output
-//!   inputs: file, `-` (stdin), `png:-`, `jpg:file`, `file[0]`
+//!   inputs: file (PNG, JPEG, GIF, BMP, TIFF), `-` (stdin), `png:-`, `jpg:file`, `file[0]`
 //!   output: `file.pdf`, `pdf:file`, `pdf:-` / `-` (stdout)
 //!   options: -alpha off|remove|on|set|..., -background COLOR, -flatten,
 //!            -density N[xM], -units PixelsPerInch|PixelsPerCentimeter,
@@ -23,8 +23,9 @@ pub const usage =
     \\                        [--dpi N] [--alpha-off] [--background COLOR] [--shrink-only]
     \\       pdftools convert [ImageMagick options] <image...|-> <out.pdf|pdf:->
     \\
-    \\Images: PNG (all types) and JPEG. Without --page each page is the size of
-    \\its image at the image resolution (72 dpi when the file has none).
+    \\Images: PNG (all types), JPEG, GIF (the first frame), BMP and TIFF (the first
+    \\image). Without --page each page is the size of its image at the image
+    \\resolution (72 dpi when the file has none).
     \\ImageMagick options understood: -alpha off|remove|on, -background C, -flatten,
     \\-density N, -units, -page Letter|A4|WxH[+X+Y]. Other options are ignored.
     \\
@@ -243,7 +244,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
         if (bytes.len == 0) return ctx.fail("convert: '{s}': empty input", .{spec});
         const bg: ?[3]u8 = if (s.composite and !s.alpha_off) s.background else null;
         const img = image.embedImage(doc, bytes, .{ .alpha_off = s.alpha_off, .background = bg }) catch |err| switch (err) {
-            error.UnsupportedImageFormat => return ctx.fail("convert: '{s}': unsupported image format (PNG and JPEG are supported)", .{spec}),
+            error.UnsupportedImageFormat => return ctx.fail("convert: '{s}': unsupported image format (PNG, JPEG, GIF, BMP and TIFF are supported)", .{spec}),
             error.InvalidImage => return ctx.fail("convert: '{s}': corrupt or invalid image", .{spec}),
             error.ImageTooLarge => return ctx.fail("convert: '{s}': image too large", .{spec}),
             else => return err,

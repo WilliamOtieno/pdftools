@@ -203,8 +203,9 @@ pdftools --nup 2x1 --landscape slides.pdf 1-8 --outfile handout.pdf</pre>
 
         <h3 id="compat-convert">convert syntax</h3>
 <pre>pdftools [ImageMagick options] &lt;image…|-&gt; &lt;out.pdf|pdf:file|pdf:-&gt;</pre>
-        <p>Inputs are PNG (all colour types) and JPEG files, <code>-</code> or <code>png:-</code> for standard
-          input, <code>jpg:file</code>, and <code>file[0]</code>. Understood options: <code>-alpha</code>
+        <p>Inputs are PNG (all colour types), JPEG, GIF (the first frame), BMP and TIFF (the first image)
+          files, <code>-</code> or <code>png:-</code> for standard input, <code>jpg:file</code>, and
+          <code>file[0]</code>. Understood options: <code>-alpha</code>
           (<code>off</code>, <code>remove</code>, <code>on</code>, …), <code>-background COLOR</code>,
           <code>-flatten</code>, <code>-density N[xM]</code>, <code>-units</code> and
           <code>-page Letter|A4|WxH[+X+Y]</code>; other options are ignored with a warning. Each page has the
@@ -623,8 +624,8 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           places it: x, y, width and height from the bottom-left corner of the page's unrotated MediaBox, in
           points or with a unit (<code>'2cm 2cm 6cm 2cm'</code>), on page <code>--page</code> (default 1). A
           visible field shows "Digitally signed by", the signer's name (<code>--name</code>, by default the
-          certificate's common name), the date, the reason and the location, or the <code>--image</code> (PNG or
-          JPEG) scaled to fit.</p>
+          certificate's common name), the date, the reason and the location, or the <code>--image</code> (PNG,
+          JPEG, GIF, BMP or TIFF) scaled to fit.</p>
         <p><code>--cert</code> holds the signer's certificate, optionally followed by its chain (PEM or DER);
           <code>--chain</code> adds certificates, typically intermediates, so that verifiers can build the
           chain. <code>--key</code> is an unencrypted PEM private key: RSA of 2048 to 4096 bits (PKCS#1 or
