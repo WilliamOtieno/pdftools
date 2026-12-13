@@ -762,11 +762,19 @@ const Runner = struct {
             r.dropped_notes += 1;
             return;
         }
-        // Not from the run's arena: it may be what ran out.
-        const text = try cleanText(r.a, try std.fmt.allocPrint(r.a, fmt, args));
+        // Formatted on the stack, no further than a note keeps (a script
+        // may give a megabyte on every call), and kept only when new. Not
+        // from the run's arena: it may be what ran out.
+        var buf: [max_clean]u8 = undefined;
+        const text = noteText(&buf, fmt, args);
         const gop = try r.noted.getOrPut(r.a, text);
         if (gop.found_existing) return;
-        try r.notes.append(r.a, .{ .level = level, .text = text });
+        const kept = r.a.dupe(u8, text) catch |e| {
+            _ = r.noted.remove(text);
+            return e;
+        };
+        gop.key_ptr.* = kept;
+        try r.notes.append(r.a, .{ .level = level, .text = kept });
     }
 
     // Values
@@ -961,7 +969,8 @@ const Runner = struct {
                 error.ScriptError => r.d.message,
                 else => sandbox.describe(e),
             };
-            try r.scriptError(n, event, try r.a.dupe(u8, msg), r.d.line);
+            // No more of the message than a note keeps.
+            try r.scriptError(n, event, msg[0..@min(msg.len, max_note + 8)], r.d.line);
             return null;
         };
         // The run's arena may be full by now; what follows allocates
@@ -2696,7 +2705,8 @@ const Runner = struct {
         if (eql(name, "getElement")) {
             const el = try argText(a, args, 0);
             if (el.len == 0 or el.len > 64) return .null;
-            return .{ .ref = try r.propRef(n, try r.a.dupe(u8, el)) };
+            // With the property's object, in the run's memory.
+            return .{ .ref = try r.propRef(n, try r.tmp.dupe(u8, el)) };
         }
         if (eql(name, "clearErrorList")) return .undefined;
         if (eql(name, "execCalculate")) {
@@ -3274,25 +3284,49 @@ const max_note = 400;
 /// surrogates from JavaScript strings), without control characters, cut
 /// at max_note bytes.
 fn cleanText(a: Allocator, s: []const u8) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
+    var buf: [max_clean]u8 = undefined;
+    return a.dupe(u8, cleanInto(&buf, s));
+}
+
+/// cleanText's longest: max_note, a character more, and "...".
+const max_clean = max_note + 4 + 3;
+
+fn cleanInto(buf: *[max_clean]u8, s: []const u8) []const u8 {
+    var n: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
-        if (out.items.len >= max_note) {
-            try out.appendSlice(a, "...");
+        if (n >= max_note) {
+            @memcpy(buf[n..][0..3], "...");
+            n += 3;
             break;
         }
-        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
-        if (n == 0 or i + n > s.len or !std.unicode.utf8ValidateSlice(s[i .. i + n])) {
-            try out.appendSlice(a, "\u{fffd}");
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
+        if (len == 0 or i + len > s.len or !std.unicode.utf8ValidateSlice(s[i .. i + len])) {
+            @memcpy(buf[n..][0..3], "\u{fffd}");
+            n += 3;
             i += 1;
             continue;
         }
-        if (n == 1 and (s[i] < 0x20 or s[i] == 0x7f)) {
-            try out.append(a, ' ');
-        } else try out.appendSlice(a, s[i .. i + n]);
-        i += n;
+        if (len == 1 and (s[i] < 0x20 or s[i] == 0x7f)) {
+            buf[n] = ' ';
+            n += 1;
+        } else {
+            @memcpy(buf[n..][0..len], s[i..][0..len]);
+            n += len;
+        }
+        i += len;
     }
-    return out.items;
+    return buf[0..n];
+}
+
+/// A note's text (cleanText's), formatted no further than a note keeps.
+fn noteText(buf: *[max_clean]u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    // cleanInto writes a byte at least for each it reads, and stops at
+    // max_note: what it reads past that does not change what it gives.
+    var raw: [max_note + 8]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&raw);
+    w.print(fmt, args) catch {};
+    return cleanInto(buf, w.buffered());
 }
 
 /// A data group: an element with elements in it, or one made for a
@@ -3686,6 +3720,28 @@ test "script errors, refused functions and budgets become notes" {
         if (std.mem.indexOf(u8, note.text, "Spin[0]") != null) n += 1;
     }
     try testing.expectEqual(@as(usize, 1), n);
+}
+
+test "long messages and errors, over and over, make one short note each" {
+    var t = try fillTest(
+        \\<subform name="form1">
+        \\ <field name="Msg"><calculate><script contentType="application/x-javascript">
+        \\  var s = "x".repeat(1048000); for (var i = 0; i &lt; 60; i++) xfa.host.messageBox(s); "shown"</script></calculate></field>
+        \\ <field name="Err"><calculate><script contentType="application/x-javascript">throw "e".repeat(1048000)</script></calculate></field>
+        \\ <field name="Get"><calculate><script contentType="application/x-javascript">
+        \\  for (var i = 0; i &lt; 10000; i++) this.getElement("font"); "got"</script></calculate></field>
+        \\</subform>
+    , &.{}, .{});
+    defer t.deinit();
+    try expectValue(&t, "Msg", "shown");
+    try expectValue(&t, "Get", "got");
+    var shown: usize = 0;
+    for (t.res.notes) |note| {
+        try testing.expect(note.text.len <= max_clean);
+        if (std.mem.indexOf(u8, note.text, "message: xxxx") != null) shown += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), shown);
+    try testing.expect(t.hasNote("script error in form1[0].Err[0] (calculate, line 1): uncaught exception: eeee"));
 }
 
 test "calculations that never settle" {

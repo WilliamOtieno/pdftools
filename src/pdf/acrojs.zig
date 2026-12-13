@@ -276,6 +276,8 @@ const max_set_bytes = 16 << 20;
 const set_overhead = 256;
 /// Longest script chain followed (/Next actions).
 const max_actions = 32;
+/// Most scripts this.addScript adds in one request.
+const max_added_scripts = 1000;
 /// Timers: most set at once, the shortest interval, most firings in a
 /// session, longest script.
 pub const max_timers = 16;
@@ -546,6 +548,10 @@ const Shown = struct {
 const shown_kept = 4;
 const max_shown_fields = 4096;
 const max_shown_text = 1024;
+/// Most bytes the texts kept take in all (counted in Session.memory).
+const max_shown_bytes = 4 << 20;
+/// What a kept text costs besides its bytes.
+const shown_overhead = 64;
 
 /// The JavaScript context of a document, and what outlives one request:
 /// the editor keeps one for each open document.
@@ -581,6 +587,7 @@ pub const Session = struct {
     /// The text format scripts show for fields (the editor shows it in a
     /// field that does not have the focus), by field name.
     shown: std.StringHashMapUnmanaged(Shown) = .empty,
+    shown_bytes: usize = 0,
     /// The context's state as the last run left it (or a restore): what
     /// a context made again gets back, what a dropped run's changes go
     /// back to, and what undo keeps with a revision (current).
@@ -616,7 +623,7 @@ pub const Session = struct {
 
     /// Memory the context takes (0 without one).
     pub fn memory(s: *const Session) usize {
-        return if (s.ctx != null) s.ctx_limit.used else 0;
+        return (if (s.ctx != null) s.ctx_limit.used else 0) + s.shown_bytes;
     }
 
     /// Drop the context to save memory (for other documents' scripts): it
@@ -715,6 +722,8 @@ pub const Session = struct {
     fn setShown(s: *Session, name: []const u8, value: []const u8, text: []const u8) Allocator.Error!void {
         if (value.len > max_shown_text or text.len > max_shown_text) return;
         if (!s.shown.contains(name) and s.shown.count() >= max_shown_fields) return;
+        const cost = value.len + text.len + name.len + shown_overhead;
+        if (s.shown_bytes + cost > max_shown_bytes) return;
         const gpa = s.gpa;
         const v = try gpa.dupe(u8, value);
         errdefer gpa.free(v);
@@ -737,9 +746,11 @@ pub const Session = struct {
         };
         if (at == e.len and e.len == shown_kept) at = shown_kept - 1;
         if (at < e.len) {
+            s.shown_bytes -|= e.items[at].value.len + e.items[at].text.len + name.len + shown_overhead;
             gpa.free(e.items[at].value);
             gpa.free(e.items[at].text);
         } else e.len += 1;
+        s.shown_bytes += cost;
         var k = at;
         while (k > 0) : (k -= 1) e.items[k] = e.items[k - 1];
         e.items[0] = .{ .value = v, .text = t };
@@ -861,6 +872,15 @@ pub const Runner = struct {
     source: ?usize = null,
     set_bytes: usize = 0,
     groups: std.StringHashMapUnmanaged(*Group) = .empty,
+    /// The names of the parent fields (each prefix of a field's name
+    /// before a dot), made when a name is first not found: a look-up of a
+    /// name no field has is then no scan of the fields.
+    parents: ?std.StringHashMapUnmanaged(void) = null,
+    /// The text of `where` (whereText: notes ask for it on every call).
+    where_text: ?struct { w: Where, text: []const u8 } = null,
+    /// The scripts this.addScript added (the name tree is written once
+    /// the scripts are done: writeScripts).
+    added_scripts: std.ArrayHashMapUnmanaged([]const u8, Object, std.array_hash_map.StringContext, true) = .empty,
     /// The document's scripts run again in a new context: what they
     /// change, say and ask is dropped.
     quiet: bool = false,
@@ -894,14 +914,30 @@ pub const Runner = struct {
             r.dropped += 1;
             return;
         }
-        const text = try cleanText(r.a, try std.fmt.allocPrint(r.a, fmt, args));
+        // Kept only when new: a script may say the same (or a megabyte)
+        // on every call.
+        var buf: [max_clean]u8 = undefined;
+        const text = noteText(&buf, fmt, args);
         const gop = try r.noted.getOrPut(r.a, text);
         if (gop.found_existing) return;
-        try r.notes.append(r.a, .{ .level = level, .text = text });
+        const kept = r.a.dupe(u8, text) catch |e| {
+            _ = r.noted.remove(text);
+            return e;
+        };
+        gop.key_ptr.* = kept;
+        try r.notes.append(r.a, .{ .level = level, .text = kept });
     }
 
-    /// "Total (calculate)", "document script 'init'".
+    /// "Total (calculate)", "document script 'init'" (the last one asked
+    /// for kept).
     fn whereText(r: *Runner, w: Where) ![]const u8 {
+        if (r.where_text) |c| if (std.meta.eql(c.w, w)) return c.text;
+        const text = try r.whereTextOf(w);
+        r.where_text = .{ .w = w, .text = text };
+        return text;
+    }
+
+    fn whereTextOf(r: *Runner, w: Where) ![]const u8 {
         return switch (w) {
             .library => "the AcroForm script library",
             .doc => |name| try std.fmt.allocPrint(r.a, "document script '{s}'", .{name}),
@@ -1281,7 +1317,10 @@ pub const Runner = struct {
         return typed(fi.kind, try r.valueText(a, i));
     }
 
-    /// Text for a value a script gives, from `a`.
+    /// Text for a value a script gives, from `a`. An array's items
+    /// joined are no longer than a script's string may be (a script error
+    /// when they would be): an array of a megabyte string repeated would
+    /// be far longer.
     fn textOf(r: *Runner, a: Allocator, v: HValue, depth: usize) Error![]const u8 {
         return switch (v) {
             .undefined, .null => "",
@@ -1289,18 +1328,32 @@ pub const Runner = struct {
             .number => |x| try js.numberToString(a, x),
             .string => |s| s,
             .array => |items| blk: {
-                if (depth > 8) break :blk "";
                 var out: std.ArrayList(u8) = .empty;
-                for (items, 0..) |x, n| {
-                    if (n > 0) try out.append(a, ',');
-                    try out.appendSlice(a, try r.textOf(a, x, depth + 1));
-                }
+                try r.joinText(a, items, depth, &out);
                 break :blk out.items;
             },
             .ref => |ref| if (r.fieldOf(ref)) |i| try r.valueText(a, i) else "[object Object]",
             .object => "[object Object]",
             .list, .method, .script => "",
         };
+    }
+
+    fn joinText(r: *Runner, a: Allocator, items: []const HValue, depth: usize, out: *std.ArrayList(u8)) Error!void {
+        if (depth > 8) return;
+        const max = r.budget.limits.max_string;
+        for (items, 0..) |x, n| {
+            if (n > 0) {
+                if (out.items.len >= max) return r.fail("a value's text grew too long");
+                try out.append(a, ',');
+            }
+            if (x == .array) {
+                try r.joinText(a, x.array, depth + 1, out);
+                continue;
+            }
+            const t = try r.textOf(a, x, depth + 1);
+            if (t.len > max - out.items.len) return r.fail("a value's text grew too long");
+            try out.appendSlice(a, t);
+        }
     }
 
     /// Set a value from a script (drawn when the scripts are done).
@@ -1313,13 +1366,19 @@ pub const Runner = struct {
         var fv: forms.FieldValue = .{ .name = r.form.name(i), .value = "" };
         if (v == .array and fi.kind == .list) {
             const items = v.array;
-            const vals = try r.a.alloc([]const u8, items.len);
+            // Each item is looked for among the options.
+            const opts = (try r.form.options(a, i)).len;
+            try r.budget.step(items.len * (opts / 64 + 1));
+            // Counted before they are kept.
+            const texts = try a.alloc([]const u8, items.len);
             var len: usize = 0;
-            for (items, vals) |x, *o| {
-                o.* = try r.a.dupe(u8, try r.textOf(a, x, 0));
+            for (items, texts) |x, *o| {
+                o.* = try r.textOf(a, x, 0);
                 len += o.len;
             }
-            if (!try r.mutate(len + vals.len * 32)) return;
+            if (!try r.mutate(len + texts.len * 32)) return;
+            const vals = try r.a.alloc([]const u8, texts.len);
+            for (texts, vals) |t, *o| o.* = try r.a.dupe(u8, t);
             fv.values = vals;
             if (vals.len > 0) fv.value = vals[0];
         } else {
@@ -1813,6 +1872,7 @@ pub const Runner = struct {
     /// are set (or the event's scripts ran); the notes and what the
     /// client is to do.
     pub fn finish(r: *Runner) !Result {
+        try r.writeScripts();
         var any = r.calc_requested;
         for (r.fields) |fi| any = any or fi.given or fi.by_script;
         if (any and (r.sess.calc_enabled or r.calc_requested)) try r.calculate();
@@ -1974,6 +2034,7 @@ pub const Runner = struct {
     fn group(r: *Runner, name: []const u8) !?*Group {
         if (name.len == 0) return null;
         if (r.groups.get(name)) |g| return g;
+        if (!(try r.parentNames()).contains(name)) return null;
         var members: std.ArrayList(usize) = .empty;
         for (0..r.form.count()) |i| {
             const n = r.form.name(i);
@@ -1987,6 +2048,21 @@ pub const Runner = struct {
         g.* = .{ .name = key, .members = members.items };
         try r.groups.put(r.a, key, g);
         return g;
+    }
+
+    /// The names of the parent fields: the prefixes of the fields' names
+    /// before a dot.
+    fn parentNames(r: *Runner) !*const std.StringHashMapUnmanaged(void) {
+        if (r.parents == null) {
+            var set: std.StringHashMapUnmanaged(void) = .empty;
+            for (0..r.form.count()) |i| {
+                const n = r.form.name(i);
+                var at: usize = 0;
+                while (std.mem.indexOfScalarPos(u8, n, at, '.')) |dot| : (at = dot + 1) try set.put(r.a, n[0..dot], {});
+            }
+            r.parents = set;
+        }
+        return &r.parents.?;
     }
 
     /// The runner of the request in progress (the host's context is the
@@ -2065,7 +2141,7 @@ pub const Runner = struct {
                     ref_doc => r.docSet(name, v),
                     ref_field, ref_widget => r.fieldSet(a, o, name, v),
                     ref_group => r.groupSet(a, o, name, v),
-                    ref_event => r.eventSet(name, v),
+                    ref_event => r.eventSet(a, name, v),
                     ref_info => r.infoSet(a, name, v),
                     else => return false,
                 };
@@ -2291,6 +2367,8 @@ pub const Runner = struct {
                 }
             },
         }
+        // A step for each field put back.
+        try r.budget.step(targets.items.len);
         try r.resetFields(a, targets.items);
     }
 
@@ -2298,7 +2376,7 @@ pub const Runner = struct {
     fn resetFields(r: *Runner, a: Allocator, targets: []const usize) !void {
         for (targets) |i| {
             const fi = &r.fields[i];
-            const defaults = try r.form.defaults(r.a, i);
+            const defaults = try r.form.defaults(a, i);
             var fv: forms.FieldValue = .{ .name = r.form.name(i), .value = if (defaults.len > 0) defaults[0] else "" };
             switch (fi.kind) {
                 .pushbutton, .signature, .unknown => continue,
@@ -2334,26 +2412,48 @@ pub const Runner = struct {
 
     /// this.addScript: a document-level script written into /Names
     /// /JavaScript (it runs when the document is next opened).
+    /// (Kept in the runner, and written once the scripts are done:
+    /// writeScripts.)
     fn addScript(r: *Runner, name: []const u8, script: []const u8) !void {
-        if (!try r.mutate(script.len + name.len)) return;
         const doc = r.doc;
         const da = doc.allocator();
-        const cat = doc.catalog() catch return r.fail("the document has no catalog");
+        _ = doc.catalog() catch return r.fail("the document has no catalog");
+        const key = try textstr.fromUtf8(r.a, name);
+        if (r.added_scripts.count() >= max_added_scripts and !r.added_scripts.contains(key))
+            return r.fail("this.addScript: too many scripts added");
+        if (!try r.mutate(script.len + name.len)) return;
+        const gop = try r.added_scripts.getOrPut(r.a, key);
+        if (!gop.found_existing) gop.key_ptr.* = try da.dupe(u8, key);
+        gop.value_ptr.* = try r.jsAction(script);
+    }
+
+    /// The scripts this.addScript added, into the name tree: one for a
+    /// name already there replaces it.
+    fn writeScripts(r: *Runner) !void {
+        if (r.added_scripts.count() == 0) return;
+        defer r.added_scripts.clearRetainingCapacity();
+        const doc = r.doc;
+        const da = doc.allocator();
+        const cat = doc.catalog() catch return;
         const names = try ensureDict(doc, cat, "Names");
         var entries: std.ArrayList(nametree.NameEntry) = .empty;
         if (doc.getDict(names, "JavaScript") catch null) |tree| {
             const old = nametree.flattenNames(doc, r.a, tree) catch &.{};
             try entries.appendSlice(r.a, old);
         }
-        const key = try textstr.fromUtf8(da, name);
-        const action = try r.jsAction(script);
-        var replaced = false;
-        for (entries.items) |*e| if (std.mem.eql(u8, e.key, key)) {
-            e.value = action;
-            replaced = true;
+        var replaced = try r.a.alloc(bool, r.added_scripts.count());
+        @memset(replaced, false);
+        for (entries.items) |*e| if (r.added_scripts.getIndex(e.key)) |k| {
+            e.value = r.added_scripts.values()[k];
+            replaced[k] = true;
         };
-        if (!replaced) try entries.append(r.a, .{ .key = key, .value = action });
-        const tree = nametree.buildNames(doc, entries.items) catch return r.fail("cannot write the document's scripts");
+        for (r.added_scripts.keys(), r.added_scripts.values(), replaced) |key, action, done| {
+            if (!done) try entries.append(r.a, .{ .key = key, .value = action });
+        }
+        const tree = nametree.buildNames(doc, entries.items) catch {
+            try r.note(.warning, "the scripts this.addScript added could not be written", .{});
+            return;
+        };
         try names.put(da, "JavaScript", .{ .dict = tree });
     }
 
@@ -2418,9 +2518,12 @@ pub const Runner = struct {
         return null;
     }
 
-    fn eventSet(r: *Runner, name: []const u8, v: HValue) Error!bool {
+    fn eventSet(r: *Runner, a: Allocator, name: []const u8, v: HValue) Error!bool {
         const ev = &r.ev;
         if (eql(name, "value")) {
+            // Its text is taken once the script is done: too long an
+            // array's is an error now.
+            if (v == .array) _ = try r.textOf(a, v, 0);
             ev.value = v;
             return true;
         }
@@ -3822,25 +3925,50 @@ fn ensureDict(doc: *Document, d: *Dict, key: []const u8) !*Dict {
 /// surrogates from JavaScript strings), without control characters, cut
 /// at max_note bytes.
 fn cleanText(a: Allocator, s: []const u8) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
+    var buf: [max_clean]u8 = undefined;
+    return a.dupe(u8, cleanInto(&buf, s));
+}
+
+/// cleanText's longest: max_note, a character more, and "...".
+const max_clean = max_note + 4 + 3;
+
+fn cleanInto(buf: *[max_clean]u8, s: []const u8) []const u8 {
+    var n: usize = 0;
     var i: usize = 0;
     while (i < s.len) {
-        if (out.items.len >= max_note) {
-            try out.appendSlice(a, "...");
+        if (n >= max_note) {
+            @memcpy(buf[n..][0..3], "...");
+            n += 3;
             break;
         }
-        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
-        if (n == 0 or i + n > s.len or !std.unicode.utf8ValidateSlice(s[i .. i + n])) {
-            try out.appendSlice(a, "\u{fffd}");
+        const len = std.unicode.utf8ByteSequenceLength(s[i]) catch 0;
+        if (len == 0 or i + len > s.len or !std.unicode.utf8ValidateSlice(s[i .. i + len])) {
+            @memcpy(buf[n..][0..3], "\u{fffd}");
+            n += 3;
             i += 1;
             continue;
         }
-        if (n == 1 and (s[i] < 0x20 or s[i] == 0x7f)) {
-            try out.append(a, ' ');
-        } else try out.appendSlice(a, s[i .. i + n]);
-        i += n;
+        if (len == 1 and (s[i] < 0x20 or s[i] == 0x7f)) {
+            buf[n] = ' ';
+            n += 1;
+        } else {
+            @memcpy(buf[n..][0..len], s[i..][0..len]);
+            n += len;
+        }
+        i += len;
     }
-    return out.items;
+    return buf[0..n];
+}
+
+/// A note's text (cleanText's), formatted no further than a note keeps:
+/// the texts a script gives may be a megabyte long.
+fn noteText(buf: *[max_clean]u8, comptime fmt: []const u8, args: anytype) []const u8 {
+    // cleanInto writes a byte at least for each it reads, and stops at
+    // max_note: what it reads past that does not change what it gives.
+    var raw: [max_note + 8]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&raw);
+    w.print(fmt, args) catch {};
+    return cleanInto(buf, w.buffered());
 }
 
 // Tests
@@ -4137,6 +4265,84 @@ test "outside actions, alerts, runaway scripts and errors are notes" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "long texts, said or given over and over, take little memory" {
+    const gpa = testing.allocator;
+    const fields = [_]TestField{
+        .{ .name = "a" },
+        // Items of a megabyte each, as a value: too long.
+        .{ .name = "arr", .c = "var s = 'x'.repeat((1 << 20) - 100), a = []; for (var i = 0; i < 100; i++) a.push(s); event.value = a;" },
+        // The same alert and outside call, over and over: one note each, cut.
+        .{ .name = "alerts", .c = "var s = 'y'.repeat((1 << 20) - 100); for (var i = 0; i < 40; i++) { app.alert(s); this.submitForm(s); } event.value = 'done';" },
+        .{ .name = "short", .c = "event.value = [1, [2, 'three'], true].length + ':' + this.getField('nothing.like.it');" },
+        // Counted before it is copied: more than scripts may set.
+        .{ .name = "list", .ft = "/FT /Ch /Ff 2097152", .c = "var s = 'x'.repeat((1 << 20) - 100), a = []; for (var i = 0; i < 100; i++) a.push(s); event.target.value = a;" },
+    };
+    const bytes = try testPdf(gpa, &fields, null, &.{});
+    defer gpa.free(bytes);
+    const doc = try Document.open(gpa, bytes, .{});
+    defer doc.deinit();
+    const values = [_]forms.FieldValue{.{ .name = "a", .value = "1" }};
+    const rep = try forms.setValues(doc, gpa, &values, .{});
+    try testing.expect(testHasNote(rep.notes, "script error in arr (calculate, line 1): Error: a value's text grew too long"));
+    try testing.expect(testHasNote(rep.notes, "scripts stopped: the scripts changed the form too often"));
+    try testing.expectEqualStrings("done", try testValue(doc, "alerts"));
+    try testing.expectEqualStrings("3:null", try testValue(doc, "short"));
+    var alerts: usize = 0;
+    var outside: usize = 0;
+    for (rep.notes) |n| {
+        try testing.expect(n.text.len <= max_clean);
+        if (std.mem.indexOf(u8, n.text, "message: yyyy") != null) alerts += 1;
+        if (std.mem.indexOf(u8, n.text, "submitForm (yyyy") != null) outside += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), alerts);
+    try testing.expectEqual(@as(usize, 1), outside);
+}
+
+test "this.addScript: scripts written once the scripts are done, within a limit" {
+    const gpa = testing.allocator;
+    const fields = [_]TestField{.{ .name = "a" }};
+    // Each name again replaces its script; the tree is written once.
+    const bytes = try testPdf(gpa, &fields, "for (var i = 0; i < 3000; i++) this.addScript('n' + (i % 500), 'x = ' + i + ';'); this.addScript('init', 'y = 1;');", &.{});
+    defer gpa.free(bytes);
+    const doc = try Document.open(gpa, bytes, .{});
+    defer doc.deinit();
+    const values = [_]forms.FieldValue{.{ .name = "a", .value = "1" }};
+    _ = try forms.setValues(doc, gpa, &values, .{});
+    const tree = (try doc.getDict((try doc.getDict(try doc.catalog(), "Names")).?, "JavaScript")).?;
+    const entries = try nametree.flattenNames(doc, doc.allocator(), tree);
+    try testing.expectEqual(@as(usize, 501), entries.len);
+    for (entries) |e| {
+        const js_text = (try doc.getString((try doc.resolveDict(e.value)).?, "JS")).?;
+        if (eql(e.key, "n7")) try testing.expectEqualStrings("x = 2507;", js_text);
+        if (eql(e.key, "init")) try testing.expectEqualStrings("y = 1;", js_text);
+    }
+
+    const many = try testPdf(gpa, &fields, "for (var i = 0; i < 2000; i++) this.addScript('n' + i, 'x = 1;');", &.{});
+    defer gpa.free(many);
+    const doc2 = try Document.open(gpa, many, .{});
+    defer doc2.deinit();
+    const rep = try forms.setValues(doc2, gpa, &values, .{});
+    try testing.expect(testHasNote(rep.notes, "too many scripts added"));
+    const tree2 = (try doc2.getDict((try doc2.getDict(try doc2.catalog(), "Names")).?, "JavaScript")).?;
+    try testing.expectEqual(@as(usize, 1 + max_added_scripts), (try nametree.flattenNames(doc2, doc2.allocator(), tree2)).len);
+}
+
+test "the texts format scripts show count in the session's memory, within a limit" {
+    const s = try Session.create(testing.allocator, .{ .file_name = "x.pdf" });
+    defer s.destroy();
+    try s.setShown("f", "1", "$1.00");
+    const one = s.memory();
+    try testing.expect(one > 0);
+    try s.setShown("f", "1", "$1.00");
+    try testing.expectEqual(one, s.memory());
+    var name: [16]u8 = undefined;
+    const long: []const u8 = &(@as([max_shown_text]u8, @splat('9')));
+    for (0..max_shown_fields) |i| try s.setShown(try std.fmt.bufPrint(&name, "f{d}", .{i}), long, long);
+    try testing.expect(s.memory() <= max_shown_bytes);
+    try testing.expect(s.memory() > max_shown_bytes / 2);
+    try testing.expectEqualStrings("$1.00", s.displayText("f", "1").?);
 }
 
 test "field properties scripts change" {

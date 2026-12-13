@@ -56,13 +56,15 @@ pub const Coll = struct {
     /// The iterators not done yet, to move when the list is compacted.
     iters: std.ArrayList(*IterState) = .empty,
 
-    fn find(c: *const Coll, k: Value) ?u32 {
+    /// A string key is hashed and compared: its length counts.
+    fn find(c: *const Coll, it: *Interp, k: Value) Err!?u32 {
+        if (k == .string) try it.chargeBytes(2 * k.string.len);
         return c.index.get(normalize(k));
     }
 
     fn add(c: *Coll, it: *Interp, k0: Value, v: Value) Err!void {
         const k = normalize(k0);
-        if (c.index.get(k)) |i| {
+        if (try c.find(it, k)) |i| {
             c.entries.items[i].value = v;
             return;
         }
@@ -74,7 +76,7 @@ pub const Coll = struct {
     }
 
     fn remove(c: *Coll, it: *Interp, k: Value) Err!bool {
-        const i = c.find(k) orelse return false;
+        const i = (try c.find(it, k)) orelse return false;
         _ = c.index.remove(normalize(k));
         c.entries.items[i] = .{ .key = .undefined, .live = false };
         c.size -= 1;
@@ -104,11 +106,15 @@ pub const Coll = struct {
             st.i = live;
         }
         var w: usize = 0;
+        var bytes: usize = 0;
         for (c.entries.items) |e| if (e.live) {
             c.entries.items[w] = e;
             w += 1;
+            if (e.key == .string) bytes += e.key.string.len;
         };
         c.entries.items.len = w;
+        // The keys are hashed again.
+        try it.chargeBytes(bytes);
         c.index.clearRetainingCapacity();
         for (c.entries.items, 0..) |e, i| try c.index.put(it.a, e.key, @intCast(i));
     }
@@ -288,12 +294,12 @@ fn mapDelete(it: *Interp, c: *const Call) Err!Value {
 
 fn mapGet(it: *Interp, c: *const Call) Err!Value {
     const coll = try thisColl(it, c, .map, "Map.prototype.get");
-    const i = coll.find(c.arg(0)) orelse return .undefined;
+    const i = (try coll.find(it, c.arg(0))) orelse return .undefined;
     return coll.entries.items[i].value;
 }
 
 fn mapHas(it: *Interp, c: *const Call) Err!Value {
-    return Value.bool_((try thisColl(it, c, .map, "Map.prototype.has")).find(c.arg(0)) != null);
+    return Value.bool_((try (try thisColl(it, c, .map, "Map.prototype.has")).find(it, c.arg(0))) != null);
 }
 
 fn mapSet(it: *Interp, c: *const Call) Err!Value {
@@ -339,7 +345,7 @@ fn setDelete(it: *Interp, c: *const Call) Err!Value {
 }
 
 fn setHas(it: *Interp, c: *const Call) Err!Value {
-    return Value.bool_((try thisColl(it, c, .set, "Set.prototype.has")).find(c.arg(0)) != null);
+    return Value.bool_((try (try thisColl(it, c, .set, "Set.prototype.has")).find(it, c.arg(0))) != null);
 }
 
 fn setSize(it: *Interp, c: *const Call) Err!Value {
@@ -369,6 +375,8 @@ fn forEach(it: *Interp, c: *const Call, coll: *Coll) Err!Value {
     st.* = .{ .coll = coll, .kind = .entries, .set = coll.kind == .set };
     try coll.register(it, st);
     defer coll.unregister(st);
+    // The scan of the iterators that unregisters it.
+    try it.step(coll.iters.items.len / 64);
     while (st.i < coll.entries.items.len) {
         try it.step(1);
         const e = coll.entries.items[st.i];
@@ -390,14 +398,14 @@ fn weakmapDelete(it: *Interp, c: *const Call) Err!Value {
 fn weakmapGet(it: *Interp, c: *const Call) Err!Value {
     const coll = try thisColl(it, c, .weakmap, "WeakMap.prototype.get");
     if (c.arg(0) != .object) return .undefined;
-    const i = coll.find(c.arg(0)) orelse return .undefined;
+    const i = (try coll.find(it, c.arg(0))) orelse return .undefined;
     return coll.entries.items[i].value;
 }
 
 fn weakmapHas(it: *Interp, c: *const Call) Err!Value {
     const coll = try thisColl(it, c, .weakmap, "WeakMap.prototype.has");
     if (c.arg(0) != .object) return Value.bool_(false);
-    return Value.bool_(coll.find(c.arg(0)) != null);
+    return Value.bool_((try coll.find(it, c.arg(0))) != null);
 }
 
 fn weakmapSet(it: *Interp, c: *const Call) Err!Value {
@@ -423,7 +431,7 @@ fn weaksetDelete(it: *Interp, c: *const Call) Err!Value {
 fn weaksetHas(it: *Interp, c: *const Call) Err!Value {
     const coll = try thisColl(it, c, .weakset, "WeakSet.prototype.has");
     if (c.arg(0) != .object) return Value.bool_(false);
-    return Value.bool_(coll.find(c.arg(0)) != null);
+    return Value.bool_((try coll.find(it, c.arg(0))) != null);
 }
 
 // Iterators
@@ -460,6 +468,7 @@ fn iterNext(it: *Interp, c: *const Call, set: bool) Err!Value {
         };
         return b_array.iterResult(it, v, false);
     }
+    try it.step(coll.iters.items.len / 64);
     coll.unregister(st);
     st.coll = null;
     return b_array.iterResult(it, .undefined, true);

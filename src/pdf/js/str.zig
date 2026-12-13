@@ -284,7 +284,7 @@ pub fn trim(s: []const u8, front: bool, back: bool) []const u8 {
 pub fn indexOf(hay: []const u8, needle: []const u8, from: usize) ?usize {
     const start = offset(hay, from);
     if (start > hay.len) return null;
-    const at = std.mem.indexOfPos(u8, hay, start, needle) orelse return null;
+    const at = find(hay, needle, start) orelse return null;
     // A match starts on a sequence boundary: CESU-8 sequences are
     // self-synchronizing, and a needle starting with a continuation byte
     // cannot occur in canonical strings.
@@ -295,13 +295,251 @@ pub fn indexOf(hay: []const u8, needle: []const u8, from: usize) ?usize {
 /// The last match of `needle` starting at or before code unit `from`.
 pub fn lastIndexOf(hay: []const u8, needle: []const u8, from: usize) ?usize {
     const limit = offset(hay, from);
-    var end = @min(hay.len, limit + needle.len);
-    while (true) {
-        const at = std.mem.lastIndexOf(u8, hay[0..end], needle) orelse return null;
-        if (at <= limit) return length(hay[0..at]);
-        if (at == 0) return null;
-        end = at + needle.len - 1;
+    const end = @min(hay.len, limit + needle.len);
+    const at = findLast(hay[0..end], needle) orelse return null;
+    return length(hay[0..at]);
+}
+
+// Substring search. Scripts choose both the text and what they look for,
+// so the search must take linear time whatever they are:
+// std.mem.indexOf's Boyer-Moore-Horspool takes up to len(hay) times
+// len(needle) comparisons ("aaa...a" for "aa...ab"). Needles of up to
+// four bytes use it (at most four comparisons a byte); longer ones the
+// Two-Way algorithm (Crochemore and Perrin, as glibc and musl have it),
+// which makes fewer than 2·len(hay) + len(needle) comparisons and needs
+// no memory.
+
+/// Needles this short are searched for with std.mem (linear for them).
+const short_needle = 4;
+
+/// The byte index of the first `needle` in `hay` at or after byte
+/// `start` (null when none).
+pub fn find(hay: []const u8, needle: []const u8, start: usize) ?usize {
+    if (start > hay.len) return null;
+    if (needle.len <= short_needle) return std.mem.indexOfPos(u8, hay, start, needle);
+    var f: Finder = .init(needle);
+    return f.next(hay, start);
+}
+
+/// The byte index of the last `needle` in `hay` (null when none).
+pub fn findLast(hay: []const u8, needle: []const u8) ?usize {
+    if (needle.len > hay.len) return null;
+    if (needle.len <= short_needle) return std.mem.lastIndexOf(u8, hay, needle);
+    const at = TwoWay(true).search(hay, needle, TwoWay(true).factor(needle)) orelse return null;
+    // The match's place counted from the end.
+    return hay.len - needle.len - at;
+}
+
+/// A needle searched for in a text again and again (split, replace):
+/// factored once.
+pub const Finder = struct {
+    needle: []const u8,
+    split: Split,
+
+    pub fn init(needle: []const u8) Finder {
+        return .{ .needle = needle, .split = if (needle.len > short_needle) TwoWay(false).factor(needle) else .{ .suffix = 0, .period = 0, .periodic = false } };
     }
+
+    /// The byte index of the first match at or after byte `start`.
+    pub fn next(f: *const Finder, hay: []const u8, start: usize) ?usize {
+        if (start > hay.len) return null;
+        if (f.needle.len <= short_needle) return std.mem.indexOfPos(u8, hay, start, f.needle);
+        const at = TwoWay(false).search(hay[start..], f.needle, f.split) orelse return null;
+        return start + at;
+    }
+};
+
+/// A needle's critical factorization: the right half starts at `suffix`;
+/// `period` is the needle's period when it is `periodic` (the left half
+/// recurs in the right), else the shift after a mismatch in the left half.
+const Split = struct { suffix: usize, period: usize, periodic: bool };
+
+/// The Two-Way search, over the bytes as they are or (`rev`) backwards:
+/// the first match in the reversed texts is the last one.
+fn TwoWay(comptime rev: bool) type {
+    return struct {
+        inline fn at(s: []const u8, i: usize) u8 {
+            return if (rev) s[s.len - 1 - i] else s[i];
+        }
+
+        /// The maximal suffix of `n` for the order `less` (true: bytes in
+        /// ascending order, false: descending): where it starts (minus
+        /// one, wrapping) and its period.
+        fn maxSuffix(n: []const u8, comptime less: bool) struct { usize, usize } {
+            var ms: usize = std.math.maxInt(usize);
+            var j: usize = 0;
+            var k: usize = 1;
+            var p: usize = 1;
+            while (j + k < n.len) {
+                const a = at(n, j + k);
+                const b = at(n, ms +% k);
+                if (if (less) a < b else b < a) {
+                    // The suffix is smaller: the period is all of it so far.
+                    j += k;
+                    k = 1;
+                    p = j -% ms;
+                } else if (a == b) {
+                    // Through a repetition of the period.
+                    if (k != p) {
+                        k += 1;
+                    } else {
+                        j += p;
+                        k = 1;
+                    }
+                } else {
+                    // The suffix is larger: start again from here.
+                    ms = j;
+                    j += 1;
+                    k = 1;
+                    p = 1;
+                }
+            }
+            return .{ ms, p };
+        }
+
+        fn factor(n: []const u8) Split {
+            var suffix: usize = undefined;
+            var period: usize = undefined;
+            if (n.len < 3) {
+                suffix = n.len - 1;
+                period = 1;
+            } else {
+                const ms, const p = maxSuffix(n, true);
+                const ms_rev, const p_rev = maxSuffix(n, false);
+                // The shorter of the two suffixes.
+                if (ms_rev +% 1 < ms +% 1) {
+                    suffix = ms +% 1;
+                    period = p;
+                } else {
+                    suffix = ms_rev +% 1;
+                    period = p_rev;
+                }
+            }
+            // Periodic: the left half recurs `period` further on.
+            var periodic = period + suffix <= n.len;
+            if (periodic) for (0..suffix) |i| {
+                if (at(n, i) != at(n, i + period)) {
+                    periodic = false;
+                    break;
+                }
+            };
+            if (!periodic) period = @max(suffix, n.len - suffix) + 1;
+            return .{ .suffix = suffix, .period = period, .periodic = periodic };
+        }
+
+        /// The first match of `n` in `h` (indices of the texts as read).
+        fn search(h: []const u8, n: []const u8, sp: Split) ?usize {
+            const m = n.len;
+            if (m > h.len) return null;
+            const suffix = sp.suffix;
+            var j: usize = 0;
+            if (sp.periodic) {
+                // A mismatch in the left half moves by the period: what of
+                // the period matched (`memory`) is not compared again.
+                var memory: usize = 0;
+                while (j <= h.len - m) {
+                    var i = @max(suffix, memory);
+                    while (i < m and at(n, i) == at(h, i + j)) i += 1;
+                    if (i >= m) {
+                        i = suffix;
+                        while (i > memory and at(n, i - 1) == at(h, i - 1 + j)) i -= 1;
+                        if (i <= memory) return j;
+                        j += sp.period;
+                        memory = m - sp.period;
+                    } else {
+                        j += i - suffix + 1;
+                        memory = 0;
+                    }
+                }
+            } else {
+                while (j <= h.len - m) {
+                    var i = suffix;
+                    while (i < m and at(n, i) == at(h, i + j)) i += 1;
+                    if (i >= m) {
+                        i = suffix;
+                        while (i > 0 and at(n, i - 1) == at(h, i - 1 + j)) i -= 1;
+                        if (i == 0) return j;
+                        j += sp.period;
+                    } else j += i - suffix + 1;
+                }
+            }
+            return null;
+        }
+    };
+}
+
+test "substring search is linear and right" {
+    // Against the obvious search, for every needle and text of a small
+    // alphabet up to some length (the corner cases of the factorization).
+    const alphabet = "ab";
+    var hay_buf: [10]u8 = undefined;
+    var needle_buf: [7]u8 = undefined;
+    for (0..needle_buf.len + 1) |nl| {
+        const needles = std.math.pow(usize, alphabet.len, nl);
+        for (0..needles) |ni| {
+            var x = ni;
+            for (needle_buf[0..nl]) |*c| {
+                c.* = alphabet[x % alphabet.len];
+                x /= alphabet.len;
+            }
+            const needle = needle_buf[0..nl];
+            for ([_]usize{ 0, 3, 7, 10 }) |hl| {
+                const hays = std.math.pow(usize, alphabet.len, hl);
+                for (0..hays) |hi| {
+                    var y = hi;
+                    for (hay_buf[0..hl]) |*c| {
+                        c.* = alphabet[y % alphabet.len];
+                        y /= alphabet.len;
+                    }
+                    const hay = hay_buf[0..hl];
+                    for (0..hl + 2) |start| {
+                        try std.testing.expectEqual(std.mem.indexOfPosLinear(u8, hay, start, needle), find(hay, needle, start));
+                    }
+                    try std.testing.expectEqual(std.mem.lastIndexOfLinear(u8, hay, needle), findLast(hay, needle));
+                }
+            }
+        }
+    }
+    // Longer texts with three letters, pseudo-random.
+    var prng: std.Random.DefaultPrng = .init(7);
+    const r = prng.random();
+    var big: [300]u8 = undefined;
+    var nd: [40]u8 = undefined;
+    for (0..3000) |_| {
+        const hl = r.uintLessThan(usize, big.len);
+        const nl = r.uintLessThan(usize, nd.len) + 1;
+        for (big[0..hl]) |*c| c.* = "abc"[r.uintLessThan(usize, if (r.boolean()) 2 else 3)];
+        for (nd[0..nl]) |*c| c.* = "abc"[r.uintLessThan(usize, 2)];
+        // Often a piece of the text itself.
+        if (hl > nl and r.boolean()) {
+            const s = r.uintLessThan(usize, hl - nl);
+            @memcpy(nd[0..nl], big[s..][0..nl]);
+        }
+        const start = r.uintLessThan(usize, hl + 1);
+        try std.testing.expectEqual(std.mem.indexOfPosLinear(u8, big[0..hl], start, nd[0..nl]), find(big[0..hl], nd[0..nl], start));
+        try std.testing.expectEqual(std.mem.lastIndexOfLinear(u8, big[0..hl], nd[0..nl]), findLast(big[0..hl], nd[0..nl]));
+    }
+    // The case Boyer-Moore-Horspool takes quadratic time on: a 1 MiB text
+    // of one letter and half of it with another at the end, both ways.
+    const a = std.testing.allocator;
+    const hay = try a.alloc(u8, 1 << 20);
+    defer a.free(hay);
+    @memset(hay, 'a');
+    const needle = try a.alloc(u8, 1 << 19);
+    defer a.free(needle);
+    @memset(needle, 'a');
+    needle[needle.len - 1] = 'b';
+    try std.testing.expectEqual(@as(?usize, null), find(hay, needle, 0));
+    needle[needle.len - 1] = 'a';
+    needle[0] = 'b';
+    try std.testing.expectEqual(@as(?usize, null), findLast(hay, needle));
+    hay[hay.len - 1] = 'b';
+    @memset(needle, 'a');
+    needle[needle.len - 1] = 'b';
+    try std.testing.expectEqual(@as(?usize, hay.len - needle.len), find(hay, needle, 0));
+    const f: Finder = .init(needle);
+    try std.testing.expectEqual(@as(?usize, hay.len - needle.len), f.next(hay, 5));
+    try std.testing.expectEqual(@as(?usize, null), f.next(hay, hay.len - needle.len + 1));
 }
 
 test "canonical decomposition" {
