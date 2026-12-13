@@ -667,6 +667,7 @@ test "work in proportion to a string's length is counted" {
         "var s = ' '.repeat((1 << 20) - 16) + '1', n = 0; for (;;) { JSON.parse(s); Date.parse(s); if (++n > 5000) throw 'uncounted'; }",
         "var k = 'k'.repeat(1 << 20), m = new Map([[k, 1]]), o = {}, n = 0; o[k] = 1; for (;;) { m.has(k); o[k]; if (++n > 5000) throw 'uncounted'; }",
         "var o = {}; for (var i = 0; i < 100000; i++) o = Object.create(o); var n = 0; for (;;) { o.missing; if (++n > 5000) throw 'uncounted'; }",
+        "var a = '\\u00e9'.repeat(1 << 19), b = '\\u00fc'.repeat(1 << 19), n = 0; for (;;) { a.length + b.length; a[n] + b[n]; if (++n > 5000) throw 'uncounted'; }",
     };
     for (loops) |src| try t.expectError(error.StepLimit, "", src);
     // A name longer than any a form needs is refused.

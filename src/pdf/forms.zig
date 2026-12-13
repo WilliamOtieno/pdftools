@@ -2303,26 +2303,29 @@ const Setter = struct {
         var wanted: std.ArrayList([]const u8) = .empty;
         if (fv.values.len > 0) try wanted.appendSlice(a, fv.values) else try wanted.append(a, fv.value);
         if (kind == .combo or ff & ff_multi_select == 0) wanted.shrinkRetainingCapacity(@min(1, wanted.items.len));
-        // Accept display texts for options whose export value differs.
+        // Accept display texts for options whose export value differs. The
+        // first option with each export value and display text, looked up
+        // by hash: linear in the options and the values wanted.
+        var by_export: std.StringHashMapUnmanaged(usize) = .empty;
+        var by_display: std.StringHashMapUnmanaged(usize) = .empty;
+        for (opts, 0..) |o, i| {
+            const e = try by_export.getOrPut(a, o.export_value);
+            if (!e.found_existing) e.value_ptr.* = i;
+            const d = try by_display.getOrPut(a, o.display);
+            if (!d.found_existing) d.value_ptr.* = i;
+        }
+        var is_selected = try std.DynamicBitSetUnmanaged.initEmpty(a, opts.len);
         var selected: std.ArrayList(usize) = .empty;
         for (wanted.items) |*wv| {
-            var found: ?usize = null;
-            for (opts, 0..) |o, i| if (std.mem.eql(u8, o.export_value, wv.*)) {
+            var found = by_export.get(wv.*);
+            if (found == null) if (by_display.get(wv.*)) |i| {
                 found = i;
-                break;
+                wv.* = opts[i].export_value;
             };
-            if (found == null) for (opts, 0..) |o, i| if (std.mem.eql(u8, o.display, wv.*)) {
-                found = i;
-                wv.* = o.export_value;
-                break;
+            if (found) |i| if (!is_selected.isSet(i)) {
+                is_selected.set(i);
+                try selected.append(a, i);
             };
-            if (found) |i| {
-                var dup = false;
-                for (selected.items) |e| if (e == i) {
-                    dup = true;
-                };
-                if (!dup) try selected.append(a, i);
-            }
         }
         std.mem.sort(usize, selected.items, {}, std.sort.asc(usize));
         if (wanted.items.len == 1) {
@@ -3218,6 +3221,24 @@ test "dump, fill and flatten an in-memory form" {
     const re = try Document.open(gpa, bytes, .{});
     defer re.deinit();
     try std.testing.expectEqual(@as(usize, 1), try re.pageCount());
+}
+
+test "list boxes: values by export value, then display text, each option selected once" {
+    const gpa = std.testing.allocator;
+    const doc = try openFixture(gpa);
+    defer doc.deinit();
+    // langs: English, Swahili, and fr shown as French; multiple selection.
+    _ = try fillForm(doc, gpa,
+        \\{"langs": ["French", "Swahili", "fr", "English", "Swahili", "Klingon"]}
+    , .{});
+    var aw: Writer.Allocating = .init(gpa);
+    defer aw.deinit();
+    try dumpDataFields(doc, gpa, &aw.writer, true);
+    try std.testing.expect(std.mem.indexOf(u8, aw.written(), "FieldValue: fr\nFieldValue: Swahili\nFieldValue: English\nFieldValue: Klingon\n") != null);
+    // Selected: English, Swahili and fr, once each, in order.
+    const bytes = try @import("writer.zig").saveToBytes(doc, gpa, .{});
+    defer gpa.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "/I [0 1 2]") != null or std.mem.indexOf(u8, bytes, "/I[0 1 2]") != null);
 }
 
 test "flatten names appearances once each, past the names a page uses" {

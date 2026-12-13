@@ -955,7 +955,7 @@ pub const Interp = struct {
                 const s = o.data.prim.string;
                 switch (key) {
                     .idx => |i| if (try it.unitAt(s, i)) |u| return .{ .value = Value.str(try ustr.ofUnit(it.a, u)), .attrs = .{ .enumerable = true } },
-                    .str => |k| if (std.mem.eql(u8, k, "length")) return .{ .value = Value.num(@floatFromInt(it.unitLength(s))), .attrs = .{} },
+                    .str => |k| if (std.mem.eql(u8, k, "length")) return .{ .value = Value.num(@floatFromInt(try it.unitLength(s))), .attrs = .{} },
                 }
             },
             .arguments => if (key == .idx) {
@@ -1113,7 +1113,7 @@ pub const Interp = struct {
             .string => |s| {
                 switch (key) {
                     .idx => |i| if (try it.unitAt(s, i)) |u| return Value.str(try ustr.ofUnit(it.a, u)),
-                    .str => |k| if (std.mem.eql(u8, k, "length")) return Value.num(@floatFromInt(it.unitLength(s))),
+                    .str => |k| if (std.mem.eql(u8, k, "length")) return Value.num(@floatFromInt(try it.unitLength(s))),
                 }
                 return it.getWith(try it.intrinsic(.string_proto), key, base);
             },
@@ -1267,7 +1267,7 @@ pub const Interp = struct {
             .string => if (o.data == .prim) {
                 // Index and length properties never change (the checks
                 // allowed only what they already are).
-                if (key == .idx and key.idx < it.unitLength(o.data.prim.string)) return;
+                if (key == .idx and key.idx < try it.unitLength(o.data.prim.string)) return;
                 if (key.eqlStr("length")) return;
             },
             .host => {
@@ -1535,7 +1535,7 @@ pub const Interp = struct {
                 if (!only_enumerable) try strs.append(it.a, .{ .str = "length" });
             },
             .string => if (o.data == .prim) {
-                const n = it.unitLength(o.data.prim.string);
+                const n = try it.unitLength(o.data.prim.string);
                 try it.step(n / 16 + 1);
                 for (0..n) |i| try idx.append(it.a, @intCast(i));
                 if (!only_enumerable) try strs.append(it.a, .{ .str = "length" });
@@ -1767,9 +1767,11 @@ pub const Interp = struct {
 
     /// Facts about the last string indexed, so loops over a string stay
     /// linear.
-    fn unitInfo(it: *Interp, s: []const u8) *UnitCache {
+    fn unitInfo(it: *Interp, s: []const u8) Err!*UnitCache {
         const c = &it.unit_cache;
         if (c.ptr != @intFromPtr(s.ptr) or c.len != s.len) {
+            // Counted before it is kept: counting the units reads it all.
+            try it.step(s.len / 64);
             c.* = .{ .ptr = @intFromPtr(s.ptr), .len = s.len };
             var units: usize = 0;
             for (s) |b| {
@@ -1777,14 +1779,13 @@ pub const Interp = struct {
             }
             c.units = units;
             c.ascii = units == s.len;
-            it.budget.step(s.len / 256) catch {};
         }
         return c;
     }
 
-    pub fn unitLength(it: *Interp, s: []const u8) usize {
+    pub fn unitLength(it: *Interp, s: []const u8) Err!usize {
         if (s.len < 16) return if (ustr.isAscii(s)) s.len else ustr.length(s);
-        return it.unitInfo(s).units;
+        return (try it.unitInfo(s)).units;
     }
 
     /// The code unit at index `i`, null past the end.
@@ -1797,7 +1798,7 @@ pub const Interp = struct {
     /// The byte offset of unit `i` (null past the end).
     pub fn unitOffset(it: *Interp, s: []const u8, i: usize) Err!?usize {
         if (s.len < 16 and ustr.isAscii(s)) return if (i < s.len) i else null;
-        const c = it.unitInfo(s);
+        const c = try it.unitInfo(s);
         if (c.ascii) return if (i < s.len) i else null;
         if (i >= c.units) return null;
         var unit: usize = 0;
