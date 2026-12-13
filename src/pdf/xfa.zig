@@ -424,7 +424,7 @@ pub const DNode = struct {
     name: []const u8,
     el: ?*xml.Node = null,
     parent: ?*DNode = null,
-    /// Only ever appended to.
+    /// In document order: attribute values first, then elements.
     children: std.ArrayList(*DNode) = .empty,
     /// Distance from the xfa:data node.
     depth: usize = 0,
@@ -1278,7 +1278,7 @@ pub const Form = struct {
             if (cur.removed or cur.attr_owner != null) return error.InvalidXfa;
             try chain.append(f.a, cur);
             if (cur.is_data) break;
-            cur = cur.parent.?;
+            cur = cur.parent orelse return error.InvalidXfa;
         }
         // Nothing is written below a group taken out of the data.
         var up: ?*DNode = cur;
@@ -1479,6 +1479,247 @@ pub const Form = struct {
         f.changed = true;
     }
 
+    // The data DOM as scripts change it (xfa.datasets.createNode,
+    // nodes.append, insert and remove, loadXML).
+
+    /// A new data group or data value, in no parent yet (see moveData).
+    pub fn createData(f: *Form, group: bool, name: []const u8, ns: []const u8) Error!*DNode {
+        if (!validName(name)) return error.InvalidXfa;
+        const el = try xml.createElement(f.a, try f.a.dupe(u8, name));
+        if (ns.len > 0) {
+            el.ns = try f.a.dupe(u8, ns);
+            try el.setAttr(f.a, "xmlns", el.ns);
+        }
+        const d = try f.a.create(DNode);
+        d.* = .{ .name = el.localName(), .el = el, .removed = true, .group = group };
+        if (group) try f.new_groups.append(f.a, d);
+        return d;
+    }
+
+    /// Put `d` under data group `parent`, before its child `before` (at
+    /// the end when null), taking it from where it was.
+    pub fn moveData(f: *Form, d: *DNode, parent: *DNode, before: ?*DNode) Error!void {
+        if (d.is_data or d.attr_owner != null or parent.attr_owner != null) return error.InvalidXfa;
+        if (before) |b| if (b == d or b.parent != parent) return error.InvalidXfa;
+        // Not into itself.
+        var up: ?*DNode = parent;
+        var steps: usize = 0;
+        while (up) |u| : (up = u.parent) {
+            if (u == d) return error.InvalidXfa;
+            steps += 1;
+            if (steps > max_depth * 4) return error.TooComplex;
+        }
+        if (d.parent != null) try f.detachData(d);
+        const pel = try f.materialize(parent);
+        const el = d.el orelse blk: {
+            const e = try xml.createElement(f.a, d.name);
+            d.el = e;
+            break :blk e;
+        };
+        var ci = parent.children.items.len;
+        var xi = pel.children.items.len;
+        if (before) |b| {
+            ci = indexOfData(parent.children.items, b) orelse ci;
+            if (b.attr_owner != null) {
+                xi = 0;
+            } else {
+                const bel = try f.materialize(b);
+                xi = pel.indexOf(bel) orelse xi;
+            }
+        }
+        try pel.insertChild(f.a, xi, el);
+        try parent.children.insert(f.a, ci, d);
+        d.parent = parent;
+        d.removed = false;
+        try f.rescope(d, parent.depth + 1);
+        try f.reindex(parent, d.name);
+        f.found.clearRetainingCapacity();
+        f.changed = true;
+    }
+
+    /// Take `d` out of the data DOM; moveData can put it back. An
+    /// attribute value is removed from its element.
+    pub fn detachData(f: *Form, d: *DNode) Error!void {
+        if (d.is_data) return error.InvalidXfa;
+        const parent = d.parent orelse return;
+        if (indexOfData(parent.children.items, d)) |i| _ = parent.children.orderedRemove(i);
+        if (d.attr_owner) |owner| {
+            for (owner.attrs.items, 0..) |at, i| if (std.mem.eql(u8, at.name, d.attr_name)) {
+                _ = owner.attrs.orderedRemove(i);
+                owner.raw = null;
+                break;
+            };
+        } else if (d.el) |el| if (parent.el) |pel| pel.removeChild(el);
+        d.parent = null;
+        d.removed = true;
+        try f.reindex(parent, d.name);
+        f.found.clearRetainingCapacity();
+        f.changed = true;
+    }
+
+    /// Rename data node `d` (its element keeps its prefix).
+    pub fn renameData(f: *Form, d: *DNode, name: []const u8) Error!void {
+        if (d.is_data or d.attr_owner != null or !validName(name)) return error.InvalidXfa;
+        if (std.mem.eql(u8, d.name, name)) return;
+        const old = d.name;
+        const el = try f.materialize(d);
+        const pfx = el.prefix();
+        el.name = if (pfx.len > 0) try std.mem.concat(f.a, u8, &.{ pfx, ":", name }) else try f.a.dupe(u8, name);
+        el.raw = null;
+        d.name = el.localName();
+        if (d.parent) |p| {
+            try f.reindex(p, old);
+            try f.reindex(p, d.name);
+        }
+        f.found.clearRetainingCapacity();
+        f.changed = true;
+    }
+
+    /// Add the XML in `bytes` under data group `d` (loadXML): its root
+    /// element, or with `ignore_root` the root's children; `overwrite`
+    /// first takes out what `d` holds. Returns the nodes added.
+    pub fn loadXml(f: *Form, d: *DNode, bytes: []const u8, ignore_root: bool, overwrite: bool) Error!usize {
+        if (d.attr_owner != null or d.removed) return error.InvalidXfa;
+        if (bytes.len > max_load_xml) return error.TooComplex;
+        const parsed = xml.parse(f.a, bytes) catch |err| return mapXml(err);
+        const root = parsed.root() orelse return error.InvalidXfa;
+        const pel = try f.materialize(d);
+        if (overwrite) {
+            const old = try f.a.dupe(*DNode, d.children.items);
+            for (old) |c| if (c.attr_owner == null) try f.detachData(c);
+            var i = pel.children.items.len;
+            while (i > 0) {
+                i -= 1;
+                const c = pel.children.items[i];
+                if (c.kind != .element and c.kind != .pi) _ = pel.children.orderedRemove(i);
+            }
+        }
+        var tops: std.ArrayList(*xml.Node) = .empty;
+        if (ignore_root) {
+            for (root.children.items) |c| if (c.kind == .element) try tops.append(f.a, c);
+            // Text under the root is the group's value.
+            if (tops.items.len == 0) {
+                const text = try root.textContent(f.a);
+                if (text.len > 0) try pel.appendChild(f.a, try xml.createText(f.a, text));
+            }
+        } else try tops.append(f.a, root);
+        var names: std.ArrayList([]const u8) = .empty;
+        for (tops.items) |c| {
+            try f.spend(1);
+            c.parent = null;
+            try pel.appendChild(f.a, c);
+            const n = try f.a.create(DNode);
+            n.* = .{ .name = c.localName(), .el = c, .parent = d, .depth = d.depth + 1 };
+            try d.children.append(f.a, n);
+            for (c.attrs.items) |at| {
+                if (std.mem.indexOfScalar(u8, at.name, ':') != null or std.mem.eql(u8, at.name, "xmlns")) continue;
+                const v = try f.a.create(DNode);
+                v.* = .{ .name = at.name, .parent = n, .depth = n.depth + 1, .attr_owner = c, .attr_name = at.name };
+                try n.children.append(f.a, v);
+            }
+            try wrapChildren(f.a, n, c, n.depth);
+            try names.append(f.a, n.name);
+        }
+        for (names.items) |nm| try f.reindex(d, nm);
+        f.found.clearRetainingCapacity();
+        f.changed = true;
+        return tops.items.len;
+    }
+
+    /// A copy of `d` in no parent (with its descendants when `deep`).
+    pub fn cloneData(f: *Form, d: *DNode, deep: bool) Error!*DNode {
+        if (d.is_data or d.attr_owner != null) return error.InvalidXfa;
+        const src = d.el orelse return f.createData(d.group, d.name, "");
+        var budget: usize = 0;
+        const el = try cloneXml(f.a, src, deep, 0, &budget);
+        const n = try f.a.create(DNode);
+        n.* = .{ .name = el.localName(), .el = el, .removed = true, .group = d.group };
+        for (el.attrs.items) |at| {
+            if (std.mem.indexOfScalar(u8, at.name, ':') != null or std.mem.eql(u8, at.name, "xmlns")) continue;
+            const v = try f.a.create(DNode);
+            v.* = .{ .name = at.name, .parent = n, .depth = 1, .attr_owner = el, .attr_name = at.name };
+            try n.children.append(f.a, v);
+        }
+        if (deep) try wrapChildren(f.a, n, el, 0);
+        try f.spend(budget);
+        return n;
+    }
+
+    /// Set attribute `name` of data group or value `d` (setAttribute),
+    /// which data references can then reach.
+    pub fn setDataAttr(f: *Form, d: *DNode, name: []const u8, value: []const u8) Error!void {
+        if (d.attr_owner != null or !validName(name)) return error.InvalidXfa;
+        const el = try f.materialize(d);
+        const nm = try f.a.dupe(u8, name);
+        try el.setAttr(f.a, nm, try f.a.dupe(u8, value));
+        f.changed = true;
+        if (std.mem.indexOfScalar(u8, nm, ':') != null or std.mem.eql(u8, nm, "xmlns")) return;
+        // Its data value, after the other attributes' (once).
+        var at: usize = 0;
+        for (d.children.items) |c| {
+            if (c.attr_owner == null) break;
+            if (std.mem.eql(u8, c.attr_name, nm)) return;
+            at += 1;
+        }
+        const v = try f.a.create(DNode);
+        v.* = .{ .name = nm, .parent = d, .depth = d.depth + 1, .attr_owner = el, .attr_name = nm };
+        try d.children.insert(f.a, at, v);
+        try f.reindex(d, nm);
+    }
+
+    /// The XML of data node `d` (saveXML), indented with `pretty`.
+    pub fn saveXml(f: *Form, gpa: Allocator, d: *DNode, pretty: bool) Error![]u8 {
+        var aw: Writer.Allocating = .init(gpa);
+        errdefer aw.deinit();
+        const w = &aw.writer;
+        if (d.attr_owner) |owner| {
+            xml.escape(w, owner.attr(d.attr_name) orelse "", false) catch return error.OutOfMemory;
+            return aw.toOwnedSlice();
+        }
+        w.writeAll("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n") catch return error.OutOfMemory;
+        if (d.el) |el| {
+            if (pretty) writePretty(f.a, w, el, 0) catch return error.OutOfMemory else xml.writeNode(f.a, w, el) catch return error.OutOfMemory;
+        } else w.print("<{s}/>", .{d.name}) catch return error.OutOfMemory;
+        w.writeByte('\n') catch return error.OutOfMemory;
+        return aw.toOwnedSlice();
+    }
+
+    /// Set depths and forget namespace scopes below a moved node.
+    fn rescope(f: *Form, d: *DNode, depth: usize) Error!void {
+        var stack: std.ArrayList(struct { *DNode, usize }) = .empty;
+        try stack.append(f.a, .{ d, depth });
+        while (stack.pop()) |e| {
+            try f.spend(1);
+            const n, const dep = e;
+            n.depth = dep;
+            n.default_ns = null;
+            n.ds_known = false;
+            n.ds_prefix = null;
+            for (n.children.items) |c| try stack.append(f.a, .{ c, dep + 1 });
+        }
+    }
+
+    /// Index again the children of `parent` called `name`, after the data
+    /// DOM changed.
+    fn reindex(f: *Form, parent: *DNode, name: []const u8) Error!void {
+        if (!parent.indexed) return;
+        const gop = try f.names.getOrPut(f.a, .{ .parent = parent, .name = name });
+        if (!gop.found_existing) {
+            gop.value_ptr.* = try f.a.create(Named);
+            gop.value_ptr.*.* = .{};
+        }
+        const list = gop.value_ptr.*;
+        list.nodes.clearRetainingCapacity();
+        list.next_value = 0;
+        list.next_group = 0;
+        for (parent.children.items) |c| if (std.mem.eql(u8, c.name, name)) {
+            c.rank = list.nodes.items.len;
+            try list.nodes.append(f.a, c);
+        };
+        list.made = 0;
+        while (list.made < list.nodes.items.len and list.nodes.items[list.made].el != null) list.made += 1;
+    }
+
     /// Write the datasets packet back into the document.
     fn save(f: *Form) Error!void {
         if (!f.changed) return;
@@ -1518,6 +1759,74 @@ pub const Form = struct {
         return &.{};
     }
 };
+
+/// Largest XML text loadXML takes.
+pub const max_load_xml = 4 * 1024 * 1024;
+
+fn indexOfData(list: []const *DNode, d: *const DNode) ?usize {
+    for (list, 0..) |x, i| if (x == d) return i;
+    return null;
+}
+
+/// An XML name for a data node: no spaces or markup, at most 256 bytes.
+fn validName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 256) return false;
+    if (std.ascii.isDigit(name[0]) or name[0] == '-' or name[0] == '.') return false;
+    for (name) |c| switch (c) {
+        'a'...'z', 'A'...'Z', '0'...'9', '_', '-', '.', ':' => {},
+        else => if (c < 0x80) return false,
+    };
+    return true;
+}
+
+/// A copy of element `n` (its descendants too when `deep`), bounded by
+/// xml.max_depth; `budget` counts the nodes copied.
+fn cloneXml(a: Allocator, n: *const xml.Node, deep: bool, depth: usize, budget: *usize) Error!*xml.Node {
+    if (depth > xml.max_depth) return error.TooComplex;
+    budget.* += 1;
+    if (budget.* > max_work) return error.TooComplex;
+    const c = try a.create(xml.Node);
+    c.* = .{ .kind = n.kind, .name = n.name, .ns = n.ns, .text = n.text, .empty_tag = n.empty_tag };
+    try c.attrs.appendSlice(a, n.attrs.items);
+    // Without `deep`, an element keeps its text but not its elements.
+    for (n.children.items) |k| {
+        if (!deep and k.kind == .element) continue;
+        const kc = try cloneXml(a, k, deep, depth + 1, budget);
+        kc.parent = c;
+        try c.children.append(a, kc);
+    }
+    return c;
+}
+
+/// Write element `n` with each element child on a line of its own,
+/// indented; elements with text are written as they are.
+fn writePretty(a: Allocator, w: *Writer, n: *const xml.Node, depth: usize) !void {
+    var has_text = false;
+    var has_el = false;
+    for (n.children.items) |c| switch (c.kind) {
+        .element => has_el = true,
+        .text, .cdata => if (std.mem.trim(u8, c.text, " \t\r\n").len > 0) {
+            has_text = true;
+        },
+        else => {},
+    };
+    if (has_text or !has_el or depth > xml.max_depth) return xml.writeNode(a, w, n);
+    try w.writeByte('<');
+    try w.writeAll(n.name);
+    for (n.attrs.items) |at| {
+        try w.print(" {s}=\"", .{at.name});
+        try xml.escape(w, at.value, true);
+        try w.writeByte('"');
+    }
+    try w.writeAll(">\n");
+    for (n.children.items) |c| if (c.kind == .element) {
+        try w.splatByteAll(' ', (depth + 1) * 2);
+        try writePretty(a, w, c, depth + 1);
+        try w.writeByte('\n');
+    };
+    try w.splatByteAll(' ', depth * 2);
+    try w.print("</{s}>", .{n.name});
+}
 
 fn mapXml(err: xml.Error) Error {
     return switch (err) {
