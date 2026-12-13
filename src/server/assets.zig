@@ -33,6 +33,9 @@ const ui_files = [_]struct { []const u8, []const u8 }{
     .{ "js/docs.js", js },
     .{ "js/theme.js", js },
     .{ "js/theme-boot.js", js },
+    .{ "js/viewerevents.js", js },
+    .{ "js/xfaevents.js", js },
+    .{ "js/xfaview.js", js },
 };
 
 const pdfjs_files = [_]struct { []const u8, []const u8 }{
@@ -104,6 +107,7 @@ pub fn renderFonts() @import("pdf").render.StdFonts {
     @setEvalBranchQuota(100_000);
     const f = struct {
         fn get(comptime name: []const u8) []const u8 {
+            @setEvalBranchQuota(20_000);
             return (find("/pdfjs/standard_fonts/" ++ name) orelse return "").data;
         }
     }.get;

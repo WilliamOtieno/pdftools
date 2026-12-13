@@ -246,6 +246,8 @@ export class Panels {
       byName.get(a.widget.name).push(a);
     }
     const tools = this.app.tools;
+    // An XFA-only form has no fields on its pages: it is filled here.
+    if (!byName.size && info.xfa?.fields?.length) return this.renderXfaFields(info.xfa);
     const addFields = el('button', { class: `btn${byName.size ? '' : ' primary'}`, onclick: () => tools.setTool('prepare') }, icon('prepare'), 'Add fields');
     if (!byName.size) {
       this.body.append(el('div', { class: 'empty' }, 'This document has no form fields.'), el('div', { class: 'row-actions center' }, addFields));
@@ -285,6 +287,8 @@ export class Panels {
         control = w.multiline ? el('textarea', { rows: 2 }) : el('input', { type: 'text' });
         control.value = w.value || '';
         control.addEventListener('change', () => this.app.fillFields({ [name]: control.value }));
+      } else if (w.kind === 'button' && this.app.xfaClickable(name)) {
+        control = el('button', { type: 'button', class: 'btn', title: "Run the form's click script", onclick: () => this.app.xfaClick(name) }, 'Click');
       } else {
         control = el('span', { class: 'muted' }, w.kind);
       }
@@ -300,6 +304,78 @@ export class Panels {
       list.append(el('div', { class: `field-item${current ? ' selected' : ''}` }, head, control));
     }
     this.body.append(list);
+  }
+
+  /** The fields of an XFA-only form, by subform instance. A value sent
+   *  runs the field's enter, change and exit events; a button runs its
+   *  click event; then the form's calculations. Rows its scripts add or
+   *  remove show once the document comes back. */
+  renderXfaFields(xfa) {
+    const app = this.app;
+    const xv = app.xfaView;
+    const drawn = xfa.dynamic && xv?.enabled;
+    this.body.append(
+      el(
+        'p',
+        { class: 'muted' },
+        drawn
+          ? 'An XFA form: its pages are drawn from the form, and its fields can be filled there or here. Filling a field runs its scripts (change, exit); buttons run their click scripts.'
+          : "An XFA form: its pages are drawn by XFA viewers only, so its fields are filled here. Filling a field runs its scripts (change, exit); buttons run their click scripts.",
+      ),
+    );
+    if (xfa.dynamic && xv) {
+      this.body.append(
+        el('div', { class: 'row-actions' }, el('button', { type: 'button', class: 'btn', onclick: () => xv.setEnabled(!xv.enabled) }, xv.enabled ? 'Show the PDF pages' : 'Draw the form')),
+      );
+    }
+    this.body.append(el('h3', {}, `Fields (${xfa.fields.length + (xfa.more || 0)})`));
+    const list = el('div', { class: 'field-list' });
+    const short = (som) => som.replace(/\[0\]/g, '');
+    let group = null;
+    for (const f of xfa.fields) {
+      if (f.hidden) continue;
+      if (f.parent !== group) {
+        group = f.parent;
+        list.append(el('h4', { class: 'xfa-group' }, short(group)));
+      }
+      const send = (value) => app.fillFields({ [f.name]: value });
+      let control;
+      if (f.kind === 'button') {
+        if (!f.events.includes('click')) continue;
+        control = el('button', { type: 'button', class: 'btn', onclick: () => app.xfaClick(f.name) }, f.label || short(f.name).split('.').pop());
+      } else if (f.kind === 'checkbox') {
+        control = el('input', { type: 'checkbox' });
+        control.checked = f.value !== '' && f.value === f.states[0];
+        control.addEventListener('change', () => send(control.checked ? f.states[0] : 'Off'));
+      } else if (f.kind === 'radio' || f.kind === 'combo' || f.kind === 'list') {
+        const multi = f.kind === 'list' && f.multi_select;
+        control = el('select', multi ? { multiple: true, size: String(Math.min(6, Math.max(2, f.options.length))) } : {});
+        const opts = f.kind === 'radio' ? f.states.map((v, i) => ({ value: v, label: f.captions[i] || v })) : f.options.map((o) => ({ value: o.export_value, label: o.display }));
+        if (!multi) control.append(el('option', { value: f.kind === 'radio' ? 'Off' : '' }, '—'));
+        for (const o of opts) control.append(el('option', { value: o.value }, o.label));
+        if (multi) {
+          for (const o of control.options) o.selected = f.values.includes(o.value);
+          control.addEventListener('change', () => app.runOps([{ op: 'fill', values: [{ name: f.name, value: [...control.selectedOptions].map((o) => o.value) }] }]));
+        } else {
+          control.value = f.value || (f.kind === 'radio' ? 'Off' : '');
+          control.addEventListener('change', () => send(control.value));
+        }
+      } else if (f.kind === 'signature' || f.kind === 'image' || f.kind === 'barcode') {
+        control = el('span', { class: 'muted' }, f.kind);
+      } else {
+        control = f.multiline ? el('textarea', { rows: 2 }) : el('input', { type: f.kind === 'password' ? 'password' : 'text' });
+        control.value = f.value || '';
+        if (f.max_len) control.maxLength = f.max_len;
+        if (f.kind === 'date') control.placeholder = 'YYYY-MM-DD';
+        control.addEventListener('change', () => send(control.value));
+      }
+      if (f.read_only && control.tagName !== 'SPAN') control.disabled = true;
+      const label = f.label || short(f.name).split('.').pop();
+      const head = el('div', { class: 'field-head' }, el('span', { class: 'field-name', title: f.name }, f.kind === 'button' ? short(f.name).split('.').pop() : label), el('span', { class: 'tag' }, f.kind));
+      list.append(el('div', { class: 'field-item' }, head, control));
+    }
+    this.body.append(list);
+    if (xfa.more) this.body.append(el('div', { class: 'empty' }, `${xfa.more} more field(s) not listed.`));
   }
 
   async selectWidget(a) {

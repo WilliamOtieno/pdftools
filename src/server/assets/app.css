@@ -357,6 +357,66 @@ body:not(.has-doc) #sidebar > *, body:not(.has-doc) #panel { visibility: hidden;
   --user-unit: 1;
 }
 .page > canvas { display: block; position: absolute; left: 0; top: 0; }
+
+/* XFA form pages drawn by PDF.js's XFA layer (xfaview.js): its HTML,
+   positioned and flowed with these rules. */
+.xfaPageLayer { position: absolute; inset: 0; z-index: 6; overflow: hidden; background: #fff; color: #000; }
+.xfaLayer { position: absolute; top: 0; left: 0; transform-origin: 0 0; text-align: initial; line-height: 1.2; }
+.xfaLayer * {
+  color: inherit;
+  font: inherit;
+  font-kerning: inherit;
+  letter-spacing: -0.01px;
+  text-align: inherit;
+  text-decoration: inherit;
+  box-sizing: border-box;
+  background-color: transparent;
+  padding: 0;
+  margin: 0;
+  pointer-events: auto;
+  line-height: inherit;
+}
+.xfaLayer div, .xfaLayer svg, .xfaLayer svg * { pointer-events: none; }
+.xfaLayer a { color: #0645ad; }
+.xfaFont { color: #000; font-weight: normal; font-kerning: none; font-size: 10px; font-style: normal; letter-spacing: 0; text-decoration: none; vertical-align: 0; }
+.xfaPage { position: relative; overflow: hidden; }
+.xfaContentarea { overflow: visible; }
+.xfaCaption { overflow: hidden; flex: 0 0 auto; }
+.xfaCaptionForCheckButton { overflow: hidden; flex: 1 1 auto; }
+.xfaLabel { width: 100%; height: 100%; }
+.xfaLeft { display: flex; flex-direction: row; align-items: center; }
+.xfaRight { display: flex; flex-direction: row-reverse; align-items: center; }
+.xfaTop { display: flex; flex-direction: column; align-items: flex-start; }
+.xfaBottom { display: flex; flex-direction: column-reverse; align-items: flex-start; }
+:is(.xfaLeft, .xfaRight) > :is(.xfaCaption, .xfaCaptionForCheckButton) { max-height: 100%; }
+:is(.xfaTop, .xfaBottom) > :is(.xfaCaption, .xfaCaptionForCheckButton) { width: 100%; }
+.xfaBorder { position: absolute; background-color: transparent; pointer-events: none; }
+.xfaWrapped { width: 100%; height: 100%; }
+/* Scoped to .xfaLayer so these outrank the panel's input[type='text']
+   rule (0,1,1), whose dark-theme background, padding, minimum height and
+   rounded corners would otherwise land on the form's fields. */
+.xfaLayer :is(.xfaTextfield, .xfaSelect) { width: 100%; height: 100%; min-height: 0; flex: 1 1 auto; border: none; border-radius: 0; padding: 0; resize: none; background: rgb(0 54 255 / 0.08); }
+.xfaLayer .xfaSelect { padding-inline: 2px; }
+:is(.xfaTop, .xfaBottom) > :is(.xfaTextfield, .xfaSelect) { flex: 0 1 auto; }
+.xfaLayer :is(.xfaTextfield, .xfaSelect):focus { background: transparent; outline: 1.5px solid var(--accent, #2f6fde); outline-offset: -1px; }
+:is(.xfaCheckbox, .xfaRadio):focus { outline: 1.5px solid var(--accent, #2f6fde); }
+.xfaButton { width: 100%; height: 100%; border: none; text-align: center; cursor: pointer; }
+.xfaButton:disabled { cursor: default; }
+.xfaLink { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+.xfaCheckbox, .xfaRadio { width: 100%; height: 100%; flex: 0 0 auto; border: none; }
+.xfaRich { white-space: pre-wrap; width: 100%; height: 100%; }
+.xfaImage { width: 100%; height: 100%; object-position: left top; object-fit: contain; }
+.xfaLrTb, .xfaRlTb, .xfaTb, .xfaTable { display: flex; flex-direction: column; align-items: stretch; }
+.xfaLr { display: flex; flex-direction: row; align-items: stretch; }
+.xfaRl { display: flex; flex-direction: row-reverse; align-items: stretch; }
+.xfaTb > div { justify-content: left; }
+.xfaPosition, .xfaArea { position: relative; }
+.xfaValignMiddle { display: flex; align-items: center; }
+.xfaTable .xfaRow { display: flex; flex-direction: row; align-items: stretch; }
+.xfaTable .xfaRlRow { display: flex; flex-direction: row-reverse; align-items: stretch; flex: 1; }
+.xfaTable .xfaRlRow > div { flex: 1; }
+:is(.xfaNonInteractive, .xfaDisabled, .xfaReadOnly) :is(input, textarea) { background: initial; }
+.xfaLayer :disabled { background: transparent; }
 .annotLayer, .formLayer, .overlay { position: absolute; inset: 0; pointer-events: none; }
 .annotLayer { z-index: 2; }
 .formLayer { z-index: 3; }
@@ -516,6 +576,9 @@ select.form-input option { background: var(--paper); color: var(--page-ink); }
 .formLayer textarea.form-input { resize: none; padding: 2px 3px; line-height: 1.15; }
 .formLayer input[type='checkbox'].form-input, .formLayer input[type='radio'].form-input { accent-color: var(--sel); background: none; border: none; }
 .formLayer .sig-field { font-size: 12px; color: var(--sel); cursor: pointer; border-style: dashed; }
+/* An XFA button: its own appearance shows through. */
+.formLayer .xfa-button { background: transparent; border-color: transparent; cursor: pointer; }
+.formLayer .xfa-button:hover { border-color: var(--sel-line); background: var(--accent-soft); }
 /* A push button: the page draws it, the input only takes the clicks. */
 .formLayer .push-field, .formLayer .push-field:focus { background: transparent; border-color: transparent; cursor: pointer; }
 .formLayer .push-field:hover { border-color: var(--sel-line); }
@@ -690,6 +753,8 @@ body[data-tool='prepare'] .viewer-inner { padding-top: 66px; }
 .field-item input[type='text'], .field-item textarea, .field-item select { width: 100%; }
 .field-item.selected { background: var(--accent-soft); margin: 0 -8px; padding: 6px 8px 10px; border-radius: 6px; }
 .field-head { display: flex; align-items: center; gap: 6px; }
+.xfa-group { margin: 8px 0 0; font-size: 12px; color: var(--muted); font-weight: 600; overflow-wrap: anywhere; }
+.xfa-label { font-size: 12px; color: var(--muted); }
 .field-name { font-weight: 600; flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
 .field-name:hover { color: var(--accent); }
 .row-actions.center { justify-content: center; }

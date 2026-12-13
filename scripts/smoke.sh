@@ -17,10 +17,15 @@ hybrid=$fx/xfa/hybrid.pdf
 dynamic=$fx/xfa/dynamic.pdf
 scripted=$fx/xfa/scripted.pdf
 scripted_hybrid=$fx/xfa/scripted-hybrid.pdf
+events=$fx/xfa/events.pdf
+events_hybrid=$fx/xfa/events-hybrid.pdf
+actions=$fx/xfa/actions.pdf
+state=$fx/xfa/state.pdf
+prototypes=$fx/xfa/prototypes.pdf
 invoice=$fx/acroform/invoice.pdf
 formats=$fx/acroform/formats.pdf
 calc_order=$fx/acroform/order.pdf
-events=$fx/acroform/events.pdf
+acro_events=$fx/acroform/events.pdf
 sign=$fx/sign
 # Fixture keys are stored as "TESTING KEY" PEM blocks (tests/fixtures/sign/make.sh).
 testkey() { sed 's/TESTING KEY-----/PRIVATE KEY-----/' "$sign/$1" > "$out/$1" && echo "$out/$1"; }
@@ -127,6 +132,76 @@ printf '{"form1[0].Page1[0].Qty1[0]": "2", "form1[0].Page1[0].Price1[0]": "10.25
 total=$("$bin" fields "$out/scripted_hybrid.pdf" | tr -d '\r' | awk '/^FieldName: form1\[0\].Page1\[0\].Total\[0\]$/ { f = 1 } f && /^FieldValue:/ { print; exit }')
 expect "fill (hybrid XFA scripts)" "FieldValue: 25" "$total"
 
+# XFA events: values are entered as a user would (change, exit events),
+# records add rows, buttons are clicked, preSave runs before saving.
+printf '{"form1.Customer.Name": "ann", "form1.Items.Item[0].Qty": "2", "form1.Items.Item[0].Price": "1.5", "form1.Items.Item[2].Qty": "1", "form1.Items.Item[2].Price": "4"}' > "$out/events.json"
+"$bin" fill "$events" "$out/events.json" -o "$out/events1.pdf" 2> "$out/events1.err"
+events_data=$("$bin" xfa export "$out/events1.pdf")
+grep -q '<Name>ANN</Name>' <<< "$events_data" || fail "fill: change event not run"
+grep -q '<Greeting>Hello, ANN!</Greeting>' <<< "$events_data" || fail "fill: exit event not run"
+grep -q '<Total>7</Total>' <<< "$events_data" || fail "fill: rows for the values given not added"
+grep -q '<Saved>saved with 3 item(s)</Saved>' <<< "$events_data" || fail "fill: preSave event not run"
+grep -q 'added 2 subform instance' "$out/events1.err" || fail "fill: added rows not noted"
+echo "ok   fill (XFA events)"
+printf '{}' > "$out/none.json"
+"$bin" fill "$out/events1.pdf" "$out/none.json" --click form1.AddRow -o "$out/events2.pdf" 2> /dev/null
+expect "fill --click (add a row)" 4 "$("$bin" xfa export "$out/events2.pdf" | grep -o '<No>[0-9]*</No>' | wc -l | tr -d ' ')"
+"$bin" fill "$out/events2.pdf" "$out/none.json" --click 'form1.Items.Item[0].Remove' -o "$out/events3.pdf" 2> /dev/null
+expect "fill --click (remove a row)" "<No>1</No><No>2</No><No>3</No><Total>4</Total>" "$("$bin" xfa export "$out/events3.pdf" | grep -o '<No>[0-9]*</No>\|<Total>[0-9.]*</Total>' | tr -d '\n\r')"
+if "$bin" fill "$events" "$out/none.json" --click form1.NoSuchButton -o "$out/events4.pdf" 2> /dev/null; then fail "fill --click: unknown field accepted"; fi
+printf '{"form1[0].Page1[0].Name[0]": "bob"}' > "$out/events_hybrid.json"
+"$bin" fill "$events_hybrid" "$out/events_hybrid.json" --click form1.Page1.CopyName -o "$out/events_hybrid.pdf" 2> /dev/null
+expect "fill --click (hybrid)" "FieldValue: BOB FieldValue: bob" "$("$bin" fields "$out/events_hybrid.pdf" | tr -d '\r' | awk '/^FieldName: form1\[0\].Page1\[0\].(Shout|Copy)\[0\]$/ { f = 1; next } f && /^FieldValue:/ { printf "%s%s", sep, $0; sep = " "; f = 0 }')"
+"$bin" fill "$events_hybrid" "$out/none.json" --click form1.Page1.AddRow -o "$out/events_static.pdf" 2> "$out/events_static.err"
+grep -q 'cannot be added, removed or moved in a static form' "$out/events_static.err" || fail "fill --click: static form's rows changed"
+echo "ok   fill --click (static form)"
+
+# Buttons that submit, print, export or merge again: the events around
+# them run, and what would leave the form is noted.
+printf '{"form1.Name": "ann"}' > "$out/actions.json"
+"$bin" fill "$actions" "$out/actions.json" --click form1.Send -o "$out/actions1.pdf" 2> "$out/actions1.err"
+grep -q 'submitting the form (xml) to https://forms.example.com/submit was not done' "$out/actions1.err" || fail "fill --click: submission not noted"
+expect "fill --click (submit events)" "<Submitted>submitting ann, done</Submitted>" "$("$bin" xfa export "$out/actions1.pdf" | grep -o '<Submitted>[^<]*</Submitted>')"
+"$bin" fill "$actions" "$out/actions.json" --click form1.Export --export-data "$out/exported.xml" -o "$out/actions2.pdf" 2> "$out/actions2.err"
+grep -q 'asks to export its data' "$out/actions2.err" || fail "fill --click: exportData not noted"
+grep -q '<Name>ann</Name>' "$out/exported.xml" || fail "fill --export-data: data not written"
+printf '<form1><Name>Imported</Name></form1>' > "$out/imported.xml"
+"$bin" fill "$actions" "$out/none.json" --click form1.Import --import-data "$out/imported.xml" -o "$out/actions4.pdf" 2> /dev/null
+expect "fill --import-data" "<Name>Imported</Name>" "$("$bin" xfa export "$out/actions4.pdf" | grep -o '<Name>[^<]*</Name>')"
+"$bin" fill "$actions" "$out/none.json" --click form1.Remerge -o "$out/actions3.pdf" 2> /dev/null
+expect "fill --click (remerge)" "<Merged>merged again with 2 row(s)</Merged>" "$("$bin" xfa export "$out/actions3.pdf" | grep -o '<Merged>[^<]*</Merged>')"
+
+# What scripts change in how the form looks is kept (restoreState auto)
+# and is back when the form opens again.
+"$bin" fill "$state" "$out/none.json" --click form1.Change -o "$out/state1.pdf" 2> /dev/null
+"$bin" fill "$out/state1.pdf" "$out/actions.json" -o "$out/state2.pdf" 2> /dev/null
+expect "fill (form state restored)" "<Seen>hidden, readOnly, 3 choices, kept in the form state</Seen>" "$("$bin" xfa export "$out/state2.pdf" | grep -o '<Seen>[^<]*</Seen>')"
+
+# Prototypes (use, usehref) and data in XML attributes.
+expect "fields (XFA prototypes)" "form1[0].Name[0] form1[0].Email[0] form1[0].Home[0].Street[0] form1[0].Home[0].City[0] form1[0].Work[0].Street[0] form1[0].Work[0].City[0] form1[0].Total[0] form1[0].Customer[0].Id[0] form1[0].Customer[0].Level[0]" "$("$bin" fields "$prototypes" | tr -d '\r' | sed -n 's/^FieldName: //p' | tr '\n' ' ' | sed 's/ $//')"
+printf '{"form1.Customer.Id": "C-7"}' > "$out/prototypes.json"
+"$bin" fill "$prototypes" "$out/prototypes.json" -o "$out/prototypes.pdf" 2> /dev/null
+expect "fill (data attributes)" '<Customer id="C-7" Level="gold"/>' "$("$bin" xfa export "$out/prototypes.pdf" | grep -o '<Customer [^>]*>')"
+
+# XFA-only forms are laid out from their template: render and flatten
+# draw the form's pages instead of its "Please wait..." page.
+"$bin" render "$fx/xfa/layout-flow.pdf" --dpi 20 -o "$out/xfa_render_%d.png" 2> /dev/null
+expect "render (XFA-only pages)" 3 "$(find "$out" -name 'xfa_render_*.png' | wc -l | tr -d ' ')"
+"$bin" -density 20 "${dynamic}[0]" "$out/xfa_convert.png" 2> /dev/null
+expect "convert (XFA-only)" 89504e470d0a1a0a "$(od -An -tx1 -N8 "$out/xfa_convert.png" | tr -d ' \r\n')"
+expect "xfa layout" 3 "$("$bin" xfa layout "$fx/xfa/layout-flow.pdf" | grep -c '"pageArea"')"
+"$bin" flatten "$dynamic" -o "$out/dynamic_flat.pdf" 2> /dev/null
+flat_text=$("$bin" text "$out/dynamic_flat.pdf")
+grep -q 'Full name' <<< "$flat_text" || fail "flatten (XFA-only): captions not drawn"
+if grep -q 'Please wait' <<< "$flat_text"; then fail "flatten (XFA-only): placeholder page kept"; fi
+if "$bin" xfa export "$out/dynamic_flat.pdf" > /dev/null 2>&1; then fail "flatten (XFA-only): XFA kept"; fi
+echo "ok   flatten (XFA-only)"
+"$bin" fill "$dynamic" "$out/dyn.json" --flatten -o "$out/dynamic_fill_flat.pdf" 2> /dev/null
+grep -q 'Grace Hopper' <<< "$("$bin" text "$out/dynamic_fill_flat.pdf")" || fail "fill --flatten (XFA-only): value not drawn"
+echo "ok   fill --flatten (XFA-only)"
+"$bin" "$out/dynamic_filled.pdf" output "$out/dynamic_pdftk_flat.pdf" flatten 2> /dev/null
+grep -q 'Grace Hopper' <<< "$("$bin" text "$out/dynamic_pdftk_flat.pdf")" || fail "pdftk flatten (XFA-only): value not drawn"
+echo "ok   pdftk flatten (XFA-only)"
 # AcroForm JavaScript: calculations in /CO order, formats, keystroke and
 # validate scripts, and the actions that are never performed.
 printf '{"qty1": "3", "price1": "12.5", "qty2": "2", "price2": "1,000.25"}' > "$out/invoice.json"
@@ -165,14 +240,14 @@ expect "pdftk fill_form (AcroForm scripts)" "5 11 10 110" "$("$bin" fields "$out
 # A fill is not interactive: an alert's answer is its first button (Yes),
 # or the one --answers gives; scripts see the file's name, not its folder.
 mkdir -p "$out/forms dir"
-cp "$events" "$out/forms dir/My Form.pdf"
-printf '{"email": "bob"}' > "$out/events.json"
-"$bin" fill "$out/forms dir/My Form.pdf" "$out/events.json" -o "$out/events_yes.pdf" 2> "$out/events_yes.err"
+cp "$acro_events" "$out/forms dir/My Form.pdf"
+printf '{"email": "bob"}' > "$out/acro_events.json"
+"$bin" fill "$out/forms dir/My Form.pdf" "$out/acro_events.json" -o "$out/events_yes.pdf" 2> "$out/events_yes.err"
 grep -q "Keep it? (answered Yes)" "$out/events_yes.err" || fail "fill: alert not answered Yes"
 events_fields=$("$bin" fields "$out/events_yes.pdf" | tr -d '\r')
 grep -q '^FieldValue: bob$' <<< "$events_fields" || fail "fill: value kept with Yes not set"
 grep -q '^FieldValue: My Form.pdf$' <<< "$events_fields" || fail "fill: documentFileName is not the file's name"
-"$bin" fill "$events" "$out/events.json" --answers '["No"]' -o "$out/events_no.pdf" 2> "$out/events_no.err"
+"$bin" fill "$acro_events" "$out/acro_events.json" --answers '["No"]' -o "$out/events_no.pdf" 2> "$out/events_no.err"
 grep -qF "rejected by its validate script ('bob' has no @. Keep it? (answered No))" "$out/events_no.err" || fail "fill --answers: No not taken"
 if grep -q '^FieldValue: bob$' <<< "$("$bin" fields "$out/events_no.pdf" | tr -d '\r')"; then fail "fill --answers: rejected value set"; fi
 echo "ok   fill (AcroForm alerts, --answers, file name)"
@@ -525,6 +600,43 @@ curl -sf "$url/api/docs/$id/pdf" -o "$out/served_scripted.pdf"
 grep -q '<Total>10</Total>' <<< "$("$bin" xfa export "$out/served_scripted.pdf")" || fail "serve fill: XFA scripts not run"
 echo "ok   serve fill (XFA scripts)"
 
+# The editor lists an XFA form's fields and buttons, and clicks them.
+id=$(curl -sf --data-binary "@$events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: events upload returned no id"
+grep -q '"name":"form1\[0\].AddRow\[0\]","kind":"button"' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve: XFA buttons not listed"
+resp=$(curl -sf -H "$json" -d '{"op":"xfa_click","name":"form1.AddRow"}' "$url/api/docs/$id/ops")
+grep -q 'scripts added 1 and removed 0 subform instance' <<< "$resp" || fail "serve xfa_click: no row added"
+grep -q '"name":"form1\[0\].Items\[0\].Item\[1\].Qty\[0\]"' <<< "$resp" || fail "serve xfa_click: the new row is not listed"
+resp=$(curl -sf -H "$json" -d '{"op":"fill","values":{"form1.Customer.Name":"zed"}}' "$url/api/docs/$id/ops")
+grep -q '"value":"Hello, ZED!"' <<< "$resp" || fail "serve fill: XFA events not run"
+expect "serve xfa_click (unknown field)" 422 "$(status -H "$json" -d '{"op":"xfa_click","name":"form1.Nope"}' "$url/api/docs/$id/ops")"
+
+# Form events, requests from scripts, data import and export, docClose.
+id=$(curl -sf --data-binary "@$actions" "$url/api/docs?name=actions.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: actions upload returned no id"
+curl -sf -H "$json" -d '{"op":"xfa_event","event":"prePrint"}' "$url/api/docs/$id/ops" > /dev/null || fail "serve xfa_event failed"
+grep -q '<Printed>printing</Printed>' <<< "$(curl -sf "$url/api/docs/$id/xfa")" || fail "serve xfa_event: prePrint not run"
+resp=$(curl -sf -H "$json" -d '{"op":"xfa_click","name":"form1.Import"}' "$url/api/docs/$id/ops")
+grep -q '"requests":\[{"kind":"import_data"' <<< "$resp" || fail "serve xfa_click: importData not requested"
+printf '<form1><Name>Imported</Name></form1>' > "$out/import.xml"
+blob=$(curl -sf --data-binary "@$out/import.xml" "$url/api/blobs?name=import.xml" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+curl -sf -H "$json" -d "{\"op\":\"xfa_import\",\"blob\":\"$blob\"}" "$url/api/docs/$id/ops" > /dev/null || fail "serve xfa_import failed"
+grep -q '<Name>Imported</Name>' <<< "$(curl -sf "$url/api/docs/$id/xfa?xdp=1")" || fail "serve xfa_import: data not imported"
+grep -q 'message: Goodbye' <<< "$(curl -sf -X DELETE "$url/api/docs/$id")" || fail "serve close: docClose not run"
+echo "ok   serve XFA form events, import and export"
+
+# The Form panel's fields follow presence and access as the scripts left them.
+id=$(curl -sf --data-binary "@$state" "$url/api/docs?name=state.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+[ -n "$id" ] || fail "serve: state upload returned no id"
+curl -sf -H "$json" -d '{"op":"xfa_click","name":"form1.Change"}' "$url/api/docs/$id/ops" > /dev/null || fail "serve xfa_click (state) failed"
+info=$(curl -sf "$url/api/docs/$id")
+grep -q '"name":"form1\[0\].Extra\[0\]"[^}]*"hidden":true' <<< "$info" || fail "serve info: hidden field not hidden"
+grep -q '"name":"form1\[0\].Locked\[0\]"[^}]*"read_only":true' <<< "$info" || fail "serve info: read-only field not read-only"
+grep -q '"label":"Full name"' <<< "$info" || fail "serve info: caption not changed"
+curl -sf "$url/api/docs/$id/pdf?print=1" -o "$out/state-print.pdf" || fail "serve pdf?print=1 failed"
+grep -q 'Full name' <<< "$("$bin" text "$out/state-print.pdf")" || fail "serve pdf?print=1: XFA pages not drawn"
+curl -sf -X DELETE "$url/api/docs/$id" > /dev/null
+echo "ok   serve XFA form state"
 # The editor's fill op runs AcroForm JavaScript: a rejected value, then a
 # value that is calculated on, and the same without scripts.
 id=$(curl -sf --data-binary "@$invoice" "$url/api/docs?name=invoice.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
@@ -543,7 +655,7 @@ echo "ok   serve fill (AcroForm scripts)"
 # Form events in the editor: the document's scripts once a session, a
 # keystroke refused, a button's action, a question asked then answered,
 # a timer, saving, and a fill that asks.
-id=$(curl -sf --data-binary "@$events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
 [ -n "$id" ] || fail "serve: events upload returned no id"
 event() { curl -sf -H "$json" -d "$1" "$url/api/docs/$id/events"; }
 event_fields() { curl -sf "$url/api/docs/$id/pdf" -o "$out/served_events.pdf" && "$bin" fields "$out/served_events.pdf" | tr -d '\r'; }
@@ -574,14 +686,14 @@ grep -q '"ask":{"kind":"alert","message":"'"'"'bob'"'"' has no @. Keep it?"' <<<
 resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"interactive":true,"answers":[3]}' "$url/api/docs/$id/ops")
 grep -q "email: 'bob' was rejected by its validate script" <<< "$resp" || fail "serve fill: the answer No was not used"
 printf '{"price": "1234.5"}' > "$out/price.json"
-"$bin" fill "$events" "$out/price.json" -o "$out/events_price.pdf" 2> /dev/null
+"$bin" fill "$acro_events" "$out/price.json" -o "$out/events_price.pdf" 2> /dev/null
 id=$(curl -sf --data-binary "@$out/events_price.pdf" "$url/api/docs?name=price.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
 grep -qF "\"display\":{\"price\":\"\$1,234.50\"}" <<< "$(event '{"event":"Open"}')" || fail "serve events: Open did not format the fields"
 echo "ok   serve form events"
 
 # A change the form's scripts make to a signed document is an incremental
 # update: the signature stays valid for what it signed.
-"$bin" sign "$events" --rect '300 20 150 40' --page 1 --cert "$sign/signer-ec.pem" --key "$(testkey signer-ec.key)" -o "$out/events-signed.pdf"
+"$bin" sign "$acro_events" --rect '300 20 150 40' --page 1 --cert "$sign/signer-ec.pem" --key "$(testkey signer-ec.key)" -o "$out/events-signed.pdf"
 id=$(curl -sf --data-binary "@$out/events-signed.pdf" "$url/api/docs?name=events-signed.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
 [ -n "$id" ] || fail "serve: signed events upload returned no id"
 event '{"event":"Open"}' > /dev/null

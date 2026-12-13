@@ -20,7 +20,12 @@ const EDITOR = {
       ['Draw', '{D}', 'Draw freehand. Strokes drawn in quick succession are saved together after a short pause.'],
       ['Sign', '{G}', 'Click or drag on a page to place your signature. "New signature…" draws, types or uploads one; it is remembered by this browser.'],
       ['Image', '{I}', 'Pick an image file, then click on a page to place it (at the size a browser shows it, at most 200 pt wide and tall) or drag a box to size it. "Choose image…" picks another.'],
-      ['Fill form', '{F}', "Type into the form fields on the page; each change is saved as you go. Push buttons can be clicked, and the form's scripts run as in a viewer (see Form scripts)."],
+      [
+        'Fill form',
+        '{F}',
+        "Type into the form fields on the page; each change is saved as you go. Push buttons can be clicked, and the form's scripts run as in a viewer (see Form scripts). " +
+          'In an XFA form, the change and exit scripts of the field run, and buttons with click scripts can be clicked; an XFA-only form is drawn from its template, and you fill it in on the page (see XFA forms).',
+      ],
       [
         'Prepare form',
         '{P}',

@@ -16,20 +16,23 @@ password from the environment, a file, or none, --kind
 revocation the DER of the fixture CRLs, OCSP responses and
 certificates, put in a DSS added to signed fixtures, for signatures
 (offline: --online is never used), --kind script the FormCalc and
-JavaScript in the XFA fixtures' scripts (rewrapped in a valid PDF), for
-fill and xfa import, --kind acrojs the JavaScript of the AcroForm
-fixtures' field, page and document actions (tests/fixtures/acroform), for
-fill (with and without --answers), pdftk fill_form, and the editor's form
-events (a server is started for each mutant, which gets the events of
-each of its fields and pages, a fill, and the timers its scripts set),
---kind jpx the JPEG 2000 fixtures
+JavaScript in the XFA fixtures' scripts and the activities of their
+events (rewrapped in a valid PDF), for fill (also clicking buttons that
+add and remove subform instances) and xfa import, --kind acrojs the
+JavaScript of the AcroForm fixtures' field, page and document actions
+(tests/fixtures/acroform), for fill (with and without --answers), pdftk
+fill_form, and the editor's form events (a server is started for each
+mutant, which gets the events of each of its fields and pages, a fill,
+and the timers its scripts set), --kind jpx the JPEG 2000 fixtures
 (tests/fixtures/images/jpx), each mutant drawn by a small PDF at two
 sizes (full and reduced resolution) with one of several image
 dictionaries (/SMaskInData, /ColorSpace overrides, masks), for render,
 and --kind jbig2 the JBIG2 streams of the fixtures (NAME.jb2 with
 globals NAME.glob.jb2 if present), some with a flag flipped that changes
 how a segment is read (MMR, TPGDON, the extended template, colour), each
-mutant wrapped in a one-page PDF for render. Build the binary
+mutant wrapped in a one-page PDF for render, and --kind xfa the layout
+of the XFA fixtures (sizes, layouts, page areas, breaks, occur, draws)
+for render, flatten and xfa layout. Build the binary
 with runtime safety first, so out-of-bounds access and integer overflow
 panic instead of being undefined:
 
@@ -116,8 +119,21 @@ KINDS = {
     ]),
     "script": (".pdf", [
         ["fill", "{in}", "{xfajson}", "-o", "{out}/x.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.AddRow", "-o", "{out}/c.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Items.Item[1].Remove", "-o", "{out}/r.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Remerge", "-o", "{out}/m.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Send", "-o", "{out}/s.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Change", "-o", "{out}/t.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Import", "--import-data", "{xfaxml}", "-o", "{out}/d.pdf"],
+        ["fill", "{in}", "{xfajson}", "--click", "form1.Export", "--export-data", "{out}/e.xml", "-o", "{out}/e.pdf"],
         ["xfa", "import", "{in}", "{xfaxml}", "-o", "{out}/i.pdf"],
         ["fields", "{in}"],
+    ]),
+    "xfa": (".pdf", [
+        ["render", "{in}", "-o", "{out}/r_%d.png", "--dpi", "5"],
+        ["render", "{in}", "-o", "{out}/n.png", "--dpi", "5", "--pages", "1", "--no-scripts"],
+        ["flatten", "{in}", "-o", "{out}/f.pdf"],
+        ["xfa", "layout", "{in}"],
     ]),
     "keyfile": (".key", [
         ["sign", "{plain}", "--key", "{in}", "--key-password-env", "PDFTOOLS_FUZZ_KEY_PW", "-o", "{out}/s.pdf"],
@@ -228,7 +244,37 @@ SCRIPT_TOKENS = [b"while (1) do endwhile", b"for (;;) {}", b"function f(n) { ret
                  b"var s = \"x\"; while (1) s += s;", b"Array(1e6).join(\"x\")", b"try {", b"} catch (e) {}",
                  b"throw ", b"switch (1) { case 1: }", b"&lt;", b"&gt;", b"&amp;&amp;", b"||", b"&quot;",
                  b"1e308", b"-0", b"NaN", b"null", b"undefined", b"Infinity", b"\\u", b"\"", b"'", b"(", b")",
-                 b"{", b"}", b";", b"\n", b"then", b"endif", b"do", b"endfor", b"foreach", b"in", b"step"]
+                 b"{", b"}", b";", b"\n", b"then", b"endif", b"do", b"endfor", b"foreach", b"in", b"step",
+                 b"_Item.addInstance(1);", b"_Item.removeInstance(0);", b"_Item.setInstances(9999);",
+                 b"_Item.moveInstance(0, 5);", b"_Item.insertInstance(0, 0);", b"_Item.count = -1;",
+                 b"_Item.occur.max = 0;", b"_Item.occur.min = 99;", b"while (1) _Item.addInstance();",
+                 b"this.parent.instanceManager.removeInstance(this.parent.index);", b"Items._Item.addInstance(true)",
+                 b"xfa.event.change = ", b"xfa.event.selStart = -5;", b"xfa.event.selEnd = 1e9;",
+                 b"xfa.event.newText", b"xfa.event.prevText", b"xfa.event.cancelAction = true;",
+                 b"this.execEvent(\"click\");", b"this.execEvent(\"enter\");", b"xfa.form.execInitialize();",
+                 b"xfa.form.recalculate(1);", b"xfa.host.resetData();", b"this.addItem(\"x\", \"y\");",
+                 b"this.clearItems();", b"this.setItems(\"a,b,c\", 2);", b"this.selectedIndex = 7;",
+                 b"this.border.fill.color.value = ", b"this.caption.value.text.value = ", b"this.presence = \"hidden\";",
+                 b"Eval(\"Eval(\\\"1\\\")\")", b"Eval(", b"$event.change", b"xfa.form.remerge();",
+                 b"while (1) xfa.form.remerge();", b"xfa.host.importData();", b"xfa.host.exportData(\"x\", 0);",
+                 b"xfa.host.print(1, \"0\", \"0\", 0, 1, 0, 0, 0);", b"xfa.host.gotoURL(\"http://x\");"]
+
+# Template and form packet pieces, for --kind script: prototypes, the
+# saved form state, data attributes.
+XDP_TOKENS = [b' use="#TextBase"', b' usehref="#TextBase"', b' usehref=".#som($template.form1.#proto.Address)"',
+              b' use="$template.form1.#proto.Address"', b' use="#Big"', b' usehref="lib.xdp#x"', b' id="TextBase"',
+              b'<proto><field id="L1" use="#L2"/><field id="L2" use="#L1"/><subform id="S" use="#S"><field/></subform></proto>',
+              b' restoreState="auto"', b' presence="hidden"', b' access="readOnly"',
+              b'<form xmlns="http://www.xfa.org/schema/xfa-form/2.8/"><subform name="form1"><field name="Note" presence="invisible">'
+              b'<value><text>x</text></value><items><text>a</text></items><caption><value><text>C</text></value></caption></field>'
+              b'<subform name="Rows"><instanceManager name="_Row"/><subform name="Row" w="1in"/></subform></subform></form>',
+              b'<bind match="dataRef" ref="$.id"/>', b'<bind match="global"/>', b' id="a1" Level="x"']
+
+# Event activities, for --kind script.
+ACTIVITIES = [b"click", b"change", b"enter", b"exit", b"full", b"initialize", b"indexChange", b"preSave",
+              b"postSave", b"docReady", b"ready", b"mouseDown", b"preOpen", b"validationState", b"calculate", b"x",
+              b"preSubmit", b"postSubmit", b"preExecute", b"postExecute", b"prePrint", b"preSign", b"docClose"]
+ACTIVITY_RE = re.compile(rb'activity="[^"]*"')
 
 # AcroForm JavaScript: Acrobat's objects and the AForm functions.
 ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'this.getField("a.0")', b"event.value = ",
@@ -269,12 +315,54 @@ ANSWERS = [[], [4], ["Ann"], ["Ann", 4], [None, 3], [1, 1, 1, 2]]
 NUM_RE = re.compile(rb"\d+")
 SCRIPT_RE = re.compile(rb"(<script[^>]*>)(.*?)(</script>)", re.S)
 
+# Layout attributes and their values, and elements, for --kind xfa.
+LAYOUT_ATTR_RE = re.compile(rb'\b(w|h|x|y|minW|minH|maxW|maxH|columnWidths|colSpan|layout|anchorType|presence|placement|'
+                            rb'reserve|size|thickness|radius|startAngle|sweepAngle|targetType|target|startNew|min|max|initial|'
+                            rb'hAlign|vAlign|lineHeight|textIndent|spaceAbove|topInset|leftInset|multiLine|short|long|'
+                            rb'orientation|relation|pagePosition|oddOrEven|intact|next|previous|typeface|aspect)="[^"]*"')
+LAYOUT_VALUES = [b"0", b"-1", b"1", b"2", b"1in", b"-5in", b"1e9in", b"99999in", b"0.0001mm", b"nan", b"inf", b"",
+                 b"tb", b"lr-tb", b"rl-tb", b"table", b"row", b"rl-row", b"position", b"middleCenter", b"bottomRight",
+                 b"hidden", b"invisible", b"inactive", b"pageArea", b"contentArea", b"pageOdd", b"#Page1", b"Page1",
+                 b"1in 2in -1", b"-1 -1 -1", b"0 0 0 0 0", b"duplexPaginated", b"simplexPaginated", b"rest", b"even",
+                 b"landscape", b"Times New Roman Bold", b"ZapfDingbats", b"bottom", b"inline"]
+LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakAfter targetType="contentArea" startNew="1"/>',
+                 b'<break before="pageArea" beforeTarget="#Page1" overflowTarget="Page1"/>', b'<overflow target="x"/>',
+                 b'<occur min="200" max="-1" initial="200"/>', b'<occur max="0"/>', b'<keep intact="contentArea" next="pageArea"/>',
+                 b' layout="table" columnWidths="-1 1in -1"', b' layout="row"', b' colSpan="-1"', b'<contentArea w="0" h="0"/>',
+                 b'<contentArea x="-1in" y="9in" w="1in" h="1in"/>', b'<pageArea name="Z"><contentArea w="1in" h="0.1in"/></pageArea>',
+                 b'<draw w="1in"><value><text>' + b"word " * 50 + b'</text></value></draw>', b'<draw><value><arc sweepAngle="1e9"/></value></draw>',
+                 b'<draw w="1in" h="1in"><value><image>iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB</image></value></draw>',
+                 b'<draw><value><exData contentType="text/html"><p><b><i>x</i></b></p></exData></value></draw>',
+                 b'<draw><value><rectangle><corner join="round" radius="9in"/><fill><linear/></fill></rectangle></value></draw>',
+                 b'<border><edge thickness="-3pt"/><edge stroke="lowered"/><corner join="round"/></border>',
+                 b'<caption placement="top" reserve="-1in"><value><text>c</text></value></caption>',
+                 b'<subform layout="lr-tb" w="0.01in"><field w="1in" h="1in"/><field w="2in" h="2in"/></subform>',
+                 b'<subform layout="tb"><subform layout="tb"><subform layout="tb"><field h="11in"/></subform></subform></subform>',
+                 b'<ui><checkButton size="99in" shape="round" mark="star"/></ui>', b'<font size="0pt"/>', b'<font size="9999pt"/>',
+                 b'<para lineHeight="-5pt" textIndent="-9in" marginLeft="9in"/>', b'<medium short="0" long="1e9in"/>',
+                 b' presence="hidden"', b' presence="invisible"', b' minH="20in"', b' maxW="0.1pt"', b' anchorType="bottomRight"']
+
+
+def mutate_layout(rng, xdp, seeds):
+    """A layout attribute given another value, or a token put in."""
+    for _ in range(rng.choice((1, 1, 2, 4))):
+        attrs = list(LAYOUT_ATTR_RE.finditer(xdp))
+        if attrs and rng.randrange(3):
+            m = rng.choice(attrs)
+            xdp = xdp[:m.start()] + m.group(1) + b'="' + rng.choice(LAYOUT_VALUES) + b'"' + xdp[m.end():]
+        else:
+            xdp = mutate(rng, xdp, seeds, LAYOUT_TOKENS)
+    return xdp
+
+
 # Form data filled into XFA mutants (names of the XFA fixtures' fields).
 XFA_JSON = (b'{"form1.Order.Customer": "Acme", "form1.Order.FirstName": "Ada", "form1.Order.Phone": "5551234567", '
             b'"form1.Order.Items.Item[0].Qty": "3", "form1.Order.Items.Item[0].Price": "1.5", '
             b'"form1.Order.Items.Item[1].Qty": "-2", "form1.Order.Insurance": "9", "form1.Order.OrderDate": "2024-02-29", '
             b'"form1[0].Page1[0].Name[0]": "Grace", "form1[0].Page1[0].Qty1[0]": "2", "form1[0].Page1[0].Price1[0]": "10.25", '
-            b'"form1[0].Page1[0].Code[0]": "AB-123", "form1.Applicant.FullName": "Bo", "form1.Items.Item[1].Quantity": "4"}')
+            b'"form1[0].Page1[0].Code[0]": "AB-123", "form1.Applicant.FullName": "Bo", "form1.Items.Item[1].Quantity": "4", '
+            b'"form1.Customer.Name": "ann", "form1.Customer.Code": "ABCDEFGH", "form1.Items.Item[3].Qty": "2", '
+            b'"form1.Items.Item[1].Price": "1.5", "form1.Rows": "4", "form1[0].Page1[0].Row[0].A[0]": "r"}')
 XFA_XML = (b'<?xml version="1.0"?>\n<form1><Order><FirstName>Ada</FirstName><Items><Item><Qty>2</Qty><Price>3</Price></Item>'
            b'</Items></Order><Page1><Qty1>1</Qty1><Price1>2</Price1></Page1></form1>')
 
@@ -360,7 +448,20 @@ def jpx_pdf(data, extra):
 
 
 def mutate_script(rng, xdp, seeds):
-    """Mutate the text of one or more scripts of an XDP document."""
+    """Mutate the text of one or more scripts of an XDP document, and
+    sometimes the activity of an event or the template around them."""
+    if rng.random() < 0.2:
+        # An attribute into a start tag, an element after one.
+        tok = rng.choice(XDP_TOKENS)
+        ends = [m.start() for m in re.finditer(rb"[^/?]>", xdp)]
+        if ends:
+            pos = rng.choice(ends) + 1
+            xdp = xdp[:pos] + tok + xdp[pos:] if tok.startswith(b" ") else xdp[:pos + 1] + tok + xdp[pos + 1:]
+    if rng.random() < 0.25:
+        events = list(ACTIVITY_RE.finditer(xdp))
+        if events:
+            m = rng.choice(events)
+            xdp = xdp[:m.start()] + b'activity="%s"' % rng.choice(ACTIVITIES) + xdp[m.end():]
     for _ in range(rng.choice((1, 1, 2, 4))):
         scripts = list(SCRIPT_RE.finditer(xdp))
         if not scripts:
@@ -628,8 +729,7 @@ def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem,
     and (globals, (width, height)) for --kind jbig2."""
     exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
-            "script": (".pdf",), "acrojs": (".pdf",), "pem": (".pem", ".key"), "keyfile": (".p12", ".pfx", ".key"), "jpx": (".j2k", ".jp2"),
-            "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
+            "script": (".pdf",), "xfa": (".pdf",), "acrojs": (".pdf",), "pem": (".pem", ".key"), "keyfile": (".p12", ".pfx", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
     files = []
     for s in dirs:
         for root, _, names in os.walk(s):
@@ -660,6 +760,11 @@ def load_seeds(kind, binary, dirs, work):
             # The XDP of the XFA fixtures that have scripts.
             xdp = xdp_of(data)
             if xdp and SCRIPT_RE.search(xdp):
+                seeds.append((b"", xdp))
+        elif kind == "xfa":
+            # The XDP of every XFA fixture.
+            xdp = xdp_of(data)
+            if xdp:
                 seeds.append((b"", xdp))
         elif kind == "acrojs":
             # The fixtures with JavaScript actions.
@@ -867,8 +972,7 @@ def main():
     if not seeds:
         sys.exit("no seeds found")
     tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS,
-              "script": SCRIPT_TOKENS, "acrojs": ACROJS_TOKENS, "pem": DER_TOKENS, "keyfile": DER_TOKENS, "jpx": JPX_TOKENS,
-              "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
+              "script": SCRIPT_TOKENS, "xfa": LAYOUT_TOKENS, "acrojs": ACROJS_TOKENS, "pem": DER_TOKENS, "keyfile": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
     bases = dss_bases(args.fixtures) if args.kind == "revocation" else []
     raw = [d for _, d in seeds]
     print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
@@ -885,6 +989,8 @@ def main():
                 label, data = rng.choice(seeds)
                 if args.kind == "script":
                     data = wrap_xdp(mutate_script(rng, data, raw))
+                elif args.kind == "xfa":
+                    data = wrap_xdp(mutate_layout(rng, data, raw))
                 elif args.kind == "acrojs":
                     data = mutate_acrojs(rng, data, raw)
                 else:

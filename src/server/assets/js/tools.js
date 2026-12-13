@@ -217,8 +217,10 @@ export class Tools {
     if (!info?.annotations) return;
     const anns = info.annotations.filter((a) => a.page === v.index);
     const widgets = anns.filter((a) => a.widget && !a.hidden && FILLABLE.has(a.widget.kind));
-    // Fill form also has the push buttons with an action, to click.
-    if (this.tool === 'form') this.decorateForm(v, anns.filter((a) => a.widget && !a.hidden && (FILLABLE.has(a.widget.kind) || (a.widget.kind === 'button' && a.widget.actions?.length))));
+    // Fill form also has the push buttons with an action, or (in an XFA
+    // form) a click script, to click.
+    const clickable = (w) => w.kind === 'button' && (w.actions?.length || this.app.xfaClickable(w.name));
+    if (this.tool === 'form') this.decorateForm(v, anns.filter((a) => a.widget && !a.hidden && (FILLABLE.has(a.widget.kind) || clickable(a.widget))));
     else if (this.tool !== 'prepare') this.decorateFields(v, widgets);
     for (const a of anns) {
       if (a.hidden || SKIP_SUBTYPES.has(a.subtype)) continue;
@@ -459,6 +461,11 @@ export class Tools {
         input.value = w.value || '';
         input.style.fontSize = `${fs}px`;
         this.sendValue(input, w);
+      } else if (w.kind === 'button' && this.app.xfaClickable(w.name)) {
+        // An XFA form's button: its click script runs on the server.
+        const f = this.app.xfaClickable(w.name);
+        input = el('button', { type: 'button', class: 'xfa-button', title: `${f?.label || w.name}: runs the form's click script` });
+        input.addEventListener('click', () => this.app.xfaClick(w.name));
       } else if (w.kind === 'signature') {
         input = el('button', { class: 'sig-field', title }, 'Click to sign');
         input.addEventListener('click', async () => {
@@ -475,7 +482,8 @@ export class Tools {
       Object.assign(input.style, style);
       Object.assign(input.dataset, { page: String(a.page), index: String(a.index) });
       // The form's scripts for focus, blur, the mouse and keystrokes.
-      if (w.actions?.length) this.app.formEvents?.bind(input, { field: w.name, page: a.page, index: a.index, kind: w.kind, events: w.actions });
+      // (An XFA button's click runs its XFA script only.)
+      if (w.actions?.length && !input.classList.contains('xfa-button')) this.app.formEvents?.bind(input, { field: w.name, page: a.page, index: a.index, kind: w.kind, events: w.actions });
       // Out of focus, a field with a format script shows its formatted text.
       if (w.kind === 'text' && !w.password && w.actions?.includes('F')) this.app.formEvents?.formatted(input, w.name, w.value || '', this.app.info?.display?.[w.name]);
       v.formLayer.append(input);

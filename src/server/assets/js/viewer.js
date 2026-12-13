@@ -29,13 +29,15 @@ export function destroyPdf(pdf) {
   } catch {}
 }
 
-export function loadPdf(data) {
+/** `xfa`: lay out an XFA-only form's pages from its XFA (PDF.js's XFA
+ *  engine) instead of using the PDF's own pages. */
+export function loadPdf(data, { xfa = false } = {}) {
   return pdfjsLib.getDocument({
     data,
     worker: pdfWorker(),
     standardFontDataUrl: '/pdfjs/standard_fonts/',
     isEvalSupported: false,
-    enableXfa: false,
+    enableXfa: xfa,
   }).promise;
 }
 
@@ -58,6 +60,8 @@ class PageView {
     this.textLayer = null;
     this.textKey = null;
     this.visible = false;
+    // The drawn XFA page, for pure XFA documents.
+    this.xfaDiv = null;
   }
 }
 
@@ -68,6 +72,8 @@ export class Viewer {
     container.append(this.inner);
     this.onPageChange = onPageChange || (() => {});
     this.onPageRendered = onPageRendered || (() => {});
+    // Draws the pages of pure XFA documents: render(view, page, viewport, pdf).
+    this.xfaLayer = null;
     this.pdf = null;
     this.info = null;
     this.views = [];
@@ -375,6 +381,26 @@ export class Viewer {
     v.pdfPage = page;
     v.viewport = viewport;
     this.sizeDiv(v, viewport.width, viewport.height, this.scale);
+
+    if (page.isPureXfa && this.xfaLayer) {
+      // An XFA form page: HTML from PDF.js's XFA layer, no canvas.
+      await this.xfaLayer.render(v, page, viewport, this.pdf);
+      if (gen !== this.generation || v.renderingKey !== key) return;
+      if (v.canvas) {
+        v.canvas.width = v.canvas.height = 0;
+        v.canvas.remove();
+        v.canvas = null;
+      }
+      v.textLayerDiv.replaceChildren();
+      v.renderedKey = key;
+      v.renderingKey = null;
+      v.div.classList.add('rendered');
+      return;
+    }
+    if (v.xfaDiv) {
+      v.xfaDiv.remove();
+      v.xfaDiv = null;
+    }
 
     let dpr = Math.min(window.devicePixelRatio || 1, 3);
     const pixels = viewport.width * viewport.height * dpr * dpr;
