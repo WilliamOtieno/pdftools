@@ -2868,7 +2868,12 @@ fn flattenInternal(doc: *Document, gpa: Allocator, refresh: bool) !void {
         const annots = (try doc.getArray(page, "Annots")) orelse continue;
         var keep: std.ArrayList(Object) = .empty;
         var ops: Writer.Allocating = .init(a);
-        var names: std.ArrayList(struct { name: []const u8, ref: Ref }) = .empty;
+        // Each appearance stream gets a name in the page's /XObject
+        // resources (by object number: generations are not told apart
+        // when loading), one no resource of the page uses already.
+        var names: std.AutoHashMapUnmanaged(u32, []const u8) = .empty;
+        var taken: std.StringHashMapUnmanaged(void) = .empty;
+        var xobj: ?*Dict = null;
         var removed = false;
         for (annots.items) |e| {
             const d = (try doc.resolve(e)).asDict() orelse continue;
@@ -2904,21 +2909,27 @@ fn flattenInternal(doc: *Document, gpa: Allocator, refresh: bool) !void {
                 for (0..6) |i| matrix[i] = (try doc.resolve(marr.items[i])).asNumber() orelse matrix[i];
             };
             const m = appearanceMatrix(bbox, matrix, rect) orelse continue;
-            var name: ?[]const u8 = null;
-            for (names.items) |nm| if (nm.ref.eql(ref)) {
-                name = nm.name;
-            };
-            if (name == null) {
-                counter += 1;
-                const nm = try std.fmt.allocPrint(a, "FlatFld{d}", .{counter});
-                try names.append(a, .{ .name = nm, .ref = ref });
-                name = nm;
+            const gop = try names.getOrPut(a, ref.num);
+            if (!gop.found_existing) {
+                const xd = xobj orelse try pageXObjects(doc, page, &taken);
+                xobj = xd;
+                var nm: []const u8 = undefined;
+                while (true) {
+                    counter += 1;
+                    nm = try std.fmt.allocPrint(a, "FlatFld{d}", .{counter});
+                    if (!taken.contains(nm)) break;
+                }
+                try taken.put(a, nm, {});
+                // A new key: no need for Dict.put's search.
+                try xd.entries.append(a, .{ .key = nm, .value = .{ .ref = ref } });
+                gop.value_ptr.* = nm;
             }
+            const name = gop.value_ptr.*;
             const w = &ops.writer;
             w.writeAll("q\n") catch return error.OutOfMemory;
             nums(w, &m) catch return error.OutOfMemory;
             w.writeAll("cm\n") catch return error.OutOfMemory;
-            obj.writeName(w, name.?) catch return error.OutOfMemory;
+            obj.writeName(w, name) catch return error.OutOfMemory;
             w.writeAll(" Do\nQ\n") catch return error.OutOfMemory;
         }
         if (removed) {
@@ -2926,34 +2937,7 @@ fn flattenInternal(doc: *Document, gpa: Allocator, refresh: bool) !void {
                 _ = page.remove("Annots");
             } else try page.put(a, "Annots", try Object.newArray(a, keep.items));
         }
-        if (names.items.len == 0) continue;
-
-        // Resources /XObject entries.
-        try doc.materializeInherited(page);
-        const res = (try doc.getDict(page, "Resources")) orelse blk: {
-            const d = try Dict.create(a);
-            try page.put(a, "Resources", .{ .dict = d });
-            break :blk d;
-        };
-        const xobj = (try doc.getDict(res, "XObject")) orelse blk: {
-            const d = try Dict.create(a);
-            try res.put(a, "XObject", .{ .dict = d });
-            break :blk d;
-        };
-        for (names.items) |nm| {
-            // Avoid clobbering an existing resource with the same name.
-            var final = nm.name;
-            var k: usize = 0;
-            while (xobj.contains(final)) : (k += 1) final = try std.fmt.allocPrint(a, "{s}_{d}", .{ nm.name, k });
-            if (!std.mem.eql(u8, final, nm.name)) {
-                const old = try std.fmt.allocPrint(a, "/{s} Do", .{nm.name});
-                const new = try std.fmt.allocPrint(a, "/{s} Do", .{final});
-                const replaced = try std.mem.replaceOwned(u8, a, ops.written(), old, new);
-                ops.clearRetainingCapacity();
-                ops.writer.writeAll(replaced) catch return error.OutOfMemory;
-            }
-            try xobj.put(a, final, .{ .ref = nm.ref });
-        }
+        if (xobj == null) continue;
 
         // Contents: [ "q" original... "Q" + flattened widgets ].
         const q_ref = try doc.addStream(null, "q\n");
@@ -2971,6 +2955,26 @@ fn flattenInternal(doc: *Document, gpa: Allocator, refresh: bool) !void {
     }
     _ = cat.remove("AcroForm");
     _ = gpa;
+}
+
+/// The /XObject resources of a page being flattened (its inherited
+/// attributes made its own, the dictionaries created if missing), with
+/// their names put in `taken`.
+fn pageXObjects(doc: *Document, page: *Dict, taken: *std.StringHashMapUnmanaged(void)) !*Dict {
+    const a = doc.allocator();
+    try doc.materializeInherited(page);
+    const res = (try doc.getDict(page, "Resources")) orelse blk: {
+        const d = try Dict.create(a);
+        try page.put(a, "Resources", .{ .dict = d });
+        break :blk d;
+    };
+    const xobj = (try doc.getDict(res, "XObject")) orelse blk: {
+        const d = try Dict.create(a);
+        try res.put(a, "XObject", .{ .dict = d });
+        break :blk d;
+    };
+    for (xobj.entries.items) |e| try taken.put(a, e.key, {});
+    return xobj;
 }
 
 /// Remove the XFA form (pdftk drop_xfa). No-op without an AcroForm.
@@ -3215,6 +3219,49 @@ test "dump, fill and flatten an in-memory form" {
     const re = try Document.open(gpa, bytes, .{});
     defer re.deinit();
     try std.testing.expectEqual(@as(usize, 1), try re.pageCount());
+}
+
+test "flatten names appearances once each, past the names a page uses" {
+    const gpa = std.testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // Widgets naming one appearance stream with many generations (which
+    // loading ignores), on a page whose resources use every name flatten
+    // would pick first: renaming used to copy the content over and over.
+    const n = 3000;
+    var annots: std.ArrayList(u8) = .empty;
+    var xobjs: std.ArrayList(u8) = .empty;
+    for (0..n) |g| try annots.print(a, "<</Subtype/Widget/Rect[0 0 10 10]/AP<</N 5 {d} R>>>> ", .{g});
+    for (1..n + 1) |i| try xobjs.print(a, "/FlatFld{d} 5 0 R ", .{i});
+    var w: Writer.Allocating = .init(a);
+    var offsets: [5]usize = undefined;
+    try w.writer.writeAll("%PDF-1.7\n");
+    const objs = [_][]const u8{
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        try std.fmt.allocPrint(a, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Resources << /XObject << {s} >> >> /Contents 4 0 R /Annots [{s}] >>", .{ xobjs.items, annots.items }),
+        "<< /Length 13 >>\nstream\n0 0 m 1 1 l S\nendstream",
+        "<< /BBox [0 0 10 10] /Length 15 >>\nstream\n0 0 m 10 10 l S\nendstream",
+    };
+    for (objs, 0..) |o, i| {
+        offsets[i] = w.writer.end;
+        try w.writer.print("{d} 0 obj\n{s}\nendobj\n", .{ i + 1, o });
+    }
+    const xref = w.writer.end;
+    try w.writer.writeAll("xref\n0 6\n0000000000 65535 f \n");
+    for (offsets) |o| try w.writer.print("{d:0>10} 00000 n \n", .{o});
+    try w.writer.print("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{d}\n%%EOF\n", .{xref});
+    const doc = try Document.open(gpa, w.written(), .{});
+    defer doc.deinit();
+    try flatten(doc, gpa);
+    const page = try doc.pageDict(0);
+    const xd = (try doc.getDict((try doc.getDict(page, "Resources")).?, "XObject")).?;
+    try std.testing.expectEqual(@as(usize, n + 1), xd.count());
+    const name = try std.fmt.allocPrint(a, "FlatFld{d}", .{n + 1});
+    try std.testing.expectEqual(@as(u32, 5), xd.get(name).?.ref.num);
+    const content = try doc.pageContents(page);
+    try std.testing.expectEqual(@as(usize, n), std.mem.count(u8, content, name));
 }
 
 // Appearances of edited fields
