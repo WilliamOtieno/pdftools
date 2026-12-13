@@ -57,15 +57,18 @@
 //! arbitrary decompositions (DFS, ADS); arbitrary wavelet kernels (ATK:
 //! reversible and irreversible, whole-sample symmetric or arbitrary, any
 //! number of lifting steps and taps); single sample overlap within and
-//! across tiles (SSO, TSSO); code-block anchor points; precinct dependent
+//! across tiles (SSO, TSSO); code-block anchor points; block coder
+//! extensions (SXcod: selective arithmetic coding bypass from the second,
+//! third or fourth bit-plane, Annex P); precinct dependent
 //! quantisation (QPD, QPC); rectangular and elliptic regions of interest
 //! (the extended RGN); multiple component transforms (MCT, MCC, MCO: matrix
 //! decorrelation and dependency, reversible and irreversible, and wavelet
 //! based, in any number of stages), with CBD for the output components;
-//! non-linearities (NLT: gamma, look-up table, and Part 15's binary
-//! complement); and the 16-bit tile-part indices of SOT. The COD flag for
-//! "TBDWT", which Part 2 does not define, is ignored. Lower resolutions
-//! are only decoded down to the first level that does not split both ways.
+//! non-linearities (NLT: gamma, look-up table, and the binary complement
+//! of T.801 (2021) K.2.3); and the 16-bit tile-part indices of SOT. The
+//! COD flag for "TBDWT", which Part 2 does not define, is ignored. Lower
+//! resolutions are only decoded down to the first level that does not
+//! split both ways.
 //!
 //! Options.reduce_to decodes large images at a lower resolution: wavelet
 //! levels that would only make the image larger than the caller needs are
@@ -731,6 +734,10 @@ const Style = struct {
     zy: u1 = 0,
     /// Single sample overlap (Part 2 Table A.11), 0 when not used.
     sso: u16 = 0,
+    /// Passes coded before selective arithmetic coding bypass takes over:
+    /// 10 (the fifth bit-plane), or with Part 2's block coder extensions
+    /// (Annex P) 1, 4 or 7.
+    bypass: u8 = 10,
     custom_precincts: bool = false,
     /// Precinct size exponents per resolution: PPx | PPy << 4.
     precincts: [33]u8 = @splat(0xFF),
@@ -789,7 +796,17 @@ const Poc = struct { rs: u8, cs: u16, lye: u16, re: u8, ce: u16, order: u8 };
 
 /// SPcod or SPcoc after the levels byte has been looked at; `scod` is the
 /// Scod or Scoc byte.
-fn parseStyle(sp: []const u8, scod: u8, rsiz: u16) Error!Style {
+fn parseStyle(sp_in: []const u8, scod: u8, rsiz: u16) Error!Style {
+    var sp = sp_in;
+    var bypass: u8 = 10;
+    if (scod & 0x20 != 0 and sp.len >= 7) {
+        // Block coder extensions (Part 2 A.2.3, CAP Ccap2): SXcod follows
+        // SPcod, and its low bits start the bypass at bit-plane 2, 3 or 4
+        // (Annex P).
+        const v = be16(sp, sp.len - 2) & 3;
+        if (v != 0) bypass = @intCast(1 + 3 * (v - 1));
+        sp = sp[0 .. sp.len - 2];
+    }
     if (sp.len < 5) return error.InvalidJpx;
     if (sp[1] > 8 or sp[2] > 8 or sp[1] + sp[2] > 8) return error.InvalidJpx;
     var s: Style = .{
@@ -801,6 +818,7 @@ fn parseStyle(sp: []const u8, scod: u8, rsiz: u16) Error!Style {
         .zx = @intCast(scod >> 3 & 1),
         .zy = @intCast(scod >> 4 & 1),
         .custom_precincts = scod & 1 != 0,
+        .bypass = bypass,
     };
     var levels: u8 = 0;
     if (sp[0] <= 32) {
@@ -2550,13 +2568,14 @@ fn numPasses(br: *Bits) u32 {
 
 /// Passes left in the codeword segment that pass `k` belongs to, for a
 /// code-block style: every pass is terminated with style_termall; with
-/// style_bypass the first ten passes form one segment and then each pair
-/// of raw passes and each cleanup pass are segments of their own.
-fn segmentPasses(cblk: u8, k: u32) u32 {
+/// style_bypass the first `bypass` passes (Style.bypass) form one segment
+/// and then each pair of raw passes and each cleanup pass are segments of
+/// their own.
+fn segmentPasses(cblk: u8, bypass: u8, k: u32) u32 {
     if (cblk & style_termall != 0) return 1;
     if (cblk & style_bypass != 0) {
-        if (k < 10) return 10 - k;
-        return if ((k - 10) % 3 == 0) 2 else 1;
+        if (k < bypass) return bypass - k;
+        return if ((k - bypass) % 3 == 0) 2 else 1;
     }
     return std.math.maxInt(u32);
 }
@@ -2970,7 +2989,7 @@ const Tile = struct {
                         var total: u32 = blk.passes;
                         var left = np;
                         while (left > 0) {
-                            const n = @min(left, segmentPasses(style, total));
+                            const n = @min(left, segmentPasses(style, tc.style.bypass, total));
                             try t.segment(br, blk, n, n);
                             left -= n;
                             total += n;
@@ -3503,7 +3522,7 @@ fn decodeBlock(d: *Decoder, tc: *TileComp, band: *const Band, q: *const BandQuan
         var ci = blk.first;
         while (k < passes and ci != no_chunk) {
             // Gather one codeword segment.
-            const want = segmentPasses(cblk, k);
+            const want = segmentPasses(cblk, tc.style.bypass, k);
             d.seg_buf.clearRetainingCapacity();
             var got: u32 = 0;
             while (ci != no_chunk and got < want) {
@@ -3513,7 +3532,7 @@ fn decodeBlock(d: *Decoder, tc: *TileComp, band: *const Band, q: *const BandQuan
                 ci = ch.next;
             }
             try d.seg_buf.appendSlice(d.gpa, &.{ 0xFF, 0xFF });
-            const raw = cblk & style_bypass != 0 and k >= 10 and passKind(k) != .clean;
+            const raw = cblk & style_bypass != 0 and k >= tc.style.bypass and passKind(k) != .clean;
             if (raw) t1.raw.init(d.seg_buf.items) else t1.mq.init(d.seg_buf.items);
             const end = @min(passes, k + got);
             while (k < end) : (k += 1) {
@@ -5821,13 +5840,18 @@ test "packet header bits: stuffing, pass counts and code lengths" {
     try testing.expectEqual(1, floorLog2(3));
     try testing.expectEqual(5, floorLog2(37));
     // Codeword segments of the bypass and termination styles.
-    try testing.expectEqual(10, segmentPasses(style_bypass, 0));
-    try testing.expectEqual(1, segmentPasses(style_bypass, 9));
-    try testing.expectEqual(2, segmentPasses(style_bypass, 10));
-    try testing.expectEqual(1, segmentPasses(style_bypass, 12));
-    try testing.expectEqual(2, segmentPasses(style_bypass, 13));
-    try testing.expectEqual(1, segmentPasses(style_bypass | style_termall, 3));
-    try testing.expectEqual(std.math.maxInt(u32), segmentPasses(style_reset, 40));
+    try testing.expectEqual(10, segmentPasses(style_bypass, 10, 0));
+    try testing.expectEqual(1, segmentPasses(style_bypass, 10, 9));
+    try testing.expectEqual(2, segmentPasses(style_bypass, 10, 10));
+    try testing.expectEqual(1, segmentPasses(style_bypass, 10, 12));
+    try testing.expectEqual(2, segmentPasses(style_bypass, 10, 13));
+    try testing.expectEqual(1, segmentPasses(style_bypass | style_termall, 10, 3));
+    try testing.expectEqual(std.math.maxInt(u32), segmentPasses(style_reset, 10, 40));
+    // Part 2 Annex P (SXcod 1): raw passes from the second bit-plane.
+    try testing.expectEqual(1, segmentPasses(style_bypass, 1, 0));
+    try testing.expectEqual(2, segmentPasses(style_bypass, 1, 1));
+    try testing.expectEqual(1, segmentPasses(style_bypass, 1, 3));
+    try testing.expectEqual(2, segmentPasses(style_bypass, 4, 4));
 }
 
 test "tag trees decode what B.10.2 encodes" {

@@ -829,6 +829,12 @@ def make_part2():
         lossy(name, res, shifted(res[1], 8))
     # Arbitrary regions of interest.
     lossless("p2_roi", E.encode_p2(gc, [8], 3, rois=[(3, False, 4, 3, 9, 7), (5, True, 15, 11, 6, 5)], cblk=0), g)
+    # Block coder extensions (Annex P): selective arithmetic coding bypass
+    # from the second and the fourth bit-plane, signalled by SXcod in COD
+    # with Ccap2 in a CAP marker segment (Rsiz 11xx).
+    cap2 = struct.pack(">BBHIH", 0xFF, 0x50, 8, 1 << (32 - 2), 0x8000)
+    lossless("p2_fast1", E.encode_p2(centred(p, 8), [8] * 3, 3, cblk=1, sxcod=1, rsiz_bits=0x4000, main_extra=[cap2]), p)
+    lossless("p2_fast3", E.encode_p2(gc, [8], 3, cblk=1, sxcod=3, rsiz_bits=0x4000, main_extra=[cap2]), g)
     res = E.encode_p2(gc, [8], 2, rois=[(4, True, 10, 8, 7, 6)], kernel=E.K97, cblk=0x40)
     lossy("p2_roi_irr", res, shifted(res[1], 8))
     # Deep and many components.

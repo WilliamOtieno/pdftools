@@ -527,9 +527,43 @@ def _zc(h, v, d, orient):
     return 2 if d >= 2 else 1 if d == 1 else 0
 
 
+class RawBits:
+    """Raw (bypassed) coding passes (T.800 D.6): bits MSB first, only
+    seven in the byte after an FF, the last byte padded with zeros."""
+
+    def __init__(self):
+        self.out = bytearray()
+        self.c = 0
+        self.ct = 8
+
+    def bit(self, b):
+        self.ct -= 1
+        self.c |= b << self.ct
+        if self.ct == 0:
+            self.out.append(self.c)
+            self.ct = 7 if self.c == 0xFF else 8
+            self.c = 0
+
+    def flush(self):
+        if self.ct < 7 or (self.ct == 7 and not (self.out and self.out[-1] == 0xFF)):
+            self.out.append(self.c)
+        return bytes(self.out)
+
+
 def part1_block(values, w, h, orient, vsc=False):
     """All coding passes of a Part 1 code-block in one codeword segment:
     (bit-planes coded, number of passes, bytes)."""
+    nbp, passes, _ = part1_segments(values, w, h, orient, vsc)
+    return nbp, len(passes), b"".join(passes)
+
+
+def part1_segments(values, w, h, orient, vsc=False, bypass=None):
+    """The coding passes of a Part 1 code-block: (bit-planes coded, bytes
+    per pass, indices of the passes that end codeword segments). With
+    `bypass` (the passes coded before selective arithmetic coding bypass:
+    10, or Part 2 Annex P's 1, 4 or 7) the later significance and
+    refinement passes are raw, in segments of their own; a segment's bytes
+    go with its last pass."""
     mags = [abs(v) for v in values]
     neg = [1 if v < 0 else 0 for v in values]
     top = max(mags)
@@ -566,9 +600,17 @@ def part1_block(values, w, h, orient, vsc=False):
         c = (9 if vc == 0 else 10) if hc == 0 else (11 if vc == -1 else 12 if vc == 0 else 13)
         return c, xor
 
+    raw = None
+
     def code_sig(x, y, y0, p, cx_known=None):
         i = y * w + x
         bit = (mags[i] >> p) & 1
+        if raw is not None:
+            raw.bit(bit)
+            if bit:
+                raw.bit(neg[i])
+                sig[i] = 1
+            return bit
         if cx_known is None:
             hh, vv, dd = ctx(x, y, y0)
             mq.encode(_zc(hh, vv, dd, orient), bit)
@@ -577,6 +619,29 @@ def part1_block(values, w, h, orient, vsc=False):
             mq.encode(c, neg[i] ^ xor)
             sig[i] = 1
         return bit
+
+    passes = []
+    ends = set()
+
+    def end_pass():
+        """Ends pass len(passes), and its segment when bypass says so."""
+        nonlocal mq, raw
+        k = len(passes)
+        last = bypass is not None and (k == bypass - 1 if k < bypass else (k - bypass) % 3 != 0)
+        if not last:
+            passes.append(b"")
+            return
+        if raw is not None:
+            passes.append(raw.flush())
+        else:
+            passes.append(mq.flush())
+            nxt = Mq()
+            nxt.st, nxt.mps = mq.st, mq.mps
+            mq = nxt
+        ends.add(k)
+        k += 1
+        # The next pass: raw unless it is a cleanup pass.
+        raw = RawBits() if k >= bypass and (k - bypass) % 3 != 2 else None
 
     npasses = 0
     for p in range(nbp - 1, -1, -1):
@@ -593,19 +658,24 @@ def part1_block(values, w, h, orient, vsc=False):
                         code_sig(x, y, y0, p)
                         visited[i] = 1
             npasses += 1
+            end_pass()
             for y0 in range(0, h, 4):
                 for x in range(w):
                     for y in range(y0, min(y0 + 4, h)):
                         i = y * w + x
                         if not sig[i] or visited[i]:
                             continue
-                        if refined[i]:
-                            c = 16
+                        if raw is not None:
+                            raw.bit((mags[i] >> p) & 1)
                         else:
-                            c = 15 if sum(ctx(x, y, y0)) else 14
-                        mq.encode(c, (mags[i] >> p) & 1)
+                            if refined[i]:
+                                c = 16
+                            else:
+                                c = 15 if sum(ctx(x, y, y0)) else 14
+                            mq.encode(c, (mags[i] >> p) & 1)
                         refined[i] = 1
             npasses += 1
+            end_pass()
         for y0 in range(0, h, 4):
             for x in range(w):
                 y = y0
@@ -628,7 +698,12 @@ def part1_block(values, w, h, orient, vsc=False):
                         code_sig(x, y, y0, p)
                     y += 1
         npasses += 1
-    return nbp, npasses, mq.flush()
+        end_pass()
+    # The last segment ends with the last pass.
+    if passes and (len(passes) - 1) not in ends:
+        passes[-1] = raw.flush() if raw is not None else mq.flush()
+        ends.add(len(passes) - 1)
+    return nbp, passes, ends
 
 
 # ------------------------------------------------------------ tier 2
@@ -1544,7 +1619,8 @@ def tile_bounds(p, q, tw, th, W, H, X0, Y0, tsso=None):
 
 def encode_p2(comps, precs, levels, kernel=K53, transform=None, signed=False, xcb=4, ycb=4, cblk=0x40, origin=(0, 0),
               zxy=(0, 0), dfs_d=(), ads_td=None, sso=None, tsso=None, tile=None, steps=3, vsq=None, tcq=False, vms=None,
-              rois=None, qpd=None, mct=0, main_extra=(), tile_extra=(), rsiz_bits=0, sot12=False, headroom=1, guard=None, reduce=()):
+              rois=None, qpd=None, mct=0, main_extra=(), tile_extra=(), rsiz_bits=0, sot12=False, headroom=1, guard=None, reduce=(),
+              sxcod=None):
     """A Part 2 codestream of codestream components: rows of numbers, the
     DC offsets and component transforms already applied (integers for
     reversible kernels). Returns the codestream and the model decoding of
@@ -1560,7 +1636,9 @@ def encode_p2(comps, precs, levels, kernel=K53, transform=None, signed=False, xc
     bits retained, alpha, beta) visual masking, qpd an exponent change for
     resolution 1 (QPD); rois [(shift, ellipse, xa, ya, xb, yb)] arbitrary
     regions. reduce lists resolution levels to drop for the third result:
-    the model decodings at those sizes (single tiles only)."""
+    the model decodings at those sizes (single tiles only). sxcod: block
+    coder extensions (Part 2 Annex P), the SXcod value, which with the
+    bypass style (cblk 1) starts raw passes at bit-plane 1 + sxcod."""
     nc = len(comps)
     h, w = len(comps[0]), len(comps[0][0])
     X0, Y0 = origin
@@ -1670,8 +1748,9 @@ def encode_p2(comps, precs, levels, kernel=K53, transform=None, signed=False, xc
                                 numbps, passes = ht_block(idx, bbw, bbh, {}, vsc=bool(cblk & 8))
                                 blocks.append(Block(bmb - numbps, passes, ht_ends(len(passes), 0), [0] * len(passes), ht=True))
                             else:
-                                nbp, npasses, data = part1_block(idx, bbw, bbh, b["orient"], vsc=bool(cblk & 8))
-                                blocks.append(Block(bmb - nbp, [data] + [b""] * (npasses - 1), set(), [0] * npasses))
+                                bypass = (1 + 3 * (sxcod - 1) if sxcod else 10) if cblk & 1 else None
+                                nbp, passes, ends = part1_segments(idx, bbw, bbh, b["orient"], vsc=bool(cblk & 8), bypass=bypass)
+                                blocks.append(Block(bmb - nbp, passes, ends, [0] * len(passes)))
                         if vms and not rev and r >= vms[0]:
                             _vms(rec, b, vms, precs[c], step, mb, zxy, (1 << xcb, 1 << ycb), False)
                         if gw and gh:
@@ -1707,7 +1786,7 @@ def encode_p2(comps, precs, levels, kernel=K53, transform=None, signed=False, xc
                     packets += hdr + body
             segs = list(tile_extra)
             if ads_td:
-                segs = [marker(0x52, _cod_body(levels, xcb, ycb, cblk, transform, mct, zxy, sso, tsso, 0x81)), ads(1, *ads_td)] + segs
+                segs = [marker(0x52, _cod_body(levels, xcb, ycb, cblk, transform, mct, zxy, sso, tsso, 0x81, sxcod)), ads(1, *ads_td)] + segs
             tiles.append((p + q * ntx, b"".join(segs), bytes(packets)))
     body = struct.pack(">HIIIIIIIIH", rsiz, W, H, X0, Y0, tw, th, 0, 0, nc)
     for prec in precs:
@@ -1715,7 +1794,7 @@ def encode_p2(comps, precs, levels, kernel=K53, transform=None, signed=False, xc
     main = [marker(0x51, body)]
     if cblk & 0x40:
         main.append(cap(0))
-    main.append(marker(0x52, _cod_body(levels, xcb, ycb, cblk, transform, mct, zxy, sso, tsso, 0x81 if dfs_d else None)))
+    main.append(marker(0x52, _cod_body(levels, xcb, ycb, cblk, transform, mct, zxy, sso, tsso, 0x81 if dfs_d else None, sxcod)))
     if dfs_d:
         main.append(dfs(1, dfs_d))
     for c in range(nc):
@@ -1751,8 +1830,8 @@ def encode_p2(comps, precs, levels, kernel=K53, transform=None, signed=False, xc
     return (out, model, reduced) if reduce else (out, model)
 
 
-def _cod_body(levels, xcb, ycb, cblk, transform, mct, zxy, sso, tsso, levels_byte):
-    scod = (zxy[0] << 3) | (zxy[1] << 4)
+def _cod_body(levels, xcb, ycb, cblk, transform, mct, zxy, sso, tsso, levels_byte, sxcod=None):
+    scod = (zxy[0] << 3) | (zxy[1] << 4) | (0x20 if sxcod is not None else 0)
     lv = levels if levels_byte is None else levels_byte
     body = struct.pack(">BBHB", scod, 0, 1, mct) + bytes([lv, xcb - 2, ycb - 2, cblk, transform])
     if sso or tsso:
@@ -1762,6 +1841,8 @@ def _cod_body(levels, xcb, ycb, cblk, transform, mct, zxy, sso, tsso, levels_byt
         if tsso:
             v |= 0x4000 | tsso[0] << 12 | tsso[1] << 13
         body += struct.pack(">H", v)
+    if sxcod is not None:
+        body += struct.pack(">H", sxcod)
     return body
 
 
