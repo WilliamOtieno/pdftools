@@ -65,6 +65,7 @@ pub const oids = struct {
     pub const issuer_alt_name = der.oid("2.5.29.18");
     pub const name_constraints = der.oid("2.5.29.30");
     pub const certificate_policies = der.oid("2.5.29.32");
+    pub const any_policy = der.oid("2.5.29.32.0");
     pub const policy_mappings = der.oid("2.5.29.33");
     pub const policy_constraints = der.oid("2.5.29.36");
     pub const freshest_crl = der.oid("2.5.29.46");
@@ -76,7 +77,7 @@ pub const oids = struct {
 
 /// Extensions this module reads, or knows to leave alone: a certificate
 /// with any other extension marked critical is not used (RFC 5280
-/// 4.2). Certificate policies are recognised but not enforced.
+/// 4.2). The policy extensions are processed by `policyViolation`.
 const known_extensions = [_][]const u8{
     oids.basic_constraints,       oids.key_usage,        oids.ext_key_usage,         oids.subject_key_id,
     oids.authority_key_id,        oids.subject_alt_name, oids.issuer_alt_name,       oids.name_constraints,
@@ -538,6 +539,12 @@ pub const Certificate = struct {
     /// Values (DER) of subjectAltName and nameConstraints.
     subject_alt_name: ?[]const u8 = null,
     name_constraints: ?[]const u8 = null,
+    /// Values (DER) of certificatePolicies, policyMappings,
+    /// policyConstraints and inhibitAnyPolicy, read by `policyViolation`.
+    certificate_policies: ?[]const u8 = null,
+    policy_mappings: ?[]const u8 = null,
+    policy_constraints: ?[]const u8 = null,
+    inhibit_any_policy: ?[]const u8 = null,
     /// The OID of a critical extension this module does not know: the
     /// certificate must not be used (RFC 5280 4.2).
     unknown_critical: ?[]const u8 = null,
@@ -637,6 +644,14 @@ pub const Certificate = struct {
             c.subject_alt_name = value;
         } else if (id.isOid(oids.name_constraints)) {
             c.name_constraints = value;
+        } else if (id.isOid(oids.certificate_policies)) {
+            c.certificate_policies = value;
+        } else if (id.isOid(oids.policy_mappings)) {
+            c.policy_mappings = value;
+        } else if (id.isOid(oids.policy_constraints)) {
+            c.policy_constraints = value;
+        } else if (id.isOid(oids.inhibit_any_policy)) {
+            c.inhibit_any_policy = value;
         }
     }
 
@@ -919,9 +934,11 @@ pub const Trust = struct {
 /// the signature) to a root in `roots`, checking every link's signature,
 /// that every certificate is valid at `at` (Unix seconds), the CA
 /// constraints (basicConstraints, keyUsage, path length, name
-/// constraints), unknown critical extensions, weak algorithms, and that
-/// the chain may be used for `purpose`. The root's own path length is not
-/// applied; its name constraints are.
+/// constraints), certificate policies (RFC 5280 6.1), unknown critical
+/// extensions, weak algorithms, and that the chain may be used for
+/// `purpose`. The root's own path length and name constraints apply too;
+/// its policy extensions do not, as policy processing starts below the
+/// trust anchor.
 pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certificate, roots: *const Bundle, at: i64, purpose: Purpose) (Error || Allocator.Error)!Trust {
     var chain: std.ArrayList([]const u8) = .empty;
     // The certificates from the leaf up, the root last once found.
@@ -970,6 +987,10 @@ pub fn evaluateTrust(a: Allocator, leaf: *const Certificate, pool: []const Certi
                 // not as an issuer of others.
                 const ku_ok = if (root.key_usage) |ku| ku & Certificate.key_usage_cert_sign != 0 else true;
                 if (!(root.is_ca orelse true) or !ku_ok) return untrusted(a, chain.items, "trusted certificate '{s}' is not a CA certificate", .{try displayName(a, root.subject)});
+                // The root's own path length counts, as for a root that
+                // came with the signature (above) and as OpenSSL does.
+                if (root.path_len) |n| if (intermediates > n)
+                    return untrusted(a, chain.items, "root certificate '{s}' allows {d} intermediate certificate(s) below it", .{ try displayName(a, root.subject), n });
                 try chain.append(a, try formatName(a, root.subject));
                 try certs.append(a, root);
                 return finish(a, &chain, certs.items, root, "chain to trusted root '{s}'");
@@ -1008,10 +1029,11 @@ fn isMd5Alg(alg: Element) bool {
     return o.isOid(der.oid("1.2.840.113549.1.1.4")) or o.isOid(der.oid("1.2.840.113549.1.1.2"));
 }
 
-/// A chain that reached a trusted root: its name constraints, then how
-/// strong its signatures are.
+/// A chain that reached a trusted root: its name constraints and
+/// certificate policies, then how strong its signatures are.
 fn finish(a: Allocator, chain: *std.ArrayList([]const u8), certs: []const Certificate, root: Certificate, comptime fmt: []const u8) (Error || Allocator.Error)!Trust {
     if (try nameConstraintsViolation(a, certs)) |msg| return untrusted(a, chain.items, "{s}", .{msg});
+    if (try policyViolation(a, certs)) |msg| return untrusted(a, chain.items, "{s}", .{msg});
     var worst: Strength = .{};
     var weak_cert: ?*const Certificate = null;
     if (certs.len >= 2) for (certs[0 .. certs.len - 1], certs[1..]) |*c, *issuer| {
@@ -1166,6 +1188,378 @@ fn nameMatches(base: Name, n: Name) Error!bool {
             return true;
         },
     }
+}
+
+// Certificate policies (RFC 5280 6.1), with the inputs of a document
+// verifier: user-initial-policy-set {anyPolicy}, and neither explicit
+// policy nor an inhibition to begin with. So a chain fails when a
+// certificate in it requires an explicit policy (requireExplicitPolicy)
+// and no policy is valid for the whole chain, or when its policy
+// extensions are malformed.
+// Policy mappings can make the valid_policy_tree grow exponentially with
+// the length of the chain (OpenSSL's CVE-2023-0464), so the tree and the
+// work are capped, and a chain over either is not trusted.
+
+/// Nodes the valid_policy_tree may have (OpenSSL's limit too).
+const max_policy_nodes = 1000;
+/// Comparisons of policy identifiers and other steps, for a whole chain.
+const max_policy_work = 1 << 20;
+
+const PolicyNode = struct {
+    /// valid_policy: the contents of an OID.
+    policy: []const u8,
+    /// The parent's index (the root's own).
+    parent: u32,
+    /// expected_policy_set once a policy mapping set it; until then
+    /// {policy}.
+    mapped: ?[]const []const u8 = null,
+    /// Children not deleted.
+    children: u32 = 0,
+    deleted: bool = false,
+};
+
+/// valid_policy_tree: its nodes in order of depth, so a parent comes
+/// before its children.
+const PolicyTree = struct {
+    a: Allocator,
+    nodes: std.ArrayList(PolicyNode) = .empty,
+    /// The tree is NULL: its root was deleted.
+    empty: bool = false,
+    work: usize = 0,
+
+    const Fail = error{ PolicyTreeTooLarge, PolicyWorkExceeded } || Allocator.Error;
+
+    fn charge(t: *PolicyTree, n: usize) Fail!void {
+        t.work +|= n;
+        if (t.work > max_policy_work) return error.PolicyWorkExceeded;
+    }
+
+    fn same(t: *PolicyTree, x: []const u8, y: []const u8) Fail!bool {
+        try t.charge(1);
+        return std.mem.eql(u8, x, y);
+    }
+
+    fn add(t: *PolicyTree, parent: usize, policy: []const u8, mapped: ?[]const []const u8) Fail!void {
+        if (t.nodes.items.len >= max_policy_nodes) return error.PolicyTreeTooLarge;
+        try t.charge(1);
+        try t.nodes.append(t.a, .{ .policy = policy, .parent = @intCast(parent), .mapped = mapped });
+        t.nodes.items[parent].children += 1;
+    }
+
+    /// Whether `p` is in the expected_policy_set of node `i`.
+    fn expects(t: *PolicyTree, i: usize, p: []const u8) Fail!bool {
+        const n = t.nodes.items[i];
+        const set = n.mapped orelse return t.same(n.policy, p);
+        for (set) |q| if (try t.same(q, p)) return true;
+        return false;
+    }
+
+    /// The anyPolicy node among nodes[from..to] (a depth has one at most).
+    fn anyPolicyNode(t: *PolicyTree, from: usize, to: usize) Fail!?usize {
+        for (from..to) |i| {
+            const n = t.nodes.items[i];
+            if (!n.deleted and try t.same(n.policy, oids.any_policy)) return i;
+        }
+        return null;
+    }
+
+    /// Delete node `i`, which has no children.
+    fn delete(t: *PolicyTree, i: usize) void {
+        const n = &t.nodes.items[i];
+        n.deleted = true;
+        if (i == 0) t.empty = true else t.nodes.items[n.parent].children -= 1;
+    }
+
+    /// Delete the nodes before `end` (the depths above the one being
+    /// built) that are left without children, from the bottom up.
+    fn prune(t: *PolicyTree, end: usize) Fail!void {
+        try t.charge(end);
+        var i = end;
+        while (i > 0) {
+            i -= 1;
+            const n = t.nodes.items[i];
+            if (!n.deleted and n.children == 0) t.delete(i);
+        }
+    }
+};
+
+/// A certificate's policy extensions, read.
+const PolicyInfo = struct {
+    /// certificatePolicies: its policies other than anyPolicy; null
+    /// without the extension.
+    policies: ?[]const []const u8 = null,
+    any_policy: bool = false,
+    /// policyMappings: issuerDomainPolicy, subjectDomainPolicy.
+    mappings: []const [2][]const u8 = &.{},
+    require_explicit_policy: ?u64 = null,
+    inhibit_policy_mapping: ?u64 = null,
+    inhibit_any_policy: ?u64 = null,
+};
+
+/// Read the policy extensions of `c` into `info`. What makes them
+/// unusable, if anything, to follow "certificate '...' ".
+fn readPolicyInfo(t: *PolicyTree, c: *const Certificate, info: *PolicyInfo) PolicyTree.Fail!?[]const u8 {
+    const a = t.a;
+    if (c.certificate_policies) |v| {
+        var list: std.ArrayList([]const u8) = .empty;
+        const dup = parsePolicies(t, v, &list, &info.any_policy) catch |err| switch (err) {
+            error.InvalidDer => return "has a malformed certificatePolicies extension",
+            else => |e| return e,
+        };
+        if (dup) |p| return try std.fmt.allocPrint(a, "lists certificate policy {s} twice", .{try der.formatOid(a, p)});
+        info.policies = list.items;
+    }
+    if (c.policy_mappings) |v| {
+        info.mappings = parseMappings(t, v) catch |err| switch (err) {
+            error.InvalidDer => return "has a malformed policyMappings extension",
+            else => |e| return e,
+        };
+        // RFC 5280 4.2.1.5, 6.1.4 (a).
+        for (info.mappings) |m| if (try t.same(m[0], oids.any_policy) or try t.same(m[1], oids.any_policy))
+            return "maps a policy to or from anyPolicy, which RFC 5280 forbids";
+    }
+    if (c.policy_constraints) |v| parsePolicyConstraints(v, info) catch return "has a malformed policyConstraints extension";
+    if (c.inhibit_any_policy) |v| {
+        const n = der.parse(v) catch return "has a malformed inhibitAnyPolicy extension";
+        if (n.tag != der.tag.integer) return "has a malformed inhibitAnyPolicy extension";
+        info.inhibit_any_policy = skipCerts(n.body) catch return "has a malformed inhibitAnyPolicy extension";
+    }
+    return null;
+}
+
+/// certificatePolicies: the policies other than anyPolicy into `list`,
+/// and whether anyPolicy is one. A policy listed twice, if one is.
+fn parsePolicies(t: *PolicyTree, v: []const u8, list: *std.ArrayList([]const u8), any: *bool) (Error || PolicyTree.Fail)!?[]const u8 {
+    const seq = try der.parse(v);
+    if (seq.tag != der.tag.sequence or seq.body.len == 0) return error.InvalidDer;
+    var r = seq.reader();
+    while (!r.atEnd()) {
+        var pr = (try r.expect(der.tag.sequence)).reader();
+        const id = try pr.expect(der.tag.oid);
+        // policyQualifiers, of no use here.
+        _ = try pr.optional(der.tag.sequence);
+        if (!pr.atEnd() or id.body.len == 0) return error.InvalidDer;
+        if (try t.same(id.body, oids.any_policy)) {
+            if (any.*) return id.body;
+            any.* = true;
+            continue;
+        }
+        for (list.items) |p| if (try t.same(p, id.body)) return id.body;
+        try list.append(t.a, id.body);
+    }
+    return null;
+}
+
+fn parseMappings(t: *PolicyTree, v: []const u8) (Error || PolicyTree.Fail)![]const [2][]const u8 {
+    const seq = try der.parse(v);
+    if (seq.tag != der.tag.sequence or seq.body.len == 0) return error.InvalidDer;
+    var out: std.ArrayList([2][]const u8) = .empty;
+    var r = seq.reader();
+    while (!r.atEnd()) {
+        var mr = (try r.expect(der.tag.sequence)).reader();
+        const from = try mr.expect(der.tag.oid);
+        const to = try mr.expect(der.tag.oid);
+        if (!mr.atEnd() or from.body.len == 0 or to.body.len == 0) return error.InvalidDer;
+        try t.charge(1);
+        try out.append(t.a, .{ from.body, to.body });
+    }
+    return out.items;
+}
+
+/// policyConstraints: requireExplicitPolicy [0], inhibitPolicyMapping
+/// [1], at least one of them (RFC 5280 4.2.1.11).
+fn parsePolicyConstraints(v: []const u8, info: *PolicyInfo) Error!void {
+    const seq = try der.parse(v);
+    if (seq.tag != der.tag.sequence) return error.InvalidDer;
+    var r = seq.reader();
+    if (try r.optional(der.tag.context(0, false))) |e| info.require_explicit_policy = try skipCerts(e.body);
+    if (try r.optional(der.tag.context(1, false))) |e| info.inhibit_policy_mapping = try skipCerts(e.body);
+    if (!r.atEnd() or (info.require_explicit_policy == null and info.inhibit_policy_mapping == null)) return error.InvalidDer;
+}
+
+/// SkipCerts (INTEGER 0..MAX) contents. Numbers too large for 64 bits are
+/// as good as infinite.
+fn skipCerts(body: []const u8) Error!u64 {
+    if (body.len == 0 or body[0] & 0x80 != 0) return error.InvalidDer;
+    var b = body;
+    while (b.len > 1 and b[0] == 0) b = b[1..];
+    if (b.len > 8) return std.math.maxInt(u64);
+    var n: u64 = 0;
+    for (b) |x| n = (n << 8) | x;
+    return n;
+}
+
+/// Where and why the valid_policy_tree became NULL.
+const PolicyEnd = struct {
+    cert: *const Certificate,
+    why: enum { no_policies, no_match, any_inhibited, mapping_inhibited },
+};
+
+/// RFC 5280 6.1 policy processing of `certs`, the leaf first and the trust
+/// anchor last (whose own extensions are not processed): why the chain
+/// fails it, if it does.
+fn policyViolation(a: Allocator, certs: []const Certificate) (Error || Allocator.Error)!?[]const u8 {
+    if (certs.len < 2) return null;
+    var t: PolicyTree = .{ .a = a };
+    var at = &certs[certs.len - 2];
+    return processPolicies(&t, certs, &at) catch |err| switch (err) {
+        error.PolicyTreeTooLarge => try std.fmt.allocPrint(a, "certificate '{s}' makes the chain's policy tree too large to check (over {d} nodes)", .{ try displayName(a, at.subject), max_policy_nodes }),
+        error.PolicyWorkExceeded => try std.fmt.allocPrint(a, "certificate '{s}' has too many certificate policies or policy mappings to check", .{try displayName(a, at.subject)}),
+        else => |e| return e,
+    };
+}
+
+/// The steps of RFC 5280 6.1.3 (d)-(f), 6.1.4 (a), (b), (h)-(j) and 6.1.5
+/// (a), (b), (g) that concern policies; `at` follows the certificate being
+/// processed.
+fn processPolicies(t: *PolicyTree, certs: []const Certificate, at: **const Certificate) (Error || PolicyTree.Fail)!?[]const u8 {
+    const a = t.a;
+    const n = certs.len - 1;
+    try t.nodes.append(a, .{ .policy = oids.any_policy, .parent = 0 });
+    var explicit_policy: u64 = n + 1;
+    var policy_mapping: u64 = n + 1;
+    var inhibit_any_policy: u64 = n + 1;
+    // The certificate whose requireExplicitPolicy set explicit_policy.
+    var requirer = &certs[0];
+    var end: ?PolicyEnd = null;
+    var leaf_requires = false;
+    // Nodes of depth i - 1 are nodes[above..level], of depth i
+    // nodes[level..].
+    var above: usize = 0;
+    var level: usize = 1;
+    for (1..n + 1) |i| {
+        const c = &certs[n - i];
+        at.* = c;
+        var info: PolicyInfo = .{};
+        if (try readPolicyInfo(t, c, &info)) |problem| return try std.fmt.allocPrint(a, "certificate '{s}' {s}", .{ try displayName(a, c.subject), problem });
+        if (!t.empty) {
+            if (info.policies) |policies| {
+                // (d) (1): each policy under the nodes that expect it, else
+                // under anyPolicy.
+                const any_above = try t.anyPolicyNode(above, level);
+                for (policies) |p| {
+                    var matched = false;
+                    for (above..level) |k| {
+                        if (t.nodes.items[k].deleted or !try t.expects(k, p)) continue;
+                        try t.add(k, p, null);
+                        matched = true;
+                    }
+                    if (!matched) if (any_above) |k| try t.add(k, p, null);
+                }
+                // (d) (2): anyPolicy stands for every expected policy not
+                // yet a child, unless inhibited (a self-issued CA is exempt).
+                const any_allowed = inhibit_any_policy > 0 or (i < n and c.selfIssued());
+                if (info.any_policy and any_allowed) {
+                    for (above..level) |k| {
+                        const node = t.nodes.items[k];
+                        if (node.deleted) continue;
+                        const own = [1][]const u8{node.policy};
+                        for (node.mapped orelse &own) |v| {
+                            const has = for (level..t.nodes.items.len) |m| {
+                                const child = t.nodes.items[m];
+                                if (child.parent == k and !child.deleted and try t.same(child.policy, v)) break true;
+                            } else false;
+                            if (!has) try t.add(k, v, null);
+                        }
+                    }
+                }
+                // (d) (3)
+                try t.prune(level);
+                if (t.empty) end = .{ .cert = c, .why = if (info.any_policy and !any_allowed) .any_inhibited else .no_match };
+            } else {
+                // (e)
+                t.empty = true;
+                end = .{ .cert = c, .why = .no_policies };
+            }
+        }
+        // (f)
+        if (explicit_policy == 0 and t.empty) return try explicitPolicyMessage(a, requirer, end);
+        if (i == n) {
+            leaf_requires = if (info.require_explicit_policy) |r| r == 0 else false;
+            break;
+        }
+
+        // 6.1.4 (b): map the policies of depth i, unless inhibited, when
+        // their nodes are deleted.
+        if (info.mappings.len > 0 and !t.empty) {
+            var deleted = false;
+            for (info.mappings, 0..) |m, j| {
+                const from = m[0];
+                const seen = for (info.mappings[0..j]) |earlier| {
+                    if (try t.same(earlier[0], from)) break true;
+                } else false;
+                if (seen) continue;
+                if (policy_mapping > 0) {
+                    var to: std.ArrayList([]const u8) = .empty;
+                    for (info.mappings[j..]) |other| {
+                        if (!try t.same(other[0], from)) continue;
+                        const dup = for (to.items) |s| {
+                            if (try t.same(s, other[1])) break true;
+                        } else false;
+                        if (!dup) try to.append(a, other[1]);
+                    }
+                    var found = false;
+                    for (level..t.nodes.items.len) |k| {
+                        const node = &t.nodes.items[k];
+                        if (node.deleted or !try t.same(node.policy, from)) continue;
+                        node.mapped = to.items;
+                        found = true;
+                    }
+                    // A policy anyPolicy stood for at depth i: a node for it.
+                    if (!found) if (try t.anyPolicyNode(level, t.nodes.items.len)) |k|
+                        try t.add(t.nodes.items[k].parent, from, to.items);
+                } else {
+                    for (level..t.nodes.items.len) |k| {
+                        const node = t.nodes.items[k];
+                        if (node.deleted or !try t.same(node.policy, from)) continue;
+                        t.delete(k);
+                        deleted = true;
+                    }
+                }
+            }
+            if (deleted) {
+                try t.prune(level);
+                if (t.empty) end = .{ .cert = c, .why = .mapping_inhibited };
+            }
+        }
+        // (h)
+        if (!c.selfIssued()) {
+            if (explicit_policy > 0) explicit_policy -= 1;
+            if (policy_mapping > 0) policy_mapping -= 1;
+            if (inhibit_any_policy > 0) inhibit_any_policy -= 1;
+        }
+        // (i), (j)
+        if (info.require_explicit_policy) |r| if (r < explicit_policy) {
+            explicit_policy = r;
+            requirer = c;
+        };
+        if (info.inhibit_policy_mapping) |r| policy_mapping = @min(policy_mapping, r);
+        if (info.inhibit_any_policy) |r| inhibit_any_policy = @min(inhibit_any_policy, r);
+        above = level;
+        level = t.nodes.items.len;
+    }
+    // 6.1.5 (a), (b). With user-initial-policy-set {anyPolicy}, (g)'s
+    // intersection is the whole tree.
+    if (explicit_policy > 0) explicit_policy -= 1;
+    if (leaf_requires) {
+        explicit_policy = 0;
+        requirer = &certs[0];
+    }
+    if (explicit_policy == 0 and t.empty) return try explicitPolicyMessage(a, requirer, end);
+    return null;
+}
+
+fn explicitPolicyMessage(a: Allocator, requirer: *const Certificate, end: ?PolicyEnd) (Error || Allocator.Error)![]const u8 {
+    const head = "certificate '{s}' requires a certificate policy valid for the whole chain (requireExplicitPolicy), but ";
+    const req = try displayName(a, requirer.subject);
+    const e = end orelse return std.fmt.allocPrint(a, head ++ "there is none", .{req});
+    const name = try displayName(a, e.cert.subject);
+    return switch (e.why) {
+        .no_policies => std.fmt.allocPrint(a, head ++ "'{s}' has no certificate policies", .{ req, name }),
+        .no_match => std.fmt.allocPrint(a, head ++ "no policy of '{s}' is valid for the certificates above it", .{ req, name }),
+        .any_inhibited => std.fmt.allocPrint(a, head ++ "'{s}' relies on anyPolicy, which is inhibited there (inhibitAnyPolicy)", .{ req, name }),
+        .mapping_inhibited => std.fmt.allocPrint(a, head ++ "'{s}' maps its policies, and policy mapping is inhibited there (inhibitPolicyMapping)", .{ req, name }),
+    };
 }
 
 /// The certificates from `leaf` up through `pool` and `roots`, linked by
@@ -1405,6 +1799,177 @@ test "issuers must be CA certificates within their path length" {
     const vpos = std.mem.indexOf(u8, copy, &.{ 0xA0, 0x03, 0x02, 0x01, 0x02 }).?;
     copy[vpos + 4] = 0x7F;
     try t.expectError(error.InvalidDer, Certificate.parse(copy));
+}
+
+/// A certificate for the policy tests: names and policy extensions only.
+const PolicyCert = struct {
+    name: []const u8,
+    issuer: []const u8,
+    policies: ?[]const []const u8 = null,
+    mappings: []const [2][]const u8 = &.{},
+    /// policyConstraints and inhibitAnyPolicy values (DER).
+    constraints: ?[]const u8 = null,
+    inhibit_any: ?[]const u8 = null,
+
+    fn make(p: PolicyCert, a: Allocator) !Certificate {
+        var c: Certificate = .{
+            .der = "",
+            .tbs = "",
+            .version = 3,
+            .serial = "",
+            .issuer = try testName(a, p.issuer),
+            .subject = try testName(a, p.name),
+            .not_before = 0,
+            .not_after = 0,
+            .spki = "",
+            .public_key = .{ .unsupported = "" },
+            .sig_alg = .{ .tag = der.tag.sequence, .body = "", .raw = "" },
+            .signature = "",
+            .policy_constraints = p.constraints,
+            .inhibit_any_policy = p.inhibit_any,
+        };
+        if (p.policies) |ids| {
+            var parts: std.ArrayList([]const u8) = .empty;
+            for (ids) |id| try parts.append(a, try der.encode(a, der.tag.sequence, &.{try der.encodeOid(a, id)}));
+            c.certificate_policies = try der.encode(a, der.tag.sequence, parts.items);
+        }
+        if (p.mappings.len > 0) {
+            var parts: std.ArrayList([]const u8) = .empty;
+            for (p.mappings) |m| try parts.append(a, try der.encode(a, der.tag.sequence, &.{ try der.encodeOid(a, m[0]), try der.encodeOid(a, m[1]) }));
+            c.policy_mappings = try der.encode(a, der.tag.sequence, parts.items);
+        }
+        return c;
+    }
+
+    fn testName(a: Allocator, cn: []const u8) ![]const u8 {
+        const atv = try der.encode(a, der.tag.sequence, &.{ try der.encodeOid(a, oids.common_name), try der.encode(a, der.tag.utf8_string, &.{cn}) });
+        return der.encode(a, der.tag.sequence, &.{try der.encode(a, der.tag.set, &.{atv})});
+    }
+
+    /// policyConstraints: requireExplicitPolicy `r`, inhibitPolicyMapping `m`.
+    fn constraintsOf(a: Allocator, r: ?u8, m: ?u8) ![]const u8 {
+        var parts: std.ArrayList([]const u8) = .empty;
+        if (r) |v| try parts.append(a, try der.encode(a, der.tag.context(0, false), &.{&[_]u8{v}}));
+        if (m) |v| try parts.append(a, try der.encode(a, der.tag.context(1, false), &.{&[_]u8{v}}));
+        return der.encode(a, der.tag.sequence, parts.items);
+    }
+
+    /// The policy verdict on `chain`, the leaf first and the anchor last:
+    /// null, or a message that contains `want`.
+    fn expect(a: Allocator, chain: []const PolicyCert, want: ?[]const u8) !void {
+        const certs = try a.alloc(Certificate, chain.len);
+        for (certs, chain) |*c, p| c.* = try p.make(a);
+        const got = try policyViolation(a, certs);
+        errdefer std.debug.print("expected {?s}, got {?s}\n", .{ want, got });
+        if (want) |w| {
+            try std.testing.expect(got != null and std.mem.indexOf(u8, got.?, w) != null);
+        } else try std.testing.expect(got == null);
+    }
+};
+
+test "certificate policies (RFC 5280 6.1)" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const expect = PolicyCert.expect;
+    const p1 = der.oid("1.3.6.1.4.1.55555.2.1");
+    const p2 = der.oid("1.3.6.1.4.1.55555.2.2");
+    const p3 = der.oid("1.3.6.1.4.1.55555.2.3");
+    const any = oids.any_policy;
+    const anchor: PolicyCert = .{ .name = "Anchor", .issuer = "Anchor" };
+    const req0 = try PolicyCert.constraintsOf(a, 0, null);
+
+    // Without policy extensions, or without a requirement, nothing fails.
+    try expect(a, &.{ .{ .name = "Leaf", .issuer = "CA" }, .{ .name = "CA", .issuer = "Anchor" }, anchor }, null);
+    try expect(a, &.{ .{ .name = "Leaf", .issuer = "CA", .policies = &.{p2} }, .{ .name = "CA", .issuer = "Anchor", .policies = &.{p1} }, anchor }, null);
+
+    // requireExplicitPolicy k: a policy must be valid for the whole chain
+    // once k more certificates followed (self-issued ones not counted).
+    for ([_]struct { u8, bool, ?[]const u8 }{
+        .{ 2, false, "certificate 'CA 1' requires a certificate policy valid for the whole chain (requireExplicitPolicy), but 'CA 2' has no certificate policies" },
+        .{ 3, false, null },
+        .{ 2, true, null },
+    }) |c| {
+        const ca2: []const u8 = if (c[1]) "CA 1" else "CA 2";
+        try expect(a, &.{
+            .{ .name = "Leaf", .issuer = ca2, .policies = &.{p1} },
+            .{ .name = ca2, .issuer = "CA 1" },
+            .{ .name = "CA 1", .issuer = "Anchor", .policies = &.{p1}, .constraints = try PolicyCert.constraintsOf(a, c[0], null) },
+            anchor,
+        }, c[2]);
+    }
+    // The leaf's own requireExplicitPolicy 0 (6.1.5 (b)).
+    const ca_p1: PolicyCert = .{ .name = "CA", .issuer = "Anchor", .policies = &.{p1} };
+    try expect(a, &.{ .{ .name = "Leaf", .issuer = "CA", .policies = &.{p2}, .constraints = req0 }, ca_p1, anchor }, "certificate 'Leaf' requires a certificate policy valid for the whole chain (requireExplicitPolicy), but no policy of 'Leaf' is valid for the certificates above it");
+    try expect(a, &.{ .{ .name = "Leaf", .issuer = "CA", .policies = &.{p1}, .constraints = req0 }, ca_p1, anchor }, null);
+    // A number too large for 64 bits is no requirement.
+    const huge = try der.encode(a, der.tag.sequence, &.{try der.encode(a, der.tag.context(0, false), &.{"\x01\x00\x00\x00\x00\x00\x00\x00\x00"})});
+    try expect(a, &.{ .{ .name = "Leaf", .issuer = "CA" }, .{ .name = "CA", .issuer = "Anchor", .constraints = huge }, anchor }, null);
+
+    // inhibitAnyPolicy 1: a CA's anyPolicy still counts below it, the
+    // leaf's not; a self-issued CA's does.
+    const any_ca: PolicyCert = .{ .name = "CA 1", .issuer = "Anchor", .policies = &.{any}, .constraints = req0, .inhibit_any = "\x02\x01\x01" };
+    const any_ca2: PolicyCert = .{ .name = "CA 2", .issuer = "CA 1", .policies = &.{any} };
+    try expect(a, &.{ .{ .name = "Leaf", .issuer = "CA 2", .policies = &.{any} }, any_ca2, any_ca, anchor }, "'Leaf' relies on anyPolicy, which is inhibited there (inhibitAnyPolicy)");
+    try expect(a, &.{ .{ .name = "Leaf", .issuer = "CA 2", .policies = &.{p1} }, any_ca2, any_ca, anchor }, null);
+    var any_ca0 = any_ca;
+    any_ca0.inhibit_any = "\x02\x01\x00";
+    try expect(a, &.{ .{ .name = "Leaf", .issuer = "CA 2", .policies = &.{p1} }, any_ca2, any_ca0, anchor }, "'CA 2' relies on anyPolicy");
+    try expect(a, &.{ .{ .name = "Leaf", .issuer = "CA 1", .policies = &.{p1} }, .{ .name = "CA 1", .issuer = "CA 1", .policies = &.{any} }, any_ca0, anchor }, null);
+
+    // inhibitPolicyMapping 1 allows the next CA's mapping, not the one
+    // after; 2 allows both.
+    for ([_]struct { u8, ?[]const u8 }{
+        .{ 1, "'CA 3' maps its policies, and policy mapping is inhibited there (inhibitPolicyMapping)" },
+        .{ 2, null },
+    }) |c| try expect(a, &.{
+        .{ .name = "Leaf", .issuer = "CA 3", .policies = &.{p3} },
+        .{ .name = "CA 3", .issuer = "CA 2", .policies = &.{p2}, .mappings = &.{.{ p2, p3 }} },
+        .{ .name = "CA 2", .issuer = "CA 1", .policies = &.{p1}, .mappings = &.{.{ p1, p2 }} },
+        .{ .name = "CA 1", .issuer = "Anchor", .policies = &.{p1}, .constraints = try PolicyCert.constraintsOf(a, 0, c[0]) },
+        anchor,
+    }, c[1]);
+    // A mapping of a policy that anyPolicy stands for; a mapping of a
+    // policy the CA does not have maps nothing.
+    try expect(a, &.{ .{ .name = "Leaf", .issuer = "CA", .policies = &.{p2} }, .{ .name = "CA", .issuer = "Anchor", .policies = &.{any}, .mappings = &.{.{ p1, p2 }}, .constraints = req0 }, anchor }, null);
+    try expect(a, &.{ .{ .name = "Leaf", .issuer = "CA", .policies = &.{p2} }, .{ .name = "CA", .issuer = "Anchor", .policies = &.{p3}, .mappings = &.{.{ p1, p2 }}, .constraints = req0 }, anchor }, "no policy of 'Leaf' is valid");
+
+    // Malformed extensions, whether or not a policy is required; the
+    // anchor's own are not read.
+    const leaf: PolicyCert = .{ .name = "Leaf", .issuer = "CA" };
+    for ([_]struct { PolicyCert, []const u8 }{
+        .{ .{ .name = "CA", .issuer = "Anchor", .constraints = "\x30\x00" }, "certificate 'CA' has a malformed policyConstraints extension" },
+        .{ .{ .name = "CA", .issuer = "Anchor", .inhibit_any = "\x02\x01\xFF" }, "certificate 'CA' has a malformed inhibitAnyPolicy extension" },
+        .{ .{ .name = "CA", .issuer = "Anchor", .policies = &.{} }, "certificate 'CA' has a malformed certificatePolicies extension" },
+        .{ .{ .name = "CA", .issuer = "Anchor", .policies = &.{ any, p1, any } }, "certificate 'CA' lists certificate policy 2.5.29.32.0 twice" },
+        .{ .{ .name = "CA", .issuer = "Anchor", .mappings = &.{.{ any, p1 }} }, "certificate 'CA' maps a policy to or from anyPolicy" },
+    }) |c| try expect(a, &.{ leaf, c[0], anchor }, c[1]);
+    var bad_anchor = anchor;
+    bad_anchor.policies = &.{};
+    bad_anchor.constraints = req0;
+    try expect(a, &.{ .{ .name = "Leaf", .issuer = "Anchor" }, bad_anchor }, null);
+
+    // Each of k policies mapped to all k: k, k^2, k^3 nodes in the levels
+    // below two such CAs, over the limit with k = 10.
+    for ([_]struct { u8, ?[]const u8 }{
+        .{ 9, null },
+        .{ 10, "certificate 'Leaf' makes the chain's policy tree too large to check (over 1000 nodes)" },
+    }) |c| {
+        const ids = try a.alloc([]const u8, c[0]);
+        var maps: std.ArrayList([2][]const u8) = .empty;
+        for (ids, 1..) |*id, j| id.* = try std.mem.concat(a, u8, &.{ der.oid("1.3.6.1.4.1.55555.3"), &.{@intCast(j)} });
+        for (ids) |x| for (ids) |y| try maps.append(a, .{ x, y });
+        try expect(a, &.{
+            .{ .name = "Leaf", .issuer = "CA 2", .policies = ids },
+            .{ .name = "CA 2", .issuer = "CA 1", .policies = ids, .mappings = maps.items },
+            .{ .name = "CA 1", .issuer = "Anchor", .policies = ids, .mappings = maps.items },
+            anchor,
+        }, c[1]);
+    }
+    // Thousands of policies take too many comparisons.
+    const many = try a.alloc([]const u8, 2000);
+    for (many, 0..) |*id, j| id.* = try std.mem.concat(a, u8, &.{ der.oid("1.3.6.1.4.1.55555.4"), &.{ 0x80 | @as(u8, @intCast(j >> 7)), @intCast(j & 0x7F) } });
+    try expect(a, &.{ .{ .name = "Leaf", .issuer = "Anchor", .policies = many }, anchor }, "certificate 'Leaf' has too many certificate policies or policy mappings to check");
 }
 
 test "RSA PKCS#1 v1.5 and PSS checks" {

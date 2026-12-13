@@ -2414,6 +2414,11 @@ test "forged time stamps, weak algorithms and bad signed attributes" {
 /// tests/fixtures/sign/attack, with `chain`, verified with the test CA
 /// trusted; with `system`, as if that root came from the system's store.
 fn signedBy(a: Allocator, cert_name: []const u8, chain: []const []const u8, system: bool) !Signature {
+    return signedByTrusting(a, cert_name, chain, system, "tests/fixtures/sign/ca.pem");
+}
+
+/// The same, with the root in the file `trust` trusted.
+fn signedByTrusting(a: Allocator, cert_name: []const u8, chain: []const []const u8, system: bool, trust: []const u8) !Signature {
     const t = std.testing;
     const keys = @import("keys.zig");
     const der_of = struct {
@@ -2439,7 +2444,7 @@ fn signedBy(a: Allocator, cert_name: []const u8, chain: []const []const u8, syst
     const sdoc = try Document.open(t.allocator, bytes, .{ .borrow = true });
     defer sdoc.deinit();
     var failed: []const u8 = "";
-    var roots = try Roots.load(t.allocator, t.io, false, &.{"tests/fixtures/sign/ca.pem"}, &failed);
+    var roots = try Roots.load(t.allocator, t.io, false, &.{trust}, &failed);
     defer roots.deinit(t.allocator);
     var opts = roots.options();
     const none: Bundle = .empty;
@@ -2483,6 +2488,53 @@ test "the signer's key usages and the chain's constraints" {
     try t.expect(std.mem.indexOf(u8, sys.trust.message, "a root of the system's certificate store") != null);
     const tls = try signedBy(a, "tls-server.pem", &.{}, true);
     try t.expectEqual(Status.failed, tls.trust.status);
+}
+
+test "certificate policies and a root's path length" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The chains of tests/fixtures/sign/make_policies.sh.
+    const Case = struct { []const u8, []const []const u8, Status, []const u8 };
+    const cases = [_]Case{
+        // A CA that requires an explicit policy: the signer's must be one
+        // the CA has, unless the CA does not require it.
+        .{ "policy-leaf.pem", &.{"policy-ca.pem"}, .ok, "pdftools Test CA" },
+        .{ "policy-other-leaf.pem", &.{"policy-ca.pem"}, .failed, "certificate 'pdftools Policy CA' requires a certificate policy valid for the whole chain (requireExplicitPolicy), but no policy of 'Other Policy Signer' is valid for the certificates above it" },
+        .{ "policy-other-leaf.pem", &.{"policy-ca-optional.pem"}, .ok, "pdftools Test CA" },
+        // A policy mapped to the signer's, unless a CA above inhibits it.
+        .{ "map-leaf.pem", &.{ "map-sub.pem", "map-ca.pem" }, .ok, "pdftools Test CA" },
+        .{ "map-leaf.pem", &.{ "map-sub.pem", "nomap-ca.pem" }, .failed, "'pdftools Mapping Sub CA' maps its policies, and policy mapping is inhibited there (inhibitPolicyMapping)" },
+        // anyPolicy, unless a CA above inhibits it.
+        .{ "noany-leaf.pem", &.{"any-ca.pem"}, .ok, "pdftools Test CA" },
+        .{ "noany-leaf.pem", &.{"noany-ca.pem"}, .failed, "'Any Policy Signer' relies on anyPolicy, which is inhibited there (inhibitAnyPolicy)" },
+        // Malformed policy extensions.
+        .{ "map-any-leaf.pem", &.{"map-any-ca.pem"}, .failed, "certificate 'pdftools Any Mapping CA' maps a policy to or from anyPolicy" },
+        .{ "map-any-leaf.pem", &.{"map-from-any-ca.pem"}, .failed, "certificate 'pdftools Any Mapping CA' maps a policy to or from anyPolicy" },
+        .{ "dup-policy.pem", &.{}, .failed, "certificate 'Duplicate Policy Signer' lists certificate policy 1.3.6.1.4.1.55555.2.1 twice" },
+        // Ten policies, each mapped to all ten by two CAs: 1000 nodes at
+        // the signer's level.
+        .{ "fanout-leaf.pem", &.{ "fanout-ca2.pem", "fanout-ca1.pem" }, .failed, "certificate 'Fan-out Signer' makes the chain's policy tree too large to check (over 1000 nodes)" },
+    };
+    for (cases) |c| {
+        errdefer std.debug.print("{s}\n", .{c[0]});
+        const s = try signedBy(a, c[0], c[1], false);
+        try t.expectEqual(Status.ok, s.integrity.status);
+        try t.expectEqual(Status.ok, s.certificate.status);
+        errdefer std.debug.print("{s}\n", .{s.trust.message});
+        try t.expectEqual(c[2], s.trust.status);
+        try t.expect(std.mem.indexOf(u8, s.trust.message, c[3]) != null);
+    }
+
+    // A trusted root with pathLenConstraint 0 allows no intermediate.
+    const root = "tests/fixtures/sign/attack/pathlen0-root.pem";
+    const deep = try signedByTrusting(a, "pathlen0-root-leaf.pem", &.{"pathlen0-root-ca.pem"}, false, root);
+    try t.expectEqual(Status.failed, deep.trust.status);
+    try t.expectEqualStrings("root certificate 'pdftools Path Length 0 Root' allows 0 intermediate certificate(s) below it", deep.trust.message);
+    const direct = try signedByTrusting(a, "pathlen0-root-direct.pem", &.{}, false, root);
+    try t.expectEqual(Status.ok, direct.trust.status);
+    try t.expectEqualStrings("chain to trusted root 'pdftools Path Length 0 Root'", direct.trust.message);
 }
 
 test revocationSummary {
