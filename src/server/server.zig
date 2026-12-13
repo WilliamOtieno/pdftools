@@ -935,6 +935,12 @@ pub const Conn = struct {
     /// with a deadline (socket timeouts do not apply to AFD requests, and
     /// std.Io's own socket reads and writes cannot be awaited with one).
     /// Without concurrency, a plain read or write.
+    ///
+    /// A write sends at most `max_send` bytes: Windows takes a send whole
+    /// into its buffers whenever they are not full yet (64 MiB in 4 ms to a
+    /// client that read nothing), so a larger one would let a client that
+    /// does not read make the system hold the whole reply. As on POSIX, the
+    /// socket then takes what fits and the next send waits.
     fn overlapped(c: *Conn, comptime what: enum { read, write }, dest: [][]u8, bytes: []const u8, deadline: Io.Clock.Timestamp) !usize {
         const piece: []u8 = for (dest) |d| {
             if (d.len > 0) break d;
@@ -942,7 +948,7 @@ pub const Conn = struct {
         if ((what == .read and piece.len == 0) or (what == .write and bytes.len == 0)) return 0;
         const result = c.afdRequest(switch (what) {
             .read => .{ .receive = piece },
-            .write => .{ .send = bytes },
+            .write => .{ .send = bytes[0..@min(bytes.len, max_send)] },
         }, deadline) catch |err| {
             if (err != error.ConcurrencyUnavailable) return err;
             const pieces = [1][]const u8{bytes};
@@ -954,6 +960,8 @@ pub const Conn = struct {
         };
         return result;
     }
+
+    const max_send = 64 * 1024;
 
     const AfdRequest = union(enum) { receive: []u8, peek: []u8, send: []const u8 };
 
