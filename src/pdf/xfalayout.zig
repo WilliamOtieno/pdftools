@@ -48,6 +48,8 @@ pub const max_text = 1 << 16;
 const max_lines = 4000;
 const max_coord: f64 = 100_000;
 const max_columns = 512;
+/// Items of a choice list drawn.
+const max_items = 1000;
 /// Content this much taller than the space left still fits (points).
 const fit_tolerance: f64 = 1;
 const inf = std.math.inf(f64);
@@ -488,6 +490,8 @@ pub const Look = struct {
     check: Check = .{},
     /// The value that turns a check box or radio button on.
     on_value: []const u8 = "1",
+    /// A choice list's items (their display texts).
+    items: []const []const u8 = &.{},
     /// Draws: what the value draws. Fields: an image value.
     content: Content = .none,
 };
@@ -625,10 +629,18 @@ fn parseLook(a: Allocator, el: *const xml.Node, radio: bool) Error!Look {
         break;
     };
     if (!is_draw and look.ui == .text and radio) look.ui = .radio;
-    // The on value of a check box or radio button: the first item.
+    // The on value of a check box or radio button: the first item; a
+    // choice list's items.
     for (el.children.items) |c| {
         if (!c.is(null, "items") or eql(c.attr("save") orelse "", "1")) continue;
         if (c.firstElement()) |item| look.on_value = std.mem.trim(u8, try item.textContent(a), " \t\r\n");
+        var items: std.ArrayList([]const u8) = .empty;
+        for (c.children.items) |item| {
+            if (item.kind != .element) continue;
+            if (items.items.len >= max_items) break;
+            try items.append(a, try item.textContent(a));
+        }
+        look.items = items.items;
         break;
     }
     if (el.child("value")) |v| if (v.firstElement()) |c| {
@@ -716,6 +728,12 @@ pub const Node = struct {
         return "";
     }
 
+    /// A choice list's items: as scripts left them, or the template's.
+    pub fn items(n: *const Node) []const []const u8 {
+        if (n.view) |v| if (v.items) |it| return it;
+        return if (n.look) |l| l.items else &.{};
+    }
+
     /// A check box or radio button that is on.
     pub fn isOn(n: *const Node) bool {
         const v = n.view orelse return false;
@@ -756,13 +774,16 @@ const Builder = struct {
             .page_area => .page_area,
             else => .subform,
         };
-        const n = try b.newNode(.{ .kind = kind, .el = v.el, .view = v });
+        // What scripts (or the saved form state) changed takes the place
+        // of what the template has.
+        const el = try withProps(b.a, v.el, v.props);
+        const n = try b.newNode(.{ .kind = kind, .el = el, .view = v });
         if (v.presence) |p| n.presence = presenceOf(p);
         if (kind == .field) {
-            n.look = try b.look(v.el, radio);
+            n.look = try b.look(el, radio);
         } else {
             n.children = try b.children(v, depth + 1);
-            if (parseBorder(v.el.child("border"))) |bd| {
+            if (parseBorder(el.child("border"))) |bd| {
                 const p = try b.a.create(Border);
                 p.* = bd;
                 n.border = p;
@@ -807,6 +828,93 @@ const Builder = struct {
         }
     }
 };
+
+/// Elements whose "value" property is their text.
+fn isContentElement(local: []const u8) bool {
+    const names = [_][]const u8{ "text", "exData", "integer", "decimal", "float", "date", "time", "dateTime", "boolean" };
+    for (names) |c| if (eql(local, c)) return true;
+    return false;
+}
+
+fn cloneElement(a: Allocator, n: *const xml.Node) Error!*xml.Node {
+    const c = try a.create(xml.Node);
+    c.* = n.*;
+    c.raw = null;
+    c.attrs = .empty;
+    try c.attrs.appendSlice(a, n.attrs.items);
+    c.children = .empty;
+    try c.children.appendSlice(a, n.children.items);
+    return c;
+}
+
+/// A template element with presentation properties set (ViewNode.props:
+/// paths such as "border.fill.color.value", "caption.value.text.value",
+/// "font.typeface" or "w") in place of the template's; elements the path
+/// names that are missing are added. The template is not changed: what
+/// a path passes through is copied.
+pub fn withProps(a: Allocator, el: *const xml.Node, set: []const [2][]const u8) Error!*const xml.Node {
+    if (set.len == 0) return el;
+    const root = try cloneElement(a, el);
+    for (set[0..@min(set.len, 256)]) |p| try applyProp(a, root, p[0], p[1]);
+    return root;
+}
+
+fn applyProp(a: Allocator, root: *xml.Node, path: []const u8, value: []const u8) Error!void {
+    if (path.len == 0 or path.len > 512) return;
+    var segs: [16][]const u8 = undefined;
+    var n_segs: usize = 0;
+    var it = std.mem.splitScalar(u8, path, '.');
+    while (it.next()) |seg| {
+        if (seg.len == 0 or n_segs == segs.len) return;
+        segs[n_segs] = seg;
+        n_segs += 1;
+    }
+    var nodes: std.ArrayList(*xml.Node) = .empty;
+    try nodes.append(a, root);
+    for (segs[0 .. n_segs - 1]) |seg| {
+        var next: std.ArrayList(*xml.Node) = .empty;
+        for (nodes.items) |n| {
+            var found = false;
+            for (n.children.items) |*cp| {
+                if (!cp.*.is(null, seg)) continue;
+                const c = try cloneElement(a, cp.*);
+                c.parent = n;
+                cp.* = c;
+                try next.append(a, c);
+                found = true;
+            }
+            if (found) continue;
+            // A value holds one content element: a new one replaces the old.
+            if (isContentElement(seg)) {
+                var keep: std.ArrayList(*xml.Node) = .empty;
+                for (n.children.items) |c| if (c.kind != .element or !isContentElement(c.localName())) try keep.append(a, c);
+                n.children = keep;
+            }
+            const c = try a.create(xml.Node);
+            c.* = .{ .kind = .element, .parent = n, .name = seg, .ns = n.ns };
+            try n.children.append(a, c);
+            try next.append(a, c);
+        }
+        if (next.items.len > 64) return;
+        nodes = next;
+    }
+    const last = segs[n_segs - 1];
+    for (nodes.items) |n| {
+        if (eql(last, "value") and isContentElement(n.localName())) {
+            const t = try a.create(xml.Node);
+            t.* = .{ .kind = .text, .parent = n, .text = value };
+            n.children = .empty;
+            try n.children.append(a, t);
+        } else {
+            try n.attrs.append(a, .{ .name = last, .value = value });
+            // The last one given wins: drop an earlier one of the name.
+            var i: usize = 0;
+            while (i + 1 < n.attrs.items.len) {
+                if (eql(n.attrs.items[i].name, last)) _ = n.attrs.orderedRemove(i) else i += 1;
+            }
+        }
+    }
+}
 
 /// Geometry, layout, margin, keep and break properties of a node's element.
 fn props(a: Allocator, n: *Node) Error!void {
@@ -2209,6 +2317,58 @@ test "flow fixture: columns, page areas and breaks as PDF.js has them" {
     try l.expectBox(1, "form1.List.Entry", 0, .{ 36, 36, 252, 28.8 });
     try l.expectBox(1, "Footer", 0, .{ 36, 748.8, 540, 21.6 });
     try l.expectBox(2, "form1.Notes.Last", 0, .{ 36, 93.6, 144, 21.6 });
+}
+
+test "what scripts change takes the place of the template's" {
+    const l = try Laid.xdp(
+        \\<subform name="f" layout="tb"><pageSet><pageArea name="P"><contentArea w="500pt" h="500pt"/></pageArea></pageSet>
+        \\ <field name="A" w="100pt" h="20pt"><font typeface="Helvetica"/><caption reserve="40pt"><value><text>Old</text></value></caption>
+        \\  <event activity="initialize"><script contentType="application/x-javascript">
+        \\   this.caption.value.text.value = "New"; this.fillColor = "255,0,0"; this.w = "150pt";
+        \\   this.font.typeface = "Times New Roman"; this.para.hAlign = "right";</script></event></field>
+        \\ <field name="B" w="10pt" h="10pt"><event activity="initialize"><script contentType="application/x-javascript">this.presence = "hidden";</script></event></field>
+        \\ <field name="C" w="10pt" h="10pt"/>
+        \\</subform>
+    , .{});
+    defer l.deinit();
+    try l.expectBox(0, "f.A", 0, .{ 0, 0, 150, 20 });
+    try l.missing(0, "f.B");
+    try l.expectBox(0, "f.C", 0, .{ 0, 20, 10, 10 });
+    const a = l.res.pages[0].content[0].box.children[0].node;
+    const look = a.look.?;
+    try testing.expectEqualStrings("New", look.caption.?.text);
+    try testing.expectEqual(Color{ 1, 0, 0 }, look.border.?.fill.?.color);
+    try testing.expectEqual(&std14.times_roman, look.font.metrics);
+    try testing.expectEqual(HAlign.right, look.para.h_align);
+    // The template itself is unchanged.
+    try testing.expectEqualStrings("Old", try contentText(l.arena.allocator(), a.view.?.el.child("caption").?.child("value")));
+}
+
+test "properties go in copies of the elements on their path" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const doc = try xml.parse(a,
+        \\<field w="1in"><border><edge thickness="1pt"/><edge/></border><caption><value><exData>rich</exData></value></caption></field>
+    );
+    const el = doc.root().?;
+    const got = try withProps(a, el, &.{
+        .{ "border.edge.color.value", "0,0,255" },
+        .{ "caption.value.text.value", "plain" },
+        .{ "margin.topInset", "2pt" },
+        .{ "w", "2in" },
+        .{ "w", "3in" },
+        .{ "a..b", "ignored" },
+    });
+    try testing.expectEqualStrings("3in", got.attr("w").?);
+    try testing.expectEqualStrings("1in", el.attr("w").?);
+    const bd = parseBorder(got.child("border")).?;
+    for (bd.edges) |e| try testing.expectEqual(Color{ 0, 0, 1 }, e.color);
+    try testing.expectEqual(@as(f64, 1), bd.edges[0].thickness);
+    try testing.expectEqualStrings("plain", try contentText(a, got.child("caption").?.child("value")));
+    try testing.expectEqual(@as(f64, 2), parseInsets(got.child("margin")).t);
+    try testing.expect(el.child("margin") == null);
+    try testing.expectEqualStrings("rich", try contentText(a, el.child("caption").?.child("value")));
 }
 
 const page_set =

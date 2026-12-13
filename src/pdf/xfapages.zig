@@ -423,6 +423,10 @@ const Painter = struct {
                 }
             },
             .check, .radio => try P.checkButton(n, look, wr),
+            .list => {
+                if (look.ui_border) |ub| try P.border(ub, wr);
+                try P.listBox(n, look, wr.inset(look.ui_margin));
+            },
             .image => {
                 if (look.ui_border) |ub| try P.border(ub, wr);
                 if (look.content == .image) try P.picture(look, look.content.image, wr.inset(look.ui_margin), look.para);
@@ -436,10 +440,42 @@ const Painter = struct {
                     shown = stars;
                 }
                 const inner = wr.inset(look.ui_margin);
-                const multi = look.multi_line or look.ui == .list;
-                try P.text(look.font, look.para, shown, inner, multi, true);
+                try P.text(look.font, look.para, shown, inner, look.multi_line, true);
             },
         }
+    }
+
+    /// A list box: its items, one a line, the chosen ones highlighted.
+    fn listBox(P: *Painter, n: *const lay.Node, look: *const lay.Look, r: Rect) Error!void {
+        const items = n.items();
+        if (items.len == 0) return P.text(look.font, look.para, n.text(), r, true, true);
+        const row_h = look.font.size * 1.2;
+        var para = look.para;
+        para.v_align = .middle;
+        para.space_above = 0;
+        para.space_below = 0;
+        var y = r.y;
+        for (items) |item| {
+            if (y + row_h > r.y + r.h + 0.5) break;
+            const row: Rect = .{ .x = r.x, .y = y, .w = r.w, .h = row_h };
+            if (chosen(n, item)) {
+                try P.op("q");
+                try P.fillColor(.{ 0.6, 0.75, 1 });
+                try P.rectPath(row);
+                try P.op("f Q");
+            }
+            try P.text(look.font, para, item, row, false, true);
+            y += row_h;
+        }
+    }
+
+    fn chosen(n: *const lay.Node, item: []const u8) bool {
+        const v = n.view orelse return false;
+        for ([_][]const u8{ v.display, v.value }) |s| {
+            var it = std.mem.splitScalar(u8, s, '\n');
+            while (it.next()) |ln| if (ln.len > 0 and std.mem.eql(u8, ln, item)) return true;
+        }
+        return false;
     }
 
     fn checkButton(P: *Painter, n: *const lay.Node, look: *const lay.Look, wr: Rect) Error!void {
