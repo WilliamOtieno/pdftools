@@ -3,6 +3,7 @@ const std = @import("std");
 const pdf = @import("pdf");
 const common = @import("common.zig");
 const server = @import("../server/server.zig");
+const linker_exec = @import("../linker_exec.zig");
 const Ctx = common.Ctx;
 const eql = common.eql;
 
@@ -104,7 +105,15 @@ fn openBrowser(ctx: *Ctx, url: []const u8) void {
         // title; the empty argument is passed on as "".
         .windows => &.{&.{ "cmd", "/c", "start", "", url }},
         // Termux on Android has termux-open-url instead of xdg-open.
-        else => &.{ &.{ "xdg-open", url }, &.{ "termux-open-url", url } },
+        else => if (linker_exec.linker_path) |linker| termux: {
+            // Started through Android's system linker: Termux's files can
+            // only be run through it too, so run termux-open-url's shell
+            // script that way, as termux-exec does.
+            const prefix = ctx.getenv("PREFIX") orelse "/data/data/com.termux/files/usr";
+            const sh = std.fmt.allocPrint(ctx.arena, "{s}/bin/sh", .{prefix}) catch return;
+            const script = std.fmt.allocPrint(ctx.arena, "{s}/bin/termux-open-url", .{prefix}) catch return;
+            break :termux &.{&.{ std.mem.span(linker), sh, script, url }};
+        } else &.{ &.{ "xdg-open", url }, &.{ "termux-open-url", url } },
     };
     for (commands, 1..) |argv, n| {
         var child = std.process.spawn(ctx.io, .{
