@@ -5,6 +5,7 @@
 import { el, formatBytes, hexToRgb, icon, pickFile, rgbToHex, toast } from './util.js';
 import { api } from './api.js';
 import { KIND_LABELS } from './tools.js';
+import { select as selectItems, selection } from './formevents.js';
 import { SignaturesTab } from './signatures.js';
 import { hasSignatureFields } from './sigreport.js';
 
@@ -294,6 +295,12 @@ export class Panels {
         control = el('input', { type: 'checkbox' });
         control.checked = !!(w.state ?? w.value) && (w.state ?? w.value) !== 'Off';
         control.addEventListener('change', () => this.app.fillFields({ [name]: control.checked ? w.on_state || 'Yes' : 'Off' }));
+      } else if (w.kind === 'list' && w.flags & FF.multi_select) {
+        // Several items: Ctrl/Cmd-click and Shift-click; the value is an array.
+        control = el('select', { multiple: true, size: String(Math.min(4, Math.max(2, (w.options || []).length))) });
+        for (const o of w.options || []) control.append(el('option', { value: o.value }, o.label));
+        selectItems(control, w.values ?? (w.value ? [w.value] : []));
+        control.addEventListener('change', () => this.app.fillFields({ [name]: selection(control) }));
       } else if (w.kind === 'radio' || w.kind === 'combo' || w.kind === 'list') {
         control = el('select', {});
         let opts;

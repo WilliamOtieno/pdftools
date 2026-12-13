@@ -7,7 +7,7 @@
 import { api } from './api.js';
 import * as dialogs from './dialogs.js';
 import { onViewerEvent } from './viewerevents.js';
-import { pickFile, saveBlob, toast } from './util.js';
+import { pickFile, saveBlob } from './util.js';
 
 const XFA_EVENTS = { willPrint: 'prePrint', didPrint: 'postPrint', willSign: 'preSign', didSign: 'postSign' };
 
@@ -51,32 +51,4 @@ function exportName(app, q) {
   if (base) return base;
   const stem = (app.info?.name || 'form').replace(/\.pdf$/i, '');
   return `${stem}.${q.xdp ? 'xdp' : 'xml'}`;
-}
-
-/** Print PDF bytes with the browser's PDF viewer, in a hidden frame. */
-export function printPdf(bytes) {
-  return new Promise((resolve) => {
-    const url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
-    const frame = document.createElement('iframe');
-    frame.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0';
-    frame.src = url;
-    const done = () => {
-      setTimeout(() => {
-        frame.remove();
-        URL.revokeObjectURL(url);
-      }, 60000);
-      resolve();
-    };
-    frame.addEventListener('load', () => {
-      try {
-        frame.contentWindow.focus();
-        frame.contentWindow.print();
-      } catch {
-        window.open(url, '_blank', 'noopener');
-        toast('Print the document from the new tab', 'info');
-      }
-      done();
-    });
-    document.body.append(frame);
-  });
 }

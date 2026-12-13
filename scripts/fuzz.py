@@ -37,8 +37,9 @@ and --kind jbig2 the JBIG2 streams of the fixtures (NAME.jb2 with
 globals NAME.glob.jb2 if present), some with a flag flipped that changes
 how a segment is read (MMR, TPGDON, the extended template, colour), each
 mutant wrapped in a one-page PDF for render, and --kind xfa the layout
-of the XFA fixtures (sizes, layouts, page areas, breaks, occur, draws)
-for render, flatten and xfa layout. Build the binary
+of the XFA fixtures (sizes, layouts, page areas, breaks, occur, draws,
+and data packets of thousands of groups) for render, flatten and xfa
+layout. Build the binary
 with runtime safety first, so out-of-bounds access and integer overflow
 panic instead of being undefined:
 
@@ -550,8 +551,44 @@ LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakA
                  b'<contentArea w="1in" h="1in"/></pageArea>', b'<pageSet relation="duplexPaginated"><occur min="500"/>']
 
 
+DATASETS_RE = re.compile(rb'<xfa:datasets\b.*?</xfa:datasets>', re.S)
+
+
+def many_groups(rng, xdp):
+    """The XDP with a data packet of thousands of groups for one of its
+    subforms (by its path of subform names from the root), as a form's
+    data can have: it costs memory row by row."""
+    start, end = xdp.find(b"<template"), xdp.find(b"</template>")
+    paths, stack = [], []
+    for m in re.finditer(rb'<subform\b[^>]*?(/?)>|</subform>', xdp[start:end] if 0 <= start < end else b""):
+        if m.group(0).startswith(b"</"):
+            if stack:
+                stack.pop()
+            continue
+        name = re.search(rb'\bname="([A-Za-z_][\w.-]*)"', m.group(0))
+        path = stack + [name.group(1) if name else None]
+        if name and all(path):
+            paths.append(path)
+        if not m.group(1):
+            stack.append(path[-1])
+    if not paths:
+        return xdp
+    path = rng.choice(paths)
+    groups = rng.choice((b"<%s/>", b"<%s><x>1</x></%s>"))
+    inner = (groups % ((path[-1],) * groups.count(b"%s"))) * rng.choice((5000, 40000, 100000))
+    for name in reversed(path[:-1]):
+        inner = b"<" + name + b">" + inner + b"</" + name + b">"
+    data = (b'<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data>' + inner +
+            b'</xfa:data></xfa:datasets>')
+    xdp = DATASETS_RE.sub(b"", xdp)
+    at = xdp.rfind(b"</xdp:xdp>")
+    return xdp[:at] + data + xdp[at:] if at >= 0 else xdp + data
+
+
 def mutate_layout(rng, xdp, seeds):
     """A layout attribute given another value, or a token put in."""
+    if rng.randrange(40) == 0:
+        return many_groups(rng, xdp)
     for _ in range(rng.choice((1, 1, 2, 4))):
         attrs = list(LAYOUT_ATTR_RE.finditer(xdp))
         if attrs and rng.randrange(3):
@@ -657,6 +694,8 @@ def jpx_pdf(data, extra):
 def mutate_script(rng, xdp, seeds):
     """Mutate the text of one or more scripts of an XDP document, and
     sometimes the activity of an event or the template around them."""
+    if rng.randrange(40) == 0:
+        return many_groups(rng, xdp)
     if rng.random() < 0.2:
         # An attribute into a start tag, an element after one.
         tok = rng.choice(XDP_TOKENS)
@@ -1015,13 +1054,17 @@ def load_seeds(kind, binary, dirs, work):
 
 def serve_events(binary, case_path, timeout, max_rss, fragments=None):
     """Start the editor's server, open the case and send it the form events
-    of its fields, pages and document. With `fragments` (a directory, for
-    serve --fragments), fetch the copy of the case for PDF.js's XFA layer
-    instead. A finding when the server dies, does not answer in time, or
-    grows above max_rss."""
+    of its fields, pages and document, items picked from lists (several at
+    once too, as arrays), fills of single values and arrays, undo and redo
+    (the scripts' state goes back, or its step says it was dropped), and a
+    second copy that takes the first one's script memory (--script-memory
+    1: states dropped, scripts unloaded and loaded again). With `fragments`
+    (a directory, for serve --fragments), fetch the copy of the case for
+    PDF.js's XFA layer instead. A finding when the server dies, does not
+    answer in time, or grows above max_rss."""
     errs = tempfile.TemporaryFile()
     extra = ["--fragments", fragments] if fragments else []
-    p = subprocess.Popen([binary, "serve", "--port", "0", "--quiet"] + extra, stdin=subprocess.DEVNULL,
+    p = subprocess.Popen([binary, "serve", "--port", "0", "--quiet", "--script-memory", "1"] + extra, stdin=subprocess.DEVNULL,
                          stdout=subprocess.PIPE, stderr=errs)
     argv = [binary, "@view" if fragments else "@events", case_path] + extra
     start = time.monotonic()
@@ -1087,17 +1130,35 @@ def serve_events(binary, case_path, timeout, max_rss, fragments=None):
                 body = {"event": ev, "field": name}
                 if ev == "Keystroke":
                     body.update(value=rng.choice(KEYS), change=rng.choice(KEYS), selStart=rng.randrange(3), selEnd=rng.randrange(3))
+                    if rng.random() < 0.3:
+                        body["changeEx"] = rng.choice(KEYS)
+                    if rng.random() < 0.2:
+                        # A list box's items, several selected.
+                        body.update(value=rng.sample(KEYS, 2), change=rng.sample(KEYS, rng.randrange(4)), changeEx=rng.sample(KEYS, 3))
                 event(body)
         for page in range(min(info.get("pageCount", 0), 3)):
             event({"event": "PageOpen", "page": page})
             event({"event": "PageClose", "page": page})
         call("POST", doc + "/ops", {"ops": [{"op": "fill", "values": {n: rng.choice(KEYS[:6]) for n in names[:4]}}],
                                     "interactive": True, "answers": rng.choice(ANSWERS)})
+        call("POST", doc + "/ops", {"ops": [{"op": "fill", "values": {n: rng.sample(KEYS[:6], rng.randrange(4)) for n in names[:6]}}],
+                                    "interactive": True, "answers": rng.choice(ANSWERS)})
         for ev in DOC_EVENTS:
             event({"event": ev})
         for t in sorted(timers)[:5]:
             for _ in range(3):
                 event({"event": "Timer", "timer": t})
+        for _ in range(6):
+            call("POST", doc + rng.choice(["/undo", "/undo", "/redo"]))
+            if names:
+                event({"event": "MouseUp", "field": rng.choice(names)})
+        # A second copy: the first one's scripts are unloaded, then loaded again.
+        with open(case_path, "rb") as fh:
+            other = call("POST", "/api/docs?name=other.pdf", raw=fh.read())
+        if other:
+            call("POST", f"/api/docs/{other['id']}/events", {"event": "Open", "answers": []})
+            event({"event": "WillPrint"})
+            call("DELETE", f"/api/docs/{other['id']}")
         call("DELETE", doc)
         if p.poll() is not None:
             return finding("crash", f"\nexit {p.returncode}")

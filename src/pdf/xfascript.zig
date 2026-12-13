@@ -27,7 +27,9 @@
 //!
 //! Scripts run in a sandbox: no I/O, nothing but the form, and every run
 //! within the limits of sandbox.Limits. Errors, failed validations and
-//! messages from scripts become notes; none of them stops the fill.
+//! messages from scripts become notes; none of them stops the fill. What
+//! scripts keep counts against the form's memory limit (xfa.max_bytes):
+//! past it no more scripts run and the form is refused.
 //! Scripts marked `runAt="server"` are left alone. The time scripts see
 //! is the fill's (Options.now), in UTC; the locale is en_US.
 
@@ -808,7 +810,7 @@ const Runner = struct {
     /// Count bytes kept for the rest of the fill against max_value_bytes.
     fn account(r: *Runner, len: usize) sandbox.Error!void {
         r.value_bytes += len;
-        if (r.value_bytes > max_value_bytes) return r.fail("the form's values grew too large");
+        if (r.value_bytes > max_value_bytes or r.f.tooLarge()) return r.fail("the form's values grew too large");
     }
 
     /// The value scripts see: null when empty, a number for numeric
@@ -920,6 +922,9 @@ const Runner = struct {
             try r.scriptError(n, event, "scripts run one another too deeply", 0);
             return null;
         }
+        // The form has taken too much memory (xfa.max_bytes): no more
+        // scripts run, and the form is refused.
+        if (r.f.tooLarge()) return error.OutOfMemory;
         const c = (try r.compile(n, s, event)) orelse return null;
         const saved_this = r.this;
         const saved_lang = r.lang;

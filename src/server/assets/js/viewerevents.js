@@ -33,3 +33,19 @@ export async function viewerEvent(name, detail = {}) {
   }
   return { cancel };
 }
+
+/** Print with the form scripts around it, as a viewer runs them: the
+ *  AcroForm's WillPrint (`docEvent`), then willPrint (an XFA form's
+ *  prePrint, which may cancel), `print`, DidPrint and didPrint. `ready`
+ *  tells, once the scripts before have run, whether the document is still
+ *  there to print. Resolves 'printed', 'cancelled' or 'gone'. */
+export async function printWithEvents(detail, { docEvent, ready, print }) {
+  await docEvent('WillPrint');
+  const { cancel } = await viewerEvent('willPrint', detail);
+  if (cancel) return 'cancelled';
+  if (!(await ready())) return 'gone';
+  await print();
+  await docEvent('DidPrint');
+  await viewerEvent('didPrint', detail);
+  return 'printed';
+}

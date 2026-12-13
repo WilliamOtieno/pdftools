@@ -219,10 +219,28 @@ jobs:
         with:
           name: site
           path: site
-      - name: Install from the pkg repository
-        shell: freebsd {0}
+      # The VM has had the work tree since it started; only site/ is new.
+      # Not the action's freebsd shell, which pushes the whole work tree
+      # (the runner's busy _temp too) before every step and fails the step
+      # if that push fails: under emulation it once died of a corrupt rsync
+      # stream. This copies site/ alone, and tries again if that fails.
+      - name: Copy the repository into the VM
         run: |
+          for try in 1 2 3; do
+            if rsync -a --timeout 600 --rsync-path /usr/local/bin/rsync \
+              -e 'ssh -o ServerAliveInterval=30 -o ServerAliveCountMax=20' \
+              site/ "freebsd:$GITHUB_WORKSPACE/site/"; then
+              exit 0
+            fi
+            echo "::warning::copying site/ into the VM failed (try $try)"
+            sleep 10
+          done
+          exit 1
+      - name: Install from the pkg repository
+        run: |
+          ssh freebsd sh -s "$GITHUB_WORKSPACE" <<'EOF'
           set -e
+          cd "$1"
           freebsd-version
           cp -R site /site
           mkdir -p /usr/local/etc/pkg/keys /usr/local/etc/pkg/repos
@@ -232,6 +250,7 @@ jobs:
           pkg info pdftools
           pdftools version
           bash scripts/smoke.sh /usr/local/bin/pdftools
+          EOF
 
   termux:
     needs: build

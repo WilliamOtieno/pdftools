@@ -190,7 +190,9 @@ expect "fill --click (remerge)" "<Merged>merged again with 2 row(s)</Merged>" "$
 # What scripts change in how the form looks is kept (restoreState auto)
 # and is back when the form opens again.
 "$bin" fill "$state" "$out/none.json" --click form1.Change -o "$out/state1.pdf" 2> /dev/null
-sum=$("$bin" xfa export "$out/state1.pdf" --xdp | sed -n 's/.*<form checksum="\([A-Za-z0-9+/=]*\)".*/\1/p')
+# (grep -o: the XDP's lines are long, and a pattern that starts with .*
+# takes FreeBSD's sed time quadratic in their length.)
+sum=$("$bin" xfa export "$out/state1.pdf" --xdp | grep -o '<form checksum="[A-Za-z0-9+/=]*"' | head -n 1 | cut -d'"' -f2)
 expect "fill (form state checksum)" 28 "${#sum}"
 "$bin" fill "$out/state1.pdf" "$out/actions.json" -o "$out/state2.pdf" 2> /dev/null
 expect "fill (form state restored)" "<Seen>hidden, readOnly, 3 choices, kept in the form state</Seen>" "$("$bin" xfa export "$out/state2.pdf" | grep -o '<Seen>[^<]*</Seen>')"
@@ -459,7 +461,9 @@ expect "pdfjam nup" 5 "$(pages "$out/nup.pdf")"
 "$bin" "$letter" background "$out/scaled.pdf" output "$out/signed.pdf"
 expect "pdftk background" 1 "$(pages "$out/signed.pdf")"
 
-# Web server, on a free port that it picks and prints.
+# Web server, on a free port that it picks and prints. The log exists
+# before the loop reads it: the server's shell creates it only once it runs.
+: > "$out/serve.log"
 "$bin" serve --host 127.0.0.1 --port 0 --quiet > "$out/serve.log" 2>&1 &
 server=$!
 trap 'kill $server 2>/dev/null || true' EXIT
@@ -472,6 +476,11 @@ done
 [ -n "$port" ] || fail "serve: no port in '$(cat "$out/serve.log")'"
 url="http://127.0.0.1:$port"
 status() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+# The first string member $1 of the JSON on stdin. The members go on lines
+# of their own first: on the whole reply, a pattern that starts with .*
+# takes FreeBSD's sed time quadratic in the reply's length, seconds for an
+# upload's 20 KB reply and minutes under emulation.
+json_str() { tr ',' '\n' | tr '{' '\n' | sed -n "s/^\"$1\":\"\([^\"]*\)\".*/\1/p" | sed -n 1p; }
 for _ in $(seq 1 100); do
 	curl -sf "$url/api/version" > /dev/null && break
 	sleep 0.1
@@ -481,14 +490,14 @@ for path in / /docs; do
 	code=$(curl -s -o /dev/null -w '%{http_code}' "$url$path")
 	expect "serve GET $path" 200 "$code"
 done
-id=$(curl -sf --data-binary "@$book" "$url/api/docs?name=book.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$book" "$url/api/docs?name=book.pdf" | json_str id)
 [ -n "$id" ] || fail "serve: upload returned no id"
 curl -sf -H 'Content-Type: application/json' -d '{"op":"delete","pages":[0,1]}' "$url/api/docs/$id/ops" > /dev/null
 curl -sf "$url/api/docs/$id/pdf" -o "$out/served.pdf"
 expect "serve edit" 8 "$(pages "$out/served.pdf")"
 curl -sf "$url/api/docs/$id/render?page=0&dpi=50" -o "$out/served.png"
 expect "serve render" 89504e470d0a1a0a "$(od -An -tx1 -N8 "$out/served.png" | tr -d ' \r\n')"
-id=$(curl -sf --data-binary "@$sign/pyhanko-rsa.pdf" "$url/api/docs?name=signed.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$sign/pyhanko-rsa.pdf" "$url/api/docs?name=signed.pdf" | json_str id)
 sigjson=$(curl -sf "$url/api/docs/$id/signatures")
 grep -q '"integrity":{"status":"ok"' <<< "$sigjson" || fail "serve: signatures"
 grep -q '"revocation":{"status":"unknown","message":"not checked (no revocation data; use --online)"' <<< "$sigjson" || fail "serve: signatures revocation"
@@ -508,9 +517,9 @@ sign_body() { # file key cert [more JSON members]
 sign_req() { # id body-file; the reply goes to $out/sign-reply.json
 	curl -s -o "$out/sign-reply.json" -w '%{http_code}' -H 'Content-Type: application/json' --data-binary "@$2" "$url/api/docs/$1/sign"
 }
-reply_code() { sed -n 's/.*"code":"\([^"]*\)".*/\1/p' "$out/sign-reply.json"; }
+reply_code() { json_str code < "$out/sign-reply.json"; }
 rsa_key=$(testkey signer-rsa.key)
-sid=$(curl -sf --data-binary "@$sign/unsigned.pdf" "$url/api/docs?name=unsigned.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+sid=$(curl -sf --data-binary "@$sign/unsigned.pdf" "$url/api/docs?name=unsigned.pdf" | json_str id)
 [ -n "$sid" ] || fail "serve sign: upload returned no id"
 grep -q '"signatures":{"fields":1,"signed":0,"timestamps":0}' <<< "$(curl -sf "$url/api/docs/$sid")" || fail "serve sign: signature counts"
 expect "serve unsigned report" '{"version":1,"edited":false,"rewritten":false,"decrypted":false,"needs_password":false,"online":false,"signatures":[{"field":"Approval","page":0,"visible":true,"signed":false}]}' \
@@ -560,7 +569,7 @@ for _ in 1 2; do curl -sf -X POST "$url/api/docs/$sid/undo" > /dev/null; done
 curl -sf "$url/api/docs/$sid/pdf" -o "$out/served-unsigned.pdf"
 expect "serve sign undo" "$(cksum < "$sign/unsigned.pdf")" "$(cksum < "$out/served-unsigned.pdf")"
 # A new invisible signature, with an EC key and its intermediate.
-lid=$(curl -sf --data-binary "@$letter" "$url/api/docs?name=letter.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+lid=$(curl -sf --data-binary "@$letter" "$url/api/docs?name=letter.pdf" | json_str id)
 sign_body "$out/sign-new.json" "$(testkey signer-ec.key)" "$sign/signer-ec.pem" ",\"chain\":\"$(b64 "$sign/intermediate.pem")\",\"page\":0"
 expect "serve sign new field" 200 "$(sign_req "$lid" "$out/sign-new.json")"
 grep -q '"signedField":"Signature1"' "$out/sign-reply.json" || fail "serve sign: new field name"
@@ -578,7 +587,7 @@ report=$(curl -sf "$url/api/docs/$lid/signatures")
 expect "serve sign visible report" 3 "$(grep -o '"integrity":{"status":"ok"' <<< "$report" | wc -l | tr -d ' ')"
 grep -q '"field":"Visible","page":0,"visible":true,"signed":true' <<< "$report" || fail "serve sign: visible field not visible"
 # An edit a certification does not permit is made, with a warning.
-cert_id=$(curl -sf --data-binary "@$sign/mdp-p2-fill.pdf" "$url/api/docs?name=certified.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+cert_id=$(curl -sf --data-binary "@$sign/mdp-p2-fill.pdf" "$url/api/docs?name=certified.pdf" | json_str id)
 resp=$(curl -sf -H 'Content-Type: application/json' -d '{"op":"rotate","pages":[0],"angle":90}' "$url/api/docs/$cert_id/ops")
 grep -q "\"warnings\":\[\"This edit invalidates a signature: the certification 'Approval' allows only form filling and signing (page 1 rotated)" <<< "$resp" || fail "serve: no certification warning"
 grep -q '"modifications":{"status":"failed"' <<< "$(curl -sf "$url/api/docs/$cert_id/signatures")" || fail "serve: certification not failed"
@@ -586,7 +595,7 @@ curl -sf -X POST "$url/api/docs/$cert_id/undo" > /dev/null
 grep -q '"modifications":{"status":"ok"' <<< "$(curl -sf "$url/api/docs/$cert_id/signatures")" || fail "serve: undo did not restore the certification"
 # A damaged signed file can only be rewritten: the edit warns, undo restores.
 { cat "$sign/pyhanko-rsa.pdf"; printf 'startxref\n999999999\n%%%%EOF\n'; } > "$out/damaged-signed.pdf"
-did=$(curl -sf --data-binary "@$out/damaged-signed.pdf" "$url/api/docs?name=damaged.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+did=$(curl -sf --data-binary "@$out/damaged-signed.pdf" "$url/api/docs?name=damaged.pdf" | json_str id)
 resp=$(curl -sf -H 'Content-Type: application/json' -d '{"op":"rotate","pages":[0],"angle":90}' "$url/api/docs/$did/ops")
 grep -q '"warnings":\["the document.s cross-reference data is damaged' <<< "$resp" || fail "serve sign: no rewrite warning"
 grep -q '"rewritten":true' <<< "$(curl -sf "$url/api/docs/$did/signatures")" || fail "serve sign: rewritten not reported"
@@ -594,7 +603,7 @@ curl -sf -X POST "$url/api/docs/$did/undo" > /dev/null
 grep -q '"rewritten":false.*"broken":false' <<< "$(curl -sf "$url/api/docs/$did/signatures")" || fail "serve sign: undo did not restore"
 # An encrypted signed file is reported as opened; checking it online
 # needs its password again.
-eid=$(curl -sf --data-binary "@$sign/pyhanko-encrypted.pdf" "$url/api/docs?name=enc.pdf&password=secret" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+eid=$(curl -sf --data-binary "@$sign/pyhanko-encrypted.pdf" "$url/api/docs?name=enc.pdf&password=secret" | json_str id)
 grep -q '"decrypted":true,"needs_password":true' <<< "$(curl -sf "$url/api/docs/$eid/signatures")" || fail "serve sign: decrypted not reported"
 expect "serve online on encrypted" 422 "$(status "$url/api/docs/$eid/signatures?online=1")"
 expect "serve online, wrong password" 422 "$(status -H 'Content-Type: application/json' -d '{"password":"wrong-doc-pw"}' "$url/api/docs/$eid/signatures?online=1")"
@@ -608,7 +617,7 @@ done
 echo "ok   serve sign"
 
 # Page content: list objects, retype a line, delete one, undo both.
-cid=$(curl -sf --data-binary "@$content" "$url/api/docs?name=edit.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+cid=$(curl -sf --data-binary "@$content" "$url/api/docs?name=edit.pdf" | json_str id)
 curl -sf "$url/api/docs/$cid/pdf" -o "$out/served-content0.pdf"
 grep -q '"id":"l3","text":"Example Health Plan"' <<< "$(curl -sf "$url/api/docs/$cid/content?page=0")" || fail "serve content: title line not listed"
 json='Content-Type: application/json'
@@ -648,7 +657,7 @@ if grep -qi '^access-control-' <<< "$headers"; then fail "serve: CORS header sen
 echo "ok   serve headers"
 
 # The editor's fill op updates the XFA form data too.
-id=$(curl -sf --data-binary "@$hybrid" "$url/api/docs?name=hybrid.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$hybrid" "$url/api/docs?name=hybrid.pdf" | json_str id)
 [ -n "$id" ] || fail "serve: XFA upload returned no id"
 curl -sf -H 'Content-Type: application/json' -d '{"op":"fill","values":{"form1[0].Page1[0].Name[0]":"Served Name"}}' "$url/api/docs/$id/ops" > /dev/null
 curl -sf "$url/api/docs/$id/pdf" -o "$out/served_xfa.pdf"
@@ -656,7 +665,7 @@ grep -q '<Name>Served Name</Name>' <<< "$("$bin" xfa export "$out/served_xfa.pdf
 echo "ok   serve fill (XFA)"
 
 # ... and runs its scripts, with their notes in the response.
-id=$(curl -sf --data-binary "@$scripted_hybrid" "$url/api/docs?name=scripted.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$scripted_hybrid" "$url/api/docs?name=scripted.pdf" | json_str id)
 [ -n "$id" ] || fail "serve: scripted upload returned no id"
 resp=$(curl -sf -H 'Content-Type: application/json' -d '{"op":"fill","values":{"form1[0].Page1[0].Qty1[0]":"4","form1[0].Page1[0].Price1[0]":"2.5"}}' "$url/api/docs/$id/ops")
 grep -q 'scripts set' <<< "$resp" || fail "serve fill: no script notes"
@@ -665,7 +674,7 @@ grep -q '<Total>10</Total>' <<< "$("$bin" xfa export "$out/served_scripted.pdf")
 echo "ok   serve fill (XFA scripts)"
 
 # The editor lists an XFA form's fields and buttons, and clicks them.
-id=$(curl -sf --data-binary "@$events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$events" "$url/api/docs?name=events.pdf" | json_str id)
 [ -n "$id" ] || fail "serve: events upload returned no id"
 grep -q '"name":"form1\[0\].AddRow\[0\]","kind":"button"' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve: XFA buttons not listed"
 resp=$(curl -sf -H "$json" -d '{"op":"xfa_click","name":"form1.AddRow"}' "$url/api/docs/$id/ops")
@@ -676,14 +685,14 @@ grep -q '"value":"Hello, ZED!"' <<< "$resp" || fail "serve fill: XFA events not 
 expect "serve xfa_click (unknown field)" 422 "$(status -H "$json" -d '{"op":"xfa_click","name":"form1.Nope"}' "$url/api/docs/$id/ops")"
 
 # Form events, requests from scripts, data import and export, docClose.
-id=$(curl -sf --data-binary "@$actions" "$url/api/docs?name=actions.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$actions" "$url/api/docs?name=actions.pdf" | json_str id)
 [ -n "$id" ] || fail "serve: actions upload returned no id"
 curl -sf -H "$json" -d '{"op":"xfa_event","event":"prePrint"}' "$url/api/docs/$id/ops" > /dev/null || fail "serve xfa_event failed"
 grep -q '<Printed>printing</Printed>' <<< "$(curl -sf "$url/api/docs/$id/xfa")" || fail "serve xfa_event: prePrint not run"
 resp=$(curl -sf -H "$json" -d '{"op":"xfa_click","name":"form1.Import"}' "$url/api/docs/$id/ops")
 grep -q '"requests":\[{"kind":"import_data"' <<< "$resp" || fail "serve xfa_click: importData not requested"
 printf '<form1><Name>Imported</Name></form1>' > "$out/import.xml"
-blob=$(curl -sf --data-binary "@$out/import.xml" "$url/api/blobs?name=import.xml" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+blob=$(curl -sf --data-binary "@$out/import.xml" "$url/api/blobs?name=import.xml" | json_str id)
 curl -sf -H "$json" -d "{\"op\":\"xfa_import\",\"blob\":\"$blob\"}" "$url/api/docs/$id/ops" > /dev/null || fail "serve xfa_import failed"
 grep -q '<Name>Imported</Name>' <<< "$(curl -sf "$url/api/docs/$id/xfa?xdp=1")" || fail "serve xfa_import: data not imported"
 grep -q 'message: Goodbye' <<< "$(curl -sf -X DELETE "$url/api/docs/$id")" || fail "serve close: docClose not run"
@@ -732,7 +741,7 @@ fi
 echo "ok   serve XFA images"
 
 # The Form panel's fields follow presence and access as the scripts left them.
-id=$(curl -sf --data-binary "@$state" "$url/api/docs?name=state.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$state" "$url/api/docs?name=state.pdf" | json_str id)
 [ -n "$id" ] || fail "serve: state upload returned no id"
 curl -sf -H "$json" -d '{"op":"xfa_click","name":"form1.Change"}' "$url/api/docs/$id/ops" > /dev/null || fail "serve xfa_click (state) failed"
 info=$(curl -sf "$url/api/docs/$id")
@@ -745,7 +754,7 @@ curl -sf -X DELETE "$url/api/docs/$id" > /dev/null
 echo "ok   serve XFA form state"
 
 # The editor runs the scripts a viewer runs when the form opens, once.
-id=$(curl -sf --data-binary "@$out/state1.pdf" "$url/api/docs?name=state1.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$out/state1.pdf" "$url/api/docs?name=state1.pdf" | json_str id)
 [ -n "$id" ] || fail "serve: state1 upload returned no id"
 resp=$(curl -sf -H "$json" -d '{"op":"xfa_open"}' "$url/api/docs/$id/ops")
 grep -q '"value":"hidden, readOnly, 3 choices, kept in the form state"' <<< "$resp" || fail "serve xfa_open: open scripts not run"
@@ -755,7 +764,7 @@ curl -sf -X DELETE "$url/api/docs/$id" > /dev/null
 echo "ok   serve xfa_open"
 # The editor's fill op runs AcroForm JavaScript: a rejected value, then a
 # value that is calculated on, and the same without scripts.
-id=$(curl -sf --data-binary "@$invoice" "$url/api/docs?name=invoice.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$invoice" "$url/api/docs?name=invoice.pdf" | json_str id)
 [ -n "$id" ] || fail "serve: invoice upload returned no id"
 resp=$(curl -sf -H 'Content-Type: application/json' -d '{"op":"fill","values":{"qty1":"lots"}}' "$url/api/docs/$id/ops")
 grep -q "qty1: 'lots' was rejected by its keystroke script" <<< "$resp" || fail "serve fill: AcroForm rejection not in notes"
@@ -771,7 +780,7 @@ echo "ok   serve fill (AcroForm scripts)"
 # Form events in the editor: the document's scripts once a session, a
 # keystroke refused, a button's action, a question asked then answered,
 # a timer, saving, and a fill that asks.
-id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | json_str id)
 [ -n "$id" ] || fail "serve: events upload returned no id"
 event() { curl -sf -H "$json" -d "$1" "$url/api/docs/$id/events"; }
 event_fields() { curl -sf "$url/api/docs/$id/pdf" -o "$out/served_events.pdf" && "$bin" fields "$out/served_events.pdf" | tr -d '\r'; }
@@ -795,6 +804,36 @@ grep -q '^FieldValue: tick 1$' <<< "$(event_fields)" || fail "serve events: the 
 event '{"event":"WillSave"}' > /dev/null
 grep -q '^FieldValue: Saved on ' <<< "$(event_fields)" || fail "serve events: WillSave did not run"
 grep -q '"message":"Saved as events.pdf (/events.pdf)."' <<< "$(event '{"event":"DidSave"}')" || fail "serve events: DidSave alert"
+# Printing (More > Print in the editor): the WillPrint and DidPrint scripts.
+grep -q '"formScripts":{"open":true,"actions":\["WS","DS","WP","DP"\]}' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve events: no print actions in the info"
+event '{"event":"WillPrint"}' > /dev/null
+grep -q '^FieldValue: Print 1 started$' <<< "$(event_fields)" || fail "serve events: WillPrint did not run"
+event '{"event":"DidPrint"}' > /dev/null
+grep -q '^FieldValue: Printed 1 time(s)$' <<< "$(event_fields)" || fail "serve events: DidPrint did not run"
+# Combo and list boxes: keystrokes typed, and items picked from the list
+# (their export value is event.changeEx); the commit validates and formats.
+grep -q '"event":{"rc":false' <<< "$(event '{"event":"Keystroke","field":"size","value":"Sm","change":"1","selStart":2,"selEnd":2}')" || fail "serve events: a digit typed into the combo box was taken"
+resp=$(event '{"event":"Keystroke","field":"color","value":"","change":"Green","changeEx":"G","selStart":0,"selEnd":0}')
+grep -q '"event":{"rc":false' <<< "$resp" || fail "serve events: the list box took Green"
+grep -q '"message":"Green is sold out."' <<< "$resp" || fail "serve events: no alert for Green"
+event '{"event":"Keystroke","field":"color","value":"","change":"Blue","changeEx":"B","selStart":0,"selEnd":0}' > /dev/null
+grep -q '^FieldValue: Colour picked: Blue (B)$' <<< "$(event_fields)" || fail "serve events: the item picked was not seen with its export value"
+resp=$(curl -sf -H "$json" -d '{"op":"fill","values":{"size":"Huge"}}' "$url/api/docs/$id/ops")
+grep -q "size: 'Huge' was rejected by its validate script" <<< "$resp" || fail "serve fill: the combo box's validate script did not run"
+grep -qF '"size":"Size: Medium"' <<< "$(curl -sf -H "$json" -d '{"op":"fill","values":{"size":"Medium"}}' "$url/api/docs/$id/ops")" || fail "serve fill: the combo box's format script did not run"
+# A list box that takes several items: the selection is an array, in the
+# events (texts and export values) and in the fill (/V an array, /I).
+resp=$(event '{"event":"Keystroke","field":"toppings","value":["Cheese"],"change":["Cheese","Olives","Peppers","Anchovies"],"changeEx":["ch","ol","pe","an"]}')
+grep -q '"event":{"rc":false' <<< "$resp" || fail "serve events: the list box took four items"
+grep -q '"message":"Three toppings at most."' <<< "$resp" || fail "serve events: no alert for four items"
+event '{"event":"Keystroke","field":"toppings","value":["Cheese"],"change":["Cheese","Olives"],"changeEx":["ch","ol"]}' > /dev/null
+grep -q '^FieldValue: Toppings: Cheese,Olives$' <<< "$(event_fields)" || fail "serve events: the items selected were not seen as an array"
+resp=$(curl -sf -H "$json" -d '{"op":"fill","values":{"toppings":["ch","an"]}}' "$url/api/docs/$id/ops")
+grep -q "toppings: 'ch,an' was rejected by its validate script" <<< "$resp" || fail "serve fill: the list box's validate script did not see the array"
+resp=$(curl -sf -H "$json" -d '{"op":"fill","values":{"toppings":["ch","ol"]}}' "$url/api/docs/$id/ops")
+grep -q '"name":"toppings","kind":"list","flags":2097152,"value":"ch","values":\["ch","ol"\]' <<< "$resp" || fail "serve fill: the list box's items were not set"
+[ "$(event_fields | grep -A3 '^FieldName: toppings$' | grep -cE '^FieldValue: (ch|ol)$')" = 2 ] || fail "serve fill: /V of the list box is not the array"
+expect "serve events: an object as the change" 400 "$(status -H "$json" -d '{"event":"Keystroke","field":"toppings","change":{"a":1}}' "$url/api/docs/$id/events")"
 expect "serve events: unknown field" 404 "$(status -H "$json" -d '{"event":"Focus","field":"nope"}' "$url/api/docs/$id/events")"
 expect "serve events: unknown event" 400 "$(status -H "$json" -d '{"event":"Nope"}' "$url/api/docs/$id/events")"
 resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"interactive":true}' "$url/api/docs/$id/ops")
@@ -803,7 +842,7 @@ resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"
 grep -q "email: 'bob' was rejected by its validate script" <<< "$resp" || fail "serve fill: the answer No was not used"
 # A hybrid form's widget action runs only for events its XFA field has no
 # script for: Name's focus is its XFA enter script's, Other's its own.
-hid=$(curl -sf --data-binary "@$hybrid_actions" "$url/api/docs?name=hybrid-actions.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+hid=$(curl -sf --data-binary "@$hybrid_actions" "$url/api/docs?name=hybrid-actions.pdf" | json_str id)
 [ -n "$hid" ] || fail "serve: hybrid-actions upload returned no id"
 curl -sf -H "$json" -d '{"event":"Focus","field":"form1[0].Page1[0].Name[0]"}' "$url/api/docs/$hid/events" > /dev/null || fail "serve events: hybrid focus failed"
 curl -sf "$url/api/docs/$hid/pdf" -o "$out/hybrid_focus1.pdf"
@@ -812,16 +851,43 @@ curl -sf -H "$json" -d '{"event":"Focus","field":"form1[0].Page1[0].Other[0]"}' 
 curl -sf "$url/api/docs/$hid/pdf" -o "$out/hybrid_focus2.pdf"
 grep -q '^FieldValue: acro focus Other$' <<< "$("$bin" fields "$out/hybrid_focus2.pdf" | tr -d '\r')" || fail "serve events: a hybrid widget's own action did not run"
 echo "ok   serve hybrid widget actions"
+# Undo takes the scripts' variables and timers back with the document.
+id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | json_str id)
+event '{"event":"Open"}' > /dev/null
+event '{"event":"MouseUp","field":"count"}' > /dev/null
+curl -sf -H "$json" -d '{"op":"fill","values":{"name":"Ann"}}' "$url/api/docs/$id/ops" > /dev/null
+event '{"event":"MouseUp","field":"count"}' > /dev/null
+grep -q '^FieldValue: clicked 2 time(s)$' <<< "$(event_fields)" || fail "serve events: the counter did not count"
+curl -sf -X POST "$url/api/docs/$id/undo" > /dev/null
+grep -q '^FieldValue: clicked 1 time(s)$' <<< "$(event_fields)" || fail "serve undo: the counter's field was not undone"
+event '{"event":"MouseUp","field":"count"}' > /dev/null
+grep -q '^FieldValue: clicked 2 time(s)$' <<< "$(event_fields)" || fail "serve undo: the scripts' variable was not taken back"
+grep -q '"timers":\[{"id":1,"ms":1000,"repeat":true}\]' <<< "$(event '{"event":"MouseUp","field":"clock"}')" || fail "serve events: no timer"
+grep -q '"script":{"dialogs":\[\],"timers":\[\],"cleared":\[1\]}' <<< "$(curl -sf -X POST "$url/api/docs/$id/undo")" || fail "serve undo: the timer set since was not cleared"
+grep -q '"script":{"dialogs":\[\],"timers":\[{"id":1,"ms":1000,"repeat":true}\],"cleared":\[\]}' <<< "$(curl -sf -X POST "$url/api/docs/$id/redo")" || fail "serve redo: the timer was not set again"
+# ... and their functions: one defined again is the first again.
+curl -sf -H "$json" -d '{"op":"fill","values":{"name":"Bob"}}' "$url/api/docs/$id/ops" > /dev/null
+event '{"event":"MouseUp","field":"shout"}' > /dev/null
+grep -q '^FieldValue: CLICKED 2 TIMES$' <<< "$(event_fields)" || fail "serve events: the function was not defined again"
+curl -sf -X POST "$url/api/docs/$id/undo" > /dev/null
+event '{"event":"MouseUp","field":"count"}' > /dev/null
+grep -q '^FieldValue: clicked 3 time(s)$' <<< "$(event_fields)" || fail "serve undo: the function defined again was not put back"
+# A first event that is not Open: the document's scripts run before it, and
+# the answers are the event's.
+id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | json_str id)
+resp=$(event '{"event":"MouseUp","field":"hello","answers":["Ada",4]}')
+grep -q '"dialogs":\[{"kind":"alert","message":"This form runs its scripts in the editor.","title":"Welcome"' <<< "$resp" || fail "serve events: no welcome alert before the first event"
+grep -q '^FieldValue: Ada$' <<< "$(event_fields)" || fail "serve events: the answers of a first event were not used"
 printf '{"price": "1234.5"}' > "$out/price.json"
 "$bin" fill "$acro_events" "$out/price.json" -o "$out/events_price.pdf" 2> /dev/null
-id=$(curl -sf --data-binary "@$out/events_price.pdf" "$url/api/docs?name=price.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$out/events_price.pdf" "$url/api/docs?name=price.pdf" | json_str id)
 grep -qF "\"display\":{\"price\":\"\$1,234.50\"}" <<< "$(event '{"event":"Open"}')" || fail "serve events: Open did not format the fields"
 echo "ok   serve form events"
 
 # A change the form's scripts make to a signed document is an incremental
 # update: the signature stays valid for what it signed.
 "$bin" sign "$acro_events" --rect '300 20 150 40' --page 1 --cert "$sign/signer-ec.pem" --key "$(testkey signer-ec.key)" -o "$out/events-signed.pdf"
-id=$(curl -sf --data-binary "@$out/events-signed.pdf" "$url/api/docs?name=events-signed.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$out/events-signed.pdf" "$url/api/docs?name=events-signed.pdf" | json_str id)
 [ -n "$id" ] || fail "serve: signed events upload returned no id"
 event '{"event":"Open"}' > /dev/null
 grep -q '"changed":true' <<< "$(event '{"event":"MouseUp","field":"hello","answers":["Ada",4]}')" || fail "serve events: the signed form did not change"
@@ -836,7 +902,7 @@ fi
 
 # XFA template fragments of an uploaded document: listed as missing, then
 # uploaded for the session.
-id=$(curl -sf --data-binary "@$fragments" "$url/api/docs?name=fragments.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$fragments" "$url/api/docs?name=fragments.pdf" | json_str id)
 grep -q '"missing_fragments":\["fragments/lib.xdp","fragments/missing.xdp"\]' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve fragments: not listed as missing"
 expect "serve fragments: URL refused" 400 "$(status --data-binary "@$fx/xfa/fragments/lib.xdp" "$url/api/docs/$id/fragments?name=http://example.com/lib.xdp")"
 expect "serve fragments: not a template" 422 "$(status --data-binary 'not a template' "$url/api/docs/$id/fragments?name=fragments/lib.xdp")"
@@ -852,28 +918,67 @@ curl -sf "$url/api/docs/$id/pdf?xfa_view=1" -o "$out/view_fragments.pdf"
 expect "serve fragments: view copy has no references" 0 "$("$bin" xfa export "$out/view_fragments.pdf" --xdp | grep -c usehref || true)"
 expect "serve fragments: view copy needs no files" "$fragment_fields" "$("$bin" fields "$out/view_fragments.pdf" 2> /dev/null | field_names)"
 if command -v node > /dev/null; then
-	drawn=$(node scripts/xfahtml.mjs "$out/view_fragments.pdf" 2> /dev/null | tr -d '\r') && status_drawn=0 || status_drawn=$?
+	drawn=$(node scripts/xfahtml.mjs "$out/view_fragments.pdf" 2>&1 | tr -d '\r') && status_drawn=0 || status_drawn=$?
 	if [ "$status_drawn" = 2 ]; then
 		echo "skip serve fragments: drawn by PDF.js (${drawn#skip })"
 	else
-		expect "serve fragments: drawn by PDF.js" "Name Street City Phone Email Note" "$(sed -n 's/^field //p' <<< "$drawn" | paste -sd' ' -)"
+		fields=$(sed -n 's/^field //p' <<< "$drawn" | paste -sd' ' -)
+		[ "$fields" = "Name Street City Phone Email Note" ] || printf 'xfahtml.mjs (exit %s):\n%s\n' "$status_drawn" "$drawn" >&2
+		expect "serve fragments: drawn by PDF.js" "Name Street City Phone Email Note" "$fields"
 	fi
 else
 	echo "skip serve fragments: drawn by PDF.js (node is not installed)"
 fi
 # Without the fragment files: the fields whose prototypes are missing get
 # a size in the view copy, so PDF.js still draws the form.
-id=$(curl -sf --data-binary "@$fragments" "$url/api/docs?name=fragments.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$fragments" "$url/api/docs?name=fragments.pdf" | json_str id)
 curl -sf "$url/api/docs/$id/pdf?xfa_view=1" -o "$out/view_lacking.pdf"
 expect "serve fragments: view copy without the files has no references" 0 "$("$bin" xfa export "$out/view_lacking.pdf" --xdp | grep -c usehref || true)"
 if command -v node > /dev/null; then
-	drawn=$(node scripts/xfahtml.mjs "$out/view_lacking.pdf" 2> /dev/null | tr -d '\r') && status_drawn=0 || status_drawn=$?
+	drawn=$(node scripts/xfahtml.mjs "$out/view_lacking.pdf" 2>&1 | tr -d '\r') && status_drawn=0 || status_drawn=$?
 	if [ "$status_drawn" = 2 ]; then
 		echo "skip serve fragments: drawn by PDF.js without the files (${drawn#skip })"
 	else
-		expect "serve fragments: drawn by PDF.js without the files" "Name Note" "$(sed -n 's/^field //p' <<< "$drawn" | paste -sd' ' -)"
+		fields=$(sed -n 's/^field //p' <<< "$drawn" | paste -sd' ' -)
+		[ "$fields" = "Name Note" ] || printf 'xfahtml.mjs (exit %s):\n%s\n' "$status_drawn" "$drawn" >&2
+		expect "serve fragments: drawn by PDF.js without the files" "Name Note" "$fields"
 	fi
 fi
 echo "ok   serve XFA fragments"
+# The memory of all documents' scripts (--script-memory, MB): past it, the
+# scripts of the document used least recently are unloaded, and loaded
+# again with their variables when it needs them; its reply says so.
+: > "$out/serve2.log"
+"$bin" serve --port 0 --quiet --script-memory 1 > "$out/serve2.log" 2>&1 &
+server2=$!
+trap 'kill $server $server2 2>/dev/null || true' EXIT
+url2=
+for _ in $(seq 1 100); do
+	url2=$(sed -n 's|.*running at \(http://[^ ]*\)/$|\1|p' "$out/serve2.log")
+	[ -n "$url2" ] && curl -sf "$url2/api/version" > /dev/null && break
+	sleep 0.1
+done
+[ -n "$url2" ] || fail "serve --script-memory: did not start"
+up2() { curl -sf --data-binary "@$acro_events" "$url2/api/docs?name=$1" | json_str id; }
+event2() { curl -sf -H "$json" -d "$2" "$url2/api/docs/$1/events"; }
+a=$(up2 a.pdf)
+b=$(up2 b.pdf)
+event2 "$a" '{"event":"Open"}' > /dev/null
+event2 "$a" '{"event":"MouseUp","field":"count"}' > /dev/null
+event2 "$b" '{"event":"Open"}' > /dev/null
+resp=$(event2 "$a" '{"event":"MouseUp","field":"count"}')
+grep -q "unloaded to save memory" <<< "$resp" || fail "serve --script-memory: no note of the scripts loaded again"
+curl -sf "$url2/api/docs/$a/pdf" -o "$out/served_a.pdf"
+grep -q '^FieldValue: clicked 2 time(s)$' <<< "$("$bin" fields "$out/served_a.pdf" | tr -d '\r')" || fail "serve --script-memory: the variables were not kept"
+if grep -q "unloaded to save memory" <<< "$(event2 "$a" '{"event":"MouseUp","field":"count"}')"; then fail "serve --script-memory: unloaded while in use"; fi
+# The states undo keeps count too: the oldest are dropped first (here when
+# the other document's scripts are loaded again), and undo says so.
+curl -sf -H "$json" -d '{"op":"fill","values":{"name":"Ann"}}' "$url2/api/docs/$a/ops" > /dev/null
+event2 "$a" '{"event":"MouseUp","field":"count"}' > /dev/null
+event2 "$b" '{"event":"MouseUp","field":"count"}' > /dev/null
+grep -q "dropped to keep their memory within --script-memory" <<< "$(curl -sf -X POST "$url2/api/docs/$a/undo")" || fail "serve --script-memory: undo did not say the state was dropped"
+kill "$server2" 2>/dev/null || true
+wait "$server2" 2>/dev/null || true
+echo "ok   serve --script-memory"
 
 echo "all smoke tests passed"

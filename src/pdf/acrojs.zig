@@ -45,7 +45,13 @@
 //! fills that follow; a fill without one makes its own. A context's memory
 //! is capped (Limits.run_memory): when it fills up, a new one is made and
 //! the document's scripts run again in it quietly (what they would change,
-//! say or ask is dropped).
+//! say or ask is dropped), then the state of the scripts' objects is put
+//! back. That state (a State: js.Saved, the graph of objects the scripts
+//! reach, kept whole within its limits or not at all; the timers;
+//! this.calculate) is kept after each run; the editor keeps it with each
+//! revision of the document, and undo and redo take the scripts back to it
+//! (Session.restore). A run dropped at a question leaves it as it was.
+//! What could not be kept or put back is said in a note.
 //!
 //! Scripts see the Acrobat objects forms use: the document (`this`), its
 //! fields, `event`, app, util, console, color, display and the other
@@ -59,9 +65,12 @@
 //! are dialogs for the user. A run that comes to a question (an alert with
 //! buttons to choose from, app.response) stops and is dropped, with what
 //! it changed; the question goes to the user, and the run is made again
-//! with the answers given so far (Request.answers, one for each dialog in
-//! order, alerts with only OK included). Scripts are deterministic, so the
-//! run comes to the same dialogs. Elsewhere (a fill from the command line)
+//! with the answers given so far (Request.answers, one for each question
+//! in order; alerts with only OK take none). Scripts are deterministic, so
+//! the run comes to the same dialogs. The document's scripts run before
+//! the first request of a session; when that is not the Open event, their
+//! questions take the default answer, and the answers are the request's.
+//! Elsewhere (a fill from the command line)
 //! alerts and console output are notes, an alert is answered with its
 //! first button (OK or Yes) and app.response with null, unless answers are
 //! given (Request.answers, one for each question).
@@ -112,9 +121,15 @@ pub const Request = struct {
     now: i64 = 0,
     /// A user is there: alerts and questions are dialogs, timers are set.
     interactive: bool = false,
-    /// Answers to the dialogs, in order: one for each dialog when
-    /// interactive, else one for each question.
+    /// Answers to the questions (alerts with a choice, app.response), in
+    /// order; alerts with only OK take none.
     answers: []const Answer = &.{},
+    /// The request is the document's Open event. In another interactive
+    /// request that is the first (the document's scripts run before its
+    /// own, as when a viewer loads the document), the questions of the
+    /// document's scripts take their default answer, and the answers are
+    /// for the request's scripts.
+    open: bool = false,
 };
 
 /// An answer to a dialog: an alert's button (1 OK, 2 Cancel, 3 No, 4
@@ -222,7 +237,23 @@ pub const EventIn = struct {
     change: []const u8 = "",
     sel_start: usize = 0,
     sel_end: usize = 0,
+    /// A keystroke that picks an item of a combo box's or list box's list:
+    /// the item's export value (event.changeEx; `change` is its text).
+    change_ex: ?[]const u8 = null,
+    /// A new selection in a list box that takes several items.
+    picks: ?Picks = null,
     timer: u32 = 0,
+};
+
+/// A list box that takes several items (Ff MultiSelect) selected others:
+/// the text of the items selected before, and the text and export values
+/// of those selected now. Its keystroke script sees them as Acrobat gives
+/// them: event.value the text before, event.change and event.changeEx the
+/// items now, each a string for one item and an array for several.
+pub const Picks = struct {
+    before: []const []const u8 = &.{},
+    change: []const []const u8 = &.{},
+    change_ex: []const []const u8 = &.{},
 };
 
 /// Acrobat's JavaScript library for forms.
@@ -393,6 +424,10 @@ const Event = struct {
     value: HValue = .{ .string = "" },
     change: []const u8 = "",
     change_ex: []const u8 = "",
+    /// event.change and event.changeEx of a list box's selection of
+    /// several items (Picks).
+    changes: ?HValue = null,
+    changes_ex: ?HValue = null,
     will_commit: bool = false,
     rc: bool = true,
     sel_start: f64 = 0,
@@ -411,6 +446,91 @@ const Where = union(enum) {
 };
 
 const TimerEntry = struct { id: u32, ms: u32, repeat: bool, script: []u8 };
+
+/// A context's state, kept with a revision of the document so that undo
+/// and redo take the scripts back to it (Session.restore): the scripts'
+/// objects (js.Saved: all they reach from the global scope; host objects
+/// as references), the timers set and this.calculate. Shared: retain,
+/// release.
+pub const State = struct {
+    gpa: Allocator,
+    refs: u32 = 1,
+    arena: std.heap.ArenaAllocator,
+    /// The context's objects (js.Saved: whole, or nothing past its limits),
+    /// in `block`.
+    saved: js.Saved = .{},
+    block: ?[]align(16) u8 = null,
+    timers: []const TimerEntry = &.{},
+    next_timer: u32 = 1,
+    calc_enabled: bool = true,
+    /// The memory it takes.
+    bytes: usize = 0,
+    /// When it was kept (state_clock): the oldest are dropped first.
+    serial: u64 = 0,
+
+    pub fn retain(st: *State) *State {
+        st.refs += 1;
+        return st;
+    }
+
+    pub fn release(st: *State) void {
+        st.refs -= 1;
+        if (st.refs > 0) return;
+        if (st.block) |b| st.gpa.free(b);
+        st.arena.deinit();
+        st.gpa.destroy(st);
+    }
+
+    fn same(x: *const State, y: *const State) bool {
+        if (x.next_timer != y.next_timer or x.calc_enabled != y.calc_enabled or x.timers.len != y.timers.len) return false;
+        for (x.timers, y.timers) |t, u| {
+            if (t.id != u.id or t.ms != u.ms or t.repeat != u.repeat or !eql(t.script, u.script)) return false;
+        }
+        return x.saved.eql(&y.saved);
+    }
+
+    /// Keep `draft` (a save in `tmp`, which takes up to `bound` bytes) in a
+    /// block of its own, as small as it can be.
+    fn keep(st: *State, draft: *const js.Saved, bound: usize, tmp: Allocator) Allocator.Error!void {
+        if (!draft.complete) {
+            st.saved = draft.*;
+            return;
+        }
+        var measure: std.heap.FixedBufferAllocator = .init(try tmp.alignedAlloc(u8, .@"16", bound + 4096));
+        _ = try draft.dupe(measure.allocator(), tmp);
+        const block = try st.gpa.alignedAlloc(u8, .@"16", measure.end_index);
+        st.block = block;
+        var fba: std.heap.FixedBufferAllocator = .init(block);
+        st.saved = try draft.dupe(fba.allocator(), tmp);
+    }
+
+    /// Why the context's objects were not kept (null: they were).
+    pub fn tooLarge(st: *const State) ?[]const u8 {
+        if (st.saved.complete) return null;
+        return if (st.saved.over == .bytes) state_bytes_text else state_values_text;
+    }
+
+    fn hasTimer(st: *const State, id: u32) bool {
+        for (st.timers) |t| if (t.id == id) return true;
+        return false;
+    }
+};
+
+/// Counts the states kept (State.serial).
+var state_clock: std.atomic.Value(u64) = .init(0);
+
+/// The limits of a state kept, as notes say them.
+const state_limits: js.Saved.Limits = .{};
+const state_values_text = std.fmt.comptimePrint("more than {d} values", .{state_limits.values});
+const state_bytes_text = std.fmt.comptimePrint("more than {d} MB of text", .{state_limits.bytes >> 20});
+
+/// What a restore changed of the timers: those to set again (the client
+/// schedules them) and those gone; and what it could not put back.
+pub const Restored = struct {
+    timers: []const Timer = &.{},
+    cleared: []const u32 = &.{},
+    notes: []const []const u8 = &.{},
+};
 
 /// What format scripts showed for a field: its last few values and their
 /// text.
@@ -456,6 +576,13 @@ pub const Session = struct {
     /// The text format scripts show for fields (the editor shows it in a
     /// field that does not have the focus), by field name.
     shown: std.StringHashMapUnmanaged(Shown) = .empty,
+    /// The context's state as the last run left it (or a restore): what
+    /// a context made again gets back, what a dropped run's changes go
+    /// back to, and what undo keeps with a revision (current).
+    state: ?*State = null,
+    /// The context was dropped to save memory (evict): the run that makes
+    /// it again says so.
+    evicted: bool = false,
 
     pub fn create(gpa: Allocator, o: SessionOptions) !*Session {
         const s = try gpa.create(Session);
@@ -466,6 +593,7 @@ pub const Session = struct {
 
     pub fn destroy(s: *Session) void {
         s.dropContext();
+        if (s.state) |st| st.release();
         for (s.timers.items) |t| s.gpa.free(t.script);
         s.timers.deinit(s.gpa);
         var it = s.shown.iterator();
@@ -479,6 +607,89 @@ pub const Session = struct {
         s.shown.deinit(s.gpa);
         s.gpa.free(s.file_name);
         s.gpa.destroy(s);
+    }
+
+    /// Memory the context takes (0 without one).
+    pub fn memory(s: *const Session) usize {
+        return if (s.ctx != null) s.ctx_limit.used else 0;
+    }
+
+    /// Drop the context to save memory (for other documents' scripts): it
+    /// is made again when the scripts next run, the document's scripts
+    /// quietly, with the data of their variables put back, and that run
+    /// says so in a note.
+    pub fn evict(s: *Session) void {
+        if (s.ctx == null or s.cur != null) return;
+        s.dropContext();
+        s.evicted = true;
+    }
+
+    /// The scripts' state now, for the caller to keep with the document as
+    /// it is (release it): null before they first ran.
+    pub fn current(s: *Session) ?*State {
+        return if (s.state) |st| st.retain() else null;
+    }
+
+    /// Take the scripts back to `st` (undo, redo to the revision it was
+    /// kept with): their variables' data, their timers (those set since
+    /// are cleared, those cleared since set again) and this.calculate.
+    /// The timers to set and clear are in `a`.
+    pub fn restore(s: *Session, st: *State, a: Allocator) Allocator.Error!Restored {
+        var set: std.ArrayList(Timer) = .empty;
+        var cleared: std.ArrayList(u32) = .empty;
+        for (s.timers.items) |t| if (!st.hasTimer(t.id)) try cleared.append(a, t.id);
+        for (st.timers) |t| if (s.findTimer(t.id) == null) try set.append(a, .{ .id = t.id, .ms = t.ms, .repeat = t.repeat });
+        var timers: std.ArrayList(TimerEntry) = try .initCapacity(s.gpa, st.timers.len);
+        errdefer {
+            for (timers.items) |t| s.gpa.free(t.script);
+            timers.deinit(s.gpa);
+        }
+        for (st.timers) |t| timers.appendAssumeCapacity(.{ .id = t.id, .ms = t.ms, .repeat = t.repeat, .script = try s.gpa.dupe(u8, t.script) });
+        for (s.timers.items) |t| s.gpa.free(t.script);
+        s.timers.deinit(s.gpa);
+        s.timers = timers;
+        s.next_timer = @max(s.next_timer, st.next_timer);
+        s.calc_enabled = st.calc_enabled;
+        var notes: std.ArrayList([]const u8) = .empty;
+        if (st.tooLarge()) |why| {
+            try notes.append(a, try std.fmt.allocPrint(a, "the form scripts' objects at that point were too large to keep ({s}): their variables were left as they are", .{why}));
+        } else if (s.ctx) |ctx| {
+            // A context that cannot take it back is made again, and gets it then.
+            if (ctx.restore(&st.saved, a, s.hostNames())) |got| {
+                if (try lostNote(a, got)) |n| try notes.append(a, n);
+            } else |_| s.dropContext();
+        }
+        const keep = st.retain();
+        if (s.state) |old| old.release();
+        s.state = keep;
+        return .{ .timers = set.items, .cleared = cleared.items, .notes = notes.items };
+    }
+
+    /// Keep the context's state as a run left it (unless it is the same).
+    fn keepState(s: *Session) Allocator.Error!void {
+        const ctx = s.ctx orelse return;
+        const st = try s.gpa.create(State);
+        st.* = .{ .gpa = s.gpa, .arena = .init(s.gpa), .next_timer = s.next_timer, .calc_enabled = s.calc_enabled };
+        errdefer st.release();
+        const a = st.arena.allocator();
+        var tmp: std.heap.ArenaAllocator = .init(s.gpa);
+        defer tmp.deinit();
+        const ta = tmp.allocator();
+        const draft = try ctx.save(ta, ta, state_limits, s.hostNames());
+        try st.keep(&draft, tmp.queryCapacity(), ta);
+        const timers = try a.alloc(TimerEntry, s.timers.items.len);
+        for (s.timers.items, timers) |t, *o| o.* = .{ .id = t.id, .ms = t.ms, .repeat = t.repeat, .script = try a.dupe(u8, t.script) };
+        st.timers = timers;
+        if (s.state) |old| {
+            if (old.same(st)) {
+                st.release();
+                return;
+            }
+            old.release();
+        }
+        st.bytes = st.arena.queryCapacity() + if (st.block) |b| b.len else 0;
+        st.serial = state_clock.fetchAdd(1, .monotonic) + 1;
+        s.state = st;
     }
 
     /// The timers set, in the order they were.
@@ -527,6 +738,57 @@ pub const Session = struct {
         var k = at;
         while (k > 0) : (k -= 1) e.items[k] = e.items[k - 1];
         e.items[0] = .{ .value = v, .text = t };
+    }
+
+    /// The object of a field, widget or parent field in the context (one
+    /// for each, so identity holds); `a` for a long name's key.
+    fn handle(s: *Session, a: Allocator, kind: u8, name: []const u8, widget: usize) !*Handle {
+        var buf: [256]u8 = undefined;
+        const key = std.fmt.bufPrint(&buf, "{d}:{d}:{s}", .{ kind, widget, name }) catch try std.fmt.allocPrint(a, "{d}:{d}:{s}", .{ kind, widget, name });
+        if (s.handles.get(key)) |h| return h;
+        const ca = s.ctx_arena.allocator();
+        const h = try ca.create(Handle);
+        h.* = .{ .name = try ca.dupe(u8, name), .widget = widget };
+        try s.handles.put(ca, try ca.dupe(u8, key), h);
+        return h;
+    }
+
+    /// How the context's host objects are named for another context (the
+    /// state kept, js.Saved): the document, event and the like by kind,
+    /// fields, widgets and parent fields by kind, widget and name.
+    fn hostNames(s: *Session) js.Hosts {
+        return .{ .ctx = s, .key = hostKey, .ref = hostRef, .lasting = hostLasting };
+    }
+
+    /// The script library is the program's own: a state does not copy it.
+    fn hostLasting(_: *anyopaque, text: []const u8) ?[]const u8 {
+        return if (eql(text, library)) library else null;
+    }
+
+    fn hostKey(ctx: *anyopaque, a: Allocator, r: Ref) Allocator.Error!?[]const u8 {
+        const s: *Session = @ptrCast(@alignCast(ctx));
+        return switch (r.kind) {
+            ref_doc, ref_event, ref_info, ref_host => if (r.ptr == @as(*anyopaque, s)) try std.fmt.allocPrint(a, "{d}", .{r.kind}) else null,
+            ref_field, ref_widget, ref_group => blk: {
+                const h = Runner.handleOf(r);
+                break :blk try std.fmt.allocPrint(a, "{d}:{d}:{s}", .{ r.kind, h.widget, h.name });
+            },
+            else => null,
+        };
+    }
+
+    fn hostRef(ctx: *anyopaque, key: []const u8) Allocator.Error!?Ref {
+        const s: *Session = @ptrCast(@alignCast(ctx));
+        var parts = std.mem.splitScalar(u8, key, ':');
+        const kind = std.fmt.parseInt(u8, parts.first(), 10) catch return null;
+        const widget_text = parts.next() orelse return switch (kind) {
+            ref_doc, ref_event, ref_info, ref_host => .{ .ptr = s, .kind = kind },
+            else => null,
+        };
+        if (kind != ref_field and kind != ref_widget and kind != ref_group or s.ctx == null) return null;
+        const widget = std.fmt.parseInt(usize, widget_text, 10) catch return null;
+        const name = parts.rest();
+        return .{ .ptr = try s.handle(s.ctx_arena.allocator(), kind, name, widget), .kind = kind };
     }
 
     fn dropContext(s: *Session) void {
@@ -607,6 +869,9 @@ pub const Runner = struct {
     goto_page: ?usize = null,
     /// The document's scripts ran in this run (the session's first).
     opened: bool = false,
+    /// Questions take their default answer (the document's scripts, run
+    /// before the first request's own).
+    defaults: bool = false,
     /// Format every field's value, to know what it shows (Open).
     format_all: bool = false,
     out: struct { rc: bool = true, value: ?[]const u8 = null, sel_start: usize = 0, sel_end: usize = 0 } = .{},
@@ -728,7 +993,11 @@ pub const Runner = struct {
         const msg = try r.textOf(a, arg(args, 0), 0);
         if (r.req.interactive) {
             if (r.holding and r.alerts.items.len < 8) try r.alerts.append(r.a, try cleanText(r.a, msg));
-            if (r.nextAnswer()) |ans| return num(buttonAnswer(buttons, ans) orelse default);
+            if (buttons > 0 and r.defaults) {
+                try r.note(.info, "{s}: message: {s} (answered {s})", .{ try r.whereText(r.where), msg, buttonName(default) });
+                return num(default);
+            }
+            if (buttons > 0) if (r.nextAnswer()) |ans| return num(buttonAnswer(buttons, ans) orelse default);
             const dlg: Dialog = .{
                 .kind = .alert,
                 .message = try dialogText(r.a, msg),
@@ -759,6 +1028,10 @@ pub const Runner = struct {
         if (r.quiet) return .null;
         const question = try r.textOf(a, arg(args, 0), 0);
         if (r.req.interactive) {
+            if (r.defaults) {
+                try r.note(.info, "{s}: question not answered (null): {s}", .{ try r.whereText(r.where), question });
+                return .null;
+            }
             if (r.nextAnswer()) |ans| return switch (ans) {
                 .text => |t| if (t) |s| HValue{ .string = s } else .null,
                 .button => .null,
@@ -856,8 +1129,11 @@ pub const Runner = struct {
         r.quiet = saved or s.started;
         defer r.quiet = saved;
         r.opened = !r.quiet;
+        const saved_defaults = r.defaults;
+        r.defaults = r.opened and r.req.interactive and !r.req.open;
         for (r.doc_scripts) |ds| _ = try r.run(.{ .doc = ds.name }, ds.code);
         if (r.open_code) |code| _ = try r.run(.open, code);
+        r.defaults = saved_defaults;
         if (r.ask != null) {
             // Made again from the start, with the answer.
             s.dropContext();
@@ -869,7 +1145,26 @@ pub const Runner = struct {
             return null;
         }
         s.started = true;
+        // Made again: the objects the scripts had (said as the request's).
+        r.quiet = saved;
+        if (!r.opened) if (s.state) |st| r.putBack(st) catch {
+            s.dropContext();
+            try r.halt("no memory for the scripts");
+            return null;
+        };
         return s.ctx;
+    }
+
+    /// A context made again gets the state kept: the scripts' objects, or a
+    /// note when they were too large to keep.
+    fn putBack(r: *Runner, st: *State) !void {
+        const s = r.sess;
+        if (st.tooLarge()) |why| {
+            try r.note(.warning, "the form's scripts were loaded again, but their objects were too large to keep ({s}): their variables are as the document's scripts set them", .{why});
+            return;
+        }
+        const got = try s.ctx.?.restore(&st.saved, r.a, s.hostNames());
+        if (try lostNote(r.a, got)) |n| try r.note(.warning, "{s}", .{n});
     }
 
     /// A script compiled in the context (once in a context), null when it
@@ -1040,8 +1335,13 @@ pub const Runner = struct {
         fi.before = try r.valueText(r.a, i);
         r.source = i;
         if (fi.kind != .text and fi.kind != .combo and fi.kind != .list) return fv;
-        if ((fi.k == null and fi.v == null) or fv.values.len > 1) return fv;
-        var value = if (fv.values.len == 1) fv.values[0] else fv.value;
+        if (fi.k == null and fi.v == null) return fv;
+        if (fv.values.len > 1) {
+            if (fi.kind == .list and (r.form.flags(i) catch 0) & forms.ff_multi_select != 0) return r.commitMany(i, fv);
+            // Lines of a text field; a single item of other choice fields.
+            if (fi.kind == .text) return fv;
+        }
+        var value = if (fv.values.len >= 1) fv.values[0] else fv.value;
         if (fi.k) |code| {
             r.holding = true;
             const ok = try r.fire(i, .keystroke, code, .{
@@ -1072,13 +1372,66 @@ pub const Runner = struct {
         return out;
     }
 
+    /// Several items given a list box that takes them: its keystroke
+    /// script (event.willCommit true) and validate script see them as an
+    /// array, as field.value gives them; the items to set, or null when a
+    /// script rejected them (noted).
+    fn commitMany(r: *Runner, i: usize, fv: forms.FieldValue) !?forms.FieldValue {
+        const fi = &r.fields[i];
+        var vals = fv.values;
+        if (fi.k) |code| {
+            r.holding = true;
+            const ok = try r.fire(i, .keystroke, code, .{
+                .source = i,
+                .value = try listItems(r.a, vals),
+                .will_commit = true,
+                .commit_key = 2,
+            });
+            r.holding = false;
+            if (ok) |accepted| {
+                if (!accepted) {
+                    try r.rejected(i, .keystroke, try std.mem.join(r.a, ",", vals));
+                    return null;
+                }
+                vals = try r.textsOf(r.ev.value);
+            }
+            r.where = .{ .field = .{ .i = i, .t = .keystroke } };
+            try r.flushAlerts();
+        }
+        if (fi.v) |code| {
+            if (!try r.validateAs(i, code, try std.mem.join(r.a, ",", vals), try listItems(r.a, vals), false)) return null;
+        }
+        var out = fv;
+        out.values = vals;
+        out.value = if (vals.len > 0) vals[0] else "";
+        return out;
+    }
+
+    /// The items of a value a script gave a list box (an array, or one
+    /// item), in the request's memory.
+    fn textsOf(r: *Runner, v: HValue) ![]const []const u8 {
+        const one = [1]HValue{v};
+        const list: []const HValue = if (v == .array) v.array else &one;
+        var out: std.ArrayList([]const u8) = .empty;
+        for (list) |x| {
+            const t = try r.textOf(r.a, x, 0);
+            if (t.len > 0 or v == .array) try out.append(r.a, try r.a.dupe(u8, t));
+        }
+        return out.items;
+    }
+
     /// Run a validate script on a new value; false when it was rejected
     /// (noted).
     fn validate(r: *Runner, i: usize, code: *Code, value: []const u8, calculated: bool) !bool {
+        return r.validateAs(i, code, value, typed(r.fields[i].kind, value), calculated);
+    }
+
+    /// validate, with the value as scripts see it given.
+    fn validateAs(r: *Runner, i: usize, code: *Code, value: []const u8, hv: HValue, calculated: bool) !bool {
         r.holding = true;
         const ok = try r.fire(i, .validate, code, .{
             .source = if (calculated) r.source else i,
-            .value = typed(r.fields[i].kind, value),
+            .value = hv,
             .will_commit = true,
         });
         r.holding = false;
@@ -1343,10 +1696,13 @@ pub const Runner = struct {
 
     /// A keystroke as the user types: the field's keystroke script with
     /// event.willCommit false, on the whole change, and when it rejects
-    /// a change of several characters (a paste), on each.
+    /// a change of several characters (a paste), on each. An item picked
+    /// from a combo box's or list box's list is one keystroke, with its
+    /// export value in event.changeEx, as in Acrobat.
     fn keystroke(r: *Runner, i: usize, e: EventIn) !void {
         const fi = &r.fields[i];
         r.source = i;
+        if (e.picks) |p| return r.pickMany(i, p);
         var value = e.value;
         var from = @min(e.sel_start, units16(value));
         var to = std.math.clamp(e.sel_end, from, units16(value));
@@ -1354,12 +1710,12 @@ pub const Runner = struct {
             r.out = .{ .value = try merge(r.a, value, from, to, e.change), .sel_start = from + units16(e.change), .sel_end = from + units16(e.change) };
             return;
         };
-        if (try r.typed1(i, code, value, from, to, e.change)) |res| {
+        if (try r.typed1(i, code, value, from, to, e.change, e.change_ex orelse "")) |res| {
             r.out = .{ .value = res.value, .sel_start = res.caret, .sel_end = res.caret };
             return;
         }
         const n = std.unicode.utf8CountCodepoints(e.change) catch 0;
-        if (n < 2 or e.change.len > max_split_change) {
+        if (e.change_ex != null or n < 2 or e.change.len > max_split_change) {
             r.out = .{ .rc = false, .value = value, .sel_start = from, .sel_end = to };
             return;
         }
@@ -1373,7 +1729,7 @@ pub const Runner = struct {
         var it = view.iterator();
         while (it.nextCodepointSlice()) |ch| {
             if (r.stopped) break;
-            if (try r.typed1(i, code, value, from, to, ch)) |res| {
+            if (try r.typed1(i, code, value, from, to, ch, "")) |res| {
                 value = res.value;
                 from = res.caret;
                 to = res.caret;
@@ -1383,15 +1739,32 @@ pub const Runner = struct {
         r.out = .{ .rc = any, .value = value, .sel_start = from, .sel_end = to };
     }
 
+    /// A list box that takes several items selected others (Picks): its
+    /// keystroke script, which may refuse them.
+    fn pickMany(r: *Runner, i: usize, p: Picks) !void {
+        const code = r.fields[i].k orelse return;
+        const ok = try r.fire(i, .keystroke, code, .{
+            .source = i,
+            .value = try listItems(r.a, p.before),
+            .change = if (p.change.len > 0) p.change[0] else "",
+            .change_ex = if (p.change_ex.len > 0) p.change_ex[0] else "",
+            .changes = try listItems(r.a, p.change),
+            .changes_ex = try listItems(r.a, p.change_ex),
+            .will_commit = false,
+        });
+        r.out = .{ .rc = ok orelse true };
+    }
+
     const Typed = struct { value: []const u8, caret: usize };
 
     /// One keystroke: the text after it and the caret, null when the
     /// script rejected it.
-    fn typed1(r: *Runner, i: usize, code: *Code, value: []const u8, from: usize, to: usize, change: []const u8) !?Typed {
+    fn typed1(r: *Runner, i: usize, code: *Code, value: []const u8, from: usize, to: usize, change: []const u8, change_ex: []const u8) !?Typed {
         const ok = try r.fire(i, .keystroke, code, .{
             .source = i,
             .value = .{ .string = value },
             .change = change,
+            .change_ex = change_ex,
             .will_commit = false,
             .sel_start = @floatFromInt(from),
             .sel_end = @floatFromInt(to),
@@ -1483,13 +1856,21 @@ pub const Runner = struct {
             if (r.opened) {
                 s.dropContext();
                 s.started = false;
-            }
+            } else if (s.ctx) |ctx| if (s.state) |st| {
+                // What the dropped run changed of the scripts' data goes.
+                if (st.tooLarge()) |why| {
+                    try r.note(.warning, "the form scripts' objects were too large to keep ({s}): what the run asked again changed of them stays", .{why});
+                } else if (ctx.restore(&st.saved, r.a, s.hostNames())) |got| {
+                    if (try lostNote(r.a, got)) |n| try r.note(.warning, "{s}", .{n});
+                } else |_| s.dropContext();
+            };
             for (r.timers_set.items) |t| s.removeTimer(t.id);
             r.timers_set.clearRetainingCapacity();
             r.timers_cleared.clearRetainingCapacity();
         } else {
             for (r.timers_cleared.items) |id| s.removeTimer(id);
             for (formatted.items) |f| try s.setShown(r.form.name(f.i), f.raw, f.text);
+            if (!r.own_session) s.keepState() catch {};
         }
 
         var changed_fields: std.ArrayList(usize) = .empty;
@@ -1535,15 +1916,7 @@ pub const Runner = struct {
     /// The object of a field, widget or parent field: one for each in the
     /// context (identity holds), by name.
     fn handle(r: *Runner, kind: u8, name: []const u8, widget: usize) !*Handle {
-        const s = r.sess;
-        var buf: [256]u8 = undefined;
-        const key = std.fmt.bufPrint(&buf, "{d}:{d}:{s}", .{ kind, widget, name }) catch try std.fmt.allocPrint(r.a, "{d}:{d}:{s}", .{ kind, widget, name });
-        if (s.handles.get(key)) |h| return h;
-        const ca = s.ctx_arena.allocator();
-        const h = try ca.create(Handle);
-        h.* = .{ .name = try ca.dupe(u8, name), .widget = widget };
-        try s.handles.put(ca, try ca.dupe(u8, key), h);
-        return h;
+        return r.sess.handle(r.a, kind, name, widget);
     }
 
     fn fieldRef(r: *Runner, i: usize) !Ref {
@@ -2018,8 +2391,8 @@ pub const Runner = struct {
         const ev = &r.ev;
         if (eql(name, "value")) return ev.value;
         if (eql(name, "rc")) return .{ .boolean = ev.rc };
-        if (eql(name, "change")) return str(ev.change);
-        if (eql(name, "changeEx")) return str(ev.change_ex);
+        if (eql(name, "change")) return ev.changes orelse str(ev.change);
+        if (eql(name, "changeEx")) return ev.changes_ex orelse str(ev.change_ex);
         if (eql(name, "willCommit")) return .{ .boolean = ev.will_commit };
         const on_field = if (ev.trigger) |t| t.onField() else false;
         if (eql(name, "name")) return str(if (ev.trigger) |t| t.eventName() else "Open");
@@ -2047,6 +2420,7 @@ pub const Runner = struct {
         }
         if (eql(name, "change")) {
             ev.change = if (v == .string) v.string else "";
+            ev.changes = null;
             return true;
         }
         if (eql(name, "selStart")) {
@@ -2835,6 +3209,11 @@ pub fn start(form: *forms.ScriptForm, gpa: Allocator, a: Allocator, req: Request
     if (sess.ctx != null and sess.ctx_limit.used > sess.limits.run_memory / 4 * 3) sess.dropContext();
     // The document's scripts run first.
     if (scripts) _ = try r.context();
+    if (sess.evicted and sess.ctx != null) {
+        sess.evicted = false;
+        const kept = if (sess.state) |st| st.saved.complete else true;
+        try r.note(.info, "the form's scripts were unloaded to save memory for other documents, and loaded again{s}", .{if (kept) " (their variables kept)" else ""});
+    }
     return r;
 }
 
@@ -3146,6 +3525,21 @@ fn widgetArg(args: []const HValue, i: usize, count: usize) ?usize {
     const x = number(arg(args, i)) orelse 0;
     if (!(x >= 0 and x < @as(f64, @floatFromInt(count)))) return null;
     return @intFromFloat(x);
+}
+
+/// A note of what a restore of the scripts' objects could not put back.
+fn lostNote(a: Allocator, got: js.Restore) !?[]const u8 {
+    if (got.hosts_gone == 0 and got.functions_gone == 0) return null;
+    return try std.fmt.allocPrint(a, "the form scripts' objects were put back without {d} field object(s) that are gone and {d} function(s) whose script is gone", .{ got.hosts_gone, got.functions_gone });
+}
+
+/// Items of a list box as scripts see them: a string for one item (empty
+/// for none), an array for several.
+fn listItems(a: Allocator, list: []const []const u8) !HValue {
+    if (list.len <= 1) return .{ .string = if (list.len == 1) list[0] else "" };
+    const out = try a.alloc(HValue, list.len);
+    for (list, out) |x, *o| o.* = .{ .string = x };
+    return .{ .array = out };
 }
 
 /// A field's text as scripts see it: a number when it is one (text and
@@ -3904,13 +4298,14 @@ test "alerts and questions: answered in a fill, asked and replayed in an event" 
     defer ed.deinit();
     const click: forms.FormEvent = .{ .kind = .mouse_up, .field = "ask" };
     // The first run has the document's scripts: until it is done, they run
-    // again with it, and their alert takes its answer again.
+    // again with it (an alert with only OK takes no answer).
     var res = try ed.event(click, &.{});
     try testing.expectEqualStrings("Hi", res.dialogs[0].message);
     try testing.expectEqual(Dialog.Kind.response, res.ask.?.kind);
-    res = try ed.event(click, &.{ .{ .button = 1 }, .{ .text = null } });
-    try testing.expect(res.ask == null and res.dialogs.len == 1);
-    try testing.expectEqualStrings("Thanks", res.dialogs[0].message);
+    res = try ed.event(click, &.{.{ .text = null }});
+    try testing.expect(res.ask == null and res.dialogs.len == 2);
+    try testing.expectEqualStrings("Hi", res.dialogs[0].message);
+    try testing.expectEqualStrings("Thanks", res.dialogs[1].message);
     // Now they ran: the next click has its own answers.
     res = try ed.event(click, &.{});
     try testing.expectEqual(@as(usize, 0), res.dialogs.len);
@@ -3923,10 +4318,10 @@ test "alerts and questions: answered in a fill, asked and replayed in an event" 
     try testing.expectEqual(@as(usize, 1), res.dialogs.len);
     try testing.expectEqualStrings("Thanks", res.dialogs[0].message);
     try testing.expectEqual(@as(u8, 2), res.ask.?.buttons);
-    res = try ed.event(click, &.{ .{ .text = "Ann" }, .{ .button = 1 }, .{ .button = 3 } });
+    res = try ed.event(click, &.{ .{ .text = "Ann" }, .{ .button = 3 } });
     try testing.expect(res.ask == null);
     try testing.expectEqualStrings("", try ed.value("who"));
-    res = try ed.event(click, &.{ .{ .text = "Ann" }, .{ .button = 1 }, .{ .button = 4 } });
+    res = try ed.event(click, &.{ .{ .text = "Ann" }, .{ .button = 4 } });
     try testing.expect(res.ask == null and res.mutated);
     try testing.expectEqualStrings("Ann", try ed.value("who"));
 }
@@ -4015,6 +4410,87 @@ test "keystrokes as they are typed" {
     try testing.expect(!res.mutated);
 }
 
+test "keystrokes of combo boxes and list boxes: typed, and items picked from the list" {
+    const gpa = testing.allocator;
+    const log = "this.getField(\"log\").value = [event.value, event.change, event.changeEx, event.willCommit, event.commitKey].join(\"|\");";
+    const fields = [_]TestField{
+        .{ .name = "log" },
+        .{ .name = "size", .ft = "/FT /Ch /Ff 393216", .extra = "/Opt [(Small) (Medium) (Large)]", .k = "if (event.willCommit) {} else if (!event.changeEx && /[0-9]/.test(event.change)) event.rc = false; else " ++ log, .v = "if (event.value == \"Huge\") event.rc = false;", .f = "event.value = \"Size: \" + event.value;" },
+        .{ .name = "color", .ft = "/FT /Ch", .extra = "/Opt [[(R) (Red)] [(G) (Green)]]", .k = "if (event.willCommit) {} else if (event.change == \"Green\") event.rc = false; else " ++ log },
+    };
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, null, &.{}), .{});
+    defer ed.deinit();
+    // Typed into an editable combo box, as into a text field.
+    var res = try ed.event(.{ .kind = .keystroke, .field = "size", .value = "Sm", .change = "1", .sel_start = 2, .sel_end = 2 }, &.{});
+    try testing.expect(!res.rc);
+    res = try ed.event(.{ .kind = .keystroke, .field = "size", .value = "Sm", .change = "a", .sel_start = 2, .sel_end = 2 }, &.{});
+    try testing.expect(res.rc);
+    try testing.expectEqualStrings("Sma", res.value.?);
+    try testing.expectEqualStrings("Sm|a||false|0", try ed.value("log"));
+    // Picked from the list: one keystroke, with the export value.
+    res = try ed.event(.{ .kind = .keystroke, .field = "size", .value = "Small", .change = "Large", .change_ex = "Large", .sel_start = 0, .sel_end = 5 }, &.{});
+    try testing.expect(res.rc);
+    try testing.expectEqualStrings("Large", res.value.?);
+    try testing.expectEqualStrings("Small|Large|Large|false|0", try ed.value("log"));
+    res = try ed.event(.{ .kind = .keystroke, .field = "color", .value = "Red", .change = "Green", .change_ex = "G", .sel_start = 0, .sel_end = 3 }, &.{});
+    try testing.expect(!res.rc);
+    try testing.expectEqualStrings("Red", res.value.?);
+    res = try ed.event(.{ .kind = .keystroke, .field = "color", .value = "", .change = "Red", .change_ex = "R", .sel_start = 0, .sel_end = 0 }, &.{});
+    try testing.expect(res.rc);
+    try testing.expectEqualStrings("|Red|R|false|0", try ed.value("log"));
+    // The commit: validate, then format.
+    const doc = try Document.open(gpa, ed.bytes, .{});
+    defer doc.deinit();
+    var r = try forms.setValues(doc, gpa, &.{.{ .name = "size", .value = "Huge" }}, .{ .session = ed.sess, .interactive = true });
+    try testing.expectEqual(@as(usize, 1), r.rejected);
+    r = try forms.setValues(doc, gpa, &.{.{ .name = "size", .value = "Medium" }}, .{ .session = ed.sess, .interactive = true });
+    try testing.expectEqualStrings("Size: Medium", ed.sess.displayText("size", "Medium").?);
+}
+
+test "a list box that takes several items: its scripts see arrays, as Acrobat gives them" {
+    const gpa = testing.allocator;
+    const log = "this.getField(\"log\").value = [typeof event.value, event.value, typeof event.change, event.change, event.changeEx, event.willCommit].join(\"|\");";
+    const fields = [_]TestField{
+        .{ .name = "log" },
+        .{
+            .name = "top",
+            .ft = "/FT /Ch /Ff 2097152",
+            .extra = "/Opt [[(ch) (Cheese)] [(ol) (Olives)] [(an) (Anchovies)]]",
+            .k = "if (event.willCommit) { this.getField(\"log\").value = \"commit \" + typeof event.value + \" \" + event.value; if (event.value.length == 3) event.value = [\"ch\", \"ol\"]; } else if (typeof event.changeEx == \"object\" && event.changeEx.length > 2) event.rc = false; else " ++ log,
+            .v = "var v = [].concat(event.value); if (v.indexOf(\"an\") >= 0 && v.indexOf(\"ch\") >= 0) event.rc = false;",
+        },
+    };
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, null, &.{}), .{});
+    defer ed.deinit();
+    // Several items selected: event.change and event.changeEx are arrays.
+    var res = try ed.event(.{ .kind = .keystroke, .field = "top", .picks = .{ .before = &.{"Cheese"}, .change = &.{ "Cheese", "Olives" }, .change_ex = &.{ "ch", "ol" } } }, &.{});
+    try testing.expect(res.rc);
+    try testing.expectEqualStrings("string|Cheese|object|Cheese,Olives|ch,ol|false", try ed.value("log"));
+    res = try ed.event(.{ .kind = .keystroke, .field = "top", .picks = .{ .before = &.{ "Cheese", "Olives" }, .change = &.{ "Cheese", "Olives", "Anchovies" }, .change_ex = &.{ "ch", "ol", "an" } } }, &.{});
+    try testing.expect(!res.rc);
+    // One item: strings; none: empty.
+    res = try ed.event(.{ .kind = .keystroke, .field = "top", .picks = .{ .before = &.{ "Cheese", "Olives" }, .change = &.{"Olives"}, .change_ex = &.{"ol"} } }, &.{});
+    try testing.expectEqualStrings("object|Cheese,Olives|string|Olives|ol|false", try ed.value("log"));
+    res = try ed.event(.{ .kind = .keystroke, .field = "top", .picks = .{ .before = &.{"Olives"} } }, &.{});
+    try testing.expectEqualStrings("string|Olives|string|||false", try ed.value("log"));
+
+    // The fill: the keystroke script (willCommit) and validate see the
+    // export values as an array; what the keystroke script leaves is set.
+    const doc = try Document.open(gpa, ed.bytes, .{});
+    defer doc.deinit();
+    var r = try forms.setValues(doc, gpa, &.{.{ .name = "top", .value = "ch", .values = &.{ "ch", "ol", "an" } }}, .{ .session = ed.sess, .interactive = true });
+    try testing.expectEqual(@as(usize, 0), r.rejected);
+    try testing.expectEqualStrings("commit object ch,ol,an", try testValue(doc, "log"));
+    const list = try forms.listFields(doc, doc.allocator());
+    for (list) |f| if (eql(f.name, "top")) {
+        try testing.expectEqual(@as(usize, 2), f.values.len);
+        try testing.expectEqualStrings("ol", f.values[1]);
+    };
+    r = try forms.setValues(doc, gpa, &.{.{ .name = "top", .value = "ch", .values = &.{ "ch", "an" } }}, .{ .session = ed.sess, .interactive = true });
+    try testing.expectEqual(@as(usize, 1), r.rejected);
+    try testing.expectEqualStrings("ol", (try forms.listFields(doc, doc.allocator()))[1].values[1]);
+}
+
 test "timers fire in the editor, within their limits" {
     const gpa = testing.allocator;
     const fields = [_]TestField{
@@ -4074,4 +4550,163 @@ test "what format scripts show is kept in the session" {
     try testing.expectEqualStrings("three", ed.sess.displayText("x", "3").?);
     try testing.expectEqualStrings("5", ed.sess.displayText("x", "5").?);
     try testing.expectEqualStrings("2", ed.sess.displayText("x", "2").?);
+}
+
+test "a first event that is not Open: the document's scripts run first, the answers are the event's" {
+    const gpa = testing.allocator;
+    const fields = [_]TestField{
+        .{ .name = "who" },
+        .{ .name = "doc" },
+        .{ .name = "hello", .ft = "/FT /Btn /Ff 65536", .action = "var n = app.response(\"Name?\"); if (n !== null && app.alert(\"Use \" + n + \"?\", 2, 2) == 4) this.getField(\"who\").value = n;" },
+    };
+    const doc_js = "app.alert(\"Welcome\"); var q = app.response(\"Code?\"); this.getField(\"doc\").value = String(q) + \"/\" + app.alert(\"Sure?\", 2, 2);";
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, doc_js, &.{}), .{});
+    defer ed.deinit();
+    const res = try ed.event(.{ .kind = .mouse_up, .field = "hello" }, &.{ .{ .text = "Ada" }, .{ .button = 4 } });
+    try testing.expect(res.ask == null);
+    try testing.expectEqualStrings("Welcome", res.dialogs[0].message);
+    try testing.expectEqualStrings("Ada", try ed.value("who"));
+    try testing.expectEqualStrings("null/4", try ed.value("doc"));
+    try testing.expect(testHasNote(res.notes, "question not answered (null): Code?"));
+    try testing.expect(testHasNote(res.notes, "message: Sure? (answered Yes)"));
+
+    // Open asks the document's questions.
+    var ed2 = try TestEditor.init(gpa, try testPdf(gpa, &fields, doc_js, &.{}), .{});
+    defer ed2.deinit();
+    var r2 = try ed2.event(.{ .kind = .open }, &.{});
+    try testing.expectEqualStrings("Code?", r2.ask.?.message);
+    r2 = try ed2.event(.{ .kind = .open }, &.{ .{ .text = "X1" }, .{ .button = 3 } });
+    try testing.expect(r2.ask == null);
+    try testing.expectEqualStrings("X1/3", try ed2.value("doc"));
+}
+
+test "the scripts' state: kept with revisions, put back by undo, after a dropped run and in a new context" {
+    const gpa = testing.allocator;
+    const fields = [_]TestField{
+        .{ .name = "counted" },
+        .{ .name = "count", .ft = "/FT /Btn /Ff 65536", .action = "count++; this.getField(\"counted\").value = \"clicked \" + count;" },
+        .{ .name = "ask", .ft = "/FT /Btn /Ff 65536", .action = "count += 10; if (app.response(\"Sure?\") !== null) this.getField(\"counted\").value = \"asked \" + count;" },
+        .{ .name = "clock", .ft = "/FT /Btn /Ff 65536", .action = "t = app.setInterval(\"1\", 1000);" },
+    };
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, "var count = 0;", &.{}), .{});
+    defer ed.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try ed.event(.{ .kind = .open }, &.{});
+    const at0 = ed.sess.current().?;
+    defer at0.release();
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
+    try testing.expectEqualStrings("clicked 1", try ed.value("counted"));
+    const at1 = ed.sess.current().?;
+    defer at1.release();
+    // A run dropped at a question leaves no trace.
+    var res = try ed.event(.{ .kind = .mouse_up, .field = "ask" }, &.{});
+    try testing.expect(res.ask != null);
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "ask" }, &.{.{ .text = "y" }});
+    try testing.expectEqualStrings("asked 11", try ed.value("counted"));
+    // Back to the first click: count is 1 again, and the timer set since goes.
+    res = try ed.event(.{ .kind = .mouse_up, .field = "clock" }, &.{});
+    try testing.expectEqual(@as(usize, 1), res.timers.len);
+    const at2 = ed.sess.current().?;
+    defer at2.release();
+    var r = try ed.sess.restore(at1, a);
+    try testing.expectEqualSlices(u32, &.{res.timers[0].id}, r.cleared);
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
+    try testing.expectEqualStrings("clicked 2", try ed.value("counted"));
+    // Forward again (redo): count 11 and the timer.
+    r = try ed.sess.restore(at2, a);
+    try testing.expectEqual(@as(usize, 1), r.timers.len);
+    // A context made again gets the data back.
+    ed.sess.dropContext();
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
+    try testing.expectEqualStrings("clicked 12", try ed.value("counted"));
+    _ = try ed.sess.restore(at0, a);
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
+    try testing.expectEqualStrings("clicked 1", try ed.value("counted"));
+}
+
+test "undo puts back the whole state: objects made by constructors, functions, field objects" {
+    const gpa = testing.allocator;
+    const doc_js =
+        \\function Cart() { this.items = []; }
+        \\Cart.prototype.add = function (x) { this.items.push(x); return this.items.length; };
+        \\var cart = new Cart(), out = this.getField("out");
+        \\function say(x) { out.value = "v1 " + x; }
+    ;
+    const fields = [_]TestField{
+        .{ .name = "out" },
+        .{ .name = "add", .ft = "/FT /Btn /Ff 65536", .action = "say(cart.add('x') + ' ' + (cart instanceof Cart) + ' ' + (typeof later));" },
+        .{ .name = "change", .ft = "/FT /Btn /Ff 65536", .action = "say = function (x) { out.value = 'v2 ' + x; }; later = function () {}; Cart.prototype.add = function () { return -1; };" },
+        .{ .name = "big", .ft = "/FT /Btn /Ff 65536", .action = "huge = []; for (var i = 0; i < 70000; i++) huge.push(i);" },
+    };
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, doc_js, &.{}), .{});
+    defer ed.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    _ = try ed.event(.{ .kind = .open }, &.{});
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "add" }, &.{});
+    try testing.expectEqualStrings("v1 1 true undefined", try ed.value("out"));
+    const at1 = ed.sess.current().?;
+    defer at1.release();
+    try testing.expect(at1.saved.complete);
+    try testing.expect(at1.bytes > 0);
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "change" }, &.{});
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "add" }, &.{});
+    try testing.expectEqualStrings("v2 -1 true function", try ed.value("out"));
+    // Undo: the function redefined is the first again, the one defined
+    // since is gone, the object made by the constructor has its items.
+    var r = try ed.sess.restore(at1, a);
+    try testing.expectEqual(@as(usize, 0), r.notes.len);
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "add" }, &.{});
+    try testing.expectEqualStrings("v1 2 true undefined", try ed.value("out"));
+    // In a context made again (the field object in a variable too).
+    ed.sess.evict();
+    _ = try ed.sess.restore(at1, a);
+    const res = try ed.event(.{ .kind = .mouse_up, .field = "add" }, &.{});
+    try testing.expect(!testHasNote(res.notes, "without"));
+    try testing.expectEqualStrings("v1 2 true undefined", try ed.value("out"));
+    // Too large to keep: undo to it says so, and leaves the variables.
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "big" }, &.{});
+    const big = ed.sess.current().?;
+    defer big.release();
+    try testing.expect(!big.saved.complete);
+    try testing.expect(big.tooLarge() != null);
+    _ = try ed.sess.restore(at1, a);
+    r = try ed.sess.restore(big, a);
+    try testing.expectEqual(@as(usize, 1), r.notes.len);
+    try testing.expect(std.mem.indexOf(u8, r.notes[0], "too large to keep (more than 65536 values)") != null);
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "add" }, &.{});
+    try testing.expectEqualStrings("v1 2 true undefined", try ed.value("out"));
+    // A context made again when the state was too large to keep: the
+    // document's scripts set the variables, and the reply says so.
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "big" }, &.{});
+    ed.sess.evict();
+    const again = try ed.event(.{ .kind = .mouse_up, .field = "add" }, &.{});
+    try testing.expect(testHasNote(again.notes, "too large to keep"));
+    try testing.expect(!testHasNote(again.notes, "variables kept"));
+    try testing.expectEqualStrings("v1 1 true undefined", try ed.value("out"));
+}
+
+test "a context unloaded to save memory is loaded again with its variables, and says so" {
+    const gpa = testing.allocator;
+    const fields = [_]TestField{
+        .{ .name = "counted" },
+        .{ .name = "count", .ft = "/FT /Btn /Ff 65536", .action = "count++; this.getField(\"counted\").value = \"clicked \" + count;" },
+    };
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, "var count = 0; app.alert(\"Welcome\");", &.{}), .{});
+    defer ed.deinit();
+    var res = try ed.event(.{ .kind = .open }, &.{});
+    try testing.expectEqual(@as(usize, 1), res.dialogs.len);
+    _ = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
+    try testing.expect(ed.sess.memory() > 0);
+    ed.sess.evict();
+    try testing.expectEqual(@as(usize, 0), ed.sess.memory());
+    res = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
+    try testing.expect(testHasNote(res.notes, "unloaded to save memory"));
+    try testing.expectEqual(@as(usize, 0), res.dialogs.len);
+    try testing.expectEqualStrings("clicked 2", try ed.value("counted"));
+    res = try ed.event(.{ .kind = .mouse_up, .field = "count" }, &.{});
+    try testing.expect(!testHasNote(res.notes, "unloaded to save memory"));
 }

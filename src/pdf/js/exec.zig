@@ -264,11 +264,12 @@ fn makeArguments(it: *Interp, fo: *Object, f: *const ast.Func, env: *Env, args: 
 pub fn evalScript(it: *Interp, src: []const u8) Err!Value {
     var d: sandbox.Diag = .{};
     try it.step(src.len / 32 + 1);
-    const script = parse.parse(it.a, src, &d, .{ .budget = it.budget }) catch |e| switch (e) {
+    const script = parse.parse(it.a, src, &d, .{ .budget = it.budget, .name_funcs = it.code_log != null }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooDeep => return error.TooDeep,
         error.ScriptError => return it.throwError(.syntax_error, "{s}", .{stripPrefix(d.message)}),
     };
+    try logCode(it, .script, src, "", script.funcs);
     const saved = save(it);
     defer restore(it, saved);
     it.this_val = .{ .object = it.global };
@@ -279,11 +280,13 @@ pub fn evalScript(it: *Interp, src: []const u8) Err!Value {
 pub fn evalCode(it: *Interp, env0: *Env, src: []const u8, direct: bool) Err!Value {
     var d: sandbox.Diag = .{};
     try it.step(src.len / 32 + 1);
-    const script = parse.parse(it.a, src, &d, .{ .strict = direct and it.strict, .budget = it.budget }) catch |e| switch (e) {
+    const strict = direct and it.strict;
+    const script = parse.parse(it.a, src, &d, .{ .strict = strict, .budget = it.budget, .name_funcs = it.code_log != null }) catch |e| switch (e) {
         error.OutOfMemory => return error.OutOfMemory,
         error.TooDeep => return error.TooDeep,
         error.ScriptError => return it.throwError(.syntax_error, "{s}", .{stripPrefix(d.message)}),
     };
+    try logCode(it, if (strict) .strict_eval else .eval, src, "", script.funcs);
     const f = script.top;
     const saved = save(it);
     defer restore(it, saved);
@@ -336,6 +339,14 @@ pub fn evalCode(it: *Interp, env0: *Env, src: []const u8, direct: bool) Err!Valu
     const r = try execList(it, lex_env, f.body);
     it.flow = .normal;
     return r orelse .undefined;
+}
+
+/// Code parsed in a Context, for it to name the functions (only code
+/// with functions other than its top level).
+pub fn logCode(it: *Interp, kind: ast.Code.Kind, text: []const u8, params: []const u8, funcs: []const *ast.Func) error{OutOfMemory}!void {
+    const log = it.code_log orelse return;
+    if (funcs.len < 2 and kind != .function) return;
+    try log.append(it.a, .{ .kind = kind, .text = text, .params = params, .funcs = funcs });
 }
 
 fn stripPrefix(msg: []const u8) []const u8 {

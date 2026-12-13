@@ -53,6 +53,8 @@ pub const Options = struct {
     system_fonts: ?*pdf.sysfonts.Cache = null,
     head_timeout: Io.Duration = head_timeout,
     body_timeout: Io.Duration = body_timeout,
+    /// Memory the form scripts of all open documents may take at once.
+    scripts_total: usize = session.default_scripts_total,
 };
 
 /// Sent with every response. The policy allows the editor's own files only:
@@ -83,7 +85,9 @@ pub const Server = struct {
     active: std.atomic.Value(u32) = .init(0),
 
     pub fn init(gpa: Allocator, io: Io, opts: Options) Server {
-        return .{ .gpa = gpa, .io = io, .opts = opts, .store = .init(gpa, io) };
+        var store: session.Store = .init(gpa, io);
+        store.scripts_total = opts.scripts_total;
+        return .{ .gpa = gpa, .io = io, .opts = opts, .store = store };
     }
 
     pub fn deinit(s: *Server) void {

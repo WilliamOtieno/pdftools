@@ -3,17 +3,17 @@
 // is then reloaded into PDF.js in place.
 
 import { api } from './api.js';
-import { Viewer, loadPdf, destroyPdf, pdfjsLib } from './viewer.js';
+import { Viewer, loadPdf, destroyPdf, pdfjsLib, printDocument } from './viewer.js';
 import { Thumbs } from './thumbs.js';
 import { Tools, TOOL_INFO, FIELD_TYPES, imageRect } from './tools.js';
 import { ContentEditor } from './content.js';
-import { FormEvents } from './formevents.js';
+import { FormEvents, stepStatus } from './formevents.js';
 import { Panels } from './panels.js';
 import * as dialogs from './dialogs.js';
 import { $, $$, el, formatBytes, hydrateIcons, icon, isTyping, loadImage, pickFile, readFile, saveBlob, toast } from './util.js';
 import { themeButton } from './theme.js';
-import { viewerEvent } from './viewerevents.js';
-import { installXfaEvents, printPdf, xfaRequests } from './xfaevents.js';
+import { printWithEvents, viewerEvent } from './viewerevents.js';
+import { installXfaEvents, xfaRequests } from './xfaevents.js';
 import { XfaView } from './xfaview.js';
 
 const ZOOM_STEPS = [0.25, 0.33, 0.5, 0.67, 0.75, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5, 6, 8];
@@ -267,7 +267,8 @@ class App {
         const info = await api.undo(this.docId);
         this.tools.selected = null;
         await this.load(this.docId, { keepScroll: true, info });
-        this.status(`Undid: ${info.redoLabel || 'edit'}`);
+        this.formEvents.moved(info);
+        this.status(stepStatus('Undid', info.redoLabel, info.notes));
       } catch (err) {
         this.error(err);
       }
@@ -282,7 +283,8 @@ class App {
         const info = await api.redo(this.docId);
         this.tools.selected = null;
         await this.load(this.docId, { keepScroll: true, info });
-        this.status(`Redid: ${info.undoLabel || 'edit'}`);
+        this.formEvents.moved(info);
+        this.status(stepStatus('Redid', info.undoLabel, info.notes));
       } catch (err) {
         this.error(err);
       }
@@ -440,21 +442,35 @@ class App {
     return this.runOps([{ op: 'xfa_click', name }]);
   }
 
-  /** Print the document with the browser's PDF viewer; form scripts
-   *  (prePrint, postPrint) run around it. */
+  /** Print the document with the browser's print dialog (its pages drawn
+   *  with PDF.js; an XFA-only form's as the server lays them out). The
+   *  form's scripts run around it: WillPrint and DidPrint, and an XFA
+   *  form's prePrint, which may cancel, and postPrint. */
   async print() {
     if (!this.docId) return;
     await this.tools.commitPending?.();
     await this.opChain;
-    await this.formEvents.docEvent('WillPrint');
-    const { cancel } = await viewerEvent('willPrint', { id: this.docId });
-    if (cancel) return toast('The form cancelled printing', 'info');
-    await this.opChain;
-    if (!this.docId) return;
-    const bytes = await api.printBytes(this.docId, this.info.version).catch((e) => this.error(e));
-    if (bytes) await printPdf(bytes);
-    await this.formEvents.docEvent('DidPrint');
-    await viewerEvent('didPrint', { id: this.docId });
+    const done = await printWithEvents(
+      { id: this.docId },
+      {
+        docEvent: (name) => this.formEvents.docEvent(name),
+        ready: async () => {
+          await this.opChain;
+          return !!this.docId;
+        },
+        print: async () => {
+          this.busy(true);
+          try {
+            await printDocument(await api.printBytes(this.docId, this.info.version));
+          } catch (err) {
+            this.error(err);
+          } finally {
+            this.busy(false);
+          }
+        },
+      },
+    );
+    if (done === 'cancelled') toast('The form cancelled printing', 'info');
   }
 
   addAnnot(annot) {

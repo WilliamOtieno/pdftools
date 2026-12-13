@@ -23,7 +23,7 @@
 //!                                             {page, index}. Edits of a signed document are
 //!                                             appended as incremental updates
 //!   POST   /api/docs/:id/events               JSON {event, field?, page?, index?, value?, change?,
-//!                                             selStart?, selEnd?, timer?, answers?}: an event of
+//!                                             selStart?, selEnd?, changeEx?, timer?, answers?}: an event of
 //!                                             the editor for the form's scripts (`formEvent`)
 //!   POST   /api/docs/:id/undo | /redo
 //!   GET    /api/docs/:id/text?page=N          extracted text (all pages without `page`)
@@ -860,13 +860,47 @@ fn download(x: *Exchange, sess: *Session, req_in: ?DownloadReq) !void {
 // Undo / redo
 
 fn undoRedo(x: *Exchange, sess: *Session, undo: bool) !void {
+    // The form's scripts go back to the revision too: their timers.
+    var script: ScriptOut = .{};
+    var notes: []const []const u8 = &.{};
     const changed = blk: {
         sess.mutex.lockUncancelable(x.io());
         defer sess.mutex.unlock(x.io());
-        break :blk if (undo) try sess.undoStep(x.gpa()) else try sess.redoStep(x.gpa());
+        const moved = if (undo) try sess.undoStep(x.gpa()) else try sess.redoStep(x.gpa());
+        if (moved) {
+            const r = try sess.restoreScripts(x.arena);
+            try script.timers.appendSlice(x.arena, r.timers);
+            try script.cleared.appendSlice(x.arena, r.cleared);
+            notes = r.notes;
+            scriptsDone(x, sess);
+        }
+        break :blk moved;
     };
     if (!changed) return x.sendError(.conflict, if (undo) "NothingToUndo" else "NothingToRedo", if (undo) "nothing to undo" else "nothing to redo");
-    return sendInfo(x, sess, .ok, .{});
+    return sendInfo(x, sess, .ok, .{ .script = &script, .notes = notes });
+}
+
+/// After a request that may have run the form's scripts (caller holds
+/// `sess.mutex`): the memory of all documents' scripts within the total.
+fn scriptsDone(x: *Exchange, sess: *Session) void {
+    if (sess.scripts == null) return;
+    sess.scriptsRan();
+    x.server.store.trimScripts(sess);
+}
+
+/// A request that ran the form's scripts changed nothing: their state goes
+/// back to what it was before it. The notes (in `a`) say what could not.
+fn rollbackScripts(sess: *Session, a: Allocator) []const []const u8 {
+    const st = sess.before orelse return &.{};
+    const scripts = sess.scripts orelse return &.{};
+    const r = scripts.restore(st, a) catch return &.{};
+    return r.notes;
+}
+
+/// An error message with the notes of the scripts' rollback.
+fn withNotes(a: Allocator, msg: []const u8, notes: []const []const u8) Allocator.Error![]const u8 {
+    if (notes.len == 0) return msg;
+    return std.mem.concat(a, u8, &.{ msg, " (", try std.mem.join(a, "; ", notes), ")" });
 }
 
 // Text, attachments, blobs
@@ -1830,11 +1864,18 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
         const signed = pdf.signature.anySigned(doc) catch false;
         var c: ApplyCtx = .{ .x = x, .doc = doc, .sess = sess, .docs = docs, .interactive = interactive, .answers = answers };
         defer c.deinit();
+        // The scripts' state the undo step keeps, and that a request which
+        // keeps nothing goes back to.
+        sess.beginScripts();
+        defer sess.endScripts();
+        defer scriptsDone(x, sess);
 
         for (ops.items, 0..) |op, i| {
             applyOne(&c, op) catch |err| {
+                const lost = rollbackScripts(sess, arena);
                 if (err == error.NeedsAnswer) {
                     // Nothing is kept: the editor asks, then sends the ops again.
+                    try c.notes.appendSlice(arena, lost);
                     const o = try JsonOut.create(arena);
                     try writeInfo(x, &o.jw, sess, .{ .notes = c.notes.items, .script = &c.script });
                     return x.sendJson(.ok, o.bytes());
@@ -1860,7 +1901,7 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
                     error.InvalidImage, error.ImageTooLarge => .{ .unprocessable_entity, "the image cannot be decoded" },
                     else => .{ .unprocessable_entity, @errorName(err) },
                 };
-                const full = try std.mem.concat(arena, u8, &.{ where, msg });
+                const full = try std.mem.concat(arena, u8, &.{ where, try withNotes(arena, msg, lost) });
                 return x.sendError(status, @errorName(err), full);
             };
         }
@@ -1872,12 +1913,15 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
             return x.sendJson(.ok, o.bytes());
         }
         var warnings: std.ArrayList([]const u8) = .empty;
-        const out = saveEdited(doc, gpa, signed, &c.notes, &warnings, arena) catch |err|
-            return x.sendError(.internal_server_error, @errorName(err), "cannot serialize the edited document");
+        const out = saveEdited(doc, gpa, signed, &c.notes, &warnings, arena) catch |err| {
+            const lost = rollbackScripts(sess, arena);
+            return x.sendError(.internal_server_error, @errorName(err), try withNotes(arena, "cannot serialize the edited document", lost));
+        };
         const rewrote = warnings.items.len > 0;
         if (signed and !rewrote) permissionWarnings(gpa, arena, sess.bytes, out, &warnings) catch |err| switch (err) {
             error.OutOfMemory => {
                 gpa.free(out);
+                _ = rollbackScripts(sess, arena);
                 return error.OutOfMemory;
             },
             else => {},
@@ -1890,6 +1934,8 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
         };
         sess.commitEdit(gpa, out, label, rewrote) catch |err| {
             gpa.free(out);
+            // Out of memory: the reply is an error either way.
+            _ = rollbackScripts(sess, arena);
             return err;
         };
         // Written while the ApplyCtx (and the scripts' output) lives.
@@ -1969,7 +2015,9 @@ fn saveEdited(doc: *pdf.Document, gpa: Allocator, signed: bool, notes: *std.Arra
 ///    "field": name, "page": n, "index": n (the widget's annotation; the
 ///    page alone for PageOpen and PageClose), "value", "change",
 ///    "selStart", "selEnd" (a keystroke: the text before it, what is typed,
-///    the part replaced, in UTF-16 code units), "timer": id,
+///    the part replaced, in UTF-16 code units), "changeEx" (an item picked
+///    from a combo box's or list box's list: its export value, and
+///    "change" its text), "timer": id,
 ///    "answers": [...] (see parseAnswers), "version"?}
 /// The reply: {"event": {rc, value?, selStart, selEnd}, "script": {dialogs,
 /// ask?, timers, cleared, focus?, page?}, "notes", "version", "changed",
@@ -1991,8 +2039,15 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
         return x.sendError(.bad_request, "InvalidEvent", "unknown event (Open, Keystroke, Focus, Blur, MouseEnter, MouseExit, MouseDown, MouseUp, PageOpen, PageClose, WillSave, DidSave, WillClose, WillPrint, DidPrint, Timer)");
     const answers = (try parseAnswers(arena, root.object.get("answers"))) orelse
         return x.sendError(.bad_request, "InvalidJson", "'answers' must be an array of at most 64 numbers, strings or nulls");
-    if (req.value.len > max_event_text or req.change.len > max_event_text)
-        return x.sendError(.bad_request, "InvalidEvent", "the value or change is too long");
+    // Texts, or for a list box that takes several items, arrays of them.
+    var budget: usize = max_event_text + 1;
+    const value = eventTexts(arena, req.value, &budget) catch
+        return x.sendError(.bad_request, "InvalidEvent", "'value' must be a string or an array of strings");
+    const change = eventTexts(arena, req.change, &budget) catch
+        return x.sendError(.bad_request, "InvalidEvent", "'change' must be a string or an array of strings");
+    const change_ex: ?EventTexts = if (req.changeEx) |c| eventTexts(arena, c, &budget) catch
+        return x.sendError(.bad_request, "InvalidEvent", "'changeEx' must be a string or an array of strings") else null;
+    if (budget == 0) return x.sendError(.bad_request, "InvalidEvent", "the value or change is too long");
 
     sess.mutex.lockUncancelable(x.io());
     defer sess.mutex.unlock(x.io());
@@ -2007,15 +2062,24 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
         return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
     defer doc.deinit();
     const scripts = try sess.formScripts(gpa);
+    sess.beginScripts();
+    defer sess.endScripts();
+    defer scriptsDone(x, sess);
     var ev: pdf.forms.FormEvent = .{
         .kind = kind,
         .field = req.field,
         .page = req.page orelse 0,
-        .value = req.value,
-        .change = req.change,
+        .value = value.one(),
+        .change = change.one(),
         .sel_start = req.selStart,
         .sel_end = req.selEnd,
+        .change_ex = if (change_ex) |c| c.one() else null,
         .timer = req.timer,
+    };
+    if (value == .many or change == .many or (change_ex != null and change_ex.? == .many)) ev.picks = .{
+        .before = try value.list(arena),
+        .change = try change.list(arena),
+        .change_ex = try (change_ex orelse change).list(arena),
     };
     if (req.page != null and req.index != null) ev.annot = .{ .page = req.page.?, .index = req.index.? };
     const res = pdf.forms.runEvent(doc, gpa, scripts, ev, .{
@@ -2041,18 +2105,23 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
         // saying so is left out: events come often.
         const signed = pdf.signature.anySigned(doc) catch false;
         var save_notes: std.ArrayList([]const u8) = .empty;
-        const bytes = saveEdited(doc, gpa, signed, &save_notes, &warnings, arena) catch |err|
-            return x.sendError(.internal_server_error, @errorName(err), "cannot serialize the edited document");
+        const bytes = saveEdited(doc, gpa, signed, &save_notes, &warnings, arena) catch |err| {
+            const lost = rollbackScripts(sess, arena);
+            return x.sendError(.internal_server_error, @errorName(err), try withNotes(arena, "cannot serialize the edited document", lost));
+        };
         const rewrote = warnings.items.len > 0;
         if (signed and !rewrote) permissionWarnings(gpa, arena, sess.bytes, bytes, &warnings) catch |err| switch (err) {
             error.OutOfMemory => {
                 gpa.free(bytes);
+                _ = rollbackScripts(sess, arena);
                 return error.OutOfMemory;
             },
             else => {},
         };
         replaced = sess.commitScripted(gpa, bytes, "Form scripts") catch |err| {
             gpa.free(bytes);
+            // Out of memory: the reply is an error either way.
+            _ = rollbackScripts(sess, arena);
             return err;
         };
         if (rewrote) sess.rewritten = true;
@@ -2104,13 +2173,60 @@ const EventReq = struct {
     field: ?[]const u8 = null,
     page: ?usize = null,
     index: ?usize = null,
-    value: []const u8 = "",
-    change: []const u8 = "",
+    value: std.json.Value = .{ .string = "" },
+    change: std.json.Value = .{ .string = "" },
     selStart: usize = 0,
     selEnd: usize = 0,
+    changeEx: ?std.json.Value = null,
     timer: u32 = 0,
     version: ?i64 = null,
 };
+
+/// A text of an event, or the texts of a list box's items (several
+/// selected).
+const EventTexts = union(enum) {
+    text: []const u8,
+    many: []const []const u8,
+
+    fn one(t: EventTexts) []const u8 {
+        return switch (t) {
+            .text => |s| s,
+            .many => |l| if (l.len > 0) l[0] else "",
+        };
+    }
+
+    fn list(t: EventTexts, a: Allocator) ![]const []const u8 {
+        return switch (t) {
+            .text => |s| if (s.len > 0) try a.dupe([]const u8, &.{s}) else &.{},
+            .many => |l| l,
+        };
+    }
+};
+
+/// `v` as EventTexts; their length comes off `budget` (0 when too long).
+fn eventTexts(a: Allocator, v: std.json.Value, budget: *usize) !EventTexts {
+    switch (v) {
+        .string => |s| {
+            budget.* -|= s.len;
+            return .{ .text = s };
+        },
+        .null => return .{ .text = "" },
+        .array => |arr| {
+            if (arr.items.len > max_event_items) return error.InvalidEvent;
+            const out = try a.alloc([]const u8, arr.items.len);
+            for (arr.items, out) |item, *o| {
+                if (item != .string) return error.InvalidEvent;
+                budget.* -|= item.string.len + 1;
+                o.* = item.string;
+            }
+            return .{ .many = out };
+        },
+        else => return error.InvalidEvent,
+    }
+}
+
+/// Most items an event's value or change may list.
+const max_event_items = 10_000;
 
 fn allPages(a: Allocator, n: usize) ![]u32 {
     const out = try a.alloc(u32, n);
@@ -2437,12 +2553,17 @@ fn fieldValues(c: *ApplyCtx, v: std.json.Value) ![]pdf.forms.FieldValue {
     return out.toOwnedSlice(arena);
 }
 
-/// A value, or a list of them (the selections of a multi-select list).
+/// A field's value: a string, number or boolean, or for a list box that
+/// takes several items, an array of them.
 fn fieldValue(c: *ApplyCtx, name: []const u8, v: std.json.Value) !pdf.forms.FieldValue {
     if (v != .array) return .{ .name = name, .value = try scalarString(c, v) };
-    const list = try c.x.arena.alloc([]const u8, v.array.items.len);
-    for (v.array.items, list) |item, *o| o.* = try scalarString(c, item);
-    return .{ .name = name, .value = if (list.len > 0) list[0] else "", .values = list };
+    const items = v.array.items;
+    const vals = try c.x.arena.alloc([]const u8, items.len);
+    for (items, vals) |item, *o| {
+        if (item == .array or item == .object) return c.fail("the items of a field's value must be strings or numbers", .{});
+        o.* = try scalarString(c, item);
+    }
+    return .{ .name = name, .value = if (vals.len > 0) vals[0] else "", .values = vals };
 }
 
 fn scalarString(c: *ApplyCtx, v: std.json.Value) ![]const u8 {

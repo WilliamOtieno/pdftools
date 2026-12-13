@@ -105,7 +105,7 @@ pub fn drawForm(doc: *Document, gpa: Allocator, opts: Options) Error!?Result {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const view = (try xfa.formView(doc, a, .{ .scripts = opts.scripts, .now = opts.now })) orelse return null;
+    const view = (try xfa.formView(doc, a, .{ .scripts = opts.scripts, .now = opts.now, .gpa = gpa })) orelse return null;
     const book = try xfafont.Book.init(a, doc, opts.std_fonts);
     book.useSystemFonts(opts.system_fonts);
     defer book.deinit();

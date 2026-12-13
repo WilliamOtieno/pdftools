@@ -117,6 +117,15 @@ const max_work = 1 << 20;
 /// min="36000"/>` alone is refused rather than taking most of a GB; this
 /// leaves room for about 3,000 rows of four fields (some 70 MB laid out).
 const max_made = 1 << 16;
+/// Memory a form may take: its merge, form DOM and data, what its scripts
+/// keep, its layout (xfalayout.zig) and the list of its fields, counted as
+/// their allocators hand it out (Meter). The work limits count nodes, but
+/// a node costs from tens of bytes to a few KB, and the rows of a large
+/// data packet (some 10 KB each for a row of four fields, laid out with
+/// its scripts) are bounded by nothing else: 40,000 empty groups took
+/// some 900 MB. Past it the form is refused, as for the other limits.
+/// Room for some 20,000 such rows, and pdftools stays near 350 MB.
+pub const max_bytes = 256 << 20;
 /// Data nodes the `..` searches of one merge may look at.
 const max_search = 1 << 24;
 /// Most data nodes an index (`Item[n]`) may create past the existing ones.
@@ -890,9 +899,58 @@ pub const Container = struct { t: *const TNode, scope: *DNode };
 /// repeated records together).
 pub const max_added = 10_000;
 
+/// What an allocator has handed out (to a form, from an arena: memory
+/// freed is not given back, so nothing is taken off). The forms loaded
+/// from one meter's allocator share it (xfa.form.remerge).
+const Meter = struct {
+    child: Allocator,
+    bytes: usize = 0,
+
+    fn of(a: Allocator) !*Meter {
+        if (a.vtable == &vtable) return @ptrCast(@alignCast(a.ptr));
+        const m = try a.create(Meter);
+        m.* = .{ .child = a };
+        return m;
+    }
+
+    fn allocator(m: *Meter) Allocator {
+        return .{ .ptr = m, .vtable = &vtable };
+    }
+
+    const vtable: Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret: usize) ?[*]u8 {
+        const m: *Meter = @ptrCast(@alignCast(ctx));
+        const p = m.child.rawAlloc(len, alignment, ret) orelse return null;
+        m.bytes +|= len;
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) bool {
+        const m: *Meter = @ptrCast(@alignCast(ctx));
+        if (!m.child.rawResize(memory, alignment, new_len, ret)) return false;
+        m.bytes +|= new_len -| memory.len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret: usize) ?[*]u8 {
+        const m: *Meter = @ptrCast(@alignCast(ctx));
+        const p = m.child.rawRemap(memory, alignment, new_len, ret) orelse return null;
+        m.bytes +|= new_len -| memory.len;
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret: usize) void {
+        const m: *Meter = @ptrCast(@alignCast(ctx));
+        m.child.rawFree(memory, alignment, ret);
+    }
+};
+
 /// A loaded XFA form: packets, template model and merged data.
 pub const Form = struct {
+    /// Counted by `meter` (max_bytes).
     a: Allocator,
+    meter: *Meter,
     doc: *Document,
     src: Source,
     /// Single-stream form: the whole XDP.
@@ -961,12 +1019,14 @@ pub const Form = struct {
     /// its checksum matches, or it has none.
     form_ok: bool = false,
 
-    fn load(doc: *Document, a: Allocator) Error!?*Form {
+    fn load(doc: *Document, a0: Allocator) Error!?*Form {
         const src = (try source(doc)) orelse return null;
+        const meter = try Meter.of(a0);
+        const a = meter.allocator();
         const f = try a.create(Form);
         const data = try a.create(DNode);
         data.* = .{ .name = "data", .is_data = true };
-        f.* = .{ .a = a, .doc = doc, .src = src, .data = data };
+        f.* = .{ .a = a, .meter = meter, .doc = doc, .src = src, .data = data };
         var template: ?*const xml.Node = null;
         switch (src) {
             .single => |s| {
@@ -1086,11 +1146,17 @@ pub const Form = struct {
 
     fn spend(f: *Form, n: usize) Error!void {
         f.work += n;
-        if (f.work > max_work) return error.TooComplex;
+        if (f.work > max_work or f.tooLarge()) return error.TooComplex;
         if (f.making > 0) {
             f.made += n;
             if (f.made > max_made) return error.TooComplex;
         }
+    }
+
+    /// Whether the form has taken more than max_bytes (the scripts stop
+    /// then, and the form is refused).
+    pub fn tooLarge(f: *const Form) bool {
+        return f.meter.bytes > max_bytes;
     }
 
     /// The children of `parent` called `name`; null when there are none.
@@ -2928,8 +2994,9 @@ const ScriptRun = struct {
 /// Run the scripts of a form bound with its DOM; notes go to the
 /// document arena.
 fn runScripts(f: *Form, gpa: Allocator, a: Allocator, root: *xfascript.FNode, opts: ScriptOptions) Error!ScriptRun {
-    const r = xfascript.run(f, gpa, a, root, .{ .now = opts.now, .click = opts.click, .event = if (opts.event) |e| e.activity() else null, .opening = opts.opening }) catch |e| return switch (e) {
-        error.OutOfMemory => error.OutOfMemory,
+    _ = a;
+    const r = xfascript.run(f, gpa, f.a, root, .{ .now = opts.now, .click = opts.click, .event = if (opts.event) |e| e.activity() else null, .opening = opts.opening }) catch |e| return switch (e) {
+        error.OutOfMemory => if (f.tooLarge()) error.TooComplex else error.OutOfMemory,
         else => error.TooComplex,
     };
     const da = f.doc.allocator();
@@ -2948,12 +3015,16 @@ pub fn listFields(doc: *Document, gpa: Allocator) Error![]forms.Field {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const da = doc.allocator();
+    // The list counts against the form's memory limit too.
+    var listed: Meter = .{ .child = doc.allocator() };
+    const da = listed.allocator();
     const f = (try Form.load(doc, a)) orelse return &.{};
     // The form DOM, for the state the form was saved in.
     f.dom = f.template != null;
     try f.bind();
-    var out: std.ArrayList(forms.Field) = .empty;
+    // Sized once: grown in the document arena, the list would leave each
+    // smaller copy behind.
+    var out: std.ArrayList(forms.Field) = try .initCapacity(da, f.insts.items.len);
     // States and options, shared by the instances of a template field.
     const Shared = struct { states: []const []const u8 = &.{}, options: []const forms.Option = &.{} };
     var shared: std.AutoHashMapUnmanaged(*const TNode, Shared) = .empty;
@@ -3026,6 +3097,7 @@ pub fn listFields(doc: *Document, gpa: Allocator) Error![]forms.Field {
         if (stateOf(inst, .access) != null) fld.flags |= forms.ff_read_only;
         if (t.default) |d| fld.default_value = try da.dupe(u8, d);
         try out.append(da, fld);
+        if (f.meter.bytes +| listed.bytes > max_bytes) return error.TooComplex;
     }
     return out.toOwnedSlice(da);
 }
@@ -3223,6 +3295,18 @@ pub const View = struct {
     template: *const xml.Node,
     root: *ViewNode,
     notes: []const Note = &.{},
+    /// The form: its allocator counts what the layout takes too.
+    form: ?*const Form = null,
+
+    /// `a` (where the view is), counted against the form's max_bytes.
+    pub fn allocator(v: View, a: Allocator) Allocator {
+        return if (v.form) |f| f.a else a;
+    }
+
+    /// Whether the form and its layout have taken more than max_bytes.
+    pub fn tooLarge(v: View) bool {
+        return if (v.form) |f| f.tooLarge() else false;
+    }
 };
 
 pub const ViewOptions = struct {
@@ -3230,6 +3314,9 @@ pub const ViewOptions = struct {
     /// calculations, ready, docReady) first.
     scripts: bool = true,
     now: i64 = 0,
+    /// Where each script run gets memory that it gives back after it;
+    /// without one, from `a` (where it stays until `a` goes).
+    gpa: ?Allocator = null,
 };
 
 /// The XFA form merged with its data, as a viewer shows it when it opens;
@@ -3244,13 +3331,14 @@ pub fn formView(doc: *Document, a: Allocator, opts: ViewOptions) Error!?View {
     const root = f.root_node orelse return null;
     var notes: []const Note = &.{};
     if (opts.scripts and xfascript.hasScripts(t)) {
-        const r = xfascript.run(f, a, a, root, .{ .now = opts.now, .open_only = true }) catch |e| return switch (e) {
-            error.OutOfMemory => error.OutOfMemory,
+        // Each script run's memory, given back after it, from `gpa`.
+        const r = xfascript.run(f, opts.gpa orelse a, f.a, root, .{ .now = opts.now, .open_only = true }) catch |e| return switch (e) {
+            error.OutOfMemory => if (f.tooLarge()) error.TooComplex else error.OutOfMemory,
             else => error.TooComplex,
         };
         notes = r.notes;
     }
-    return .{ .template = template_el, .root = try viewNode(f, a, root, 0), .notes = notes };
+    return .{ .template = template_el, .root = try viewNode(f, a, root, 0), .notes = notes, .form = f };
 }
 
 fn viewNode(f: *Form, a: Allocator, n: *xfascript.FNode, depth: usize) Error!*ViewNode {
@@ -3720,7 +3808,7 @@ test "dataRef paths" {
     const a = arena.allocator();
     const data = try a.create(DNode);
     data.* = .{ .name = "data", .is_data = true };
-    var f: Form = .{ .a = a, .doc = undefined, .src = undefined, .data = data };
+    var f: Form = .{ .a = a, .meter = try Meter.of(a), .doc = undefined, .src = undefined, .data = data };
     const rec = (try f.virtualChild(data, "form1")).?;
     f.record = rec;
     const scope = (try f.virtualChild(rec, "P1")).?;
@@ -3996,6 +4084,53 @@ test "instances that neither the data nor the template holds are limited" {
         defer d.deinit();
         try testing.expectEqual(@as(usize, 80_000), (try listFields(d, gpa)).len);
     }
+}
+
+test "forms that would take too much memory are refused" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A row of 60 fields and a data packet of rows: each row is the
+    // data's, so only the memory limit stops them.
+    var t: std.ArrayList(u8) = .empty;
+    try t.appendSlice(a, "<template><subform name=\"form1\"><subform name=\"R\"><occur min=\"0\" max=\"-1\"/>");
+    for (0..60) |i| try t.print(a, "<field name=\"f{d}\"><calculate><script contentType=\"application/x-javascript\">{d}</script></calculate></field>", .{ i, i });
+    try t.appendSlice(a, "</subform></subform></template>");
+    for ([_]usize{ 300, 4000 }) |rows| {
+        var d: std.ArrayList(u8) = .empty;
+        try d.appendSlice(a, "<xfa:datasets xmlns:xfa=\"" ++ ns_datasets ++ "\"><xfa:data><form1>");
+        for (0..rows) |_| try d.appendSlice(a, "<R/>");
+        try d.appendSlice(a, "</form1></xfa:data></xfa:datasets>");
+        const doc = try testDoc(gpa, &.{ .{ "preamble", preamble }, .{ "template", t.items }, .{ "datasets", d.items }, .{ "postamble", postamble } });
+        defer doc.deinit();
+        if (rows == 300) {
+            try testing.expectEqual(@as(usize, 300 * 60), (try listFields(doc, gpa)).len);
+            _ = try fill(doc, gpa, &.{}, .{});
+            continue;
+        }
+        try testing.expectError(error.TooComplex, listFields(doc, gpa));
+        try testing.expectError(error.TooComplex, fill(doc, gpa, &.{}, .{}));
+        var va: std.heap.ArenaAllocator = .init(gpa);
+        defer va.deinit();
+        try testing.expectError(error.TooComplex, formView(doc, va.allocator(), .{ .gpa = gpa }));
+    }
+}
+
+test "the meter counts what an arena hands out" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const m = try Meter.of(arena.allocator());
+    const a = m.allocator();
+    // Forms loaded from a meter's allocator share it.
+    try testing.expectEqual(m, try Meter.of(a));
+    const x = try a.alloc(u8, 100);
+    try testing.expectEqual(@as(usize, 100), m.bytes);
+    a.free(x);
+    try testing.expectEqual(@as(usize, 100), m.bytes);
+    var list: std.ArrayList(u32) = .empty;
+    for (0..1000) |i| try list.append(a, @intCast(i));
+    try testing.expect(m.bytes >= 100 + 4000);
 }
 
 test "wide forms bind in linear time" {
