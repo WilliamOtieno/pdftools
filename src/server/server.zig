@@ -960,6 +960,10 @@ pub const Conn = struct {
     /// One AFD receive (or peek) or send on the connection's socket, awaited
     /// until `deadline` and cancelled then (error.Timeout). Windows only.
     fn afdRequest(c: *Conn, req: AfdRequest, deadline: Io.Clock.Timestamp) !usize {
+        // Past the deadline, nothing is asked, as on POSIX, where the wait
+        // comes first: a request the socket can answer at once would
+        // otherwise succeed, so a client sending too slowly kept going.
+        if (deadline.durationFromNow(c.io).raw.nanoseconds <= 0) return error.Timeout;
         const windows = std.os.windows;
         const AFD = windows.AFD;
         const cap = std.math.maxInt(u32);
@@ -1027,7 +1031,13 @@ pub const Conn = struct {
             // (then cancelled) when neither.
             var byte: [1]u8 = undefined;
             const deadline = Io.Clock.Timestamp.fromNow(c.io, .{ .raw = .fromMilliseconds(5), .clock = .awake });
-            const n = c.afdRequest(.{ .peek = &byte }, deadline) catch |err| return err == error.ConnectionResetByPeer;
+            const n = c.afdRequest(.{ .peek = &byte }, deadline) catch |err| {
+                // A task cancelled during the peek is cancelled at its next
+                // cancelation point instead: error.Canceled is given once,
+                // and this function cannot return it.
+                if (err == error.Canceled) c.io.recancel();
+                return err == error.ConnectionResetByPeer;
+            };
             return n == 0;
         }
         const posix = std.posix;
