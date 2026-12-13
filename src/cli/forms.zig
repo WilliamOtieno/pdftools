@@ -117,7 +117,7 @@ pub fn drawXfaPages(ctx: *Ctx, doc: *pdf.Document, scripts: bool, path: ?[]const
         .std_fonts = &std_fonts,
         .base_dir = dir,
         .io = ctx.io,
-        .system_fonts = ctx.systemFontDirs(),
+        .system_fonts = ctx.systemFonts(),
     })) orelse return error.NoXfa;
     printNotes(ctx, res.script_notes);
     for (res.notes) |n| ctx.warn("XFA layout: {s}", .{n});
@@ -332,7 +332,8 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
         const view = (xfa.formView(doc, arena.allocator(), .{ .scripts = scripts, .now = now }) catch |err|
             return ctx.fail("xfa: {s}", .{xfa.describe(err)})) orelse return ctx.fail("xfa: '{s}' has no XFA form", .{pos[1]});
         const book = try pdf.xfafont.Book.init(arena.allocator(), doc, &std_fonts);
-        try book.useSystemFonts(ctx.io, ctx.systemFontDirs());
+        book.useSystemFonts(ctx.systemFonts());
+        defer book.deinit();
         const res = pdf.xfalayout.layout(arena.allocator(), view, .{ .fonts = book }) catch |err|
             return ctx.fail("xfa: cannot lay out the form: {s}", .{xfa.describe(err)});
         var aw: std.Io.Writer.Allocating = .init(arena.allocator());

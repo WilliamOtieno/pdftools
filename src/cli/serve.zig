@@ -76,7 +76,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     }
 
     opts.allow_hosts = allow_hosts.items;
-    opts.system_fonts = ctx.systemFontDirs();
+    opts.system_fonts = ctx.systemFonts();
     var srv: server.Server = .init(ctx.gpa, ctx.io, opts);
     defer srv.deinit();
     if (trust.items.len > 0) {

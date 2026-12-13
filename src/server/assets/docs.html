@@ -508,7 +508,9 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           is taken from another bundled font that has it, else from a font installed on the system: the font
           folders of macOS, Windows, fontconfig (or <code>/usr/share/fonts</code>, <code>~/.fonts</code> and
           the like on Linux and the BSDs) and Android (Termux), read only when such a character comes and
-          within bounds on time and memory; only when none has it is the missing-glyph box drawn.
+          within bounds on time and memory; only when none has it is the missing-glyph box drawn. The
+          folders are indexed once per process (in <code>serve</code>, once for every document), and again only
+          when one of them changes; the font files read are kept for later documents, up to 128&nbsp;MB.
           <code>--no-system-fonts</code> (<code>render</code>, <code>flatten</code>, <code>fill</code>,
           <code>xfa</code>, <code>serve</code>) or <code>PDFTOOLS_NO_SYSTEM_FONTS=1</code> leaves the system's
           fonts out, so the output is the same on every machine. Flattened text uses the PDF's font again or

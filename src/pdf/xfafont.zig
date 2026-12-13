@@ -8,7 +8,7 @@
 //! A face draws each character with the first font that has a glyph for
 //! it: its own, its substitute, the other bundled fonts, the other fonts
 //! of the PDF, then the fonts installed on the system (sysfonts.zig, when
-//! Book.useSystemFonts was given their folders). Only a character no font
+//! Book.useSystemFonts was given its cache). Only a character no font
 //! has is drawn as the face's missing-glyph box. Metrics come from the font programs (advance widths,
 //! ascent, descent, line gap, pair kerning from TrueType 'kern' tables), in
 //! em units (1 = the font size). fontembed.zig turns the glyphs drawn into
@@ -461,9 +461,11 @@ pub const Book = struct {
     all_loaded: bool = false,
     /// Fonts installed on the system, for characters no other font has
     /// (null: none are looked at).
-    system: ?*sysfonts.Index = null,
-    /// System fonts read, by their index (null: unusable).
-    system_loaded: std.AutoHashMapUnmanaged(usize, ?*Source) = .empty,
+    system: ?*sysfonts.Cache = null,
+    /// System fonts read, by their path (null: unusable).
+    system_loaded: std.StringHashMapUnmanaged(?*Source) = .empty,
+    /// The font files they are read from, held until deinit.
+    system_held: std.ArrayList(*sysfonts.Font) = .empty,
 
     /// A book of the fonts `doc` embeds (in its AcroForm's /DR and its
     /// pages' resources) and the bundled `std_fonts`. Memory belongs to
@@ -576,13 +578,17 @@ pub const Book = struct {
         return c.src;
     }
 
-    /// Look in the fonts of `dirs` (sysfonts.zig) for characters no font
-    /// of the PDF and no bundled font has.
-    pub fn useSystemFonts(b: *Book, io: std.Io, dirs: []const []const u8) Error!void {
-        if (dirs.len == 0) return;
-        const ix = try b.a.create(sysfonts.Index);
-        ix.* = .init(b.a, io, dirs);
-        b.system = ix;
+    /// Look in the system's fonts (sysfonts.zig) for characters no font
+    /// of the PDF and no bundled font has; call deinit when the text is
+    /// drawn and its fonts embedded.
+    pub fn useSystemFonts(b: *Book, cache: ?*sysfonts.Cache) void {
+        b.system = cache;
+    }
+
+    /// Give back the system fonts read (the memory is the arena's).
+    pub fn deinit(b: *Book) void {
+        if (b.system) |c| for (b.system_held.items) |f| c.release(f);
+        b.system_held.clearRetainingCapacity();
     }
 
     /// System font files read to draw with, at most.
@@ -590,21 +596,25 @@ pub const Book = struct {
 
     /// A character from the first system font (in path order) that has it.
     fn systemGlyph(b: *Book, cp: u21) ?Glyph {
-        const ix = b.system orelse return null;
+        const cache = b.system orelse return null;
         if (cp < 0x20 or (cp >= 0x7F and cp < 0xA0)) return null;
-        var from: usize = 0;
-        while (ix.find(cp, from)) |i| : (from = i + 1) {
-            const s = b.systemSource(ix, i) orelse continue;
+        var after: ?[]const u8 = null;
+        while (cache.find(b.a, cp, after) catch null) |p| : (after = p) {
+            const s = b.systemSource(cache, p) orelse continue;
             if (s.lookup(cp)) |k| return .{ .src = s, .key = k, .adv = s.advance(k) };
         }
         return null;
     }
 
-    fn systemSource(b: *Book, ix: *sysfonts.Index, i: usize) ?*Source {
-        if (b.system_loaded.get(i)) |s| return s;
+    fn systemSource(b: *Book, cache: *sysfonts.Cache, path: []const u8) ?*Source {
+        if (b.system_loaded.get(path)) |s| return s;
         if (b.system_loaded.count() >= max_system_fonts) return null;
-        const s = loadSystem(b.a, ix, i) catch null;
-        b.system_loaded.put(b.a, i, s) catch return null;
+        b.system_held.ensureUnusedCapacity(b.a, 1) catch return null;
+        const s: ?*Source = if (cache.acquire(path)) |f| blk: {
+            b.system_held.appendAssumeCapacity(f);
+            break :blk loadSystem(b.a, f.bytes, path) catch null;
+        } else null;
+        b.system_loaded.put(b.a, path, s) catch return null;
         return s;
     }
 
@@ -769,8 +779,7 @@ pub const Book = struct {
 
 /// A system font file as a source: a TrueType program, or OpenType with
 /// CFF outlines (the first font of a collection), embedded as a subset.
-fn loadSystem(a: Allocator, ix: *sysfonts.Index, i: usize) !?*Source {
-    const bytes = ix.load(i) orelse return null;
+fn loadSystem(a: Allocator, bytes: []const u8, path: []const u8) !?*Source {
     const t = try truetype.Font.parse(a, bytes);
     const prog = try a.create(Program);
     if (t.hasGlyf()) {
@@ -784,7 +793,7 @@ fn loadSystem(a: Allocator, ix: *sysfonts.Index, i: usize) !?*Source {
         else => unreachable,
     };
     const s = try a.create(Source);
-    s.* = .{ .a = a, .bundled = false, .name = try postScriptName(a, sf, ix.path(i)), .prog = prog };
+    s.* = .{ .a = a, .bundled = false, .name = try postScriptName(a, sf, path), .prog = prog };
     const upem: f64 = @floatFromInt(sf.units_per_em);
     if (sf.table("hhea")) |h| if (h.len >= 8) {
         const asc: f64 = @floatFromInt(bei16(h, 4));
@@ -1153,8 +1162,11 @@ test "characters no font has come from the system's fonts" {
     const plain = try Book.init(a, null, sf);
     try testing.expect((try plain.face("Helvetica", false, false)).glyph(0x65E5).missing);
     // With them: the first font that has it, embedded as a subset.
+    var cache: sysfonts.Cache = .init(testing.allocator, io, &.{root});
+    defer cache.deinit();
     const book = try Book.init(a, null, sf);
-    try book.useSystemFonts(io, &.{root});
+    book.useSystemFonts(&cache);
+    defer book.deinit();
     const face = try book.face("Helvetica", false, false);
     const g = face.glyph(0x65E5); // 日
     try testing.expect(!g.missing);

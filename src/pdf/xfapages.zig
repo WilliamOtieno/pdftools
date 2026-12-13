@@ -39,6 +39,7 @@ const lay = @import("xfalayout.zig");
 const xfatext = @import("xfatext.zig");
 const xfafont = @import("xfafont.zig");
 const fontembed = @import("fontembed.zig");
+const sysfonts = @import("sysfonts.zig");
 const barcode = @import("barcode.zig");
 const filters = @import("filters.zig");
 const nametree = @import("nametree.zig");
@@ -72,10 +73,10 @@ pub const Options = struct {
     /// Images given for the form by the path an href names them with
     /// (localImagePath); they come before base_dir.
     images: ?*const Images = null,
-    /// Font directories (sysfonts.defaultDirs) to look in, with `io`, for
-    /// characters no font of the PDF and no bundled font has; empty: the
-    /// missing-glyph box is drawn for them.
-    system_fonts: []const []const u8 = &.{},
+    /// The system's fonts (one cache for the process), for characters no
+    /// font of the PDF and no bundled font has; null: the missing-glyph
+    /// box is drawn for them.
+    system_fonts: ?*sysfonts.Cache = null,
 };
 
 /// Images given for a form (the editor's uploads), by the relative path
@@ -105,7 +106,8 @@ pub fn drawForm(doc: *Document, gpa: Allocator, opts: Options) Error!?Result {
     const a = arena.allocator();
     const view = (try xfa.formView(doc, a, .{ .scripts = opts.scripts, .now = opts.now })) orelse return null;
     const book = try xfafont.Book.init(a, doc, opts.std_fonts);
-    if (opts.io) |io| try book.useSystemFonts(io, opts.system_fonts);
+    book.useSystemFonts(opts.system_fonts);
+    defer book.deinit();
     const laid = try lay.layout(a, view, .{ .max_pages = opts.max_pages, .fonts = book });
     var res: Resources = .{ .doc = doc, .a = a, .opts = opts, .emb = .{ .doc = doc, .a = a } };
     const refs = try a.alloc(Ref, laid.pages.len);

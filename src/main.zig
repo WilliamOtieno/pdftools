@@ -75,6 +75,7 @@ pub fn main(init: std.process.Init) !u8 {
         .stderr = &stderr_w.interface,
         .environ = init.environ_map,
     };
+    defer if (ctx.system_fonts) |c| c.deinit();
 
     const status = dispatch(&ctx, args) catch |err| blk: {
         if (err != error.CommandFailed) {

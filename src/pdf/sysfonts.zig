@@ -5,9 +5,13 @@
 //! collections, the first font of a collection), and the files are
 //! opened one at a time in path order, reading only their table
 //! directory and cmap, until one maps the character. Files, depth, bytes
-//! read and time are bounded, so a large font folder costs at most a
-//! moment once per document; with no directories (tests, --no-system-fonts
-//! or PDFTOOLS_NO_SYSTEM_FONTS) nothing is read.
+//! read, memory and time are bounded; with no directories (tests,
+//! --no-system-fonts or PDFTOOLS_NO_SYSTEM_FONTS) nothing is read.
+//!
+//! A Cache holds the index and the font files read to draw with for a
+//! whole process (every document, every thread of the server): the index
+//! is built again only when the mtime of a folder it listed changes, and
+//! the files stay in a least-recently-used list bounded by memory.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -20,16 +24,22 @@ pub const Limits = struct {
     max_files: usize = 4000,
     /// Directory levels below each font directory.
     max_depth: u8 = 4,
+    /// Folders whose mtime is watched, at most.
+    max_folders: usize = 1024,
     /// Table directories and cmaps read, in all.
     max_index_bytes: usize = 48 << 20,
     /// A cmap read, at most.
     max_cmap_bytes: usize = 4 << 20,
+    /// Memory the index holds (paths, cmaps), in all.
+    max_index_memory: usize = 64 << 20,
     /// A font file loaded to draw with, at most.
     max_font_bytes: usize = 64 << 20,
-    /// Font files loaded to draw with, in all.
+    /// Font files loaded to draw with, in all (Cache).
     max_loaded_bytes: usize = 128 << 20,
-    /// Listing and indexing stop after this long (milliseconds).
+    /// Listing and indexing stop after this much time spent (ms).
     max_ms: i64 = 3000,
+    /// The folders' mtimes are compared at most this often (ms).
+    recheck_ms: i64 = 2000,
 };
 
 const File = struct {
@@ -42,16 +52,27 @@ const File = struct {
     bad: bool = false,
 };
 
+/// A folder listed, and its mtime then (null: it could not be opened).
+const Folder = struct {
+    path: []const u8,
+    mtime: ?i96,
+};
+
 pub const Index = struct {
     a: Allocator,
     io: Io,
     dirs: []const []const u8,
     limits: Limits = .{},
     files: std.ArrayList(File) = .empty,
+    /// The folders listed: installing or removing a font changes the
+    /// mtime of one.
+    folders: std.ArrayList(Folder) = .empty,
     listed: bool = false,
     read_bytes: usize = 0,
-    loaded_bytes: usize = 0,
-    started: i64 = 0,
+    /// Time spent listing and indexing before this call, and when this
+    /// call started (ms).
+    spent: i64 = 0,
+    call_start: i64 = 0,
     /// A limit was reached: no more files are read.
     stopped: bool = false,
 
@@ -66,26 +87,37 @@ pub const Index = struct {
     }
 
     fn overTime(ix: *Index) bool {
-        if (ix.now() - ix.started > ix.limits.max_ms) ix.stopped = true;
+        if (ix.spent + (ix.now() - ix.call_start) > ix.limits.max_ms) ix.stopped = true;
         return ix.stopped;
     }
 
-    /// The first font file at or after `from` (in path order) whose cmap
-    /// maps `cp`, as an index for `path` and `load`.
-    pub fn find(ix: *Index, cp: u21, from: usize) ?usize {
+    /// The first font file after `after` (a path from `path`; null: from
+    /// the first), in path order, whose cmap maps `cp`, as an index for
+    /// `path`.
+    pub fn find(ix: *Index, cp: u21, after: ?[]const u8) ?usize {
         if (ix.dirs.len == 0) return null;
+        ix.call_start = ix.now();
+        defer ix.spent += ix.now() - ix.call_start;
         if (!ix.listed) {
             ix.listed = true;
-            ix.started = ix.now();
-            ix.list() catch return null;
+            ix.list();
         }
-        var i = from;
+        var i: usize = 0;
+        if (after) |p| {
+            var hi = ix.files.items.len;
+            while (i < hi) {
+                const mid = i + (hi - i) / 2;
+                if (std.mem.order(u8, ix.files.items[mid].path, p) == .gt) hi = mid else i = mid + 1;
+            }
+        }
         while (i < ix.files.items.len) : (i += 1) {
             const f = &ix.files.items[i];
             if (f.bad) continue;
             if (f.cmap == null) {
                 if (ix.stopped or ix.overTime()) return null;
-                ix.indexFile(f) catch {
+                ix.indexFile(f) catch |e| {
+                    // The memory bound.
+                    if (e == error.OutOfMemory) ix.stopped = true;
                     f.bad = true;
                     continue;
                 };
@@ -99,20 +131,27 @@ pub const Index = struct {
         return ix.files.items[i].path;
     }
 
-    /// The whole font file `i` (null when unreadable, too large, or past
-    /// the budget for loaded fonts).
-    pub fn load(ix: *Index, i: usize) ?[]const u8 {
-        const left = ix.limits.max_loaded_bytes -| ix.loaded_bytes;
-        const bytes = Io.Dir.cwd().readFileAlloc(ix.io, ix.files.items[i].path, ix.a, .limited(@min(left, ix.limits.max_font_bytes))) catch return null;
-        ix.loaded_bytes += bytes.len;
-        return bytes;
+    /// Whether a folder listed changed (its mtime) since.
+    pub fn changed(ix: *const Index) bool {
+        for (ix.folders.items) |f| {
+            const now_mtime: ?i96 = if (Io.Dir.cwd().statFile(ix.io, f.path, .{})) |st| st.mtime.nanoseconds else |_| null;
+            if (now_mtime != f.mtime) return true;
+        }
+        return false;
     }
 
-    fn list(ix: *Index) Allocator.Error!void {
+    fn list(ix: *Index) void {
         for (ix.dirs) |d| {
-            var dir = Io.Dir.cwd().openDir(ix.io, d, .{ .iterate = true }) catch continue;
+            var dir = Io.Dir.cwd().openDir(ix.io, d, .{ .iterate = true }) catch {
+                // A font folder made later is noticed.
+                ix.folders.append(ix.a, .{ .path = d, .mtime = null }) catch {};
+                continue;
+            };
             defer dir.close(ix.io);
-            try ix.walk(dir, d, 0);
+            ix.walk(dir, d, 0) catch {
+                ix.stopped = true;
+                break;
+            };
         }
         std.mem.sortUnstable(File, ix.files.items, {}, struct {
             fn less(_: void, x: File, y: File) bool {
@@ -130,6 +169,10 @@ pub const Index = struct {
     }
 
     fn walk(ix: *Index, dir: Io.Dir, dir_path: []const u8, depth: u8) Allocator.Error!void {
+        if (ix.folders.items.len < ix.limits.max_folders) {
+            const mtime: ?i96 = if (dir.stat(ix.io)) |st| st.mtime.nanoseconds else |_| null;
+            try ix.folders.append(ix.a, .{ .path = dir_path, .mtime = mtime });
+        }
         var it = dir.iterate();
         while (it.next(ix.io) catch return) |e| {
             if (ix.files.items.len >= ix.limits.max_files or ix.overTime()) return;
@@ -166,7 +209,8 @@ pub const Index = struct {
         if (version != 0x00010000 and !std.mem.eql(u8, head[0..4], "true") and !std.mem.eql(u8, head[0..4], "OTTO")) return error.NotAFont;
         const n = std.mem.readInt(u16, head[4..6], .big);
         if (n == 0 or n > 256) return error.NotAFont;
-        const records = try ix.a.alloc(u8, 16 * @as(usize, n));
+        var records_buf: [16 * 256]u8 = undefined;
+        const records = records_buf[0 .. 16 * @as(usize, n)];
         try ix.readAt(file, records, dir_at + 12);
         var cmap_at: ?u64 = null;
         var cmap_len: usize = 0;
@@ -199,6 +243,216 @@ pub const Index = struct {
             return error.Limit;
         }
         if (try file.readPositionalAll(ix.io, buf, at) != buf.len) return error.Truncated;
+    }
+};
+
+/// A font file read to draw with: held by the documents drawing with it
+/// (acquire, release).
+pub const Font = struct {
+    path: []const u8,
+    bytes: []const u8,
+    refs: usize = 0,
+    /// Read before its folder changed: freed once released.
+    stale: bool = false,
+};
+
+/// The system fonts of a process, for every document and thread: the
+/// index, built when a character first needs it and built again only
+/// when the mtime of a folder it listed changes (compared at most every
+/// limits.recheck_ms), and the font files read to draw with, kept for
+/// later documents in a least-recently-used list of at most
+/// limits.max_loaded_bytes.
+pub const Cache = struct {
+    /// Thread-safe.
+    gpa: Allocator,
+    io: Io,
+    dirs: []const []const u8,
+    limits: Limits = .{},
+    mutex: Io.Mutex = .init,
+    built: ?*Built = null,
+    /// When the folders were last compared (ms).
+    checked: i64 = 0,
+    /// Times the index was built.
+    builds: usize = 0,
+    /// The least recently used first.
+    fonts: std.ArrayList(*Font) = .empty,
+    loaded_bytes: usize = 0,
+
+    const Built = struct {
+        arena: std.heap.ArenaAllocator,
+        budget: Budget,
+        index: Index,
+    };
+
+    /// Fonts of `dirs` (absolute paths, which must outlive the cache).
+    pub fn init(gpa: Allocator, io: Io, dirs: []const []const u8) Cache {
+        return .{ .gpa = gpa, .io = io, .dirs = dirs };
+    }
+
+    pub fn deinit(c: *Cache) void {
+        c.drop();
+        for (c.fonts.items) |f| c.free(f);
+        c.fonts.deinit(c.gpa);
+        c.* = undefined;
+    }
+
+    /// The path of the first font file after `after` (a path it gave;
+    /// null: from the first), in path order, whose cmap maps `cp`; the
+    /// path is copied with `a`.
+    pub fn find(c: *Cache, a: Allocator, cp: u21, after: ?[]const u8) Allocator.Error!?[]const u8 {
+        if (c.dirs.len == 0) return null;
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        const ix = c.index() orelse return null;
+        const i = ix.find(cp, after) orelse return null;
+        return try a.dupe(u8, ix.path(i));
+    }
+
+    /// The index, built again when a folder changed.
+    fn index(c: *Cache) ?*Index {
+        const now = Io.Timestamp.now(c.io, .awake).toMilliseconds();
+        if (c.built) |b| if (now - c.checked >= c.limits.recheck_ms) {
+            c.checked = now;
+            if (b.index.listed and b.index.changed()) c.drop();
+        };
+        if (c.built == null) {
+            const b = c.gpa.create(Built) catch return null;
+            b.arena = .init(c.gpa);
+            b.budget = .{ .child = b.arena.allocator(), .max = c.limits.max_index_memory };
+            b.index = .init(b.budget.allocator(), c.io, c.dirs);
+            b.index.limits = c.limits;
+            c.built = b;
+            c.checked = now;
+            c.builds += 1;
+        }
+        return &c.built.?.index;
+    }
+
+    /// Forget the index; font files read before stay only while held.
+    fn drop(c: *Cache) void {
+        if (c.built) |b| {
+            b.arena.deinit();
+            c.gpa.destroy(b);
+            c.built = null;
+        }
+        var n: usize = 0;
+        for (c.fonts.items) |f| {
+            if (f.refs == 0) {
+                c.free(f);
+                continue;
+            }
+            f.stale = true;
+            c.fonts.items[n] = f;
+            n += 1;
+        }
+        c.fonts.items.len = n;
+    }
+
+    /// The font file at `path` (one `find` gave), read now or kept from
+    /// before, for the caller to hold until `release`. Null when
+    /// unreadable, larger than limits.max_font_bytes, or when it does not
+    /// fit in limits.max_loaded_bytes beside the files held (the least
+    /// recently used of the others are let go first).
+    pub fn acquire(c: *Cache, path: []const u8) ?*Font {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        for (c.fonts.items, 0..) |f, k| if (!f.stale and std.mem.eql(u8, f.path, path)) {
+            // Now the most recently used.
+            std.mem.copyForwards(*Font, c.fonts.items[k .. c.fonts.items.len - 1], c.fonts.items[k + 1 ..]);
+            c.fonts.items[c.fonts.items.len - 1] = f;
+            f.refs += 1;
+            return f;
+        };
+        const size = (Io.Dir.cwd().statFile(c.io, path, .{}) catch return null).size;
+        const max = @min(c.limits.max_font_bytes, c.limits.max_loaded_bytes);
+        if (size > max) return null;
+        var k: usize = 0;
+        while (c.loaded_bytes + size > c.limits.max_loaded_bytes and k < c.fonts.items.len) {
+            const f = c.fonts.items[k];
+            if (f.refs > 0) {
+                k += 1;
+                continue;
+            }
+            _ = c.fonts.orderedRemove(k);
+            c.free(f);
+        }
+        if (c.loaded_bytes + size > c.limits.max_loaded_bytes) return null;
+        const left = @min(max, c.limits.max_loaded_bytes - c.loaded_bytes);
+        const bytes = Io.Dir.cwd().readFileAlloc(c.io, path, c.gpa, .limited(left)) catch return null;
+        const f = c.newFont(path, bytes) catch {
+            c.gpa.free(bytes);
+            return null;
+        };
+        c.loaded_bytes += bytes.len;
+        return f;
+    }
+
+    fn newFont(c: *Cache, path: []const u8, bytes: []const u8) Allocator.Error!*Font {
+        try c.fonts.ensureUnusedCapacity(c.gpa, 1);
+        const f = try c.gpa.create(Font);
+        errdefer c.gpa.destroy(f);
+        f.* = .{ .path = try c.gpa.dupe(u8, path), .bytes = bytes, .refs = 1 };
+        c.fonts.appendAssumeCapacity(f);
+        return f;
+    }
+
+    /// Done with a font `acquire` gave.
+    pub fn release(c: *Cache, f: *Font) void {
+        c.mutex.lockUncancelable(c.io);
+        defer c.mutex.unlock(c.io);
+        f.refs -= 1;
+        if (f.refs == 0 and f.stale) {
+            if (std.mem.indexOfScalar(*Font, c.fonts.items, f)) |k| _ = c.fonts.orderedRemove(k);
+            c.free(f);
+        }
+    }
+
+    fn free(c: *Cache, f: *Font) void {
+        c.loaded_bytes -= f.bytes.len;
+        c.gpa.free(f.bytes);
+        c.gpa.free(f.path);
+        c.gpa.destroy(f);
+    }
+};
+
+/// An allocator that fails once `max` bytes are in use.
+const Budget = struct {
+    child: Allocator,
+    max: usize,
+    used: usize = 0,
+
+    fn allocator(b: *Budget) Allocator {
+        return .{ .ptr = b, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, al: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const b: *Budget = @ptrCast(@alignCast(ctx));
+        if (len > b.max -| b.used) return null;
+        const p = b.child.rawAlloc(len, al, ra) orelse return null;
+        b.used += len;
+        return p;
+    }
+
+    fn resize(ctx: *anyopaque, mem: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        const b: *Budget = @ptrCast(@alignCast(ctx));
+        if (new_len > mem.len and new_len - mem.len > b.max -| b.used) return false;
+        if (!b.child.rawResize(mem, al, new_len, ra)) return false;
+        b.used = b.used - mem.len + new_len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, mem: []u8, al: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        const b: *Budget = @ptrCast(@alignCast(ctx));
+        if (new_len > mem.len and new_len - mem.len > b.max -| b.used) return null;
+        const p = b.child.rawRemap(mem, al, new_len, ra) orelse return null;
+        b.used = b.used - mem.len + new_len;
+        return p;
+    }
+
+    fn free(ctx: *anyopaque, mem: []u8, al: std.mem.Alignment, ra: usize) void {
+        const b: *Budget = @ptrCast(@alignCast(ctx));
+        b.child.rawFree(mem, al, ra);
+        b.used -= mem.len;
     }
 };
 
@@ -302,22 +556,128 @@ test "fonts in a folder are found by the characters they have" {
     var buf: [Io.Dir.max_path_bytes]u8 = undefined;
     const root = buf[0..try tmp.dir.realPath(io, &buf)];
     var ix: Index = .init(a, io, &.{try a.dupe(u8, root)});
-    const i = ix.find(0x65E5, 0).?; // 日
+    const i = ix.find(0x65E5, null).?; // 日
     try testing.expect(std.mem.endsWith(u8, ix.path(i), "Noto.TTF"));
     try testing.expectEqual(@as(usize, 2), ix.files.items.len);
-    try testing.expect(ix.find('Q', 0) == null);
-    try testing.expect(ix.find(0x65E5, i + 1) == null);
-    try testing.expect(ix.load(i).?.len == font.len);
-    ix.limits.max_loaded_bytes = font.len + 10;
-    try testing.expect(ix.load(i) == null);
+    try testing.expectEqual(@as(usize, 3), ix.folders.items.len);
+    try testing.expect(ix.find('Q', null) == null);
+    try testing.expect(ix.find(0x65E5, ix.path(i)) == null);
+    try testing.expect(!ix.changed());
     // No directories: nothing.
     var none: Index = .init(a, io, &.{});
-    try testing.expect(none.find(0x65E5, 0) == null);
+    try testing.expect(none.find(0x65E5, null) == null);
     // A byte budget too small for any cmap.
     var tight: Index = .init(a, io, &.{try a.dupe(u8, root)});
     tight.limits.max_index_bytes = 64;
-    try testing.expect(tight.find(0x65E5, 0) == null);
+    try testing.expect(tight.find(0x65E5, null) == null);
     try testing.expect(tight.stopped);
+}
+
+test "the cache: one index while the folders stay the same, fonts bounded by memory" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const noto = try Io.Dir.cwd().readFileAlloc(io, "tests/fixtures/cjk/NotoSansJP-subset.ttf", gpa, .limited(1 << 20));
+    defer gpa.free(noto);
+    const sans = try Io.Dir.cwd().readFileAlloc(io, "src/server/assets/pdfjs/standard_fonts/LiberationSans-Regular.ttf", gpa, .limited(1 << 20));
+    defer gpa.free(sans);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a-noto.ttf", .data = noto });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var c: Cache = .init(gpa, io, &.{root});
+    defer c.deinit();
+    c.limits.recheck_ms = 0;
+    c.limits.max_loaded_bytes = sans.len + noto.len / 2;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const p_noto = (try c.find(a, 0x65E5, null)).?;
+    try testing.expect(try c.find(a, 'Q', null) == null);
+    try testing.expectEqual(@as(usize, 1), c.builds);
+    // A font installed: the folder's mtime changes, the index is built
+    // again. (Set, for file systems whose mtimes are coarse.)
+    try tmp.dir.writeFile(io, .{ .sub_path = "b-sans.ttf", .data = sans });
+    try tmp.dir.setTimestamps(io, ".", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 1_000_000_000 } } });
+    const p_sans = (try c.find(a, 'Q', null)).?;
+    try testing.expect(std.mem.endsWith(u8, p_sans, "b-sans.ttf"));
+    try testing.expectEqual(@as(usize, 2), c.builds);
+    try testing.expect(try c.find(a, 'Q', p_sans) == null);
+    _ = try c.find(a, 'R', null);
+    try testing.expectEqual(@as(usize, 2), c.builds);
+
+    // One reading, shared.
+    const f1 = c.acquire(p_noto).?;
+    const f2 = c.acquire(p_noto).?;
+    try testing.expectEqual(f1, f2);
+    try testing.expectEqual(@as(usize, 2), f1.refs);
+    try testing.expectEqualSlices(u8, noto, f1.bytes);
+    // Both do not fit: while Noto is held, Liberation Sans is not read.
+    try testing.expect(c.acquire(p_sans) == null);
+    c.release(f1);
+    c.release(f2);
+    try testing.expectEqual(@as(usize, 1), c.fonts.items.len);
+    // Released, Noto is let go for it.
+    const f3 = c.acquire(p_sans).?;
+    try testing.expectEqual(@as(usize, 1), c.fonts.items.len);
+    try testing.expectEqual(sans.len, c.loaded_bytes);
+    try testing.expect(c.loaded_bytes <= c.limits.max_loaded_bytes);
+    // A folder changing while a font is held: it lasts until released.
+    try tmp.dir.setTimestamps(io, ".", .{ .modify_timestamp = .{ .new = .{ .nanoseconds = 2_000_000_000 } } });
+    _ = try c.find(a, 'Q', null);
+    try testing.expectEqual(@as(usize, 3), c.builds);
+    try testing.expect(f3.stale);
+    try testing.expectEqual(sans.len, c.loaded_bytes);
+    c.release(f3);
+    try testing.expectEqual(@as(usize, 0), c.fonts.items.len);
+    try testing.expectEqual(@as(usize, 0), c.loaded_bytes);
+    // A file larger than the bound is never read.
+    c.limits.max_loaded_bytes = sans.len - 1;
+    try testing.expect(c.acquire(p_sans) == null);
+    try testing.expectEqual(@as(usize, 0), c.loaded_bytes);
+
+    // The index's memory bound: too small for the listing.
+    var small: Cache = .init(gpa, io, &.{root});
+    defer small.deinit();
+    small.limits.max_index_memory = 64;
+    try testing.expect(try small.find(a, 0x65E5, null) == null);
+    try testing.expect(small.built.?.budget.used <= 64);
+}
+
+test "the cache is shared by threads" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const noto = try Io.Dir.cwd().readFileAlloc(io, "tests/fixtures/cjk/NotoSansJP-subset.ttf", gpa, .limited(1 << 20));
+    defer gpa.free(noto);
+    try tmp.dir.writeFile(io, .{ .sub_path = "noto.ttf", .data = noto });
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var c: Cache = .init(gpa, io, &.{root});
+    defer c.deinit();
+    const Work = struct {
+        fn run(cache: *Cache, ok: *std.atomic.Value(usize)) void {
+            var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer arena.deinit();
+            for (0..50) |_| {
+                const p = (cache.find(arena.allocator(), 0x65E5, null) catch return) orelse return;
+                const f = cache.acquire(p) orelse return;
+                defer cache.release(f);
+                if (f.bytes.len > 1000) _ = ok.fetchAdd(1, .monotonic);
+            }
+        }
+    };
+    var ok: std.atomic.Value(usize) = .init(0);
+    var threads: [4]std.Thread = undefined;
+    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Work.run, .{ &c, &ok });
+    for (threads) |t| t.join();
+    try testing.expectEqual(@as(usize, 200), ok.load(.monotonic));
+    try testing.expectEqual(@as(usize, 1), c.builds);
+    try testing.expectEqual(@as(usize, 1), c.fonts.items.len);
+    try testing.expectEqual(@as(usize, 0), c.fonts.items[0].refs);
 }
 
 test "fontconfig dirs" {

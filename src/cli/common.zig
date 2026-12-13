@@ -19,13 +19,22 @@ pub const Ctx = struct {
     /// --no-system-fonts: XFA text draws no character from the system's
     /// fonts (also PDFTOOLS_NO_SYSTEM_FONTS=1).
     no_system_fonts: bool = false,
+    /// Made by systemFonts; freed when main returns.
+    system_fonts: ?*pdf.sysfonts.Cache = null,
 
-    /// The font directories XFA text may draw characters no other font
-    /// has from; none with --no-system-fonts or PDFTOOLS_NO_SYSTEM_FONTS.
-    pub fn systemFontDirs(ctx: *Ctx) []const []const u8 {
-        if (ctx.no_system_fonts) return &.{};
-        if (ctx.getenv("PDFTOOLS_NO_SYSTEM_FONTS")) |v| if (v.len > 0 and !std.mem.eql(u8, v, "0")) return &.{};
-        return pdf.sysfonts.defaultDirs(ctx.arena, ctx.io, ctx.environ) catch &.{};
+    /// The system's fonts, which XFA text may draw characters no other
+    /// font has from (their folders indexed once for the process); none
+    /// with --no-system-fonts or PDFTOOLS_NO_SYSTEM_FONTS.
+    pub fn systemFonts(ctx: *Ctx) ?*pdf.sysfonts.Cache {
+        if (ctx.system_fonts) |c| return c;
+        if (ctx.no_system_fonts) return null;
+        if (ctx.getenv("PDFTOOLS_NO_SYSTEM_FONTS")) |v| if (v.len > 0 and !std.mem.eql(u8, v, "0")) return null;
+        const dirs = pdf.sysfonts.defaultDirs(ctx.arena, ctx.io, ctx.environ) catch return null;
+        if (dirs.len == 0) return null;
+        const c = ctx.arena.create(pdf.sysfonts.Cache) catch return null;
+        c.* = .init(ctx.gpa, ctx.io, dirs);
+        ctx.system_fonts = c;
+        return c;
     }
 
     /// Read a whole file, or stdin when `path` is "-".
