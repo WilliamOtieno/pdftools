@@ -1180,15 +1180,18 @@ const Painter = struct {
         switch (sym) {
             .linear => |lin| try P.linearBarcode(look, bc, lin, r),
             .matrix => |m| try P.matrixBarcode(look, bc, m, r),
+            .stacked => |st| try P.stackedBarcode(look, bc, st, r),
             .postal => |p| try P.postalBarcode(look, bc, p, r),
+            .maxicode => |m| try P.maxiCode(look, m, r),
         }
         try P.op("Q");
     }
 
-    fn linearBarcode(P: *Painter, look: *const lay.Look, bc: lay.Barcode, lin: barcode.Linear, r: Rect) Error!void {
+    fn linearBarcode(P: *Painter, look: *const lay.Look, bc: lay.Barcode, lin: barcode.Linear, whole: Rect) Error!void {
         const modules = lin.modules();
         if (modules <= 0) return;
         const f = &look.font;
+        var r = whole;
         var lo: f64 = 0;
         var hi: f64 = modules;
         for (lin.text) |seg| {
@@ -1197,15 +1200,32 @@ const Painter = struct {
         }
         var mw = bc.module_width orelse 0.25 * mm;
         if ((hi - lo) * mw > r.w) mw = r.w / (hi - lo);
-        const sym_w = (hi - lo) * mw;
-        const x0 = alignX(look.para.h_align, r, sym_w) - lo * mw;
         const show_text = bc.text_location != .none and lin.text.len > 0;
+        // Aligned with its text, which may be wider than the bars (GS1
+        // element strings), as far as the field allows.
+        var left = lo * mw;
+        var right = hi * mw;
+        if (show_text) for (lin.text) |seg| {
+            const c = (seg.start + seg.end) / 2 * mw;
+            const half = f.width(seg.text) / 2;
+            left = @min(left, c - half);
+            right = @max(right, c + half);
+        };
+        // The bars stay inside the field.
+        const x0 = std.math.clamp(alignX(look.para.h_align, r, right - left) - left, r.x - lo * mw, @max(r.x - lo * mw, r.x + r.w - hi * mw));
         const th = if (show_text) f.ascent() + f.descent() else 0;
         const above = bc.text_location == .above or bc.text_location == .above_embedded;
         const embedded = bc.text_location == .below_embedded or bc.text_location == .above_embedded;
         // Bars: the whole height, less the text's and a gap of a fifth of
-        // its size (unless the text is embedded in them).
+        // its size (unless the text is embedded in them). With a
+        // moduleHeight the bars are that high and, with their text, take
+        // the part of the field vAlign says (XFA 3.3 example 12.21); the
+        // Facing Identification Marks have a fixed height.
         const gap = if (show_text and !embedded) f.size / 5 else 0;
+        if (bc.module_height) |mh| if (bc.kind != .fim) {
+            const h = @min(r.h, mh + if (show_text and !embedded) th + gap else 0);
+            r = .{ .x = r.x, .y = alignY(look.para.v_align, r, h), .w = r.w, .h = h };
+        };
         var bar_top = r.y;
         var bar_bottom = r.y + r.h;
         if (show_text and !embedded) {
@@ -1277,6 +1297,88 @@ const Painter = struct {
             }
         }
         try P.op("f");
+    }
+
+    /// Rows of bars and separators: modules moduleWidth wide (0.25 mm by
+    /// default, narrower to fit), separators a module high, and rows of
+    /// bars sharing the rest of the field's height (as linear symbols'
+    /// bars do) or moduleHeight high.
+    fn stackedBarcode(P: *Painter, look: *const lay.Look, bc: lay.Barcode, st: barcode.Stacked, r: Rect) Error!void {
+        if (st.width == 0 or st.rows.len == 0) return;
+        const cols: f64 = @floatFromInt(st.width);
+        var seps: f64 = 0;
+        var bars: f64 = 0;
+        var tallest: f64 = 0;
+        for (st.rows) |row| {
+            if (row.bars) {
+                bars += row.height;
+                tallest = @max(tallest, row.height);
+            } else seps += row.height;
+        }
+        if (bars <= 0) return;
+        const mw = @min(bc.module_width orelse 0.25 * mm, r.w / cols, r.h / (seps + bars));
+        // Points per module of a bar row's height.
+        const room = (r.h - seps * mw) / bars;
+        const k = if (bc.module_height) |mh| @min(mh / tallest, room) else room;
+        const x0 = alignX(look.para.h_align, r, cols * mw);
+        var y = alignY(look.para.v_align, r, seps * mw + bars * k);
+        for (st.rows) |row| {
+            const h = @as(f64, row.height) * (if (row.bars) k else mw);
+            var xi: usize = 0;
+            while (xi < row.dark.len) {
+                if (!row.dark[xi]) {
+                    xi += 1;
+                    continue;
+                }
+                var end = xi;
+                while (end < row.dark.len and row.dark[end]) end += 1;
+                try P.rectPath(.{ .x = x0 + @as(f64, @floatFromInt(xi)) * mw, .y = y, .w = @as(f64, @floatFromInt(end - xi)) * mw, .h = h });
+                xi = end;
+            }
+            y += h;
+        }
+        try P.op("f");
+    }
+
+    /// MaxiCode: hexagons 0.88 mm across their flats (ISO/IEC 16023's
+    /// nominal size, which XFA fixes; smaller only to fit the field), odd
+    /// rows offset half a module, and the bullseye of three dark rings.
+    fn maxiCode(P: *Painter, look: *const lay.Look, m: *const barcode.maxicode.Modules, r: Rect) Error!void {
+        const s3: f64 = @sqrt(3.0);
+        const cols: f64 = barcode.maxicode.columns;
+        // Rows are s3 / 2 modules apart; a hexagon is 2 / s3 high.
+        const rows_h: f64 = (barcode.maxicode.rows - 1) * s3 / 2 + 2 / s3;
+        const x = @min(0.88 * mm, r.w / cols, r.h / rows_h);
+        const x0 = alignX(look.para.h_align, r, cols * x);
+        const y0 = alignY(look.para.v_align, r, rows_h * x);
+        const v = 2 / s3 * x;
+        for (0..barcode.maxicode.rows) |row| {
+            const odd = row % 2 == 1;
+            const cy = y0 + (@as(f64, @floatFromInt(row)) * s3 / 2 + 1 / s3) * x;
+            for (0..@as(usize, if (odd) barcode.maxicode.columns - 1 else barcode.maxicode.columns)) |col| {
+                if (!m[row * barcode.maxicode.columns + col]) continue;
+                const cx = x0 + (@as(f64, @floatFromInt(col)) + @as(f64, if (odd) 1 else 0.5)) * x;
+                try P.nums(&.{ cx, P.py(cy - v / 2) });
+                try P.op("m");
+                for ([_][2]f64{ .{ 0.5, -0.25 }, .{ 0.5, 0.25 }, .{ 0, 0.5 }, .{ -0.5, 0.25 }, .{ -0.5, -0.25 } }) |d| {
+                    try P.nums(&.{ cx + d[0] * x, P.py(cy + d[1] * v) });
+                    try P.op("l");
+                }
+                try P.op("h");
+            }
+        }
+        try P.op("f");
+        // The bullseye, 9 modules across, centred 14.5 modules from the
+        // left: three dark rings round a light centre a hexagon high, the
+        // rings and gaps between equally wide.
+        const cx = x0 + 14.5 * x;
+        const cy = y0 + rows_h * x / 2;
+        const step = (9 - 2 / s3) / 10 * x;
+        for (0..6) |i| {
+            const rad = 4.5 * x - @as(f64, @floatFromInt(i)) * step;
+            try P.ellipse(cx, cy, rad, rad);
+        }
+        try P.op("f*");
     }
 
     fn postalBarcode(P: *Painter, look: *const lay.Look, bc: lay.Barcode, p: barcode.Postal, r: Rect) Error!void {
@@ -1705,6 +1807,59 @@ test "barcodes fixture: every type draws its bars" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "barcodes 2 fixture: stacked rows, moduleHeight and MaxiCode" {
+    const gpa = testing.allocator;
+    const doc = try drawnFixture("layout-barcodes2.pdf", .{});
+    defer doc.deinit();
+    // At 4 pixels a point.
+    var r = interp.Renderer.init(gpa, doc, .{ .scale = 4 });
+    defer r.deinit();
+    var bm = try r.renderPage(0);
+    defer bm.deinit(gpa);
+    const Px = struct {
+        bm: *const @TypeOf(bm),
+        fn dark(p: @This(), x: f64, y: f64) bool {
+            const xi: usize = @intFromFloat(x * 4);
+            const yi: usize = @intFromFloat(y * 4);
+            return p.bm.data[(yi * p.bm.width() + xi) * 4] < 128;
+        }
+        fn changes(p: @This(), x0: f64, x1: f64, y: f64) usize {
+            var n: usize = 0;
+            var d = false;
+            var x = x0;
+            while (x < x1) : (x += 0.25) {
+                if (p.dark(x, y) != d) n += 1;
+                d = p.dark(x, y);
+            }
+            return n;
+        }
+    };
+    const px: Px = .{ .bm = &bm };
+    // Code 49 at (0.5in, 1.1in) under its caption: five rows of bars
+    // with bars between, filling the field's 0.9in.
+    try testing.expect(px.changes(36, 36 + 52, 72 * 1.1 + 20) >= 12);
+    try testing.expect(px.changes(36, 36 + 52, 72 * 1.1 + 62) >= 12);
+    try testing.expect(px.dark(36 + 10, 72 * 2.0 - 0.5));
+    // The codabar with moduleHeight 0.4in at (5.5in, 2.7in): bars that
+    // high, its text under them, and nothing further down the field.
+    try testing.expect(px.changes(396, 396 + 100, 72 * 2.7 + 14) >= 12);
+    for (0..100) |i| try testing.expect(!px.dark(396 + @as(f64, @floatFromInt(i)), 72 * 3.45));
+    // MaxiCode at (0.5in, 4.3in): its bullseye 14.5 modules of 0.88mm
+    // from the left, halfway down the symbol: a light centre, dark,
+    // light and dark rings.
+    const x = 0.88 * mm;
+    const cx = 36 + 14.5 * x;
+    const s3: f64 = @sqrt(3.0);
+    const cy = 72 * 4.3 + (32 * s3 / 2 + 2 / s3) * x / 2;
+    try testing.expect(!px.dark(cx, cy));
+    try testing.expect(px.dark(cx + 1.0 * x, cy));
+    try testing.expect(!px.dark(cx + 1.75 * x, cy));
+    try testing.expect(px.dark(cx + 2.55 * x, cy));
+    try testing.expect(px.dark(cx, cy + 4.1 * x));
+    // Hexagons around it.
+    try testing.expect(px.changes(36, 36 + 30 * x, 72 * 4.3 + 4) >= 8);
 }
 
 test "image hrefs stay in the PDF's directory and read data: URIs" {

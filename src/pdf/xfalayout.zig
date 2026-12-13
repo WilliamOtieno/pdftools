@@ -510,7 +510,8 @@ pub const Barcode = struct {
     opts: barcode.Options = .{},
     /// Narrow bar width (points); null: the type's default.
     module_width: ?f64 = null,
-    /// Bar height of 2D symbols' modules (points); null: as wide.
+    /// moduleHeight (points): the bars' height of linear and stacked
+    /// symbols (null: they grow with the field), PDF417's row height.
     module_height: ?f64 = null,
     text_location: TextLocation = .below,
     /// Deflate the value before encoding it (dataPrep flateCompress).
@@ -802,6 +803,7 @@ fn parseBarcode(w: *const xml.Node) ?Barcode {
     o.truncate = eql(w.attr("truncate") orelse "", "1");
     o.print_check_digit = eql(w.attr("printCheckDigit") orelse "", "1");
     if (ratio(w.attr("wideNarrowRatio"))) |r| o.wide_ratio = r;
+    o.ups_mode = barcode.upsModeFromXfa(w.attr("upsMode") orelse "");
     b.module_width = positive(measureIn(w.attr("moduleWidth"), 1));
     b.module_height = positive(measureIn(w.attr("moduleHeight"), 1));
     const loc = w.attr("textLocation") orelse "below";
