@@ -277,24 +277,46 @@ fn localeCompare(it: *Interp, c: *const Call) Err!Value {
     });
 }
 
+fn coercible(it: *Interp, c: *const Call) Err!void {
+    if (c.this == .undefined or c.this == .null) return it.throwError(.type_error, "String.prototype method called on null or undefined", .{});
+}
+
+/// The argument's method at `w` (an object's only), if it has one.
+fn delegate(it: *Interp, v: Value, comptime w: I.WellKnown) Err!?Value {
+    if (v != .object) return null;
+    return b_array.getMethod(it, v, I.Key.sym(w));
+}
+
+/// Invoke(RegExpCreate(regexp, flags), w, [s]).
+fn viaRegExp(it: *Interp, regexp: Value, s: []const u8, comptime w: I.WellKnown) Err!Value {
+    const rx = try R.regExpCreate(it, regexp, .undefined);
+    const f = try it.get(rx, I.Key.sym(w));
+    return it.call(f, .{ .object = rx }, &.{Value.str(s)});
+}
+
 fn match(it: *Interp, c: *const Call) Err!Value {
-    const s = try thisStr(it, c);
-    return R.match(it, s, c.arg(0));
+    try coercible(it, c);
+    if (try delegate(it, c.arg(0), .match)) |m| return it.call(m, c.arg(0), &.{c.this});
+    return viaRegExp(it, c.arg(0), try it.toString(c.this), .match);
 }
 
 fn replace(it: *Interp, c: *const Call) Err!Value {
-    const s = try thisStr(it, c);
-    return R.replace(it, s, c.arg(0), c.arg(1));
+    try coercible(it, c);
+    if (try delegate(it, c.arg(0), .replace)) |m| return it.call(m, c.arg(0), &.{ c.this, c.arg(1) });
+    const s = try it.toString(c.this);
+    return R.replaceString(it, s, try it.toString(c.arg(0)), c.arg(1));
 }
 
 fn search(it: *Interp, c: *const Call) Err!Value {
-    const s = try thisStr(it, c);
-    return R.search(it, s, c.arg(0));
+    try coercible(it, c);
+    if (try delegate(it, c.arg(0), .search)) |m| return it.call(m, c.arg(0), &.{c.this});
+    return viaRegExp(it, c.arg(0), try it.toString(c.this), .search);
 }
 
 fn split(it: *Interp, c: *const Call) Err!Value {
-    const s = try thisStr(it, c);
-    return R.split(it, s, c.arg(0), c.arg(1));
+    try coercible(it, c);
+    if (try delegate(it, c.arg(0), .split)) |m| return it.call(m, c.arg(0), &.{ c.this, c.arg(1) });
+    return R.splitString(it, try it.toString(c.this), c.arg(0), c.arg(1));
 }
 
 /// A relative position (negative from the end) clamped to 0..len.
