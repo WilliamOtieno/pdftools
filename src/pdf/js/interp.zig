@@ -460,6 +460,9 @@ pub const Intrinsic = enum {
     Symbol,
     symbol_proto,
     string_iterator_proto,
+    // Library
+    parse_int,
+    parse_float,
 };
 
 pub fn errorProto(k: ErrorKind) Intrinsic {

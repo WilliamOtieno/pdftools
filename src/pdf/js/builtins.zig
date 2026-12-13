@@ -206,6 +206,9 @@ pub fn setup(it: *Interp, which: Intrinsic, o: *Object) Err!void {
             o.proto = try it.intrinsic(.iterator_proto);
             o.lazy = &b_string.iterator_proto;
         },
+        // Library
+        .parse_int => nativeFn(o, gParseInt, 2, "parseInt"),
+        .parse_float => nativeFn(o, gParseFloat, 1, "parseFloat"),
         .generator_proto => {
             o.proto = try it.intrinsic(.iterator_proto);
             o.lazy = &b_generator.proto;
@@ -220,6 +223,13 @@ pub fn setup(it: *Interp, which: Intrinsic, o: *Object) Err!void {
         },
     }
     if (o.data == .func and o.proto == null) o.proto = try it.intrinsic(.function_proto);
+}
+
+/// A function intrinsic (one object wherever it is found).
+fn nativeFn(o: *Object, f: I.NativeFn, len: u8, name: []const u8) void {
+    o.class = .function;
+    o.data = .{ .func = .{ .native = .{ .f = f, .len = len, .name = name } } };
+    o.fn_pending = true;
 }
 
 fn ctor(o: *Object, f: I.NativeFn, len: u8, name: []const u8, statics: []const Native) void {
@@ -264,8 +274,8 @@ pub const globals = [_]Native{
     intrinsicValue("util", .util, Attrs.hidden),
     intrinsicValue("console", .console, Attrs.hidden),
     intrinsicValue("app", .app, Attrs.hidden),
-    method("parseInt", gParseInt, 2),
-    method("parseFloat", gParseFloat, 1),
+    intrinsicValue("parseInt", .parse_int, Attrs.hidden),
+    intrinsicValue("parseFloat", .parse_float, Attrs.hidden),
     method("isNaN", gIsNaN, 1),
     method("isFinite", gIsFinite, 1),
     method("encodeURIComponent", gEncodeURIComponent, 1),
@@ -959,6 +969,8 @@ const number_statics = [_]Native{
     constant("MAX_SAFE_INTEGER", 9007199254740991),
     constant("MIN_SAFE_INTEGER", -9007199254740991),
     method("isSafeInteger", numIsSafeInteger, 1),
+    intrinsicValue("parseFloat", .parse_float, Attrs.hidden),
+    intrinsicValue("parseInt", .parse_int, Attrs.hidden),
 };
 
 const number_proto = [_]Native{
@@ -1084,7 +1096,93 @@ const math_natives = [_]Native{
     method("log10", math1(mLog10), 1),
     method("trunc", math1(mTrunc), 1),
     method("sign", math1(mSign), 1),
+    method("acosh", math1(mAcosh), 1),
+    method("asinh", math1(mAsinh), 1),
+    method("atanh", math1(mAtanh), 1),
+    method("cbrt", math1(mCbrt), 1),
+    method("clz32", mClz32, 1),
+    method("cosh", math1(mCosh), 1),
+    method("expm1", math1(mExpm1), 1),
+    method("fround", math1(mFround), 1),
+    method("hypot", mHypot, 2),
+    method("imul", mImul, 2),
+    method("log1p", math1(mLog1p), 1),
+    method("log2", math1(mLog2), 1),
+    method("sinh", math1(mSinh), 1),
+    method("tanh", math1(mTanh), 1),
 };
+
+fn mAcosh(x: f64) f64 {
+    return std.math.acosh(x);
+}
+fn mAsinh(x: f64) f64 {
+    return std.math.asinh(x);
+}
+fn mAtanh(x: f64) f64 {
+    return std.math.atanh(x);
+}
+fn mCbrt(x: f64) f64 {
+    return std.math.cbrt(x);
+}
+fn mCosh(x: f64) f64 {
+    return std.math.cosh(x);
+}
+fn mSinh(x: f64) f64 {
+    return std.math.sinh(x);
+}
+fn mTanh(x: f64) f64 {
+    return std.math.tanh(x);
+}
+fn mExpm1(x: f64) f64 {
+    return std.math.expm1(x);
+}
+fn mLog1p(x: f64) f64 {
+    return std.math.log1p(x);
+}
+fn mLog2(x: f64) f64 {
+    return @log2(x);
+}
+fn mFround(x: f64) f64 {
+    return @floatCast(@as(f32, @floatCast(x)));
+}
+
+fn mClz32(it: *Interp, c: *const Call) Err!Value {
+    const n = try it.toUint32(c.arg(0));
+    return Value.num(@floatFromInt(@clz(n)));
+}
+
+fn mImul(it: *Interp, c: *const Call) Err!Value {
+    const a = try it.toUint32(c.arg(0));
+    const b = try it.toUint32(c.arg(1));
+    const p: i32 = @bitCast(a *% b);
+    return Value.num(@floatFromInt(p));
+}
+
+/// Math.hypot: every argument converted first; an infinity wins over
+/// NaN; scaled so the squares do not overflow.
+fn mHypot(it: *Interp, c: *const Call) Err!Value {
+    const xs = try it.a.alloc(f64, c.args.len);
+    for (c.args, xs) |a, *x| x.* = try it.toNumber(a);
+    var nan = false;
+    var big: f64 = 0;
+    for (xs) |x| {
+        if (std.math.isInf(x)) return Value.num(std.math.inf(f64));
+        if (std.math.isNan(x)) nan = true else big = @max(big, @abs(x));
+    }
+    if (nan) return Value.num(std.math.nan(f64));
+    if (big == 0) return Value.num(0);
+    var sum: f64 = 0;
+    var comp: f64 = 0;
+    for (xs) |x| {
+        const r = x / big;
+        // Kahan summation of the squares.
+        const y = r * r - comp;
+        const t = sum + y;
+        comp = (t - sum) - y;
+        sum = t;
+    }
+    return Value.num(@sqrt(sum) * big);
+}
 
 fn math1(comptime f: fn (f64) f64) I.NativeFn {
     return struct {
