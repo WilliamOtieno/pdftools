@@ -757,6 +757,9 @@ body[data-tool='prepare'] .viewer-inner { padding-top: 66px; }
 .tag { font-size: 10px; padding: 1px 6px; border-radius: 8px; background: var(--chip); color: var(--muted); }
 .outline { list-style: none; margin: 0; padding: 0; }
 .outline li { display: flex; justify-content: space-between; gap: 8px; padding: 4px 0; }
+.fragments { list-style: none; margin: 4px 0 12px; padding: 0; }
+.fragments li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--rule); }
+.fragment-name { font-family: ui-monospace, Menlo, monospace; font-size: 12px; overflow-wrap: anywhere; min-width: 0; }
 .attachments { list-style: none; margin: 0; padding: 0; }
 .attachments li { padding: 8px 0; border-bottom: 1px solid var(--rule); }
 .attachments a { color: var(--accent); text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }

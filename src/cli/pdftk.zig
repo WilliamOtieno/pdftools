@@ -223,7 +223,9 @@ fn openInputs(ctx: *Ctx, cmd: *Command) !void {
         }
         const label = if (common.eql(in.path, "-")) "stdin" else in.path;
         const bytes = try ctx.readInput(in.path);
-        in.doc = try ctx.openPdfBytes(bytes, label, in.password);
+        const doc = try ctx.openPdfBytes(bytes, label, in.password);
+        in.doc = doc;
+        ctx.useFragments(doc, in.path);
     }
 }
 

@@ -31,7 +31,8 @@
 //! form looks is saved in the form packet and read back when the form is
 //! bound again (xfastate.zig).
 //!
-//! Prototypes (`use`, `usehref`) are applied first (xfaproto.zig). XML
+//! Prototypes (`use`, `usehref`) are applied first (xfaproto.zig), with
+//! template fragments in other files read through doc.xfa_fragments. XML
 //! attributes of data elements are data values too, as XFA loads them
 //! (`contains="metaData"`): normal binding passes them over, data
 //! references and global fields reach them.
@@ -638,6 +639,9 @@ pub const Form = struct {
     /// New data values whose description says to leave them out when
     /// null (dd:nullType="exclude").
     excludable: std.ArrayList(*DNode) = .empty,
+    /// Fragment files of the template that could not be read (as written
+    /// in usehref).
+    missing_fragments: []const []const u8 = &.{},
 
     fn load(doc: *Document, a: Allocator) Error!?*Form {
         const src = (try source(doc)) orelse return null;
@@ -687,8 +691,13 @@ pub const Form = struct {
                 }
             },
         }
-        // Prototypes (use, usehref) are applied to a copy of the template.
-        if (template) |t| f.template = try buildTemplate(a, try xfaproto.expand(a, t));
+        // Prototypes (use, usehref) are applied to a copy of the template,
+        // with fragment files from where the document says.
+        if (template) |t| {
+            const expanded = try xfaproto.expandWith(a, t, doc.xfa_fragments);
+            f.missing_fragments = expanded.missing;
+            f.template = try buildTemplate(a, expanded.template);
+        }
         if (f.datasets) |ds| for (ds.children.items) |c| if (c.is(null, "data")) {
             data.el = c;
             try wrapChildren(a, data, c, 0);
@@ -2647,6 +2656,10 @@ pub const FormInfo = struct {
     /// The events of the form as a whole it has scripts for, of those a
     /// viewer runs around printing, signing and closing (FormEvent).
     form_events: []const []const u8 = &.{},
+    /// Fragment files of the template (`usehref="lib.xdp#..."`) that
+    /// could not be read, as written in usehref: what the form takes from
+    /// them is left out.
+    missing_fragments: []const []const u8 = &.{},
 };
 
 /// Most fields formInfo lists.
@@ -2727,6 +2740,7 @@ pub fn formInfo(doc: *Document, a: Allocator) Error!?FormInfo {
         .fields = out.items,
         .more = more,
         .form_events = if (f.template) |t| try xfascript.formEventNames(a, t) else &.{},
+        .missing_fragments = f.missing_fragments,
     };
 }
 
@@ -3800,4 +3814,42 @@ test "hybrid form: widget actions run for the events the XFA field has no script
     defer arena.deinit();
     const got = try fieldList(doc, arena.allocator(), "form1[0].Page1[0].".len);
     try testing.expectEqualStrings("Name[0]=;Other[0]=o;Log[0]=;Doc[0]=doc js;", got);
+}
+
+test "fragments fixture: the template's parts from fragment files (tests/fixtures/xfa)" {
+    const gpa = testing.allocator;
+    const doc = try openFixture(gpa, "fragments.pdf");
+    defer doc.deinit();
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const names = struct {
+        fn of(al: Allocator, fields: []const forms.Field) ![]const u8 {
+            var out: std.ArrayList(u8) = .empty;
+            for (fields) |fld| try out.print(al, "{s}={s};", .{ fld.name, fld.value orelse "" });
+            return out.items;
+        }
+    }.of;
+    // Without fragment files: what the form says itself, and the files it
+    // lacks.
+    try testing.expectEqualStrings("form1[0].Name[0]=Ann;form1[0].Extra[0].Note[0]=;", try names(a, try listFields(doc, gpa)));
+    const before = (try formInfo(doc, a)).?;
+    try testing.expectEqual(@as(usize, 2), before.missing_fragments.len);
+    try testing.expectEqualStrings("fragments/lib.xdp", before.missing_fragments[0]);
+    try testing.expectEqualStrings("fragments/missing.xdp", before.missing_fragments[1]);
+
+    const Dir = struct {
+        fn read(_: *anyopaque, al: Allocator, file: xfaproto.File) xfaproto.ReadError![]const u8 {
+            return xfaproto.readFile(testing.io, "tests/fixtures/xfa", file.path orelse return error.NotFound, al, file.limit);
+        }
+    };
+    var ctx: u8 = 0;
+    const fr: xfaproto.Fragments = .{ .ctx = &ctx, .readFn = Dir.read };
+    doc.xfa_fragments = &fr;
+    try testing.expectEqualStrings("form1[0].Name[0]=Ann;form1[0].Home[0].Street[0]=1 Main Street;form1[0].Home[0].City[0]=;" ++
+        "form1[0].Home[0].Contact[0].Phone[0]=555-0100;form1[0].Home[0].Contact[0].Email[0]=;form1[0].Extra[0].Note[0]=;", try names(a, try listFields(doc, gpa)));
+    const after = (try formInfo(doc, a)).?;
+    try testing.expectEqual(@as(usize, 1), after.missing_fragments.len);
+    try testing.expectEqualStrings("fragments/missing.xdp", after.missing_fragments[0]);
+    try testing.expectEqualStrings("Phone", after.fields[3].label);
 }

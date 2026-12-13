@@ -9,15 +9,36 @@
 //!   usehref="#id", ".#id"      the element with that id
 //!   usehref="#som(expr)"       a SOM expression, as for use
 //!   usehref=".#som(expr)"
+//!   usehref="lib.xdp#id"       the element with that id in fragment file
+//!   usehref="lib.xdp#som(expr)" lib.xdp, or a SOM expression from its
+//!                              template ($template.#subform.Address)
 //!
 //! The element gets the prototype's attributes it lacks, and its
 //! children: a property it lacks (font, border, caption ...) is copied, a
 //! property it has inherits from the prototype's in turn, and repeating
 //! children (fields, draws, subforms, events, edges, items ...) are added
 //! after its own, as PDF.js does. A prototype may itself use another; a
-//! cycle stops the chain. Fragments in other files (`usehref` with a file
-//! name) cannot be read and are left out: the element keeps only what it
-//! says itself.
+//! cycle stops the chain, and a prototype that holds the element using
+//! it is left out.
+//!
+//! Fragment files are local files only, never URLs, read through the
+//! `Fragments` the caller gives (pdf.Document.xfa_fragments): the CLI and
+//! the editor read them under a directory, the fragment root (the PDF's
+//! own directory, or --fragments DIR), and the editor also takes uploaded
+//! ones. `resolvePath` turns the path a usehref writes into a path under
+//! the root: relative to the directory of the file that holds the
+//! reference (the form's, `Fragments.base`, or the fragment file's own),
+//! percent-decoded, with `.` and `..` resolved; URIs (http:, file:,
+//! //host), absolute paths, drives, shares and empty paths are refused,
+//! and a path that leaves the root reaches only uploaded files. A
+//! fragment file is an XDP with a template, or a bare template; its
+//! elements are found by id or by a SOM expression from its template, and
+//! its own prototypes, in that file or in others, are applied there
+//! first. At most `max_files` files of `max_file_bytes` each and
+//! `max_total_bytes` in all are read, each once; a file that declares XML
+//! entities is not used. A reference to a file that cannot be used is
+//! left out (the element keeps only what it says itself), and the file
+//! is listed in `Result.missing`.
 //!
 //! `expand` works on a copy of the template, which the form's packets
 //! never see (they are saved as they were).
@@ -39,15 +60,97 @@ const max_depth = 256;
 const max_nesting = 512;
 const max_work = 4_000_000;
 
+// Fragment files.
+
+/// Most fragment files one expansion reads.
+pub const max_files = 64;
+/// Most bytes of one fragment file, and of all the files one expansion
+/// reads.
+pub const max_file_bytes: usize = 8 << 20;
+pub const max_total_bytes: usize = 32 << 20;
+/// Most missing files listed.
+pub const max_missing = 32;
+/// Longest file path a usehref may give.
+pub const max_path = 1024;
+/// Most prototypes from other files being applied inside one another.
+const max_file_nesting = 16;
+
+/// Why a fragment file could not be used.
+pub const Why = enum {
+    /// Not a relative path to a file: a URI, an absolute path, a drive,
+    /// a share, an empty path, a device name.
+    refused,
+    /// No such file under the fragment root, or no root.
+    not_found,
+    /// The path leaves the fragment root (and no file of that name was
+    /// uploaded).
+    outside,
+    /// Larger than max_file_bytes, or than what is left of
+    /// max_total_bytes.
+    too_large,
+    /// Not XML, not an XDP with a template nor a template, or it declares
+    /// entities.
+    invalid,
+    /// The form uses more than max_files files.
+    too_many,
+};
+
+pub const ReadError = error{ NotFound, TooLarge, OutOfMemory };
+
+/// A fragment file asked of `Fragments.readFn`.
+pub const File = struct {
+    /// Its path under the fragment root (from `resolvePath`): checked and
+    /// normalised, '/'-separated, without `.`, `..` or empty segments.
+    /// null when the reference does not name a file under the root (its
+    /// path leaves the root, or the file that holds it has no directory):
+    /// only files kept by name (uploaded ones) can supply it.
+    path: ?[]const u8,
+    /// The path as the usehref writes it (trimmed): the name of the file
+    /// for messages and for uploaded files.
+    written: []const u8,
+    /// Most bytes to return (error.TooLarge beyond).
+    limit: usize,
+};
+
+/// Where the fragment files of a form come from.
+pub const Fragments = struct {
+    ctx: *anyopaque,
+    /// The directory of the form under the fragment root ('/'-separated,
+    /// "" for the root itself); null: the form has no directory (it was
+    /// not opened from a file), so its relative paths reach only files
+    /// kept by name.
+    base: ?[]const u8 = "",
+    /// The bytes of `file`, allocated from `a`.
+    readFn: *const fn (ctx: *anyopaque, a: Allocator, file: File) ReadError![]const u8,
+    /// Told of each file that cannot be used, once an expansion.
+    missingFn: ?*const fn (ctx: *anyopaque, written: []const u8, why: Why) void = null,
+};
+
+/// An expanded template, and the fragment files it lacks (as written in
+/// usehref, at most max_missing).
+pub const Result = struct {
+    template: *const Node,
+    missing: []const []const u8 = &.{},
+};
+
 /// `template` (the `<template>` element) with its prototypes applied: a
-/// copy when it has any, else itself. Memory comes from `a`.
+/// copy when it has any, else itself. Memory comes from `a`. Fragments in
+/// other files are left out.
 pub fn expand(a: Allocator, template: *const Node) Error!*const Node {
-    if (!usesAny(template, 0)) return template;
-    var x: Expander = .{ .a = a };
+    return (try expandWith(a, template, null)).template;
+}
+
+/// `expand`, with fragment files from `fragments`.
+pub fn expandWith(a: Allocator, template: *const Node, fragments: ?*const Fragments) Error!Result {
+    if (!usesAny(template, 0)) return .{ .template = template };
+    var x: Expander = .{ .a = a, .fragments = fragments };
     const copy = try x.clone(template, null, 0);
-    try x.index(copy, 0);
+    const form = try a.create(Loaded);
+    form.* = .{ .key = "", .dir = if (fragments) |f| f.base else null, .top = copy, .root = copy };
+    try x.trees.append(a, form);
+    try x.index(form, copy, 0);
     try x.walk(copy, 0);
-    return copy;
+    return .{ .template = copy, .missing = x.missing.items };
 }
 
 fn usesAny(n: *const Node, depth: usize) bool {
@@ -57,16 +160,44 @@ fn usesAny(n: *const Node, depth: usize) bool {
     return false;
 }
 
+/// A file prototypes come from: the form's template, or a fragment file.
+const Loaded = struct {
+    /// Its path under the root, or "\x00" and the written path for a file
+    /// found by name only; "" for the form.
+    key: []const u8,
+    /// Its directory under the root; null when it has none.
+    dir: ?[]const u8,
+    /// The top of its tree (the template copy, or the XML document node).
+    top: ?*const Node = null,
+    /// Its template element.
+    root: ?*Node = null,
+    ids: std.StringHashMapUnmanaged(*Node) = .empty,
+    /// The file could not be used.
+    failed: bool = false,
+};
+
 const Expander = struct {
     a: Allocator,
-    ids: std.StringHashMapUnmanaged(*Node) = .empty,
+    fragments: ?*const Fragments = null,
     /// Elements whose prototypes are applied (or being applied).
     done: std.AutoHashMapUnmanaged(*const Node, void) = .empty,
     active: std.AutoHashMapUnmanaged(*const Node, void) = .empty,
     copied: usize = 0,
     nesting: usize = 0,
     work: usize = 0,
-    root: ?*Node = null,
+    /// The form, then the fragment files read; and every file asked for
+    /// by key (failed ones too).
+    trees: std.ArrayList(*Loaded) = .empty,
+    files: std.StringHashMapUnmanaged(*Loaded) = .empty,
+    /// Files read, and their bytes.
+    reads: usize = 0,
+    total: usize = 0,
+    /// Prototypes from other files whose elements get their own
+    /// prototypes (true once they have), and how many are being expanded.
+    expanded: std.AutoHashMapUnmanaged(*const Node, bool) = .empty,
+    file_nesting: usize = 0,
+    missing: std.ArrayList([]const u8) = .empty,
+    missed: std.StringHashMapUnmanaged(void) = .empty,
 
     fn clone(x: *Expander, n: *const Node, parent: ?*Node, depth: usize) Error!*Node {
         if (depth > max_depth) return error.TooComplex;
@@ -81,16 +212,15 @@ const Expander = struct {
         return c;
     }
 
-    /// Note the ids, and count the elements that use prototypes.
-    fn index(x: *Expander, n: *Node, depth: usize) Error!void {
+    /// Note the ids of `file` under `n`.
+    fn index(x: *Expander, file: *Loaded, n: *Node, depth: usize) Error!void {
         if (depth > max_depth) return error.TooComplex;
         if (n.kind != .element) return;
-        if (x.root == null) x.root = n;
         if (n.attr("id")) |id| if (id.len > 0) {
-            const gop = try x.ids.getOrPut(x.a, id);
+            const gop = try file.ids.getOrPut(x.a, id);
             if (!gop.found_existing) gop.value_ptr.* = n;
         };
-        for (n.children.items) |c| try x.index(c, depth + 1);
+        for (n.children.items) |c| try x.index(file, c, depth + 1);
     }
 
     fn walk(x: *Expander, n: *Node, depth: usize) Error!void {
@@ -115,11 +245,34 @@ const Expander = struct {
         defer _ = x.active.remove(n);
         defer dropRefs(n);
         try x.done.put(x.a, n, {});
-        const proto = x.resolve(n, ref) orelse return;
-        if (proto == n or !std.mem.eql(u8, proto.localName(), n.localName())) return;
+        const proto = (try x.resolve(n, ref)) orelse return;
+        // A prototype that holds the element would hold its copies, and
+        // theirs: left out.
+        if (proto == n or !std.mem.eql(u8, proto.localName(), n.localName()) or holds(proto, n)) return;
         // The prototype first gets its own prototypes.
         try x.apply(proto, chain + 1);
+        // One from another file: its elements too, in that file, before
+        // they are copied here.
+        if (x.fileOf(proto) != x.fileOf(n)) {
+            const ready = try x.expandIn(proto);
+            if (!ready) return;
+        }
         try x.inherit(n, proto, 0);
+    }
+
+    /// Apply the prototypes of the elements under `proto`, a prototype
+    /// from another file, in its file; false when that nests too deeply,
+    /// or `proto` is being expanded already (a cycle across files).
+    fn expandIn(x: *Expander, proto: *Node) Error!bool {
+        if (x.expanded.get(proto)) |finished| return finished;
+        if (x.file_nesting >= max_file_nesting) return false;
+        try x.expanded.put(x.a, proto, false);
+        x.file_nesting += 1;
+        defer x.file_nesting -= 1;
+        var i: usize = 0;
+        while (i < proto.children.items.len) : (i += 1) try x.walk(proto.children.items[i], 1);
+        try x.expanded.put(x.a, proto, true);
+        return true;
     }
 
     /// Give `n` what it lacks of `proto`.
@@ -169,31 +322,283 @@ const Expander = struct {
         return x.clone(n, parent, 0);
     }
 
-    fn resolve(x: *Expander, n: *const Node, ref: Ref) ?*Node {
+    /// The file `n` is in: the form, or a fragment file.
+    fn fileOf(x: *Expander, n: *const Node) *Loaded {
+        var top = n;
+        while (top.parent) |p| top = p;
+        for (x.trees.items) |f| if (f.top) |t| if (t == top) return f;
+        return x.trees.items[0];
+    }
+
+    fn resolve(x: *Expander, n: *const Node, ref: Ref) Error!?*Node {
+        const file = x.fileOf(n);
         return switch (ref) {
-            .id => |id| x.ids.get(id),
-            .som => |expr| x.som(n, expr),
+            .id => |id| file.ids.get(id),
+            .som => |expr| x.som(file, n, expr),
+            .file => |r| {
+                const f = (try x.load(file, r.file)) orelse return null;
+                return switch (r.target) {
+                    .id => |id| f.ids.get(id),
+                    .som => |expr| fromRoot(f.root.?, expr),
+                };
+            },
             .external => null,
         };
     }
 
     /// A template SOM expression: absolute ($template...., xfa.template....)
     /// or found from the ancestors of `n`.
-    fn som(x: *Expander, n: *const Node, expr0: []const u8) ?*Node {
+    fn som(x: *Expander, file: *const Loaded, n: *const Node, expr0: []const u8) ?*Node {
+        _ = x;
         var expr = std.mem.trim(u8, expr0, " \t\r\n");
-        var start: ?*Node = null;
-        for ([_][]const u8{ "$template", "xfa.template" }) |p| if (std.mem.startsWith(u8, expr, p)) {
-            expr = expr[p.len..];
-            if (expr.len > 0 and expr[0] == '.') expr = expr[1..];
-            start = x.root;
-        };
-        if (start) |s| return path(s, expr);
+        if (stripTemplate(&expr)) return path(file.root.?, expr);
         // From the nearest ancestor where the first step names a child.
         var up = n.parent;
         while (up) |u| : (up = u.parent) if (path(u, expr)) |hit| return hit;
         return null;
     }
+
+    /// The fragment file `written` names from `from`, read and parsed
+    /// once; null (and noted as missing) when it cannot be used.
+    fn load(x: *Expander, from: *const Loaded, written0: []const u8) Error!?*Loaded {
+        const written = std.mem.trim(u8, written0, " \t\r\n");
+        const where = resolvePath(x.a, from.dir, written) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Refused => {
+                try x.miss(written, .refused);
+                return null;
+            },
+        };
+        const key = where orelse try std.mem.concat(x.a, u8, &.{ "\x00", written });
+        const gop = try x.files.getOrPut(x.a, key);
+        if (gop.found_existing) return if (gop.value_ptr.*.failed) null else gop.value_ptr.*;
+        const f = try x.a.create(Loaded);
+        f.* = .{ .key = key, .dir = if (where) |p| dirOf(p) else null, .failed = true };
+        gop.value_ptr.* = f;
+        const frags = x.fragments orelse {
+            try x.miss(written, .not_found);
+            return null;
+        };
+        if (x.reads >= max_files) {
+            try x.miss(written, .too_many);
+            return null;
+        }
+        x.reads += 1;
+        const limit = @min(max_file_bytes, max_total_bytes - x.total);
+        const bytes = frags.readFn(frags.ctx, x.a, .{ .path = where, .written = written, .limit = limit }) catch |err| {
+            try x.miss(written, switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.NotFound => if (where == null and from.dir != null) .outside else .not_found,
+                error.TooLarge => .too_large,
+            });
+            return null;
+        };
+        if (bytes.len > limit) {
+            try x.miss(written, .too_large);
+            return null;
+        }
+        x.total += bytes.len;
+        const parsed = (try parseFragment(x.a, bytes)) orelse {
+            try x.miss(written, .invalid);
+            return null;
+        };
+        f.top = parsed.top;
+        f.root = parsed.root;
+        f.failed = false;
+        try indexAll(x.a, f, parsed.element, 0);
+        try x.trees.append(x.a, f);
+        return f;
+    }
+
+    /// Note a file that cannot be used (once).
+    fn miss(x: *Expander, written: []const u8, why: Why) Error!void {
+        if (x.missing.items.len >= max_missing) return;
+        const name = try printable(x.a, written);
+        const gop = try x.missed.getOrPut(x.a, name);
+        if (gop.found_existing) return;
+        try x.missing.append(x.a, name);
+        if (x.fragments) |f| if (f.missingFn) |tell| tell(f.ctx, name, why);
+    }
 };
+
+/// `written` as a name to show: valid UTF-8 (other bytes become '?'), at
+/// most max_path bytes.
+fn printable(a: Allocator, written: []const u8) Allocator.Error![]const u8 {
+    var end = @min(written.len, max_path);
+    while (end > 0 and end < written.len and written[end] & 0xC0 == 0x80) end -= 1;
+    const name = written[0..end];
+    if (std.unicode.utf8ValidateSlice(name)) return name;
+    const out = try a.dupe(u8, name);
+    for (out) |*c| if (c.* >= 0x80) {
+        c.* = '?';
+    };
+    return out;
+}
+
+/// Whether `n` is inside `p`.
+fn holds(p: *const Node, n: *const Node) bool {
+    var up = n.parent;
+    while (up) |u| : (up = u.parent) if (u == p) return true;
+    return false;
+}
+
+/// Note the ids of a fragment file (any element), not deeper than
+/// max_depth.
+fn indexAll(a: Allocator, file: *Loaded, n: *Node, depth: usize) Allocator.Error!void {
+    if (depth > max_depth or n.kind != .element) return;
+    if (n.attr("id")) |id| if (id.len > 0) {
+        const gop = try file.ids.getOrPut(a, id);
+        if (!gop.found_existing) gop.value_ptr.* = n;
+    };
+    for (n.children.items) |c| try indexAll(a, file, c, depth + 1);
+}
+
+const Parsed = struct {
+    /// The document node, its first element, and the template.
+    top: *const Node,
+    element: *Node,
+    root: *Node,
+};
+
+/// A fragment file: an XDP with a template, or a template; null when it
+/// is not one (or declares entities, whose expansion is not bounded by
+/// its size).
+fn parseFragment(a: Allocator, bytes: []const u8) Allocator.Error!?Parsed {
+    const entity = "<!ENTITY";
+    const le = "<\x00!\x00E\x00N\x00T\x00I\x00T\x00Y\x00";
+    const be = "\x00<\x00!\x00E\x00N\x00T\x00I\x00T\x00Y";
+    for ([_][]const u8{ entity, le, be }) |p| if (std.mem.indexOf(u8, bytes, p) != null) return null;
+    const d = xml.parse(a, bytes) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+    const el = d.root() orelse return null;
+    const root = if (std.mem.eql(u8, el.localName(), "template"))
+        el
+    else if (std.mem.eql(u8, el.localName(), "xdp"))
+        el.child("template") orelse return null
+    else
+        return null;
+    return .{ .top = d.node, .element = el, .root = root };
+}
+
+/// Whether `bytes` can be a fragment file (an XDP with a template, or a
+/// template, without entity declarations). `a` should be an arena.
+pub fn isFragment(a: Allocator, bytes: []const u8) Allocator.Error!bool {
+    return (try parseFragment(a, bytes)) != null;
+}
+
+/// Follow a SOM expression from the template of a fragment file:
+/// `$template.` or `xfa.template.` may come first.
+fn fromRoot(root: *Node, expr0: []const u8) ?*Node {
+    var expr = std.mem.trim(u8, expr0, " \t\r\n");
+    _ = stripTemplate(&expr);
+    if (expr.len == 0) return null;
+    return path(root, expr);
+}
+
+/// Take `$template` or `xfa.template` (and the dot after it) off the
+/// front of `expr`; whether there was one.
+fn stripTemplate(expr: *[]const u8) bool {
+    for ([_][]const u8{ "$template", "xfa.template" }) |p| if (std.mem.startsWith(u8, expr.*, p)) {
+        expr.* = expr.*[p.len..];
+        if (expr.len > 0 and expr.*[0] == '.') expr.* = expr.*[1..];
+        return true;
+    };
+    return false;
+}
+
+pub const PathError = error{ Refused, OutOfMemory };
+
+/// The path under the fragment root of the file a usehref names
+/// (`written`, the part before '#'), from a file in directory `dir` under
+/// the root ('/'-separated; "" for the root; null when it has none).
+/// Percent escapes are decoded, backslashes are separators, `.` and `..`
+/// are resolved. null when the path leaves the root, or `dir` is null.
+/// error.Refused when it is not a relative path to a file: empty or
+/// longer than max_path, a URI (`http:`, `file:`, `//host`), absolute, a
+/// drive (`C:`), a share (`\\host`), a directory, control characters or
+/// characters Windows does not allow in names (`<>:"|?*`), a name ending
+/// in a dot or a space, or a device name (NUL, COM1 ...).
+pub fn resolvePath(a: Allocator, dir: ?[]const u8, written: []const u8) PathError!?[]const u8 {
+    const w = std.mem.trim(u8, written, " \t\r\n");
+    if (w.len == 0 or w.len > max_path) return error.Refused;
+    const buf = try a.alloc(u8, w.len);
+    var n: usize = 0;
+    var i: usize = 0;
+    while (i < w.len) : (i += 1) {
+        var c = w[i];
+        if (c == '%') {
+            if (i + 2 >= w.len) return error.Refused;
+            const hi = std.fmt.charToDigit(w[i + 1], 16) catch return error.Refused;
+            const lo = std.fmt.charToDigit(w[i + 2], 16) catch return error.Refused;
+            c = hi * 16 + lo;
+            i += 2;
+        }
+        if (c == '\\') c = '/';
+        if (c < 0x20 or c == 0x7f or std.mem.indexOfScalar(u8, "<>:\"|?*", c) != null) return error.Refused;
+        buf[n] = c;
+        n += 1;
+    }
+    const p = buf[0..n];
+    if (!std.unicode.utf8ValidateSlice(p)) return error.Refused;
+    // Absolute, `//host` or a share; or a directory.
+    if (p[0] == '/' or p[p.len - 1] == '/') return error.Refused;
+    var segs: std.ArrayList([]const u8) = .empty;
+    if (dir) |d| {
+        var it = std.mem.splitScalar(u8, d, '/');
+        while (it.next()) |s| if (s.len > 0) try segs.append(a, s);
+    }
+    var leaves = false;
+    var it = std.mem.splitScalar(u8, p, '/');
+    while (it.next()) |s| {
+        if (s.len == 0 or std.mem.eql(u8, s, ".")) continue;
+        if (std.mem.eql(u8, s, "..")) {
+            if (segs.items.len == 0) leaves = true else _ = segs.pop();
+            continue;
+        }
+        if (!nameAllowed(s)) return error.Refused;
+        try segs.append(a, s);
+    }
+    if (!leaves and segs.items.len == 0) return error.Refused;
+    if (leaves or dir == null) return null;
+    return try std.mem.join(a, "/", segs.items);
+}
+
+/// A file or directory name every platform reads as itself: Windows drops
+/// a trailing dot or space, and opens devices by name in any directory.
+fn nameAllowed(s: []const u8) bool {
+    const last = s[s.len - 1];
+    if (last == '.' or last == ' ') return false;
+    const stem = std.mem.trimEnd(u8, s[0 .. std.mem.indexOfScalar(u8, s, '.') orelse s.len], " ");
+    for ([_][]const u8{ "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$" }) |d| if (std.ascii.eqlIgnoreCase(stem, d)) return false;
+    if (stem.len >= 4 and (std.ascii.startsWithIgnoreCase(stem, "COM") or std.ascii.startsWithIgnoreCase(stem, "LPT"))) {
+        const rest = stem[3..];
+        if (rest.len == 1 and std.ascii.isDigit(rest[0])) return false;
+        for ([_][]const u8{ "\u{b9}", "\u{b2}", "\u{b3}" }) |sup| if (std.mem.eql(u8, rest, sup)) return false;
+    }
+    return true;
+}
+
+fn dirOf(p: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, p, '/')) |i| p[0..i] else "";
+}
+
+/// Read fragment file `sub_path` (from resolvePath) under directory
+/// `root`, at most `limit` bytes: a `Fragments.readFn` over a directory.
+/// Only regular files are read.
+pub fn readFile(io: std.Io, root: []const u8, sub_path: []const u8, a: Allocator, limit: usize) ReadError![]const u8 {
+    var d = std.Io.Dir.cwd().openDir(io, if (root.len == 0) "." else root, .{}) catch return error.NotFound;
+    defer d.close(io);
+    const st = d.statFile(io, sub_path, .{}) catch return error.NotFound;
+    if (st.kind != .file) return error.NotFound;
+    if (st.size > limit) return error.TooLarge;
+    return d.readFileAlloc(io, sub_path, a, .limited(limit + 1)) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.StreamTooLong => error.TooLarge,
+        else => error.NotFound,
+    };
+}
 
 /// Follow the steps of `expr` down from `from`.
 fn path(from: *Node, expr: []const u8) ?*Node {
@@ -228,7 +633,17 @@ fn path(from: *Node, expr: []const u8) ?*Node {
     return if (cur == from) null else cur;
 }
 
-const Ref = union(enum) { id: []const u8, som: []const u8, external };
+/// An element named by id or by a SOM expression.
+const Target = union(enum) { id: []const u8, som: []const u8 };
+
+/// A prototype: in the same file (id, som), in another file, or one that
+/// cannot be found (a usehref without an element).
+const Ref = union(enum) {
+    id: []const u8,
+    som: []const u8,
+    file: struct { file: []const u8, target: Target },
+    external,
+};
 
 /// What `n` names as its prototype (usehref before use).
 fn refOf(n: *const Node) ?Ref {
@@ -236,12 +651,19 @@ fn refOf(n: *const Node) ?Ref {
         const h = std.mem.trim(u8, h0, " \t\r\n");
         if (h.len > 0) {
             const hash = std.mem.indexOfScalar(u8, h, '#') orelse return .external;
-            const file = h[0..hash];
-            if (!(file.len == 0 or std.mem.eql(u8, file, "."))) return .external;
+            const file = std.mem.trim(u8, h[0..hash], " \t\r\n");
             const frag = h[hash + 1 ..];
-            if (std.mem.startsWith(u8, frag, "som(") and std.mem.endsWith(u8, frag, ")")) return .{ .som = frag[4 .. frag.len - 1] };
-            if (frag.len == 0) return .external;
-            return .{ .id = frag };
+            const target: Target = if (std.mem.startsWith(u8, frag, "som(") and std.mem.endsWith(u8, frag, ")"))
+                .{ .som = frag[4 .. frag.len - 1] }
+            else if (frag.len == 0)
+                return .external
+            else
+                .{ .id = frag };
+            if (file.len == 0 or std.mem.eql(u8, file, ".")) return switch (target) {
+                .id => |id| .{ .id = id },
+                .som => |expr| .{ .som = expr },
+            };
+            return .{ .file = .{ .file = file, .target = target } };
         }
     }
     if (n.attr("use")) |use0| {
@@ -380,4 +802,287 @@ test "prototypes that multiply stop" {
     try src.appendSlice(a, "</proto><subform use=\"#p39\"/></subform></template>");
     const doc = try xml.parse(a, src.items);
     try testing.expectError(error.TooComplex, expand(a, doc.root().?));
+}
+
+/// Fragment files in memory, by path under the root, for the tests: what
+/// was read and what was missing.
+const TestFiles = struct {
+    a: Allocator,
+    files: []const [2][]const u8,
+    reads: std.StringHashMapUnmanaged(usize) = .empty,
+    limits: std.ArrayList(usize) = .empty,
+    missed: std.ArrayList([]const u8) = .empty,
+    whys: std.ArrayList(Why) = .empty,
+
+    fn read(ctx: *anyopaque, a: Allocator, file: File) ReadError![]const u8 {
+        const t: *TestFiles = @ptrCast(@alignCast(ctx));
+        try t.limits.append(t.a, file.limit);
+        const p = file.path orelse return error.NotFound;
+        const gop = try t.reads.getOrPut(t.a, try t.a.dupe(u8, p));
+        if (!gop.found_existing) gop.value_ptr.* = 0;
+        gop.value_ptr.* += 1;
+        for (t.files) |f| if (std.mem.eql(u8, f[0], p)) {
+            if (f[1].len > file.limit) return error.TooLarge;
+            return try a.dupe(u8, f[1]);
+        };
+        return error.NotFound;
+    }
+
+    fn missing(ctx: *anyopaque, written: []const u8, why: Why) void {
+        const t: *TestFiles = @ptrCast(@alignCast(ctx));
+        t.missed.append(t.a, t.a.dupe(u8, written) catch return) catch return;
+        t.whys.append(t.a, why) catch return;
+    }
+
+    fn fragments(t: *TestFiles, base: ?[]const u8) Fragments {
+        return .{ .ctx = t, .base = base, .readFn = read, .missingFn = missing };
+    }
+};
+
+fn testChild(p: *Node, name: []const u8) ?*Node {
+    for (p.children.items) |c| if (c.kind == .element and std.mem.eql(u8, c.attr("name") orelse "", name)) return c;
+    return null;
+}
+
+test "fragment paths: relative to the file, inside the root, no URIs" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ok = [_][3][]const u8{
+        .{ "", "lib.xdp", "lib.xdp" },
+        .{ "", " Fragments/lib.xdp ", "Fragments/lib.xdp" },
+        .{ "app", "../Fragments/lib.xdp", "Fragments/lib.xdp" },
+        .{ "a/b", "./c/../d.xdp", "a/b/d.xdp" },
+        .{ "a/b", "../../x.xdp", "x.xdp" },
+        .{ "", "a//b.xdp", "a/b.xdp" },
+        .{ "", "my%20lib.xdp", "my lib.xdp" },
+        .{ "", "a\\b.xdp", "a/b.xdp" },
+        .{ "", "caf%C3%A9.xdp", "caf\u{e9}.xdp" },
+        .{ "", "com10.xdp", "com10.xdp" },
+        .{ "", ".hidden.xdp", ".hidden.xdp" },
+    };
+    for (ok) |c| {
+        const got = try resolvePath(a, c[0], c[1]);
+        try testing.expectEqualStrings(c[2], got orelse return error.TestUnexpectedResult);
+    }
+    // Leaving the root: no path (only uploaded files by name).
+    const outside = [_][2][]const u8{
+        .{ "", "../lib.xdp" },     .{ "app", "../../lib.xdp" }, .{ "", "%2e%2e/x.xdp" },
+        .{ "", "%2E%2E%2Fx.xdp" }, .{ "x", "..\\..\\y.xdp" },   .{ "", "a%5c..%5c..%5cx.xdp" },
+        .{ "", "../app/lib.xdp" }, .{ "", ".." },               .{ "a", "b/../../../a/x.xdp" },
+    };
+    for (outside) |c| try testing.expectEqual(@as(?[]const u8, null), try resolvePath(a, c[0], c[1]));
+    try testing.expectEqual(@as(?[]const u8, null), try resolvePath(a, null, "lib.xdp"));
+    // Not a relative path to a file.
+    var long: [max_path + 1]u8 = undefined;
+    @memset(&long, 'a');
+    const refused = [_][]const u8{
+        "",                         "  ",                         "/etc/passwd",        "//host/lib.xdp",
+        "\\\\host\\share\\lib.xdp", "\\lib.xdp",                  "C:\\lib.xdp",        "C:lib.xdp",
+        "c:/lib.xdp",               "http://example.com/lib.xdp", "https://x/lib.xdp",  "ftp://x/lib.xdp",
+        "file:///etc/passwd",       "file:lib.xdp",               "HTTP:lib.xdp",       "lib.xdp/",
+        ".",                        "a/..",                       "NUL",                "con.xdp",
+        "x/aux/y.xdp",              "COM1.txt",                   "lpt9",               "conin$.xdp",
+        "COM\u{b9}.xdp",            "lib.",                       "lib.xdp%20",         "a%00b.xdp",
+        "a\x01b.xdp",               "%zz.xdp",                    "x%2",                "a|b.xdp",
+        "a?b.xdp",                  "a*b.xdp",                    "a<b>.xdp",           "a\"b.xdp",
+        "\xff.xdp",                 "%2f%2fhost/x.xdp",           "%5c%5chost%5cx.xdp", "lib.xdp:stream",
+        &long,
+    };
+    for (refused) |w| {
+        if (resolvePath(a, "", w)) |got| {
+            std.debug.print("not refused: '{s}' -> {?s}\n", .{ w, got });
+            return error.TestUnexpectedResult;
+        } else |err| try testing.expectEqual(error.Refused, err);
+    }
+    try testing.expectError(error.Refused, resolvePath(a, null, "http://x/lib.xdp"));
+}
+
+test "fragments: ids and SOM in other files, nested files, missing files" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files: TestFiles = .{ .a = a, .files = &.{
+        .{
+            "frag/lib.xdp",
+            \\<?xml version="1.0"?><xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/"><config/><template><subform name="Lib">
+            \\ <proto><field id="Base" w="40mm"><font typeface="Arial"/></field></proto>
+            \\ <subform name="Address" layout="tb"><field name="Street" usehref="#Base"/>
+            \\  <subform name="Contact" usehref="parts/contact.xdp#som($template.#subform.#subform[0])"/></subform>
+            \\</subform></template></xdp:xdp>
+        },
+        .{
+            "frag/parts/contact.xdp",
+            \\<template><subform><subform id="C" layout="lr-tb"><field name="Phone" usehref="../lib.xdp#Base" h="9mm"/></subform></subform></template>
+        },
+        .{ "outside.xdp", "<template><subform><field id=\"X\" w=\"1in\"/></subform></template>" },
+        .{ "frag/bad.xdp", "<notatemplate/>" },
+        .{ "frag/broken.xdp", "<template><subform>" },
+    } };
+    const fr = files.fragments("app");
+    const doc = try xml.parse(a,
+        \\<template><subform name="form1">
+        \\ <field name="A" usehref="../frag/lib.xdp#Base" h="5mm"/>
+        \\ <subform name="Home" usehref="../frag/lib.xdp#som($template.#subform.Address)"/>
+        \\ <field name="Gone" usehref="missing.xdp#X" w="1mm"/>
+        \\ <field name="Far" usehref="../../outside.xdp#X"/>
+        \\ <field name="Url" usehref="http://example.com/lib.xdp#Base"/>
+        \\ <field name="Bad" usehref="../frag/bad.xdp#X"/><field name="Broken" usehref="../frag/broken.xdp#X"/>
+        \\ <field name="B" usehref=" ../frag/lib.xdp #Base"/>
+        \\ <field name="NoSuchId" usehref="../frag/lib.xdp#Nope"/>
+        \\</subform></template>
+    );
+    const res = try expandWith(a, doc.root().?, &fr);
+    const t: *Node = @constCast(res.template);
+    const form1 = t.child("subform").?;
+    const field_a = testChild(form1, "A").?;
+    try testing.expectEqualStrings("40mm", field_a.attr("w").?);
+    try testing.expectEqualStrings("5mm", field_a.attr("h").?);
+    try testing.expectEqualStrings("Arial", field_a.child("font").?.attr("typeface").?);
+    try testing.expectEqualStrings("40mm", testChild(form1, "B").?.attr("w").?);
+    const home = testChild(form1, "Home").?;
+    try testing.expectEqualStrings("tb", home.attr("layout").?);
+    try testing.expectEqualStrings("40mm", testChild(home, "Street").?.attr("w").?);
+    const contact = testChild(home, "Contact").?;
+    try testing.expectEqualStrings("lr-tb", contact.attr("layout").?);
+    const phone = testChild(contact, "Phone").?;
+    try testing.expectEqualStrings("40mm", phone.attr("w").?);
+    try testing.expectEqualStrings("9mm", phone.attr("h").?);
+    try testing.expect(phone.attr("usehref") == null);
+    // What cannot be read is left out.
+    try testing.expectEqual(@as(usize, 2), testChild(form1, "Gone").?.attrs.items.len);
+    try testing.expect(testChild(form1, "Far").?.attr("w") == null);
+    try testing.expect(testChild(form1, "NoSuchId").?.attr("w") == null);
+    // Each file is read once.
+    try testing.expectEqual(@as(usize, 1), files.reads.get("frag/lib.xdp").?);
+    try testing.expectEqual(@as(usize, 1), files.reads.get("frag/parts/contact.xdp").?);
+    const want = [_][]const u8{ "missing.xdp", "../../outside.xdp", "http://example.com/lib.xdp", "../frag/bad.xdp", "../frag/broken.xdp" };
+    try testing.expectEqual(want.len, res.missing.len);
+    for (want, res.missing, files.missed.items) |w, m, told| {
+        try testing.expectEqualStrings(w, m);
+        try testing.expectEqualStrings(w, told);
+    }
+    try testing.expectEqualSlices(Why, &.{ .not_found, .outside, .refused, .invalid, .invalid }, files.whys.items);
+    // The original is untouched.
+    try testing.expect(testChild(doc.root().?.child("subform").?, "A").?.attr("w") == null);
+
+    // Without fragments, file references are left out and listed.
+    const plain = try expandWith(a, doc.root().?, null);
+    try testing.expect(testChild(@constCast(plain.template).child("subform").?, "A").?.attr("w") == null);
+    try testing.expectEqual(@as(usize, 6), plain.missing.len);
+}
+
+test "fragments: cycles across files stop" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var files: TestFiles = .{ .a = a, .files = &.{
+        .{ "a.xdp", "<template><subform><field id=\"A\" usehref=\"b.xdp#B\" x=\"1\"/><subform id=\"S\"><subform name=\"Inner\" usehref=\"b.xdp#T\"/></subform></subform></template>" },
+        .{ "b.xdp", "<template><subform><field id=\"B\" usehref=\"a.xdp#A\" y=\"2\"/><subform id=\"T\"><subform name=\"Back\" usehref=\"a.xdp#S\"/></subform></subform></template>" },
+        .{ "self.xdp", "<template><subform><subform id=\"R\" layout=\"tb\"><subform name=\"Again\" usehref=\"self.xdp#R\"/></subform></subform></template>" },
+    } };
+    const fr = files.fragments("");
+    const doc = try xml.parse(a,
+        \\<template><subform name="form1">
+        \\ <field name="F" usehref="a.xdp#A"/>
+        \\ <subform name="Top" usehref="a.xdp#S"/>
+        \\ <subform name="Rec" usehref="self.xdp#R"/>
+        \\</subform></template>
+    );
+    const res = try expandWith(a, doc.root().?, &fr);
+    const form1 = @constCast(res.template).child("subform").?;
+    const f = testChild(form1, "F").?;
+    try testing.expectEqualStrings("1", f.attr("x").?);
+    try testing.expectEqualStrings("2", f.attr("y").?);
+    const inner = testChild(testChild(form1, "Top").?, "Inner").?;
+    try testing.expect(testChild(inner, "Back") != null);
+    // A prototype holding the element that uses it.
+    const rec = testChild(form1, "Rec").?;
+    try testing.expectEqualStrings("tb", rec.attr("layout").?);
+    try testing.expect(testChild(rec, "Again").?.attr("layout") == null);
+    try testing.expectEqual(@as(usize, 0), res.missing.len);
+    try testing.expectEqual(@as(usize, 1), files.reads.get("a.xdp").?);
+    try testing.expectEqual(@as(usize, 1), files.reads.get("b.xdp").?);
+}
+
+test "fragments: bounds on files" {
+    const testing = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const small = "<template><subform><field id=\"X\" w=\"1in\"/></subform></template>";
+    // More files than max_files.
+    {
+        var list: std.ArrayList([2][]const u8) = .empty;
+        var src: std.ArrayList(u8) = .empty;
+        try src.appendSlice(a, "<template><subform name=\"form1\">");
+        for (0..max_files + 6) |i| {
+            const name = try std.fmt.allocPrint(a, "f{d}.xdp", .{i});
+            try list.append(a, .{ name, small });
+            try src.print(a, "<field name=\"F{d}\" usehref=\"{s}#X\"/>", .{ i, name });
+        }
+        try src.appendSlice(a, "</subform></template>");
+        var files: TestFiles = .{ .a = a, .files = list.items };
+        const fr = files.fragments("");
+        const doc = try xml.parse(a, src.items);
+        const res = try expandWith(a, doc.root().?, &fr);
+        const form1 = @constCast(res.template).child("subform").?;
+        try testing.expectEqualStrings("1in", testChild(form1, "F63").?.attr("w").?);
+        try testing.expect(testChild(form1, "F64").?.attr("w") == null);
+        try testing.expectEqual(@as(usize, max_files), files.reads.count());
+        try testing.expectEqual(@as(usize, 6), res.missing.len);
+        for (files.whys.items) |w| try testing.expectEqual(Why.too_many, w);
+    }
+    // Sizes: 8 MiB a file, 32 MiB in all; entity declarations.
+    {
+        const big = try a.alloc(u8, 7 << 20);
+        @memset(big, ' ');
+        @memcpy(big[0..small.len], small);
+        const huge = try a.alloc(u8, max_file_bytes + 1);
+        @memset(huge, ' ');
+        var files: TestFiles = .{ .a = a, .files = &.{
+            .{ "huge.xdp", huge },
+            .{ "b0.xdp", big },
+            .{ "b1.xdp", big },
+            .{ "b2.xdp", big },
+            .{ "b3.xdp", big },
+            .{ "b4.xdp", big },
+            .{ "ent.xdp", "<!DOCTYPE template [<!ENTITY e \"x\">]><template><subform><field id=\"X\" w=\"&e;\"/></subform></template>" },
+            .{ "ok.xdp", small },
+        } };
+        const fr = files.fragments("");
+        const doc = try xml.parse(a,
+            \\<template><subform name="form1"><field name="H" usehref="huge.xdp#X"/>
+            \\<field name="B0" usehref="b0.xdp#X"/><field name="B1" usehref="b1.xdp#X"/><field name="B2" usehref="b2.xdp#X"/>
+            \\<field name="B3" usehref="b3.xdp#X"/><field name="B4" usehref="b4.xdp#X"/><field name="E" usehref="ent.xdp#X"/>
+            \\<field name="OK" usehref="ok.xdp#X"/></subform></template>
+        );
+        const res = try expandWith(a, doc.root().?, &fr);
+        const form1 = @constCast(res.template).child("subform").?;
+        for ([_][]const u8{ "B0", "B1", "B2", "B3", "OK" }) |n| try testing.expectEqualStrings("1in", testChild(form1, n).?.attr("w").?);
+        for ([_][]const u8{ "H", "B4", "E" }) |n| try testing.expect(testChild(form1, n).?.attr("w") == null);
+        for (files.limits.items) |l| try testing.expect(l <= max_file_bytes);
+        try testing.expectEqualSlices(Why, &.{ .too_large, .too_large, .invalid }, files.whys.items);
+    }
+}
+
+test "fragments: read from a directory" {
+    const testing = std.testing;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "sub/dir.xdp");
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/lib.xdp", .data = "<template/>" });
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const root = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", &tmp.sub_path });
+    try testing.expectEqualStrings("<template/>", try readFile(io, root, "sub/lib.xdp", a, 100));
+    try testing.expectError(error.TooLarge, readFile(io, root, "sub/lib.xdp", a, 5));
+    try testing.expectError(error.NotFound, readFile(io, root, "sub/dir.xdp", a, 100));
+    try testing.expectError(error.NotFound, readFile(io, root, "sub/none.xdp", a, 100));
+    try testing.expectError(error.NotFound, readFile(io, "no/such/root", "sub/lib.xdp", a, 100));
 }

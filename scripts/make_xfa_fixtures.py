@@ -93,6 +93,18 @@ Designer's fragments and styles are, with data in XML attributes:
   Customer.Level    a global field, bound to the attribute Level
 The datasets packet has <Customer id="C-42" Level="gold">.
 
+fragments.pdf: an XFA-only form whose template takes its parts from
+fragment files next to it, as Designer's fragment libraries are:
+  Name          usehref="fragments/lib.xdp#TextBase" (by id)
+  Home          usehref="fragments/lib.xdp#som($template.#subform.Address)"
+                (by SOM): Street and City, which use TextBase in lib.xdp,
+                and Contact from parts/contact.xdp#ContactId (a file in a
+                subdirectory), whose Phone and Email use ../lib.xdp#TextBase
+  Extra         usehref="fragments/missing.xdp#ExtraId", a file that does
+                not exist: Extra keeps only its own field Note
+fragments/lib.xdp is an XDP with a template, fragments/parts/contact.xdp a
+bare template. The datasets packet has values for Name, Street and Phone.
+
 Usage: python3 scripts/make_xfa_fixtures.py [out-dir]
 """
 import os
@@ -1194,6 +1206,85 @@ def hybrid_actions():
     p.write(os.path.join(OUT, "hybrid-actions.pdf"), cat, "Hybrid XFA form with widget actions")
 
 
+FRAGMENTS_TEMPLATE = """<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+<subform name="form1" layout="tb" locale="en_US">
+<pageSet>
+   <pageArea name="Page1" id="Page1">
+      <contentArea x="0.25in" y="0.25in" w="8in" h="10.5in"/>
+      <medium stock="letter" short="8.5in" long="11in"/>
+   </pageArea>
+</pageSet>
+<field name="Name" usehref="fragments/lib.xdp#TextBase"><caption><value><text>Name</text></value></caption></field>
+<subform name="Home" usehref="fragments/lib.xdp#som($template.#subform.Address)"/>
+<subform name="Extra" layout="tb" w="8in" usehref="fragments/missing.xdp#ExtraId">
+   <field name="Note" w="120mm" h="8mm">
+      <ui>
+         <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+      </ui>
+      <caption reserve="25mm"><value><text>Note</text></value></caption>
+   </field>
+</subform>
+</subform>
+</template>"""
+
+FRAGMENTS_DATASETS = """<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/">
+<xfa:data>
+<form1><Name>Ann</Name><Home><Street>1 Main Street</Street><Contact><Phone>555-0100</Phone></Contact></Home></form1>
+</xfa:data>
+</xfa:datasets>"""
+
+FRAGMENT_LIBRARY = """<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+<subform name="Library" layout="tb">
+<proto>
+   <field id="TextBase" w="120mm" h="8mm">
+      <ui>
+         <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+      </ui>
+      <font typeface="Helvetica" size="10pt"/>
+      <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+      <para vAlign="middle"/>
+      <caption reserve="25mm">
+         <para vAlign="middle"/>
+         <value>
+            <text>Text</text>
+         </value>
+      </caption>
+   </field>
+</proto>
+<subform name="Address" layout="tb" w="8in">
+   <field name="Street" usehref="#TextBase"><caption><value><text>Street</text></value></caption></field>
+   <field name="City" usehref="#TextBase"><caption><value><text>City</text></value></caption></field>
+   <subform name="Contact" usehref="parts/contact.xdp#ContactId"/>
+</subform>
+</subform>
+</template>
+</xdp:xdp>
+"""
+
+FRAGMENT_CONTACT = """<?xml version="1.0" encoding="UTF-8"?>
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+<subform name="Parts" layout="tb">
+<subform id="ContactId" layout="tb" w="8in">
+   <field name="Phone" usehref="../lib.xdp#TextBase"><caption><value><text>Phone</text></value></caption></field>
+   <field name="Email" usehref="../lib.xdp#TextBase"><caption><value><text>Email</text></value></caption></field>
+</subform>
+</subform>
+</template>
+"""
+
+
+def fragments():
+    xfa_only_pdf("fragments.pdf", FRAGMENTS_TEMPLATE, "XFA form built from fragment files", FRAGMENTS_DATASETS)
+    for name, text in (("fragments/lib.xdp", FRAGMENT_LIBRARY), ("fragments/parts/contact.xdp", FRAGMENT_CONTACT)):
+        path = os.path.join(OUT, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        print("wrote", path, len(text.encode("utf-8")), "bytes")
+
+
 def events_hybrid():
     p = Pdf()
     cat = p.add()
@@ -1499,3 +1590,4 @@ prototypes()
 layout_flow()
 layout_table()
 layout_draws()
+fragments()

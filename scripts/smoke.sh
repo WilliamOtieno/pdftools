@@ -23,6 +23,7 @@ hybrid_actions=$fx/xfa/hybrid-actions.pdf
 actions=$fx/xfa/actions.pdf
 state=$fx/xfa/state.pdf
 prototypes=$fx/xfa/prototypes.pdf
+fragments=$fx/xfa/fragments.pdf
 invoice=$fx/acroform/invoice.pdf
 formats=$fx/acroform/formats.pdf
 calc_order=$fx/acroform/order.pdf
@@ -195,6 +196,20 @@ expect "fields (XFA prototypes)" "form1[0].Name[0] form1[0].Email[0] form1[0].Ho
 printf '{"form1.Customer.Id": "C-7"}' > "$out/prototypes.json"
 "$bin" fill "$prototypes" "$out/prototypes.json" -o "$out/prototypes.pdf" 2> /dev/null
 expect "fill (data attributes)" '<Customer id="C-7" Level="gold"/>' "$("$bin" xfa export "$out/prototypes.pdf" | grep -o '<Customer [^>]*>')"
+
+# Template fragments in other files: read under the PDF's directory or
+# --fragments DIR; each file that cannot be read is warned about once.
+field_names() { tr -d '\r' | sed -n 's/^FieldName: //p' | tr '\n' ' ' | sed 's/ $//'; }
+fragment_fields="form1[0].Name[0] form1[0].Home[0].Street[0] form1[0].Home[0].City[0] form1[0].Home[0].Contact[0].Phone[0] form1[0].Home[0].Contact[0].Email[0] form1[0].Extra[0].Note[0]"
+expect "fields (XFA fragments)" "$fragment_fields" "$("$bin" fields "$fragments" 2> "$out/fragments.err" | field_names)"
+expect "fields (missing fragment warned once)" "fragments/missing.xdp" "$(tr -d '\r' < "$out/fragments.err" | sed -n "s/.*XFA fragment '\([^']*\)'.*/\1/p" | paste -sd' ' -)"
+mkdir -p "$out/elsewhere"
+cp "$fragments" "$out/elsewhere/form.pdf"
+expect "fields (fragments not found)" "form1[0].Name[0] form1[0].Extra[0].Note[0]" "$("$bin" fields "$out/elsewhere/form.pdf" 2> "$out/fragments.err" | field_names)"
+expect "fields (fragments not found warned)" "fragments/lib.xdp fragments/missing.xdp" "$(tr -d '\r' < "$out/fragments.err" | sed -n "s/.*XFA fragment '\([^']*\)'.*/\1/p" | paste -sd' ' -)"
+expect "fields --fragments DIR" "$fragment_fields" "$("$bin" fields "$out/elsewhere/form.pdf" --fragments "$fx/xfa" 2> /dev/null | field_names)"
+expect "fields - --fragments DIR" "$fragment_fields" "$("$bin" fields - --fragments "$fx/xfa" < "$fragments" 2> /dev/null | field_names)"
+grep -q '"path":"form1.Home.Contact.Phone"' <<< "$("$bin" xfa layout "$out/elsewhere/form.pdf" --fragments "$fx/xfa" 2> /dev/null)" || fail "xfa layout --fragments DIR: no fragment field"
 
 # XFA-only forms are laid out from their template: render and flatten
 # draw the form's pages instead of its "Please wait..." page.
@@ -564,5 +579,19 @@ printf '{"price": "1234.5"}' > "$out/price.json"
 id=$(curl -sf --data-binary "@$out/events_price.pdf" "$url/api/docs?name=price.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
 grep -qF "\"display\":{\"price\":\"\$1,234.50\"}" <<< "$(event '{"event":"Open"}')" || fail "serve events: Open did not format the fields"
 echo "ok   serve form events"
+
+# XFA template fragments of an uploaded document: listed as missing, then
+# uploaded for the session.
+id=$(curl -sf --data-binary "@$fragments" "$url/api/docs?name=fragments.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+grep -q '"missing_fragments":\["fragments/lib.xdp","fragments/missing.xdp"\]' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve fragments: not listed as missing"
+expect "serve fragments: URL refused" 400 "$(status --data-binary "@$fx/xfa/fragments/lib.xdp" "$url/api/docs/$id/fragments?name=http://example.com/lib.xdp")"
+expect "serve fragments: not a template" 422 "$(status --data-binary 'not a template' "$url/api/docs/$id/fragments?name=fragments/lib.xdp")"
+curl -sf --data-binary "@$fx/xfa/fragments/lib.xdp" "$url/api/docs/$id/fragments?name=fragments/lib.xdp" > /dev/null
+resp=$(curl -sf --data-binary "@$fx/xfa/fragments/parts/contact.xdp" "$url/api/docs/$id/fragments?name=parts/contact.xdp")
+grep -q '"missing_fragments":\["fragments/missing.xdp"\]' <<< "$resp" || fail "serve fragments: still listed as missing"
+grep -q '"name":"form1\[0\].Home\[0\].Contact\[0\].Phone\[0\]"' <<< "$(curl -sf "$url/api/docs/$id")" || fail "serve fragments: no fragment field"
+curl -sf "$url/api/docs/$id/pdf" -o "$out/served_fragments.pdf"
+expect "serve fragments: the PDF unchanged" "$(wc -c < "$fragments")" "$(wc -c < "$out/served_fragments.pdf")"
+echo "ok   serve XFA fragments"
 
 echo "all smoke tests passed"

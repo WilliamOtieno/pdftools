@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+<subform name="Parts" layout="tb">
+<subform id="ContactId" layout="tb" w="8in">
+   <field name="Phone" usehref="../lib.xdp#TextBase"><caption><value><text>Phone</text></value></caption></field>
+   <field name="Email" usehref="../lib.xdp#TextBase"><caption><value><text>Email</text></value></caption></field>
+</subform>
+</subform>
+</template>

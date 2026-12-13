@@ -26,6 +26,10 @@
 //!   GET    /api/docs/:id/signatures           signature fields and verification verdicts
 //!   GET    /api/docs/:id/attachments/:i       embedded file bytes
 //!   GET    /api/docs/:id/xfa?xdp=1            the XFA form data as XML (as `pdftools xfa export`)
+//!   POST   /api/docs/:id/fragments?name=      a fragment file of the XFA template (raw body), for
+//!                                             `usehref` references to `name` (the path as the
+//!                                             usehref writes it, as `xfa.missing_fragments` lists
+//!                                             it); the reply is the document info
 //!   POST   /api/blobs?name=                   upload a resource (image/PDF) for later ops
 //!
 //! Errors are `{"error": message, "code": ErrorName, "status": N}`.
@@ -110,6 +114,7 @@ pub fn handle(x: *Exchange) !void {
         if (eql(sub, "render")) return if (x.method == .GET) renderPage(x, sess) else methodNotAllowed(x);
         if (eql(sub, "signatures")) return if (x.method == .GET) signatures(x, sess) else methodNotAllowed(x);
         if (eql(sub, "xfa")) return if (x.method == .GET) exportXfa(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "fragments")) return if (x.method == .POST) putFragment(x, sess) else methodNotAllowed(x);
     }
     if (n == 4 and eql(sub, "attachments")) {
         if (x.method != .GET) return methodNotAllowed(x);
@@ -634,7 +639,7 @@ fn sendPrintPdf(x: *Exchange, sess: *Session) !void {
     sess.mutex.unlock(x.io());
     var out = bytes;
     drawn: {
-        const doc = pdf.Document.open(x.gpa(), bytes, .{ .borrow = true }) catch break :drawn;
+        const doc = sess.openDoc(x.gpa(), bytes) catch break :drawn;
         defer doc.deinit();
         if (!(pdf.xfa.isXfaOnly(doc) catch false)) break :drawn;
         const now = std.Io.Timestamp.now(x.io(), .real).toMilliseconds();
@@ -867,7 +872,7 @@ fn renderPage(x: *Exchange, sess: *Session) !void {
     const ver = std.fmt.bufPrint(&ver_buf, "{d}", .{sess.version}) catch "0";
     sess.mutex.unlock(x.io());
 
-    const doc = pdf.Document.open(gpa, bytes, .{ .borrow = true }) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
+    const doc = sess.openDoc(gpa, bytes) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
     defer doc.deinit();
     // An XFA-only form: its pages laid out from the form, as pdftools
     // render draws them (the placeholder page when that fails).
@@ -932,6 +937,44 @@ fn exportXfa(x: *Exchange, sess: *Session) !void {
     try x.send(.ok, "application/xml", bytes, &.{
         .{ .name = "content-disposition", .value = try contentDisposition(x.arena, "attachment", name) },
     });
+}
+
+/// Keep a fragment file of the XFA template for this document (the
+/// session's, not the PDF's bytes): `name` is the path as a usehref
+/// writes it, as `xfa.missing_fragments` lists it. The reply is the
+/// document info, read with the file.
+fn putFragment(x: *Exchange, sess: *Session) !void {
+    const gpa = x.gpa();
+    const name = std.mem.trim(u8, x.queryParam("name") orelse "", " \t\r\n");
+    if (name.len == 0) return x.sendError(.bad_request, "NoName", "give the fragment's path as the form's usehref writes it: ?name=");
+    _ = pdf.xfaproto.resolvePath(x.arena, "", name) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Refused => x.sendError(.bad_request, "BadName", "the name is not a relative path to a file: URLs and absolute paths are never read"),
+    };
+    if (x.req.head.content_length) |len| if (len > session.max_fragment_bytes) {
+        x.keep_alive = false;
+        return x.sendError(.payload_too_large, "TooLarge", "a fragment file may have at most 8 MiB");
+    };
+    const body = try x.readBody(gpa);
+    if (body.len == 0 or body.len > session.max_fragment_bytes) {
+        gpa.free(body);
+        return if (body.len == 0)
+            x.sendError(.bad_request, "EmptyBody", "send the fragment file as the request body")
+        else
+            x.sendError(.payload_too_large, "TooLarge", "a fragment file may have at most 8 MiB");
+    }
+    if (!try pdf.xfaproto.isFragment(x.arena, body)) {
+        gpa.free(body);
+        return x.sendError(.unprocessable_entity, "NotAFragment", "not an XFA template fragment: an XDP with a template, or a template (without entity declarations)");
+    }
+    const size = body.len;
+    sess.fragments.put(gpa, name, body) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TooMany => x.sendError(.payload_too_large, "TooManyFragments", "a document keeps at most 64 fragment files"),
+        error.TooLarge => x.sendError(.payload_too_large, "TooLarge", "fragment files may have 8 MiB each and 32 MiB in all"),
+    };
+    server.logLine("fragment '{s}' for {s} ({d} bytes)", .{ server.logSafe(x.arena, name), sess.idSlice(), size });
+    return sendInfo(x, sess, .ok, .{});
 }
 
 fn getAttachment(x: *Exchange, sess: *Session, index: usize) !void {
@@ -1225,7 +1268,7 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
             return x.sendError(.conflict, "VersionConflict", msg);
         };
 
-        const doc = pdf.Document.open(gpa, sess.bytes, .{ .borrow = true }) catch |err|
+        const doc = sess.openDoc(gpa, sess.bytes) catch |err|
             return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
         defer doc.deinit();
         var c: ApplyCtx = .{ .x = x, .doc = doc, .sess = sess, .docs = docs, .interactive = interactive, .answers = answers };
@@ -1331,7 +1374,7 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
     // The bytes a change replaces, freed after the document that borrows them.
     var replaced: ?[]u8 = null;
     defer if (replaced) |b| gpa.free(b);
-    const doc = pdf.Document.open(gpa, sess.bytes, .{ .borrow = true }) catch |err|
+    const doc = sess.openDoc(gpa, sess.bytes) catch |err|
         return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
     defer doc.deinit();
     const scripts = try sess.formScripts(gpa);

@@ -7,7 +7,7 @@ const Ctx = common.Ctx;
 const eql = common.eql;
 
 pub const usage =
-    \\usage: pdftools serve [--host 127.0.0.1] [--port 8080] [--open] [file.pdf...]
+    \\usage: pdftools serve [--host 127.0.0.1] [--port 8080] [--open] [--fragments DIR] [file.pdf...]
     \\
     \\Start the web editor and preload the given files. It binds to
     \\localhost by default; every edit is done by pdftools itself, the
@@ -21,6 +21,10 @@ pub const usage =
     \\  --port N, -p N    port (default 8080; 0 picks a free port)
     \\  --open            open the editor in the default browser
     \\  --password PW     password for the preloaded encrypted files
+    \\  --fragments DIR   read the template fragments of XFA forms (usehref="lib.xdp#...")
+    \\                    under DIR; by default a preloaded file reads them under its own
+    \\                    directory, and an uploaded one only from fragment files
+    \\                    uploaded for it (the Form tab lists the missing ones)
     \\  --max-upload MB   request body limit in megabytes (default 200)
     \\  --quiet           do not log requests
     \\  --dev-assets DIR  serve the UI from DIR (src/server/assets) instead of
@@ -49,6 +53,8 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             open_browser = true;
         } else if (eql(flag, "--password")) {
             password = try a.value(ctx, flag);
+        } else if (eql(flag, "--fragments")) {
+            try ctx.setFragments(try a.value(ctx, flag));
         } else if (eql(flag, "--max-upload")) {
             const mb = try a.number(ctx, flag);
             if (!(mb >= 1 and mb <= 1 << 20)) return ctx.fail("serve: --max-upload must be between 1 and 1048576 (MB)", .{});
@@ -68,6 +74,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     opts.allow_hosts = allow_hosts.items;
     var srv: server.Server = .init(ctx.gpa, ctx.io, opts);
     defer srv.deinit();
+    srv.store.fragments_root = ctx.fragments;
 
     for (a.positional.items) |path| {
         const data = std.Io.Dir.cwd().readFileAlloc(ctx.io, path, ctx.gpa, .limited(opts.max_body)) catch |err| {
@@ -79,6 +86,9 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             continue;
         };
         defer srv.store.release(s);
+        // Its XFA form reads fragments under its directory, or --fragments.
+        const place = common.fragmentPlace(ctx.io, ctx.arena, ctx.environ, ctx.fragments, path);
+        try s.fragments.setPlace(ctx.gpa, ctx.io, place.root, place.base orelse "");
         try ctx.stderr.print("loaded {s} (id {s})\n", .{ path, s.idSlice() });
     }
 

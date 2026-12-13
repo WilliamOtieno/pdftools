@@ -17,7 +17,7 @@ const render = pdf.render;
 pub const usage =
     \\usage: pdftools render <in.pdf|-> -o <out.png|out_%d.png|-> [--pages RANGES]
     \\                       [--dpi N | --scale F] [--gray] [--transparent]
-    \\                       [--no-annots] [--no-scripts] [--password PW]
+    \\                       [--no-annots] [--no-scripts] [--fragments DIR] [--password PW]
     \\
     \\Renders pages to PNG images, one file per page. %d in the output name
     \\is replaced by the page number (printf-style widths such as %03d work);
@@ -30,6 +30,8 @@ pub const usage =
     \\  --transparent   keep the page background transparent (RGBA output)
     \\  --no-annots     don't draw annotations (form fields, stamps, comments)
     \\  --no-scripts    an XFA-only form: don't run its scripts before drawing it
+    \\  --fragments DIR an XFA-only form: read its template's fragments in other files
+    \\                  (usehref="lib.xdp#...") under DIR, by default the PDF's directory
     \\
     \\Output is sRGB. Colours the PDF gives ICC profiles for are colour managed:
     \\ICCBased spaces, DefaultGray/RGB/CMYK resources, and device colours of
@@ -94,6 +96,8 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             job.annotations = false;
         } else if (common.eql(f, "--no-scripts")) {
             scripts = false;
+        } else if (common.eql(f, "--fragments")) {
+            try ctx.setFragments(try a.value(ctx, f));
         } else if (common.eql(f, "--password") or common.eql(f, "--pw")) {
             password = try a.value(ctx, f);
         } else return ctx.fail("render: unknown option {s}\n{s}", .{ f, usage });
@@ -378,6 +382,7 @@ pub fn runConvert(ctx: *Ctx, args: []const []const u8, one_arg: []const []const 
             return ctx.fail("convert: '{s}': not a PDF file", .{spec});
         }
         const doc = try ctx.openPdfBytes(bytes, spec, null);
+        ctx.useFragments(doc, path);
         docs.append(ctx.arena, .{ .doc = doc, .pages = &.{} }) catch |err| {
             doc.deinit();
             return err;
