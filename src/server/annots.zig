@@ -1196,6 +1196,12 @@ pub const WidgetInfo = struct {
     border_color: ?[3]f64 = null,
     background_color: ?[3]f64 = null,
     border_width: ?f64 = null,
+    /// A push button's caption (MK /CA).
+    caption: ?[]const u8 = null,
+    /// The events with actions, on the widget or its field (/AA keys: K,
+    /// V, C, F, Fo, Bl, E, X, D, U; A for the widget's /A): the editor
+    /// sends those it has (see the events endpoint).
+    actions: []const []const u8 = &.{},
 };
 
 pub const AnnotInfo = struct {
@@ -1376,7 +1382,31 @@ fn widgetInfo(doc: *Document, alloc: Allocator, d: *Dict) !WidgetInfo {
         w.background_color = try colorOf(doc, mk, "BG");
     }
     if (try doc.getDict(d, "BS")) |bs| w.border_width = try doc.getNumber(bs, "W");
+    if (std.mem.eql(u8, w.kind, "button")) if (try doc.getDict(d, "MK")) |mk| if (try doc.getString(mk, "CA")) |ca| {
+        w.caption = try pdf.forms.decodeText(alloc, ca);
+    };
+    w.actions = try widgetActions(doc, alloc, d);
     return w;
+}
+
+const action_keys = [_][]const u8{ "K", "V", "C", "F", "Fo", "Bl", "E", "X", "D", "U" };
+
+/// The events a widget, or its field, has actions for.
+fn widgetActions(doc: *Document, alloc: Allocator, d: *Dict) ![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    var dicts: [2]?*Dict = .{ d, null };
+    // The field's own dictionary, when the widget is a kid without a name.
+    if (d.get("T") == null) dicts[1] = try doc.getDict(d, "Parent");
+    for (action_keys) |key| for (dicts) |dm| {
+        const x = dm orelse continue;
+        const aa = (try doc.getDict(x, "AA")) orelse continue;
+        if (aa.get(key) != null) {
+            try out.append(alloc, key);
+            break;
+        }
+    };
+    if (d.get("A") != null) try out.append(alloc, "A");
+    return out.toOwnedSlice(alloc);
 }
 
 /// Delete annotation `index` of page `page_index` with its pop-up. A
