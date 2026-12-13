@@ -205,8 +205,10 @@ pub const ColorSpace = struct {
             },
             .lab => {
                 const l: f64 = std.math.clamp(at(c, 0), 0, 100);
-                const a: f64 = std.math.clamp(at(c, 1), cs.lab_range[0], cs.lab_range[1]);
-                const b: f64 = std.math.clamp(at(c, 2), cs.lab_range[2], cs.lab_range[3]);
+                // Not std.math.clamp: it asserts lower <= upper, and the
+                // range comes from the file (labRange orders it on load).
+                const a: f64 = inRange(at(c, 1), cs.lab_range[0], cs.lab_range[1]);
+                const b: f64 = inRange(at(c, 2), cs.lab_range[2], cs.lab_range[3]);
                 return xyzToSrgb(labToXyz(l, a, b, cs.white), cs.white);
             },
             .icc => {
@@ -764,7 +766,7 @@ fn loadDepth(ctx: Ctx, o_in: Object, names: ?*const Dict, res: ?*const Dict, dep
                     if (try numbers(doc, d, "Gamma", 3)) |g| cs.gamma = g[0..3].*;
                     if (try numbers(doc, d, "Matrix", 9)) |m| cs.matrix = m[0..9].*;
                 } else {
-                    if (try numbers(doc, d, "Range", 4)) |r| cs.lab_range = r[0..4].*;
+                    if (try numbers(doc, d, "Range", 4)) |r| cs.lab_range = labRange(r);
                 }
                 return cs;
             }
@@ -948,6 +950,26 @@ fn deviceByName(n: []const u8) ?Family {
     return null;
 }
 
+/// `v` clamped to the range between `r0` and `r1`, in either order.
+fn inRange(v: f64, r0: f64, r1: f64) f64 {
+    return @max(@min(r0, r1), @min(v, @max(r0, r1)));
+}
+
+/// A Lab /Range [amin amax bmin bmax] made safe to clamp to: each pair in
+/// order (a file may give them inverted), and a pair that is not finite or
+/// beyond ±1e6 replaced by the default -100..100.
+fn labRange(r: [4]f64) [4]f64 {
+    var out: [4]f64 = .{ -100, 100, -100, 100 };
+    for (0..2) |i| {
+        const lo = r[2 * i];
+        const hi = r[2 * i + 1];
+        if (!std.math.isFinite(lo) or !std.math.isFinite(hi) or @abs(lo) > 1e6 or @abs(hi) > 1e6) continue;
+        out[2 * i] = @min(lo, hi);
+        out[2 * i + 1] = @max(lo, hi);
+    }
+    return out;
+}
+
 fn numbers(doc: *Document, d: *const Dict, key: []const u8, comptime n: usize) Error!?[n]f64 {
     const arr = (try doc.getArray(d, key)) orelse return null;
     if (arr.items.len < n) return null;
@@ -1012,4 +1034,33 @@ test "ICC image tables stay within a memory budget" {
     cms.table_bytes = Cms.max_table_bytes;
     try testing.expect(try cs.icc.?.table(&cms, a, .perceptual) == null);
     try testing.expectEqual(t, (try cs.icc.?.table(&cms, a, .relative)).?);
+}
+
+test "Lab with an inverted, huge or non-finite /Range" {
+    const gpa = testing.allocator;
+    const doc = try Document.create(gpa);
+    defer doc.deinit();
+    const a = doc.allocator();
+    // Inverted ranges are put in order; a pair that is not usable falls
+    // back to -100..100. std.math.clamp asserted on the inverted range.
+    // 1 followed by 400 zeros reads as infinity.
+    const inf = "1" ++ @as([400]u8, @splat('0'));
+    const cases = [_]struct { src: []const u8, want: [4]f64 }{
+        .{ .src = "[/Lab << /WhitePoint [0.9505 1 1.089] /Range [100 -100 50 -50] >>]", .want = .{ -100, 100, -50, 50 } },
+        .{ .src = "[/Lab << /WhitePoint [0.9505 1 1.089] /Range [-5 5 " ++ inf ++ " 0] >>]", .want = .{ -5, 5, -100, 100 } },
+        .{ .src = "[/Lab << /WhitePoint [0.9505 1 1.089] /Range [0 9999999 3 3] >>]", .want = .{ -100, 100, 3, 3 } },
+    };
+    for (cases) |c| {
+        var p = @import("../parser.zig").Parser.init(a, c.src);
+        const o = try p.parseObject();
+        const cs = try load(doc, a, o, null);
+        try testing.expectEqual(Family.lab, cs.family);
+        try testing.expectEqual(c.want, cs.lab_range);
+        for ([_][3]f32{ .{ 50, 200, -200 }, .{ 50, -200, 200 }, .{ 50, std.math.nan(f32), 0 } }) |v| {
+            for (cs.toRgb(&v)) |x| try testing.expect(std.math.isFinite(x));
+        }
+    }
+    // A space built with an inverted range directly still converts.
+    const inv: ColorSpace = .{ .family = .lab, .n = 3, .lab_range = .{ 100, -100, 100, -100 } };
+    for (inv.toRgb(&.{ 50, 10, 10 })) |x| try testing.expect(std.math.isFinite(x));
 }
