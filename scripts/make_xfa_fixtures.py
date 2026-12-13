@@ -877,6 +877,238 @@ def events_hybrid():
     p.write(os.path.join(OUT, "events-hybrid.pdf"), cat, "Hybrid XFA form with events")
 
 
+# Layout fixtures: XFA-only forms for the layout engine (pdftools render,
+# flatten, xfa layout), compared with PDF.js by scripts/xfa_layout.mjs.
+# PDF.js measures text without the font as one em per character, so
+# everything whose size would come from its text has a fixed size here.
+#
+# layout-flow.pdf: two page areas, "First" (occur max 1, two content
+# areas side by side, a header draw and a rule) and "Rest" (one content
+# area, a footer). Intro is positioned (anchorType topLeft, middleCenter,
+# bottomRight); Grid is lr-tb (five cells, two per line); Mirror is
+# rl-tb; List repeats Entry 20 times, running over both columns of the
+# first page onto a "Rest" page; Notes breaks to a new "Rest" page and
+# has a hidden field (no space) and an invisible one (space, not drawn).
+#
+# layout-table.pdf: what PDF.js 6.5 cannot lay out (it fails on table
+# rows, and on draws whose size comes from their text): a table with
+# columnWidths (one -1), a header row of draws, three Row instances, and
+# a total row whose first cell spans two columns; draws and subforms
+# grown to their text, minH, minW and maxW.
+#
+# layout-draws.pdf: one page of draws (text, rectangle with round corners
+# and a fill, line, arc, PNG image, rich text, a border with two colours)
+# and fields with their data: captions left, top, right and bottom, a
+# multi-line value, check boxes on and off, a radio group, a choice list,
+# a password and a button.
+
+
+def lfield(name, w, h, caption=None, reserve="0.8in", placement="left", x=None, y=None, extra="", ui=None, attrs=""):
+    """A field of a fixed size, its caption given room by its reserve."""
+    pos = (' x="%s" y="%s"' % (x, y)) if x is not None else ""
+    ui = ui or '<textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>'
+    cap = ""
+    if caption is not None:
+        cap = ('<caption placement="%s" reserve="%s"><para vAlign="middle"/><value><text>%s</text></value></caption>'
+               % (placement, reserve, caption))
+    return ('<field name="%s" w="%s" h="%s"%s%s><ui>%s</ui><font typeface="Helvetica" size="9pt"/>'
+            '<margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/>'
+            '<para vAlign="middle"/>%s%s</field>' % (name, w, h, pos, attrs, ui, cap, extra))
+
+
+def ldraw(name, w, h, value, x=None, y=None, extra="", attrs=""):
+    pos = (' x="%s" y="%s"' % (x, y)) if x is not None else ""
+    return '<draw name="%s" w="%s" h="%s"%s%s>%s<value>%s</value></draw>' % (name, w, h, pos, attrs, extra, value)
+
+
+def text(s):
+    return "<text>%s</text>" % s
+
+
+HELV = '<font typeface="Helvetica" size="9pt"/>'
+
+LAYOUT_FLOW_TEMPLATE = (
+    '<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>\n'
+    '<subform name="form1" layout="tb" locale="en_US">\n'
+    '<pageSet>\n'
+    '<pageArea name="First" id="First"><occur max="1"/><medium stock="letter" short="8.5in" long="11in"/>\n'
+    + ldraw("Header", "7.5in", "0.4in", text("Layout fixture: flows, tables and pages"), x="0.5in", y="0.3in",
+            extra='<font typeface="Helvetica" size="14pt" weight="bold"/>') + "\n"
+    + ldraw("Rule", "7.5in", "0in", '<line><edge thickness="1pt"/></line>', x="0.5in", y="0.8in") + "\n"
+    + '<contentArea name="Left" x="0.5in" y="1in" w="3.5in" h="4.5in"/>\n'
+    '<contentArea name="Right" x="4.5in" y="1in" w="3.5in" h="4.5in"/>\n'
+    '</pageArea>\n'
+    '<pageArea name="Rest" id="Rest"><medium stock="letter" short="8.5in" long="11in"/>\n'
+    '<contentArea name="Body" x="0.5in" y="0.5in" w="7.5in" h="9.5in"/>\n'
+    + ldraw("Footer", "7.5in", "0.3in", text("Continued"), x="0.5in", y="10.4in", extra=HELV + '<para hAlign="center"/>') + "\n"
+    + '</pageArea>\n'
+    '</pageSet>\n'
+    # PDF.js sizes a positioned subform by where its children would be
+    # without their anchorType: here that stays within its h.
+    '<subform name="Intro" w="3.5in" h="1.5in"><border><edge thickness="0.5pt"/></border>\n'
+    + lfield("TopLeft", "1.2in", "0.3in", x="0.1in", y="0.1in")
+    + lfield("Centre", "1.2in", "0.3in", x="1.75in", y="0.6in", attrs=' anchorType="middleCenter"')
+    + lfield("BottomRight", "1.2in", "0.3in", x="3.4in", y="1.1in", attrs=' anchorType="bottomRight"')
+    + '</subform>\n'
+    '<subform name="Grid" layout="lr-tb" w="3.5in">'
+    + "".join(lfield("Cell", "1.6in", "0.3in", "Cell %d" % i, reserve="0.5in") for i in range(1, 6))
+    + '</subform>\n'
+    '<subform name="Mirror" layout="rl-tb" w="3.5in">'
+    + "".join(lfield("Cell", "1.1in", "0.3in") for _ in range(3))
+    + '</subform>\n'
+    '<subform name="List" layout="tb">'
+    '<subform name="Entry" layout="lr-tb" w="3.5in"><occur min="1" max="-1" initial="18"/>'
+    + lfield("Item", "2.5in", "0.4in", "Item", reserve="0.5in") + lfield("Qty", "1in", "0.4in", "Qty", reserve="0.4in")
+    + '</subform>'
+    '</subform>\n'
+    '<subform name="Notes" layout="tb"><breakBefore targetType="pageArea" target="Rest" startNew="1"/>\n'
+    + ldraw("Note", "7.5in", "0.5in", text("Notes start a new page."), extra=HELV)
+    + lfield("Hidden", "2in", "0.3in", "Hidden", attrs=' presence="hidden"')
+    + lfield("Invisible", "2in", "0.3in", "Invisible", attrs=' presence="invisible"')
+    + lfield("Last", "2in", "0.3in", "Last")
+    + '</subform>\n'
+    '</subform>\n'
+    '</template>'
+)
+
+
+LAYOUT_TABLE_TEMPLATE = (
+    '<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>\n'
+    '<subform name="form1" layout="tb" locale="en_US">\n'
+    '<pageSet><pageArea name="Page1" id="Page1"><medium stock="letter" short="8.5in" long="11in"/>'
+    '<contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>\n'
+    '<subform name="Table" layout="table" columnWidths="1in 3in -1">\n'
+    '<subform name="Head" layout="row">'
+    + "".join(ldraw("H", "1in", "0.25in", text(t), extra=HELV + '<border><edge/></border>') for t in ("Code", "Description", "Amount"))
+    + '</subform>\n'
+    '<subform name="Row" layout="row"><occur min="1" max="-1" initial="3"/>'
+    + lfield("Code", "1in", "0.3in") + lfield("Description", "1in", "0.3in") + lfield("Amount", "1.25in", "0.3in")
+    + '</subform>\n'
+    '<subform name="Total" layout="row">'
+    + ldraw("Label", "1in", "0.4in", text("Total"), extra=HELV + '<para hAlign="right" vAlign="middle"/>', attrs=' colSpan="2"')
+    + lfield("Sum", "1in", "0.3in")
+    + '</subform>\n'
+    '</subform>\n'
+    '<draw name="Wrapped" w="2in">' + HELV + '<value><text>A draw without a height grows to hold its text, '
+    'which wraps to its width.</text></value></draw>\n'
+    '<draw name="Tall" w="2in" minH="0.5in">' + HELV + '<value><text>Short</text></value></draw>\n'
+    '<subform name="Narrow" layout="tb" minW="3in"><border><edge/></border>' + lfield("A", "1in", "0.3in") + '</subform>\n'
+    '<subform name="Capped" layout="lr-tb" w="4in" maxH="0.5in"><border><edge/></border>'
+    + "".join(lfield("B", "1.5in", "0.3in") for _ in range(4)) + '</subform>\n'
+    '</subform>\n'
+    '</template>'
+)
+
+
+def tiny_png():
+    """A 4 x 4 checker board: red and blue squares, red at the top left."""
+    import struct
+    import zlib
+    rows = b""
+    for y in range(4):
+        rows += b"\x00"
+        for x in range(4):
+            rows += b"\xff\x00\x00" if (x // 2 + y // 2) % 2 == 0 else b"\x00\x00\xff"
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 4, 4, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows, 9)) + chunk(b"IEND", b""))
+
+
+def check(size="4mm", shape="square"):
+    return ('<checkButton size="%s" shape="%s"><border><edge stroke="lowered"/><fill/></border></checkButton>' % (size, shape))
+
+
+def layout_draws_template():
+    import base64
+    png = base64.b64encode(tiny_png()).decode("ascii")
+    radios = "".join(
+        '<field w="1in" h="0.3in"><ui>%s</ui>%s<caption placement="right" reserve="0.7in"><para vAlign="middle"/>'
+        '<value><text>%s</text></value></caption><items><text>%s</text></items></field>' % (check("4mm", "round"), HELV, label, v)
+        for label, v in (("Small", "s"), ("Medium", "m"), ("Large", "l")))
+    return (
+        '<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>\n'
+        '<subform name="form1" locale="en_US">\n'
+        '<pageSet><pageArea name="Page1" id="Page1"><medium stock="letter" short="8.5in" long="11in"/>'
+        '<contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>\n'
+        + ldraw("Title", "7.5in", "0.5in", text("Draws and fields"), x="0in", y="0in",
+                extra='<font typeface="Times New Roman" size="18pt" weight="bold"/><para hAlign="center" vAlign="middle"/>') + "\n"
+        + ldraw("Box", "2in", "1in", '<rectangle><edge thickness="2pt"><color value="0,0,255"/></edge>'
+                '<corner join="round" radius="0.15in"/><fill><color value="255,255,0"/></fill></rectangle>', x="0in", y="0.6in") + "\n"
+        + ldraw("Diagonal", "1in", "1in", '<line slope="/"><edge thickness="2pt"><color value="255,0,0"/></edge></line>',
+                x="2.2in", y="0.6in") + "\n"
+        + ldraw("Circle", "1in", "1in", '<arc circular="1"><edge thickness="2pt"><color value="0,128,0"/></edge>'
+                '<fill><color value="200,255,200"/></fill></arc>', x="3.4in", y="0.6in") + "\n"
+        + ldraw("Logo", "1in", "1in", '<image contentType="image/png">%s</image>' % png, x="4.6in", y="0.6in") + "\n"
+        + ldraw("Rich", "3.5in", "0.8in", '<exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml">'
+                '<p>First <b>bold</b> paragraph.</p><p>Second paragraph.</p></body></exData>', x="0in", y="1.8in",
+                extra='<font typeface="Helvetica" size="10pt"/>') + "\n"
+        + ldraw("Framed", "3.5in", "0.8in", text("Right aligned"), x="3.7in", y="1.8in",
+                extra='<border><edge thickness="1pt"><color value="255,0,0"/></edge><edge thickness="1pt"><color value="0,0,255"/></edge>'
+                '<fill><color value="230,230,230"/></fill></border><margin topInset="2mm" rightInset="2mm"/>'
+                '<para hAlign="right"/><font typeface="Courier" size="10pt" posture="italic"/>') + "\n"
+        + lfield("Name", "3.5in", "0.3in", "Name", x="0in", y="2.8in") + "\n"
+        + lfield("Town", "3.5in", "0.5in", "Town", reserve="0.2in", placement="top", x="3.7in", y="2.8in") + "\n"
+        + lfield("Code", "3.5in", "0.3in", "Code", placement="right", x="0in", y="3.4in") + "\n"
+        + lfield("Notes", "3.5in", "0.9in", "Notes", reserve="0.2in", placement="bottom", x="3.7in", y="3.4in",
+                 ui='<textEdit multiLine="1"><border><edge stroke="lowered"/></border><margin/></textEdit>') + "\n"
+        + lfield("Agree", "2in", "0.3in", "I agree", reserve="1.5in", placement="right", x="0in", y="4in", ui=check(),
+                 extra="<items><integer>1</integer><integer>0</integer></items>") + "\n"
+        + lfield("Refuse", "2in", "0.3in", "I refuse", reserve="1.5in", placement="right", x="0in", y="4.4in", ui=check(),
+                 extra="<items><integer>1</integer><integer>0</integer></items>") + "\n"
+        + '<exclGroup name="Size" layout="lr-tb" x="0in" y="4.8in" w="3.5in">' + radios + "</exclGroup>\n"
+        + lfield("Country", "3.5in", "0.3in", "Country", x="3.7in", y="4.4in", ui='<choiceList><border><edge stroke="lowered"/></border></choiceList>',
+                 extra="<items><text>Kenya</text><text>Tanzania</text><text>Uganda</text></items>") + "\n"
+        + lfield("Secret", "3.5in", "0.3in", "Password", x="3.7in", y="4.8in",
+                 ui='<passwordEdit><border><edge stroke="lowered"/></border></passwordEdit>') + "\n"
+        + '<field name="Go" x="0in" y="5.3in" w="1.2in" h="0.35in"><ui>' + BUTTON_UI + '</ui>' + HELV
+        + '<border hand="right"><edge stroke="raised"/><fill><color value="212,208,200"/></fill></border><bind match="none"/>'
+        '<caption reserve="1.2in" placement="inline"><para hAlign="center" vAlign="middle"/><value><text>Go</text></value></caption></field>\n'
+        '</subform>\n'
+        '</template>'
+    )
+
+
+LAYOUT_DRAWS_DATASETS = (
+    '<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>'
+    '<Name>Ada Lovelace</Name><Town>Nairobi</Town><Code>KE-01</Code>'
+    '<Notes>The notes run over more than one line of this multi-line field.</Notes>'
+    '<Agree>1</Agree><Refuse>0</Refuse><Size>m</Size><Country>Kenya</Country><Secret>hunter2</Secret>'
+    '</form1></xfa:data></xfa:datasets>'
+)
+
+
+def xfa_only(name, title, packets):
+    """An XFA-only PDF: the "Please wait" page and one XDP stream."""
+    p = Pdf()
+    cat = p.add()
+    pages = p.add()
+    page = p.add()
+    helv = p.add("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>")
+    content = "BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL\n" + "".join("%s Tj T*\n" % pstr(line) for line in PLEASE_WAIT) + "ET\n"
+    contents = p.add(p.stream(content))
+    p.set(page, "<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> >> /Contents %d 0 R >>" % (pages, helv, contents))
+    p.set(pages, "<< /Type /Pages /Kids [%d 0 R] /Count 1 >>" % page)
+    xdp = '<?xml version="1.0" encoding="UTF-8"?>\n' + PREAMBLE + "\n" + CONFIG + "\n" + "\n".join(packets) + "\n" + POSTAMBLE + "\n"
+    xfa = p.add(p.stream(xdp))
+    af = p.add("<< /Fields [] /XFA %d 0 R >>" % xfa)
+    p.set(cat, "<< /Type /Catalog /Pages %d 0 R /AcroForm %d 0 R /NeedsRendering true >>" % (pages, af))
+    p.write(os.path.join(OUT, name), cat, title)
+
+
+def layout_flow():
+    xfa_only("layout-flow.pdf", "XFA layout: flows, tables and pages", [LAYOUT_FLOW_TEMPLATE])
+
+
+def layout_table():
+    xfa_only("layout-table.pdf", "XFA layout: tables and growth", [LAYOUT_TABLE_TEMPLATE])
+
+
+def layout_draws():
+    xfa_only("layout-draws.pdf", "XFA layout: draws and fields", [layout_draws_template(), LAYOUT_DRAWS_DATASETS])
+
+
 os.makedirs(OUT, exist_ok=True)
 hybrid()
 dynamic()
@@ -884,3 +1116,6 @@ scripted()
 scripted_hybrid()
 events()
 events_hybrid()
+layout_flow()
+layout_table()
+layout_draws()
