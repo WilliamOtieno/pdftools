@@ -45,6 +45,7 @@ pub const pagecontent = @import("pagecontent.zig");
 pub const cjk = @import("cjk.zig");
 pub const sfnt = @import("sfnt.zig");
 pub const image = @import("image.zig");
+pub const barcode = @import("barcode.zig");
 pub const meta = @import("meta.zig");
 pub const attach = @import("attach.zig");
 pub const render = @import("render/render.zig");
