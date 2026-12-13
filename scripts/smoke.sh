@@ -727,7 +727,7 @@ grep -q '"ask":{"kind":"alert","message":"'"'"'bob'"'"' has no @. Keep it?"' <<<
 resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"interactive":true,"answers":[3]}' "$url/api/docs/$id/ops")
 grep -q "email: 'bob' was rejected by its validate script" <<< "$resp" || fail "serve fill: the answer No was not used"
 # Undo takes the scripts' variables and timers back with the document.
-id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | json_str id)
 event '{"event":"Open"}' > /dev/null
 event '{"event":"MouseUp","field":"count"}' > /dev/null
 curl -sf -H "$json" -d '{"op":"fill","values":{"name":"Ann"}}' "$url/api/docs/$id/ops" > /dev/null
@@ -749,7 +749,7 @@ event '{"event":"MouseUp","field":"count"}' > /dev/null
 grep -q '^FieldValue: clicked 3 time(s)$' <<< "$(event_fields)" || fail "serve undo: the function defined again was not put back"
 # A first event that is not Open: the document's scripts run before it, and
 # the answers are the event's.
-id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+id=$(curl -sf --data-binary "@$acro_events" "$url/api/docs?name=events.pdf" | json_str id)
 resp=$(event '{"event":"MouseUp","field":"hello","answers":["Ada",4]}')
 grep -q '"dialogs":\[{"kind":"alert","message":"This form runs its scripts in the editor.","title":"Welcome"' <<< "$resp" || fail "serve events: no welcome alert before the first event"
 grep -q '^FieldValue: Ada$' <<< "$(event_fields)" || fail "serve events: the answers of a first event were not used"
@@ -778,6 +778,7 @@ fi
 # The memory of all documents' scripts (--script-memory, MB): past it, the
 # scripts of the document used least recently are unloaded, and loaded
 # again with their variables when it needs them; its reply says so.
+: > "$out/serve2.log"
 "$bin" serve --port 0 --quiet --script-memory 1 > "$out/serve2.log" 2>&1 &
 server2=$!
 trap 'kill $server $server2 2>/dev/null || true' EXIT
@@ -788,7 +789,7 @@ for _ in $(seq 1 100); do
 	sleep 0.1
 done
 [ -n "$url2" ] || fail "serve --script-memory: did not start"
-up2() { curl -sf --data-binary "@$acro_events" "$url2/api/docs?name=$1" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'; }
+up2() { curl -sf --data-binary "@$acro_events" "$url2/api/docs?name=$1" | json_str id; }
 event2() { curl -sf -H "$json" -d "$2" "$url2/api/docs/$1/events"; }
 a=$(up2 a.pdf)
 b=$(up2 b.pdf)
