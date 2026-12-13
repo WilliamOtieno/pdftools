@@ -703,6 +703,32 @@ expect "serve images (not an image)" 422 "$(status --data-binary "@$book" "$url/
 curl -sf "$url/api/docs/$id/render?page=0&dpi=72" -o "$out/served-fills.png"
 "$bin" render "$fills" -o "$out/fills.png"
 expect "serve images drawn" "$(cksum < "$out/fills.png")" "$(cksum < "$out/served-fills.png")"
+# The copy for PDF.js's XFA layer (the editor's live view) has the images
+# put in, those of image fields' data too, once they can be read: PDF.js
+# fetches nothing, and draws image fields' images only when embedded.
+views=$fx/xfa/view-images.pdf
+id=$(curl -sf --data-binary "@$views" "$url/api/docs?name=views.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+info=$(curl -sf "$url/api/docs/$id")
+grep -q '"missing_images":\["layout-fills-image.png"\]' <<< "$info" || fail "serve images: data images not listed as missing"
+grep -q '"view_images":true' <<< "$info" || fail "serve images: no view copy asked for"
+curl -sf "$url/api/docs/$id/pdf?xfa_view=1" -o "$out/view_images0.pdf"
+curl -sf --data-binary "@$fx/xfa/layout-fills-image.png" "$url/api/docs/$id/images?name=layout-fills-image.png" > /dev/null
+curl -sf "$url/api/docs/$id/pdf?xfa_view=1" -o "$out/view_images.pdf"
+expect "serve images: view copy names no files" 0 "$("$bin" xfa export "$out/view_images.pdf" --xdp | grep -c 'href=' || true)"
+curl -sf "$url/api/docs/$id/pdf" -o "$out/served_views.pdf"
+expect "serve images: the PDF unchanged" "$(cksum < "$views")" "$(cksum < "$out/served_views.pdf")"
+if command -v node > /dev/null; then
+	drawn=$(node scripts/xfahtml.mjs "$out/view_images.pdf" 2> /dev/null | tr -d '\r') && status_drawn=0 || status_drawn=$?
+	if [ "$status_drawn" = 2 ]; then
+		echo "skip serve images: drawn by PDF.js (${drawn#skip })"
+	else
+		expect "serve images: drawn by PDF.js" "Logo Photo Shot Inline Default" "$(sed -n 's/^image //p' <<< "$drawn" | paste -sd' ' -)"
+		drawn=$(node scripts/xfahtml.mjs "$out/view_images0.pdf" 2> /dev/null | tr -d '\r') || fail "serve images: PDF.js fails on the copy without the file"
+		expect "serve images: drawn by PDF.js without the file" "Inline Default" "$(sed -n 's/^image //p' <<< "$drawn" | paste -sd' ' -)"
+	fi
+else
+	echo "skip serve images: drawn by PDF.js (node is not installed)"
+fi
 echo "ok   serve XFA images"
 
 # The Form panel's fields follow presence and access as the scripts left them.

@@ -1990,6 +1990,33 @@ def layout_fills():
     print("wrote", os.path.join(OUT, "layout-fills-image.png"))
 
 
+# view-images.pdf: images named by href in a form PDF.js can lay out, for
+# the editor's live view (the copy /api/docs/:id/pdf?xfa_view=1 serves
+# PDF.js has them put in): a draw whose image is the file
+# layout-fills-image.png, image fields bound to data that names it (by
+# href, and as content), one whose data holds a PNG, and one with a PNG
+# as its default value.
+def view_images():
+    import base64
+    png = base64.b64encode(tiny_png()).decode("ascii")
+
+    def ifield(name, x, value=""):
+        return ('<field name="%s" x="%s" y="0.5in" w="1in" h="1in"><ui><imageEdit/></ui>%s%s</field>'
+                % (name, x, value, BOX))
+    t = ('<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">\n'
+         '<subform name="form1" locale="en_US">\n'
+         '<pageSet><pageArea name="Page1" id="Page1"><medium stock="letter" short="8.5in" long="11in"/>'
+         '<contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>\n'
+         + ldraw("Logo", "1in", "1in", '<image contentType="image/png" href="layout-fills-image.png"/>', x="0in", y="0in", extra=BOX)
+         + ifield("Photo", "1.2in") + ifield("Shot", "2.4in") + ifield("Inline", "3.6in")
+         + ifield("Default", "4.8in", '<value><image contentType="image/png">%s</image></value>' % png)
+         + '\n</subform>\n</template>')
+    d = ('<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1>'
+         '<Photo xfa:contentType="image/png" href="layout-fills-image.png"/><Shot>layout-fills-image.png</Shot>'
+         '<Inline xfa:contentType="image/png">%s</Inline></form1></xfa:data></xfa:datasets>' % png)
+    xfa_only("view-images.pdf", "XFA images named by href", [t, d])
+
+
 # Pagination and placement fixtures (XFA 3.3 chapters 8 and 9). Sizes are
 # fixed, and multi-line text is set in lines of its own, so that where
 # things go can be worked out by hand.
@@ -2310,6 +2337,7 @@ layout_draws()
 layout_text()
 layout_barcodes()
 layout_fills()
+view_images()
 fragments()
 layout_overflow()
 layout_leaders()

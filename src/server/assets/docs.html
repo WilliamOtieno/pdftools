@@ -563,9 +563,14 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           the editor, a file <code>pdftools serve</code> opened from the command line reads them from its
           folder. For an uploaded document, the Form tab lists the images it cannot read, the template's and
           the data's (<code>xfa.missing_images</code> in the document info), each with an Upload button
-          (<code>POST /api/docs/:id/images?name=</code>); they are kept for the session and drawn when its
-          pages are printed or rendered. The PDF is not changed, and PDF.js, which draws the form in the
-          editor, shows only images the PDF holds.</p>
+          (<code>POST /api/docs/:id/images?name=</code>), in the same list as missing fragment files; they are
+          kept for the session and drawn when its pages are printed or rendered. The PDF is not changed.
+          PDF.js, which draws the form in the editor, reads nothing but the PDF and draws an image field's
+          image only when the field embeds it, so the drawn form of a template with images named by
+          <code>href</code> or with image fields comes from a copy made for viewing (<code>GET
+          /api/docs/:id/pdf?xfa_view=1</code>, with <code>xfa.view_images</code> in the document info): the
+          images read as above, uploads included, are put in as base64, image fields embed their images, and
+          data an image could not be read for is left out, as PDF.js cannot lay out the form with it.</p>
         <p id="xfa-limits">At most 1,000 pages are laid out; the rest is left out with a warning.</p>
         <p id="xfa-scripts">Filling then runs the form's scripts, as an XFA viewer does when the form opens and
           a user types the values in, in FormCalc or JavaScript:</p>
@@ -1169,7 +1174,7 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>POST /api/docs?name=&amp;password=</code></td><td>open a PDF sent as the raw request body; replies 201 with the document info (401 for a wrong password; encrypted files are stored decrypted)</td></tr>
             <tr><td><code>GET /api/docs/:id</code></td><td>document info: pages, metadata, outline, attachments, form fields, annotations, and <code>signatures: {fields, signed, timestamps}</code> (signature fields, signed ones and document time stamps among them)</td></tr>
             <tr><td><code>DELETE /api/docs/:id</code></td><td>close the document; an XFA form's <code>docClose</code> scripts run first, and <code>{ok, notes}</code> gives what they reported</td></tr>
-            <tr><td><code>GET /api/docs/:id/pdf</code></td><td>the current PDF bytes, inline (header <code>x-pdf-version</code>); with <code>print=1</code>, the PDF to print: an XFA-only form's pages drawn from the form, as <code>pdftools render</code> draws them; with <code>xfa_view=1</code>, a copy for PDF.js's XFA layer whose template has what its fragment files hold put in (the info's <code>xfa.fragments_read</code> counts the files read)</td></tr>
+            <tr><td><code>GET /api/docs/:id/pdf</code></td><td>the current PDF bytes, inline (header <code>x-pdf-version</code>); with <code>print=1</code>, the PDF to print: an XFA-only form's pages drawn from the form, as <code>pdftools render</code> draws them; with <code>xfa_view=1</code>, a copy for PDF.js's XFA layer whose template has what its fragment files hold put in (the info's <code>xfa.fragments_read</code> counts the files read), and the images the form names by <code>href</code> (in its template and its image fields' data) as base64 (the info's <code>xfa.view_images</code> says it has some)</td></tr>
             <tr><td><code>GET /api/docs/:id/xfa?xdp=1</code></td><td>an XFA form's data (the <code>datasets</code> packet), or with <code>xdp=1</code> the whole form, as <code>pdftools xfa export</code> writes them</td></tr>
             <tr><td><code>POST /api/docs/:id/fragments?name=</code></td><td>a template fragment file of the XFA form, sent as the raw request body, for the <code>usehref</code> references that write <code>name</code> (as <code>xfa.missing_fragments</code> lists it; it also answers for that path from the document's directory). It is kept for the session, in place of one of the same name, and the PDF bytes do not change; replies with the document info. 400 <code>BadName</code> for URLs and absolute paths, 422 <code>NotAFragment</code> for a file that is not an XDP with a template or a template, 413 past 8 MiB a file, 32 MiB or 64 files in all (see <a href="#xfa-prototypes">prototypes</a>)</td></tr>
             <tr><td><code>GET /api/docs/:id/download?object_streams=1&amp;uncompress=1&amp;name=</code></td><td>the PDF as an attachment</td></tr>

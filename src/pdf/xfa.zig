@@ -185,6 +185,241 @@ pub fn inlineFragments(doc: *Document, gpa: Allocator) Error!bool {
     return true;
 }
 
+/// Reads the image an href names, for inlineImages (null: nothing).
+pub const ImageReader = struct {
+    ctx: *anyopaque,
+    readFn: *const fn (ctx: *anyopaque, a: Allocator, href: []const u8) Error!?[]const u8,
+};
+
+/// Most base64 text inlineImages puts in, in all.
+pub const max_inlined_images: usize = 64 << 20;
+
+/// Put the images the form names by href into a copy of the document
+/// meant for viewing, as the base64 content of their elements, for
+/// viewers that read nothing but the PDF, such as PDF.js's XFA layer:
+/// those of the template (draws, fields' default values, prototypes),
+/// whose href is then dropped and contentType set, and those of image
+/// fields bound to data (dataImageHref: the data element's href, or
+/// content that names a file; data held as raw bytes is put in as
+/// base64 too). Image fields get imageEdit data="embed", without which
+/// PDF.js draws no image in them. Hrefs `reader` cannot read, and files
+/// that are not PNG, JPEG, GIF, BMP or TIFF images, stay as they are;
+/// content PDF.js cannot decode as base64 (where an image was not read)
+/// is left out, as PDF.js fails on the whole form for it. false when
+/// nothing changed.
+pub fn inlineImages(doc: *Document, gpa: Allocator, reader: ImageReader) Error!bool {
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const da = doc.allocator();
+    var budget: usize = max_inlined_images;
+    var changed = false;
+    // The template.
+    const src = (try source(doc)) orelse return false;
+    const s, const t = switch (src) {
+        .single => |s| blk: {
+            const d = xml.parse(a, try doc.decodeStream(s)) catch |err| return mapXml(err);
+            const root = d.root() orelse return false;
+            break :blk .{ s, .{ d, root.child("template") orelse return false } };
+        },
+        .packets => |arr| blk: {
+            const s = (try packetStream(doc, arr, "template")) orelse return false;
+            const d = xml.parse(a, try doc.decodeStream(s)) catch |err| return mapXml(err);
+            const root = d.root() orelse return false;
+            if (!root.is(null, "template")) return false;
+            break :blk .{ s, .{ d, root } };
+        },
+    };
+    if (try inlineTemplateImages(a, t[1], reader, &budget)) {
+        try s.setDecoded(da, try da.dupe(u8, try t[0].toBytes(a)));
+        changed = true;
+    }
+    // Image fields bound to data, as the form merges them.
+    const f = (try Form.load(doc, a)) orelse return changed;
+    if (f.template == null) return changed;
+    f.dom = true;
+    try f.bind();
+    const root = f.root_node orelse return changed;
+    var stack: std.ArrayList(*xfascript.FNode) = .empty;
+    try stack.append(a, root);
+    var data_changed = false;
+    var visited: usize = 0;
+    while (stack.pop()) |n| {
+        visited += 1;
+        if (visited > 1_000_000) break;
+        for (n.children.items) |c| try stack.append(a, c);
+        if (n.t.ui != .image) continue;
+        const inst = n.inst orelse continue;
+        const el = (inst.data orelse continue).el orelse continue;
+        if (try dataImageHref(a, el)) |href| {
+            if (try inlineImage(a, el, href, reader, &budget, .data)) {
+                data_changed = true;
+                continue;
+            }
+        } else if (rawEncoding(el)) {
+            if (try putImage(a, el, try el.textContent(a), &budget, .data)) {
+                data_changed = true;
+                continue;
+            }
+        }
+        if (!atobDecodes(try el.textContent(a))) {
+            try el.setText(a, "");
+            data_changed = true;
+        }
+    }
+    if (data_changed) {
+        try f.writeData();
+        changed = true;
+    }
+    return changed;
+}
+
+/// What an image field's data element names its image by (XFA 3.3,
+/// "Images" in the data): its href (`href=""`: none), else content that
+/// cannot be base64, such as "logo.png" or "file:pic.jpg". Null when it
+/// holds the image itself, or nothing.
+pub fn dataImageHref(a: Allocator, el: *const xml.Node) Allocator.Error!?[]const u8 {
+    if (el.attr("href")) |h| {
+        const t = std.mem.trim(u8, h, " \t\r\n");
+        if (t.len > 0) return t;
+    }
+    const enc = el.attrLocal("transferEncoding") orelse "base64";
+    if (std.mem.eql(u8, enc, "none") or std.mem.eql(u8, enc, "cdata")) return null;
+    const t = std.mem.trim(u8, try el.textContent(a), " \t\r\n");
+    if (t.len == 0 or t.len > 4096) return null;
+    for (t) |c| switch (c) {
+        'A'...'Z', 'a'...'z', '0'...'9', '+', '/', '=', ' ', '\t', '\r', '\n' => {},
+        else => return t,
+    };
+    return null;
+}
+
+/// inlineImages for the template element `t`.
+fn inlineTemplateImages(a: Allocator, t: *xml.Node, reader: ImageReader, budget: *usize) Error!bool {
+    var changed = false;
+    var stack: std.ArrayList(*xml.Node) = .empty;
+    try stack.append(a, t);
+    var visited: usize = 0;
+    while (stack.pop()) |n| {
+        visited += 1;
+        if (visited > 1_000_000) break;
+        var i = n.children.items.len;
+        while (i > 0) {
+            i -= 1;
+            if (n.children.items[i].isElement()) try stack.append(a, n.children.items[i]);
+        }
+        if (n.is(null, "imageEdit") and !std.mem.eql(u8, n.attr("data") orelse "", "embed")) {
+            try n.setAttr(a, "data", "embed");
+            changed = true;
+        } else if (n.is(null, "image")) {
+            const href = std.mem.trim(u8, n.attr("href") orelse "", " \t\r\n");
+            if (href.len > 0 and try inlineImage(a, n, href, reader, budget, .template)) {
+                changed = true;
+            } else if (std.mem.eql(u8, n.attr("transferEncoding") orelse "base64", "base64") and !atobDecodes(try n.textContent(a))) {
+                try n.setText(a, "");
+                changed = true;
+            }
+        }
+    }
+    return changed;
+}
+
+/// Put the image `href` names into element `el` (a template image, or an
+/// image field's data element) as base64.
+fn inlineImage(a: Allocator, el: *xml.Node, href: []const u8, reader: ImageReader, budget: *usize, in: Held) Error!bool {
+    const bytes = (try reader.readFn(reader.ctx, a, href)) orelse return false;
+    return putImage(a, el, bytes, budget, in);
+}
+
+const Held = enum { template, data };
+
+/// Put `bytes`, an image file, into element `el` as base64, without its
+/// href and its encoding; false when it is not an image or past the
+/// budget.
+fn putImage(a: Allocator, el: *xml.Node, bytes: []const u8, budget: *usize, in: Held) Error!bool {
+    const kind = imageType(bytes) orelse return false;
+    const enc = std.base64.standard.Encoder;
+    const size = enc.calcSize(bytes.len);
+    if (size > budget.*) return false;
+    budget.* -= size;
+    const text = try a.alloc(u8, size);
+    _ = enc.encode(text, bytes);
+    var i: usize = 0;
+    while (i < el.attrs.items.len) {
+        const name = el.attrs.items[i].name;
+        const local = if (std.mem.indexOfScalar(u8, name, ':')) |c| name[c + 1 ..] else name;
+        // The href, and an encoding other than base64.
+        if (std.mem.eql(u8, name, "href") or std.mem.eql(u8, local, "transferEncoding")) {
+            _ = el.attrs.orderedRemove(i);
+        } else i += 1;
+    }
+    el.raw = null;
+    if (in == .template and el.attr("contentType") == null) try el.setAttr(a, "contentType", kind);
+    try el.setText(a, text);
+    return true;
+}
+
+/// A data element holding its image as raw bytes (xfa:transferEncoding
+/// none or cdata).
+fn rawEncoding(el: *const xml.Node) bool {
+    const enc = el.attrLocal("transferEncoding") orelse return false;
+    return std.mem.eql(u8, enc, "none") or std.mem.eql(u8, enc, "cdata");
+}
+
+/// Whether a browser's atob takes `text` (forgiving base64: ASCII white
+/// space ignored, padding optional, a length of 4n + 1 refused).
+fn atobDecodes(text: []const u8) bool {
+    var n: usize = 0;
+    var pad: usize = 0;
+    for (text) |c| switch (c) {
+        ' ', '\t', '\n', '\r', 0x0c => {},
+        '=' => pad += 1,
+        'A'...'Z', 'a'...'z', '0'...'9', '+', '/' => {
+            if (pad > 0) return false;
+            n += 1;
+        },
+        else => return false,
+    };
+    if (pad > 2 or (pad > 0 and (n + pad) % 4 != 0)) return false;
+    return n % 4 != 1;
+}
+
+/// The content type of an image file PDF.js's XFA layer draws (by its
+/// signature); null for others.
+fn imageType(b: []const u8) ?[]const u8 {
+    const sigs = [_]struct { []const u8, []const u8 }{
+        .{ "\x89PNG\r\n\x1a\n", "image/png" }, .{ "\xff\xd8\xff", "image/jpeg" },
+        .{ "GIF87a", "image/gif" },             .{ "GIF89a", "image/gif" },
+        .{ "BM", "image/bmp" },                 .{ "II*\x00", "image/tiff" },
+        .{ "MM\x00*", "image/tiff" },
+    };
+    for (sigs) |sg| if (std.mem.startsWith(u8, b, sg[0])) return sg[1];
+    return null;
+}
+
+/// Whether the copy for viewing has images to put in or image fields to
+/// embed (inlineImages): the template has an image named by href or an
+/// image field.
+fn viewImages(template: *const xml.Node) bool {
+    var stack: [256]*const xml.Node = undefined;
+    var len: usize = 1;
+    stack[0] = template;
+    var visited: usize = 0;
+    while (len > 0) {
+        len -= 1;
+        const n = stack[len];
+        visited += 1;
+        if (visited > 1_000_000) return false;
+        if (n.is(null, "imageEdit")) return true;
+        if (n.is(null, "image") and std.mem.trim(u8, n.attr("href") orelse "", " \t\r\n").len > 0) return true;
+        for (n.children.items) |c| if (c.isElement() and len < stack.len) {
+            stack[len] = c;
+            len += 1;
+        };
+    }
+    return false;
+}
+
 /// Take `use` and `usehref` out of a template whose prototypes have been
 /// applied (bounded by xml.max_depth).
 fn dropUses(n: *xml.Node, depth: usize) Error!void {
@@ -2198,6 +2433,19 @@ pub const Form = struct {
         while (list.made < list.nodes.items.len and list.nodes.items[list.made].el != null) list.made += 1;
     }
 
+    /// Write the data back as it is (bound and changed elements only, not
+    /// instances or order as `save` does): for a copy meant for viewing.
+    fn writeData(f: *Form) Error!void {
+        const da = f.doc.allocator();
+        switch (f.src) {
+            .single => |s| try s.setDecoded(da, try da.dupe(u8, try f.xdp.?.toBytes(f.a))),
+            .packets => {
+                const s = f.ds_stream orelse return;
+                try s.setDecoded(da, try da.dupe(u8, try f.ds_doc.?.toBytes(f.a)));
+            },
+        }
+    }
+
     /// Write the datasets packet back into the document.
     fn save(f: *Form) Error!void {
         if (!f.changed) return;
@@ -2831,6 +3079,9 @@ pub const FormInfo = struct {
     /// xfapages.missingImages lists them (set by the editor, which knows
     /// where they are looked for; empty here).
     missing_images: []const []const u8 = &.{},
+    /// The template has images named by href or image fields: a copy for
+    /// PDF.js's XFA layer has them put in (inlineImages).
+    view_images: bool = false,
     /// The events of the form as a whole it has scripts for, of those a
     /// viewer runs around printing, signing and closing (FormEvent).
     form_events: []const []const u8 = &.{},
@@ -2923,6 +3174,7 @@ pub fn formInfo(doc: *Document, a: Allocator) Error!?FormInfo {
         .form_events = if (f.template) |t| try xfascript.formEventNames(a, t) else &.{},
         .missing_fragments = f.missing_fragments,
         .fragments_read = f.fragments_read,
+        .view_images = if (f.template) |t| (if (t.el) |el| viewImages(el.parent orelse el) else false) else false,
     };
 }
 

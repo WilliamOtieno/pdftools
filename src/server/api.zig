@@ -13,7 +13,9 @@
 //!   GET    /api/docs/:id/pdf                  current PDF bytes (for PDF.js); ?print=1: to
 //!                                             print (an XFA-only form's pages drawn);
 //!                                             ?xfa_view=1: for PDF.js's XFA layer, the
-//!                                             template with its fragment files put in
+//!                                             template with its fragment files put in,
+//!                                             and the images it names by href (files,
+//!                                             uploads, data: URIs) as base64
 //!   GET    /api/docs/:id/download?object_streams=1&name=
 //!   POST   /api/docs/:id/download             JSON {object_streams, name, encrypt:{...}}
 //!   POST   /api/docs/:id/ops                  JSON op, or {"ops":[...], "version":N}; the
@@ -694,8 +696,11 @@ fn sendPdf(x: *Exchange, sess: *Session, attachment: bool) !void {
 }
 
 /// The PDF for PDF.js's XFA layer: the template packet with what it
-/// takes from fragment files put in (pdf.xfa.inlineFragments), else the
-/// document as it is. Only for viewing: the document is not changed.
+/// takes from fragment files put in (pdf.xfa.inlineFragments), and the
+/// images the form names by href put in as base64, read as its pages are
+/// drawn (uploads, the opened file's folder, data: URIs, the PDF's named
+/// images: pdf.xfapages.inlineImages); else the document as it is. Only
+/// for viewing: the document is not changed.
 fn sendViewPdf(x: *Exchange, sess: *Session) !void {
     var ver_buf: [16]u8 = undefined;
     sess.mutex.lockUncancelable(x.io());
@@ -710,7 +715,13 @@ fn sendViewPdf(x: *Exchange, sess: *Session) !void {
     inlined: {
         const doc = sess.openDoc(x.gpa(), bytes) catch break :inlined;
         defer doc.deinit();
-        if (!(pdf.xfa.inlineFragments(doc, x.gpa()) catch false)) break :inlined;
+        const fragments = pdf.xfa.inlineFragments(doc, x.gpa()) catch false;
+        var src: images.Source = .{ .im = &sess.images, .io = x.io() };
+        const iface = src.iface();
+        const base = sess.images.openBase(x.io());
+        defer if (base) |d| d.close(x.io());
+        const pictures = pdf.xfapages.inlineImages(doc, x.gpa(), .{ .io = x.io(), .base_dir = base, .images = &iface }) catch false;
+        if (!fragments and !pictures) break :inlined;
         const saved = pdf.writer.saveToBytes(doc, x.gpa(), .{}) catch break :inlined;
         defer x.gpa().free(saved);
         out = try x.arena.dupe(u8, saved);

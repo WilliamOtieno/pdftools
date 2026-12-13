@@ -1,0 +1,82 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 7 0 R /NeedsRendering true >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<<  /Length 241 >>
+stream
+BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL
+(Please wait...) Tj T*
+() Tj T*
+(If this message is not eventually replaced by the proper contents of the document, your PDF) Tj T*
+(viewer may not be able to display this type of document.) Tj T*
+ET
+
+endstream
+endobj
+6 0 obj
+<<  /Length 2202 >>
+stream
+<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/" timeStamp="2024-05-02T09:30:00Z" uuid="6c1f8a6e-3f0b-4a7d-9c42-1d2f3e4a5b6c">
+<config xmlns="http://www.xfa.org/schema/xci/3.1/">
+<agent name="designer">
+   <destination>pdf</destination>
+   <pdf>
+      <fontInfo/>
+   </pdf>
+</agent>
+<present>
+   <pdf>
+      <version>1.7</version>
+      <adobeExtensionLevel>8</adobeExtensionLevel>
+   </pdf>
+   <common/>
+   <xdp>
+      <packets>*</packets>
+   </xdp>
+</present>
+</config>
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+<subform name="form1" locale="en_US">
+<pageSet><pageArea name="Page1" id="Page1"><medium stock="letter" short="8.5in" long="11in"/><contentArea x="0.5in" y="0.5in" w="7.5in" h="10in"/></pageArea></pageSet>
+<draw name="Logo" w="1in" h="1in" x="0in" y="0in"><border><edge thickness="0.5pt"><color value="160,160,160"/></edge></border><value><image contentType="image/png" href="layout-fills-image.png"/></value></draw><field name="Photo" x="1.2in" y="0.5in" w="1in" h="1in"><ui><imageEdit/></ui><border><edge thickness="0.5pt"><color value="160,160,160"/></edge></border></field><field name="Shot" x="2.4in" y="0.5in" w="1in" h="1in"><ui><imageEdit/></ui><border><edge thickness="0.5pt"><color value="160,160,160"/></edge></border></field><field name="Inline" x="3.6in" y="0.5in" w="1in" h="1in"><ui><imageEdit/></ui><border><edge thickness="0.5pt"><color value="160,160,160"/></edge></border></field><field name="Default" x="4.8in" y="0.5in" w="1in" h="1in"><ui><imageEdit/></ui><value><image contentType="image/png">iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAGElEQVR42mP4z8AARGDiPwMKB0LBhJA4AJ6jD/EhJkfGAAAAAElFTkSuQmCC</image></value><border><edge thickness="0.5pt"><color value="160,160,160"/></edge></border></field>
+</subform>
+</template>
+<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data><form1><Photo xfa:contentType="image/png" href="layout-fills-image.png"/><Shot>layout-fills-image.png</Shot><Inline xfa:contentType="image/png">iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAGElEQVR42mP4z8AARGDiPwMKB0LBhJA4AJ6jD/EhJkfGAAAAAElFTkSuQmCC</Inline></form1></xfa:data></xfa:datasets>
+</xdp:xdp>
+
+endstream
+endobj
+7 0 obj
+<< /Fields [] /XFA 6 0 R >>
+endobj
+8 0 obj
+<< /Title (XFA images named by href) /Producer (pdftools make_xfa_fixtures.py) >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000015 00000 n 
+0000000101 00000 n 
+0000000158 00000 n 
+0000000284 00000 n 
+0000000381 00000 n 
+0000000674 00000 n 
+0000002929 00000 n 
+0000002972 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R /Info 8 0 R >>
+startxref
+3069
+%%EOF

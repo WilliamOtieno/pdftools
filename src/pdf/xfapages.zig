@@ -1206,36 +1206,8 @@ const Painter = struct {
 
     /// The image an href names: one the PDF holds by that name, a data:
     /// URI, or a file next to the PDF. Nothing from the network.
-    fn hrefBytes(P: *Painter, href0: []const u8) Error!?[]const u8 {
-        const href = std.mem.trim(u8, href0, " \t\r\n");
-        if (href.len == 0 or href.len > max_image_text) return null;
-        if (try P.pdfImage(href)) |b| return b;
-        if (std.ascii.startsWithIgnoreCase(href, "data:")) return dataUri(P.a, href[5..]);
-        return P.fileImage(href);
-    }
-
-    /// An image of the /XFAImages name tree (streams of image files).
-    fn pdfImage(P: *Painter, href: []const u8) Error!?[]const u8 {
-        const doc = P.res.doc;
-        const st = (try namedImage(doc, href)) orelse return null;
-        return doc.decodeStream(st) catch |e| switch (e) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => null,
-        };
-    }
-
-    /// A file named by a relative path (no absolute paths, no "..", no
-    /// URL schemes): one given for the form, else under the PDF's
-    /// directory by its real path.
-    fn fileImage(P: *Painter, href: []const u8) Error!?[]const u8 {
-        const path = (try localImagePath(P.a, href)) orelse return null;
-        if (P.res.opts.images) |im| if (try im.readFn(im.ctx, P.a, path)) |b| return b;
-        const dir = P.res.opts.base_dir orelse return null;
-        const io = P.res.opts.io orelse return null;
-        return xfaproto.readUnder(io, dir, path, P.a, max_image_text) catch |e| switch (e) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => null,
-        };
+    fn hrefBytes(P: *Painter, href: []const u8) Error!?[]const u8 {
+        return imageBytes(P.res.doc, P.a, P.res.opts, href);
     }
 
     // Barcodes
@@ -1587,6 +1559,45 @@ fn namedImage(doc: *Document, href: []const u8) Error!?*object.Stream {
         .stream => |st| st,
         else => null,
     };
+}
+
+/// The bytes of the image an href names: one the PDF holds by that name
+/// (/XFAImages), a data: URI, or a file named by a relative path (no
+/// URLs, no absolute paths, nothing that leaves the directory): one
+/// given for the form (opts.images), else under opts.base_dir by its
+/// real path. Nothing from the network; null when none of these has it.
+pub fn imageBytes(doc: *Document, a: Allocator, opts: Options, href0: []const u8) xfa.Error!?[]const u8 {
+    const href = std.mem.trim(u8, href0, " \t\r\n");
+    if (href.len == 0 or href.len > max_image_text) return null;
+    if (try namedImage(doc, href)) |st| {
+        if (doc.decodeStream(st)) |b| return b else |e| if (e == error.OutOfMemory) return error.OutOfMemory;
+    }
+    if (std.ascii.startsWithIgnoreCase(href, "data:")) return dataUri(a, href[5..]);
+    const path = (try localImagePath(a, href)) orelse return null;
+    if (opts.images) |im| if (try im.readFn(im.ctx, a, path)) |b| return b;
+    const dir = opts.base_dir orelse return null;
+    const io = opts.io orelse return null;
+    return xfaproto.readUnder(io, dir, path, a, max_image_text) catch |e| switch (e) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => null,
+    };
+}
+
+/// Put the images the form names by href into `doc`, a copy meant for
+/// viewing (xfa.inlineImages), read as drawForm reads them (imageBytes
+/// with opts.images, opts.base_dir and opts.io). false when nothing
+/// changed.
+pub fn inlineImages(doc: *Document, gpa: Allocator, opts: Options) xfa.Error!bool {
+    const Reader = struct {
+        doc: *Document,
+        opts: Options,
+        fn read(ctx: *anyopaque, a: Allocator, href: []const u8) xfa.Error!?[]const u8 {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            return imageBytes(r.doc, a, r.opts, href);
+        }
+    };
+    var r: Reader = .{ .doc = doc, .opts = opts };
+    return xfa.inlineImages(doc, gpa, .{ .ctx = &r, .readFn = Reader.read });
 }
 
 /// The relative path an image href names a local file by, as
@@ -2227,6 +2238,26 @@ test "image fields bound to data: drawn from it, its hrefs listed when missing" 
             try testing.expectEqualStrings("default.png", missing[0]);
             try testing.expectEqualStrings("pic.png", missing[1]);
             try testing.expectEqualStrings("shot.png", missing[2]);
+        }
+        // The copy for PDF.js: what can be read put in as base64, image
+        // fields embedded, a name that cannot be read left out of the data
+        // (PDF.js would fail on it as base64).
+        {
+            const view = try xdpDoc(gpa, template, datasets);
+            defer view.deinit();
+            try testing.expect(try inlineImages(view, gpa, opts));
+            const xdp = try xfa.exportXml(view, a, true);
+            const has = struct {
+                fn f(hay: []const u8, needle: []const u8) bool {
+                    return std.mem.indexOf(u8, hay, needle) != null;
+                }
+            }.f;
+            try testing.expect(has(xdp, "<field name=\"Photo\" w=\"1in\" h=\"1in\"><ui><imageEdit data=\"embed\"/>"));
+            try testing.expect(has(xdp, "<value><image href=\"default.png\"/></value>"));
+            try testing.expect(has(xdp, "<Shot></Shot>"));
+            try testing.expect(has(xdp, try std.mem.concat(a, u8, &.{ "<Inline xfa:contentType=\"image/png\">", b64, "</Inline>" })));
+            try testing.expectEqual(uploaded, has(xdp, try std.mem.concat(a, u8, &.{ "<Photo xfa:contentType=\"image/png\">", b64, "</Photo>" })));
+            try testing.expectEqual(!uploaded, has(xdp, "<Photo xfa:contentType=\"image/png\" href=\"pic.png\"/>"));
         }
         _ = (try drawForm(doc, gpa, opts)) orelse return error.NoXfa;
         var r = interp.Renderer.init(gpa, doc, .{});

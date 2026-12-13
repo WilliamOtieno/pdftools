@@ -42,7 +42,7 @@ export const api = {
     const res = await check(await fetch(url, { method: 'POST', body: file, headers: { 'content-type': 'application/pdf' } }));
     return res.json();
   },
-  /** The PDF; `xfaView`: for PDF.js's XFA layer, with the template's fragment files put in. */
+  /** The PDF; `xfaView`: for PDF.js's XFA layer, with the template's fragment files and images put in. */
   async pdfBytes(id, version, { xfaView = false } = {}) {
     const res = await check(await fetch(`/api/docs/${id}/pdf?v=${version}${xfaView ? '&xfa_view=1' : ''}`, { cache: 'no-store' }));
     return new Uint8Array(await res.arrayBuffer());

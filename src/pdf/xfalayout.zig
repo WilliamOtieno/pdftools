@@ -595,25 +595,11 @@ pub fn fieldImage(a: Allocator, n: *const Node) Error!?Image {
 /// an empty element.
 pub fn dataImage(a: Allocator, el: *const xml.Node, aspect: Aspect) Error!?Image {
     const ct = nonEmpty(el.attrLocal("contentType"));
+    if (try xfa.dataImageHref(a, el)) |href| return .{ .data = "", .href = href, .content_type = ct, .aspect = aspect };
     const enc = el.attrLocal("transferEncoding") orelse "base64";
-    const base64 = !eql(enc, "none") and !eql(enc, "cdata");
-    if (nonEmpty(el.attr("href"))) |href| return .{ .data = "", .href = href, .content_type = ct, .base64 = base64, .aspect = aspect };
     const data = try el.textContent(a);
-    const t = std.mem.trim(u8, data, " \t\r\n");
-    if (t.len == 0) return null;
-    if (base64 and namesFile(t)) return .{ .data = "", .href = t, .content_type = ct, .aspect = aspect };
-    return .{ .data = data, .content_type = ct, .base64 = base64, .aspect = aspect };
-}
-
-/// Text that is not base64 (a character outside its alphabet) and short
-/// enough to be a file name or URI.
-fn namesFile(t: []const u8) bool {
-    if (t.len > 4096) return false;
-    for (t) |c| switch (c) {
-        'A'...'Z', 'a'...'z', '0'...'9', '+', '/', '=', ' ', '\t', '\r', '\n' => {},
-        else => return true,
-    };
-    return false;
+    if (std.mem.trim(u8, data, " \t\r\n").len == 0) return null;
+    return .{ .data = data, .content_type = ct, .base64 = !eql(enc, "none") and !eql(enc, "cdata"), .aspect = aspect };
 }
 
 /// A barcode field: how its value is drawn as bars.
