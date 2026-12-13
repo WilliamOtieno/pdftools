@@ -724,7 +724,7 @@ fn validPort(s: []const u8) bool {
 /// a request head has a deadline, and request bodies and replies must keep
 /// a minimum rate (`Limit.pace`). On POSIX systems the socket is polled
 /// before each read and write (a write sends what fits without blocking);
-/// on Windows reads and writes are overlapped I/O cancelled at the deadline.
+/// on Windows reads and writes are AFD requests cancelled at the deadline.
 pub const Conn = struct {
     io: Io,
     stream: Io.net.Stream,
@@ -928,40 +928,97 @@ pub const Conn = struct {
         }
     }
 
-    /// A read into `dest` or a write of `bytes` as overlapped I/O, cancelled
-    /// at `deadline` (Windows: socket timeouts do not apply to the AFD
-    /// requests std.Io makes). Without concurrency, a plain read or write.
+    /// A read into `dest` (its first piece that is not empty) or a write of
+    /// `bytes` on Windows, cancelled at `deadline`. Sockets there are AFD
+    /// handles: the receive or send is the AFD request std.Io makes for a
+    /// socket read or write, made through a batch so that it can be awaited
+    /// with a deadline (socket timeouts do not apply to AFD requests, and
+    /// std.Io's own socket reads and writes cannot be awaited with one).
+    /// Without concurrency, a plain read or write.
     fn overlapped(c: *Conn, comptime what: enum { read, write }, dest: [][]u8, bytes: []const u8, deadline: Io.Clock.Timestamp) !usize {
-        const file: Io.File = .{ .handle = c.stream.socket.handle, .flags = .{ .nonblocking = true } };
-        var storage: [1]Io.Operation.Storage = undefined;
-        var batch: Io.Batch = .init(&storage);
-        const pieces = [1][]const u8{bytes};
-        batch.addAt(0, switch (what) {
-            .read => .{ .file_read_streaming = .{ .file = file, .data = dest } },
-            .write => .{ .file_write_streaming = .{ .file = file, .data = &pieces } },
-        });
-        batch.awaitConcurrent(c.io, .{ .deadline = deadline }) catch |err| {
-            batch.cancel(c.io);
+        const piece: []u8 = for (dest) |d| {
+            if (d.len > 0) break d;
+        } else &.{};
+        if ((what == .read and piece.len == 0) or (what == .write and bytes.len == 0)) return 0;
+        const result = c.afdRequest(switch (what) {
+            .read => .{ .receive = piece },
+            .write => .{ .send = bytes },
+        }, deadline) catch |err| {
             if (err != error.ConcurrencyUnavailable) return err;
+            const pieces = [1][]const u8{bytes};
             var w = c.stream.writer(c.io, &.{});
             return switch (what) {
                 .read => c.stream.read(c.io, dest),
                 .write => w.interface.vtable.drain(&w.interface, &pieces, 1) catch return w.err orelse error.WriteFailed,
             };
         };
-        const done = batch.next().?.result;
-        return switch (what) {
-            .read => done.file_read_streaming,
-            .write => done.file_write_streaming,
+        return result;
+    }
+
+    const AfdRequest = union(enum) { receive: []u8, peek: []u8, send: []const u8 };
+
+    /// One AFD receive (or peek) or send on the connection's socket, awaited
+    /// until `deadline` and cancelled then (error.Timeout). Windows only.
+    fn afdRequest(c: *Conn, req: AfdRequest, deadline: Io.Clock.Timestamp) !usize {
+        const windows = std.os.windows;
+        const AFD = windows.AFD;
+        const cap = std.math.maxInt(u32);
+        const flags: AFD = .{ .NO_FAST_IO = true, .OVERLAPPED = true };
+        var recv_buf: [1]AFD.WSABUF(.@"var") = undefined;
+        var send_buf: [1]AFD.WSABUF(.@"const") = undefined;
+        var recv_info: AFD.RECV_INFO = undefined;
+        var send_info: AFD.SEND_INFO = undefined;
+        const in: []const u8, const code = switch (req) {
+            .receive, .peek => |b| in: {
+                recv_buf[0] = .{ .len = @intCast(@min(b.len, cap)), .buf = b.ptr };
+                recv_info = .{ .BufferArray = &recv_buf, .BufferCount = 1, .AfdFlags = flags, .TdiFlags = .{ .NORMAL = true, .PEEK = req == .peek } };
+                break :in .{ std.mem.asBytes(&recv_info), windows.IOCTL.AFD.RECEIVE };
+            },
+            .send => |b| in: {
+                send_buf[0] = .{ .len = @intCast(@min(b.len, cap)), .buf = b.ptr };
+                send_info = .{ .BufferArray = &send_buf, .BufferCount = 1, .AfdFlags = flags, .TdiFlags = .{} };
+                break :in .{ std.mem.asBytes(&send_info), windows.IOCTL.AFD.SEND };
+            },
+        };
+        var storage: [1]Io.Operation.Storage = undefined;
+        var batch: Io.Batch = .init(&storage);
+        batch.addAt(0, .{ .device_io_control = .{
+            .file = .{ .handle = c.stream.socket.handle, .flags = .{ .nonblocking = true } },
+            .code = code,
+            .in = in,
+        } });
+        batch.awaitConcurrent(c.io, .{ .deadline = deadline }) catch |err| {
+            // The request is cancelled, and done with its buffers, before
+            // they go out of scope.
+            batch.cancel(c.io);
+            return err;
+        };
+        const iosb = batch.next().?.result.device_io_control;
+        return switch (iosb.u.Status) {
+            .SUCCESS => iosb.Information,
+            .CANCELLED => error.Timeout,
+            .INSUFFICIENT_RESOURCES => error.SystemResources,
+            .CONNECTION_RESET, .CONNECTION_ABORTED, .REMOTE_DISCONNECT, .LOCAL_DISCONNECT => error.ConnectionResetByPeer,
+            .IO_TIMEOUT => error.ConnectionTimedOut,
+            else => |status| windows.unexpectedStatus(status),
         };
     }
 
     /// Whether the peer closed the connection or its sending side, so will
     /// not read a reply (the socket reads as ended; what it sent and was not
-    /// read yet is left in place). Never waits; always false on Windows.
+    /// read yet is left in place). Never waits (on Windows, a few
+    /// milliseconds at most for the peek to come back).
     /// Safe from another thread while nothing reads the connection.
     pub fn peerClosed(c: *Conn) bool {
-        if (builtin.os.tag == .windows) return false;
+        if (builtin.os.tag == .windows) {
+            // A receive that peeks: 0 bytes when the socket reads as ended;
+            // one byte, left in place, when data is waiting; still pending
+            // (then cancelled) when neither.
+            var byte: [1]u8 = undefined;
+            const deadline = Io.Clock.Timestamp.fromNow(c.io, .{ .raw = .fromMilliseconds(5), .clock = .awake });
+            const n = c.afdRequest(.{ .peek = &byte }, deadline) catch |err| return err == error.ConnectionResetByPeer;
+            return n == 0;
+        }
         const posix = std.posix;
         const fd = c.stream.socket.handle;
         if (builtin.os.tag == .linux) {
@@ -1215,7 +1272,6 @@ test "Conn gives up on a silent client, and on one that does not take its reply"
 }
 
 test "Conn sees a client that went away" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var threaded: std.Io.Threaded = .init(std.testing.allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
