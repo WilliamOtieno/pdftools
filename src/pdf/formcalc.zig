@@ -32,6 +32,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const sandbox = @import("sandbox.zig");
 const picture = @import("picture.zig");
+const ustr = @import("js/str.zig");
 const Host = sandbox.Host;
 const Ref = sandbox.Ref;
 const Value = sandbox.Value;
@@ -42,6 +43,9 @@ const Diag = sandbox.Diag;
 pub const max_source = 1 << 18;
 /// Deepest nesting of expressions in the source.
 const max_nesting = 200;
+/// Longest name, in bytes: names are hashed and compared each time they
+/// are looked up, in one step.
+const max_name = 256;
 
 // Lexer
 
@@ -251,11 +255,13 @@ fn lex(a: Allocator, src: []const u8, d: *Diag) ![]Token {
             t.text = s.items;
         } else if (isIdentStart(c)) {
             while (i < src.len and isIdentChar(src[i])) i += 1;
+            if (i - start > max_name) return fail(d, line, "a name is too long (more than 256 bytes)");
             t.text = src[start..i];
             t.tag = keyword(t.text) orelse .ident;
         } else if (c == '$') {
             i += 1;
             while (i < src.len and isIdentChar(src[i])) i += 1;
+            if (i - start > max_name) return fail(d, line, "a name is too long (more than 256 bytes)");
             t.tag = .dollar;
             t.text = src[start..i];
         } else {
@@ -749,6 +755,54 @@ const Scope = struct {
     parent: ?*Scope,
     vars: std.ArrayList(Var) = .empty,
     funcs: std.ArrayList(*const Func) = .empty,
+    /// The variables and functions by name once there are many (a scan
+    /// for each name would take time in proportion to them, in one step).
+    var_index: std.StringHashMapUnmanaged(u32) = .empty,
+    func_index: std.StringHashMapUnmanaged(u32) = .empty,
+
+    const scan_max = 8;
+
+    fn findVar(sc: *Scope, name: []const u8) ?*Var {
+        if (sc.vars.items.len > scan_max) {
+            const i = sc.var_index.get(name) orelse return null;
+            return &sc.vars.items[i];
+        }
+        for (sc.vars.items) |*x| if (std.mem.eql(u8, x.name, name)) return x;
+        return null;
+    }
+
+    /// A new variable (its name is not one of the scope's).
+    fn addVar(sc: *Scope, a: Allocator, v: Var) !void {
+        try sc.vars.append(a, v);
+        const n = sc.vars.items.len;
+        if (n == scan_max + 1) {
+            for (sc.vars.items, 0..) |x, i| try sc.var_index.put(a, x.name, @intCast(i));
+        } else if (n > scan_max + 1) try sc.var_index.put(a, v.name, @intCast(n - 1));
+    }
+
+    /// The first function of the name declared.
+    fn findFunc(sc: *Scope, name: []const u8) ?*const Func {
+        if (sc.funcs.items.len > scan_max) {
+            const i = sc.func_index.get(name) orelse return null;
+            return sc.funcs.items[i];
+        }
+        for (sc.funcs.items) |f| if (std.mem.eql(u8, f.name, name)) return f;
+        return null;
+    }
+
+    fn addFunc(sc: *Scope, a: Allocator, f: *const Func) !void {
+        try sc.funcs.append(a, f);
+        const n = sc.funcs.items.len;
+        if (n == scan_max + 1) {
+            for (sc.funcs.items, 0..) |g, i| {
+                const gop = try sc.func_index.getOrPut(a, g.name);
+                if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
+            }
+        } else if (n > scan_max + 1) {
+            const gop = try sc.func_index.getOrPut(a, f.name);
+            if (!gop.found_existing) gop.value_ptr.* = @intCast(n - 1);
+        }
+    }
 };
 
 const Var = struct { name: []const u8, value: Value };
@@ -778,33 +832,50 @@ pub const Interp = struct {
         if (n > it.budget.limits.max_string) return it.err("a string grew too long", .{});
     }
 
-    fn findVar(it: *Interp, name: []const u8) ?*Var {
+    /// Steps for a pass over `n` bytes of text (comparing, converting,
+    /// searching): one for every 64, so that one step never hides a pass
+    /// over a megabyte.
+    fn chargeBytes(it: *Interp, n: usize) Error!void {
+        if (n >= 64) try it.budget.step(n / 64);
+    }
+
+    /// Steps for a look-up of `name` through the scopes: one for every
+    /// 16 scopes asked (blocks nest a few hundred deep at most), and the
+    /// name's hashing and comparing in each.
+    fn chargeScopes(it: *Interp, n: usize, name: []const u8) Error!void {
+        if (n % 16 == 0 or name.len >= 64) try it.budget.step(name.len / 64 + @intFromBool(n % 16 == 0));
+    }
+
+    fn findVar(it: *Interp, name: []const u8) Error!?*Var {
         var s: ?*Scope = it.scope;
+        var n: usize = 0;
         while (s) |sc| : (s = sc.parent) {
-            var i = sc.vars.items.len;
-            while (i > 0) {
-                i -= 1;
-                if (std.mem.eql(u8, sc.vars.items[i].name, name)) return &sc.vars.items[i];
-            }
+            n += 1;
+            try it.chargeScopes(n, name);
+            if (sc.findVar(name)) |v| return v;
         }
         return null;
     }
 
-    fn findFunc(it: *Interp, name: []const u8) ?*const Func {
+    fn findFunc(it: *Interp, name: []const u8) Error!?*const Func {
         var s: ?*Scope = it.scope;
+        var n: usize = 0;
         while (s) |sc| : (s = sc.parent) {
-            for (sc.funcs.items) |f| if (std.mem.eql(u8, f.name, name)) return f;
+            n += 1;
+            try it.chargeScopes(n, name);
+            if (sc.findFunc(name)) |f| return f;
         }
         return null;
     }
 
     fn declare(it: *Interp, name: []const u8, v: Value) Error!void {
-        for (it.scope.vars.items) |*x| if (std.mem.eql(u8, x.name, name)) {
+        try it.chargeScopes(1, name);
+        if (it.scope.findVar(name)) |x| {
             x.value = v;
             return;
-        };
+        }
         try it.budget.step(1);
-        try it.scope.vars.append(it.a, .{ .name = name, .value = v });
+        try it.scope.addVar(it.a, .{ .name = name, .value = v });
     }
 
     fn pushScope(it: *Interp) Error!void {
@@ -862,7 +933,7 @@ pub const Interp = struct {
                 return v;
             },
             .func_decl => |f| {
-                try it.scope.funcs.append(it.a, f);
+                try it.scope.addFunc(it.a, f);
                 return .null;
             },
             .if_ => |x| {
@@ -892,11 +963,11 @@ pub const Interp = struct {
                 var last: Value = .null;
                 while (true) {
                     try it.budget.step(1);
-                    const cur = try it.num(it.findVar(x.name).?.value);
+                    const cur = try it.num((try it.findVar(x.name)).?.value);
                     if (if (x.down) cur < end else cur > end) break;
                     last = try it.block(x.body);
                     if (try it.loopFlow()) break;
-                    const v = it.findVar(x.name).?;
+                    const v = (try it.findVar(x.name)).?;
                     const now = try it.num(v.value);
                     v.value = .{ .number = if (x.down) now - step else now + step };
                 }
@@ -910,7 +981,7 @@ pub const Interp = struct {
                 var last: Value = .null;
                 for (items) |v| {
                     try it.budget.step(1);
-                    it.findVar(x.name).?.value = v;
+                    (try it.findVar(x.name)).?.value = v;
                     last = try it.block(x.body);
                     if (try it.loopFlow()) break;
                 }
@@ -983,7 +1054,7 @@ pub const Interp = struct {
     fn accessor(it: *Interp, acc: *const Accessor, mode: Mode) Error!Value {
         var cur: Value = undefined;
         if (acc.plain and acc.index == .none) {
-            if (it.findVar(acc.root)) |v| {
+            if (try it.findVar(acc.root)) |v| {
                 cur = v.value;
             } else cur = (try it.lookupRoot(acc, mode)) orelse return .{ .number = 0 };
         } else cur = (try it.lookupRoot(acc, mode)) orelse return .{ .number = 0 };
@@ -1110,7 +1181,7 @@ pub const Interp = struct {
 
     fn assign(it: *Interp, acc: *const Accessor, v: Value) Error!void {
         if (acc.parts.len == 0 and acc.plain and acc.index == .none) {
-            if (it.findVar(acc.root)) |x| {
+            if (try it.findVar(acc.root)) |x| {
                 x.value = v;
                 return;
             }
@@ -1161,7 +1232,11 @@ pub const Interp = struct {
         const v = try it.valueOf(v0);
         return switch (v) {
             .number => |x| x,
-            .string => |s| textNumber(s),
+            .string => |s| blk: {
+                const x, const read = readNumber(s);
+                try it.chargeBytes(read);
+                break :blk x;
+            },
             .boolean => |b| if (b) 1 else 0,
             else => 0,
         };
@@ -1254,14 +1329,21 @@ pub const Interp = struct {
             const other = if (ln) r else l;
             return other == .string and other.string.len == 0;
         }
-        if (l == .string and r == .string) return std.mem.eql(u8, l.string, r.string);
+        if (l == .string and r == .string) {
+            if (l.string.len != r.string.len) return false;
+            try it.chargeBytes(l.string.len);
+            return std.mem.eql(u8, l.string, r.string);
+        }
         const x = try it.num(l);
         const y = try it.num(r);
         return x == y;
     }
 
     fn compare(it: *Interp, l: Value, r: Value) Error!std.math.Order {
-        if (l == .string and r == .string) return std.mem.order(u8, l.string, r.string);
+        if (l == .string and r == .string) {
+            try it.chargeBytes(@min(l.string.len, r.string.len));
+            return std.mem.order(u8, l.string, r.string);
+        }
         const x = try it.num(l);
         const y = try it.num(r);
         if (x < y) return .lt;
@@ -1287,7 +1369,7 @@ pub const Interp = struct {
     }
 
     fn call(it: *Interp, n: *const Node, name: []const u8, args: []const *Node) Error!Value {
-        if (it.findFunc(name)) |f| return it.callUser(f, args);
+        if (try it.findFunc(name)) |f| return it.callUser(f, args);
         var lower_buf: [16]u8 = undefined;
         if (name.len > lower_buf.len) return it.err("unknown function '{s}'", .{name});
         const lower = std.ascii.lowerString(&lower_buf, name);
@@ -1320,6 +1402,13 @@ pub const Interp = struct {
         };
         it.line = n.line;
         if (b.expand and vals.len < b.min) return it.err("wrong number of arguments to {s}", .{name});
+        // The text functions take time in proportion to their arguments'
+        // length (Len, Left, At, Replace, Ltrim, number conversion...).
+        var bytes: usize = 0;
+        for (vals) |v| if (v == .string) {
+            bytes += v.string.len;
+        };
+        try it.chargeBytes(bytes);
         return b.f(it, vals);
     }
 
@@ -1386,8 +1475,14 @@ fn bool01(b: bool) Value {
 
 /// A number from text as FormCalc reads it: the longest numeric prefix
 /// after blanks, 0 when there is none.
-pub fn textNumber(s0: []const u8) f64 {
+pub fn textNumber(s: []const u8) f64 {
+    return readNumber(s)[0];
+}
+
+/// textNumber, and the bytes it read.
+fn readNumber(s0: []const u8) struct { f64, usize } {
     const s = std.mem.trimStart(u8, s0, " \t\r\n");
+    const blanks = s0.len - s.len;
     var i: usize = 0;
     if (i < s.len and (s[i] == '+' or s[i] == '-')) i += 1;
     const digits_start = i;
@@ -1396,7 +1491,7 @@ pub fn textNumber(s0: []const u8) f64 {
         i += 1;
         while (i < s.len and std.ascii.isDigit(s[i])) i += 1;
     }
-    if (i == digits_start or (i == digits_start + 1 and s[digits_start] == '.')) return 0;
+    if (i == digits_start or (i == digits_start + 1 and s[digits_start] == '.')) return .{ 0, blanks + i };
     if (i < s.len and (s[i] == 'e' or s[i] == 'E')) {
         var j = i + 1;
         if (j < s.len and (s[j] == '+' or s[j] == '-')) j += 1;
@@ -1405,8 +1500,8 @@ pub fn textNumber(s0: []const u8) f64 {
             i = j;
         }
     }
-    if (i > 400) return 0;
-    return std.fmt.parseFloat(f64, s[0..i]) catch 0;
+    if (i > 400) return .{ 0, blanks + i };
+    return .{ std.fmt.parseFloat(f64, s[0..i]) catch 0, blanks + i };
 }
 
 /// Run a parsed script; its value is the value of its last expression.
@@ -1961,7 +2056,8 @@ fn fAt(it: *Interp, args: []const Value) Error!Value {
     const s = (try it.str(args[0])) orelse return .null;
     const sub = (try it.str(args[1])) orelse return .null;
     if (sub.len == 0) return numberValue(1);
-    const i = std.mem.indexOf(u8, s, sub) orelse return numberValue(0);
+    // In linear time, whatever the texts (see str.find).
+    const i = ustr.find(s, sub, 0) orelse return numberValue(0);
     return numberValue(@floatFromInt(charCount(s[0..i]) + 1));
 }
 
@@ -2040,10 +2136,22 @@ fn fReplace(it: *Interp, args: []const Value) Error!Value {
     const find = (try it.str(args[1])) orelse "";
     const with = if (args.len > 2) (try it.str(args[2])) orelse "" else "";
     if (find.len == 0) return .{ .string = s };
-    const n = std.mem.count(u8, s, find);
-    try it.checkLen(s.len - n * find.len + n * with.len);
-    try it.budget.step(s.len / 64);
-    return .{ .string = try std.mem.replaceOwned(u8, it.a, s, find, with) };
+    // In linear time, whatever the texts (see str.find); the length
+    // checked as it grows.
+    const finder: ustr.Finder = .init(find);
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (finder.next(s, i)) |j| {
+        try it.checkLen(out.items.len + (j - i) + with.len);
+        try out.appendSlice(it.a, s[i..j]);
+        try out.appendSlice(it.a, with);
+        try it.chargeBytes(j - i + find.len + with.len);
+        i = j + find.len;
+    }
+    if (i == 0) return .{ .string = s };
+    try it.checkLen(out.items.len + s.len - i);
+    try out.appendSlice(it.a, s[i..]);
+    return .{ .string = out.items };
 }
 
 fn fSpace(it: *Interp, args: []const Value) Error!Value {
@@ -2665,6 +2773,34 @@ test "string functions (XFA spec examples)" {
     try testing.expectEqual(@as(u8, '4'), with.string[14]);
     const plain = try t.eval("Uuid()");
     try testing.expectEqual(@as(usize, 32), plain.string.len);
+}
+
+test "text functions take linear time, and their work is counted" {
+    var t = TestRun.init();
+    defer t.deinit();
+    t.budget.limits.steps_per_run = 2_000_000;
+    // A search that once took the needle's length for each place.
+    try t.expectNum(948001, "At(Concat(Space(1048000), \"b\"), Concat(Space(100000), \"b\"))");
+    try t.expectNum(0, "At(Space(1048000), Concat(Space(100000), \"b\"))");
+    try t.expectNum(1048000, "Len(Replace(Space(1048000), Concat(Space(100000), \"b\"), \"x\"))");
+    try t.expectStr("xbxbx", "Replace(\"xaaxaax\", \"aa\", \"b\")");
+    try t.expectStr("b-b-", "Replace(\"aaaa\", \"aa\", \"b-\")");
+    try t.expectError("Replace(Space(1000000), \" \", Space(10))", "too long");
+    // Many passes over a long text: the budget ends them.
+    try testing.expectError(error.StepLimit, t.eval("var a = Space(1000000) var b = Space(1000000) var n = 0 while (n < 5000) do if (a == b) then n = n + 1 endif endwhile n"));
+    try testing.expectError(error.StepLimit, t.eval("var a = Concat(Space(1000000), \"1\") var n = 0 while (n < 5000) do n = n + Len(a) * 0 + 1 + a * 0 endwhile n"));
+    // Many variables and functions: found by name.
+    var src: std.ArrayList(u8) = .empty;
+    defer src.deinit(testing.allocator);
+    for (0..300) |i| try src.print(testing.allocator, "var v{d} = {d}\nfunc f{d}(x) do x + {d} endfunc\n", .{ i, i, i, i });
+    try src.appendSlice(testing.allocator, "var v5 = 50\nv0 + v5 + v299 + f150(1) + f299(v1)");
+    try t.expectNum(0 + 50 + 299 + 151 + 300, src.items);
+    // A name longer than any a form needs is refused.
+    src.clearRetainingCapacity();
+    try src.appendSlice(testing.allocator, "var ");
+    try src.appendNTimes(testing.allocator, 'v', 300);
+    try src.appendSlice(testing.allocator, " = 1");
+    try t.expectError(src.items, "too long");
 }
 
 test "budgets stop hostile scripts" {
