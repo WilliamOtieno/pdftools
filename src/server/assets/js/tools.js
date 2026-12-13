@@ -4,6 +4,7 @@
 
 import { el, hexToRgb, loadImage, pickFile, toast } from './util.js';
 import { promptText, signatureDialog } from './dialogs.js';
+import { sameSelection, select, selection } from './formevents.js';
 
 export const TOOL_INFO = {
   select: { label: 'Select', key: 'v' },
@@ -77,6 +78,7 @@ const SKIP_SUBTYPES = new Set(['Popup', 'Link']);
 const FILLABLE = new Set(['text', 'checkbox', 'radio', 'combo', 'list', 'signature']);
 const FF_REQUIRED = 1 << 1;
 const FF_EDIT = 1 << 18;
+const FF_MULTI_SELECT = 1 << 21;
 
 export class Tools {
   constructor(app) {
@@ -462,6 +464,14 @@ export class Tools {
         input.style.fontSize = `${fs}px`;
         v.formLayer.append(el('datalist', { id }, opts.map((o) => el('option', { value: o.label, 'data-export': o.value }))));
         this.sendValue(input, w, (text) => opts.find((o) => o.label === text)?.value ?? text);
+      } else if (w.kind === 'list' && w.flags & FF_MULTI_SELECT) {
+        // A list box that takes several items: Ctrl/Cmd-click and
+        // Shift-click select them; the value sent is an array.
+        input = el('select', { title, multiple: true, size: String(Math.max(2, Math.floor(height / (fs * 1.3)))) });
+        for (const o of w.options || []) input.append(el('option', { value: o.value }, o.label));
+        select(input, w.values ?? (w.value ? [w.value] : []));
+        input.style.fontSize = `${fs}px`;
+        this.sendSelection(input, w);
       } else if (w.kind === 'combo' || w.kind === 'list') {
         input = el('select', { title, size: w.kind === 'list' ? String(Math.max(2, Math.floor(height / (fs * 1.3)))) : null });
         const opts = w.options?.length ? w.options : [{ value: w.value || '', label: w.value || '' }];
@@ -513,6 +523,22 @@ export class Tools {
     input.addEventListener('blur', send);
   }
 
+  /** Fill a list box that takes several items when its selection changes:
+   *  the field's value is the array of the items selected. */
+  sendSelection(input, w) {
+    let sent = selection(input);
+    const send = async () => {
+      await this.app.formEvents?.idle(input);
+      const now = selection(input);
+      if (this.rebuilding || sameSelection(now, sent)) return;
+      const prev = sent;
+      sent = now;
+      if (!(await this.app.fillFields({ [w.name]: now }))) sent = prev;
+    };
+    input.addEventListener('change', send);
+    input.addEventListener('blur', send);
+  }
+
   /** Highlight fields: a tint under every field, below the selection boxes of the Select tool. */
   decorateFields(v, widgets) {
     for (const a of widgets) {
@@ -535,7 +561,7 @@ export class Tools {
     const caret = text && e.tagName !== 'SELECT';
     return {
       index: e.dataset.index,
-      value: text ? e.value : null,
+      value: text ? (e.multiple ? selection(e) : e.value) : null,
       start: caret ? e.selectionStart : null,
       end: caret ? e.selectionEnd : null,
     };
@@ -544,7 +570,8 @@ export class Tools {
   restoreFocus(v, f) {
     const e = v.formLayer.querySelector(`.form-input[data-index="${f.index}"]`);
     if (!e) return;
-    if (f.value != null) e.value = f.value;
+    if (Array.isArray(f.value)) select(e, f.value);
+    else if (f.value != null) e.value = f.value;
     // The input had the focus already: no focus event for the form's scripts.
     this.restoring = true;
     try {

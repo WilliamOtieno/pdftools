@@ -146,10 +146,37 @@ export class Keystrokes {
 }
 
 /**
+ * The items a select has selected: their values (export values), or for
+ * a list box that takes several (`multiple`), an array of them.
+ */
+export function selection(select) {
+  if (!select.multiple) return select.value;
+  return Array.from(select.options || []).filter((o) => o.selected).map((o) => o.value);
+}
+
+/** Select the items `value` (as `selection` gives it). */
+export function select(element, value) {
+  if (!element.multiple) {
+    element.value = value;
+    return;
+  }
+  const set = new Set(Array.isArray(value) ? value : value ? [value] : []);
+  for (const o of Array.from(element.options || [])) o.selected = set.has(o.value);
+}
+
+/** Two selections are the same. */
+export function sameSelection(x, y) {
+  if (!Array.isArray(x) || !Array.isArray(y)) return x === y;
+  return x.length === y.length && x.every((v, i) => v === y[i]);
+}
+
+/**
  * Keystroke checks of a combo box's or list box's list (a select): a new
  * selection is a keystroke with the item's text (change) and export value
  * (changeEx) in place of the text selected before; when the scripts
- * refuse it, the selection goes back. `send` as for Keystrokes.
+ * refuse it, the selection goes back. In a list box that takes several
+ * items, the texts and export values are arrays (all the items selected
+ * before, and now), as Acrobat gives them. `send` as for Keystrokes.
  */
 export class Selections {
   constructor(send, value) {
@@ -167,20 +194,27 @@ export class Selections {
     return this.running || Promise.resolve();
   }
 
-  async check(select) {
-    const text = (v) => Array.from(select.options || []).find((o) => o.value === v)?.text ?? v;
+  async check(element) {
+    const text = (v) => Array.from(element.options || []).find((o) => o.value === v)?.text ?? v;
     for (let round = 0; round < 100; round++) {
-      const now = select.value;
-      if (now === this.accepted) return;
-      const before = text(this.accepted);
+      const now = selection(element);
+      if (sameSelection(now, this.accepted)) return;
+      let k;
+      if (Array.isArray(now)) {
+        const before = Array.isArray(this.accepted) ? this.accepted : this.accepted ? [this.accepted] : [];
+        k = { value: before.map(text), change: now.map(text), changeEx: now, selStart: 0, selEnd: 0 };
+      } else {
+        const before = text(this.accepted);
+        k = { value: before, change: text(now), changeEx: now, selStart: 0, selEnd: before.length };
+      }
       let reply = null;
       try {
-        reply = await this.send({ value: before, change: text(now), changeEx: now, selStart: 0, selEnd: before.length });
+        reply = await this.send(k);
       } catch {
         reply = null;
       }
       if (reply?.rc === false) {
-        if (select.value === now) select.value = this.accepted;
+        if (sameSelection(selection(element), now)) select(element, this.accepted);
         return;
       }
       this.accepted = now;
@@ -389,7 +423,7 @@ export class FormEvents {
       element.addEventListener('input', (ev) => ks.changed(element, element.list ? pickedItem(element, ev) : null));
     } else if (keys.has('K') && element.tagName === 'SELECT') {
       // Before the change event that fills the field (it waits for idle).
-      const sel = new Selections((k) => this.keystroke(target, k), element.value);
+      const sel = new Selections((k) => this.keystroke(target, k), selection(element));
       this.inputs.set(element, sel);
       element.addEventListener('input', () => sel.changed(element));
     }
