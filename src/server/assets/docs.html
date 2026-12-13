@@ -117,7 +117,10 @@ zig-out/bin/pdftools serve --fragments forms/   # XFA template fragments under f
       <section id="cli">
         <h2>CLI reference</h2>
         <p><code>pdftools help &lt;command&gt;</code> or <code>pdftools &lt;command&gt; --help</code> prints
-          the same text. Aliases are accepted wherever the command name is.</p>
+          the same text. Aliases are accepted wherever the command name is. The exit status is 0 when the
+          command succeeds, 1 when it fails (with a message on standard error; <code>signatures</code> also
+          when a signature is broken, see <a href="#signatures">Digital signatures</a>), and 2 without a
+          command or with an unknown one.</p>
         <div class="cli-filter">
           <input id="cmd-filter" type="search" placeholder="Filter commands" aria-label="Filter commands">
           <span id="cmd-count" class="muted"></span>
@@ -1354,7 +1357,11 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           <code>gray</code>, <code>object_streams</code>, <code>uncompress</code>) are on when given with any
           value but <code>0</code>, <code>false</code> or <code>no</code>; <code>annots=0</code> (or
           <code>false</code>, <code>no</code>) leaves annotations out of a rendered page. Query values are
-          percent-decoded, and names that are not UTF-8 are read with U+FFFD for the bytes that are not.</p>
+          percent-decoded, and names that are not UTF-8 are read with U+FFFD for the bytes that are not.
+          Parameters an endpoint does not take are ignored (the editor adds <code>v</code>, the document's
+          version, to <code>/pdf</code>, so that the browser does not reuse an older copy).</p>
+        <p>Every <code>GET</code> request can be made as <code>HEAD</code>: the same status and headers,
+          without the body. Other methods than those listed get 405 <code>MethodNotAllowed</code>.</p>
         <p>Request bodies are limited by <code>serve --max-upload</code> (200 MB by default) for PDFs
           (<code>POST /api/docs</code>) and uploads (<code>/api/blobs</code>), and to what each endpoint
           takes elsewhere: 16 MiB for <code>ops</code> (files go through <code>/api/blobs</code>), 8 MiB for
