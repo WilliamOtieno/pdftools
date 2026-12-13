@@ -487,22 +487,30 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
           <code>anchorType</code>) and the flowed layouts <code>tb</code>, <code>lr-tb</code>,
           <code>rl-tb</code>, <code>table</code> (<code>columnWidths</code>, <code>colSpan</code>) and
           <code>row</code>; subforms, fields and draws without a size grow to their content within
-          <code>minW</code>, <code>maxW</code>, <code>minH</code> and <code>maxH</code>; the page areas of the
-          page set in order, each as often as its <code>occur</code> allows (or by <code>pagePosition</code>
-          and <code>oddOrEven</code>), and their content areas in order, with what does not fit going on to
-          the next content area or page, or to its overflow target; <code>breakBefore</code>,
-          <code>breakAfter</code> and <code>break</code>; <code>keep</code> intact, next and previous.
-          Hidden and inactive objects take no space; invisible ones take space and are not drawn.
+          <code>minW</code>, <code>maxW</code>, <code>minH</code> and <code>maxH</code>; <code>rotate</code>
+          in quarter turns, about the anchor point; the page areas of the page set in order, each as often as
+          its <code>occur</code> allows, with blank pages for its minimum (or by <code>pagePosition</code>,
+          <code>oddOrEven</code> and <code>blankOrNotBlank</code>, with blank pages for page parity, the
+          last page's own page area and a blank back for a duplex form), and their content areas in order.
+          What does not fit goes on to the next content area or page, or to its overflow target, split
+          where XFA allows: text between lines, keeping <code>orphans</code> and <code>widows</code>;
+          subforms, lr-tb lines and table rows where all they hold can split; not images, check boxes or
+          turned content, nor what <code>keep intact</code> keeps whole. <code>breakBefore</code>,
+          <code>breakAfter</code> and <code>break</code> (to a content area, page area, or odd or even page),
+          <code>keep</code> next and previous, and leaders and trailers (overflow, bookend and break, with
+          their <code>occur</code> counts) are followed. Hidden and inactive objects take no space; invisible
+          ones take space and are not drawn. A page that breaks leave with nothing on it is dropped: one
+          subform's <code>breakAfter</code> and the next one's <code>breakBefore</code> would otherwise each
+          start a page, with an empty one between them that the form never asked for (PDF.js drops it too).
+          The blank pages the form does ask for, for <code>occur</code> minimums and page parity, are kept.
           Presentation properties that scripts or the saved form state changed (captions, colours, fonts,
           alignment, sizes, list items) are used. Drawn: borders and fills (a gradient as its first colour),
           captions on any side, values (text wrapped in multi-line fields, check boxes and radio buttons, list
           items, button captions, passwords as asterisks) and text, rich text (as plain text), rectangle,
           line, arc and image (PNG, JPEG) draws. Text is set in the Standard 14 fonts (Times for serif
           typefaces, Courier for monospaced ones, Helvetica for the rest, with their bold and italic forms) in
-          the WinAnsi character set. Not handled: leaders and trailers, text split across pages (a field or
-          draw taller than the space left goes on whole), rotation, barcodes and comb fields, and pages added
-          only for <code>occur</code> minimums. At most 1,000 pages are laid out; the rest is left out with a
-          warning.</p>
+          the WinAnsi character set. Not handled: barcodes and comb fields. At most 1,000 pages are laid out;
+          the rest is left out with a warning.</p>
         <p id="xfa-scripts">Filling then runs the form's scripts, as an XFA viewer does when the form opens and
           a user types the values in, in FormCalc or JavaScript:</p>
         <ol>
@@ -773,8 +781,30 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts] [--fragments DIR]<
               compensation, absolute colorimetric keeps the media white</td></tr>
             <tr><td>a JPEG image with an embedded (APP2) profile</td><td>the image's <code>/ColorSpace</code>
               wins, as in Ghostscript and pdftoppm; the embedded profile is ignored</td></tr>
+            <tr><td>a JPEG 2000 image (<code>/JPXDecode</code>) without <code>/ColorSpace</code></td><td>the
+              file's first usable colour specification by precedence, then approximation: an ICC profile
+              when colour management can apply it; every enumerated space (sRGB, greyscale, bi-level, CMYK,
+              sYCC, YCbCr, YPbPr, PhotoYCC, CMY, YCCK, CIELab, CIEJab, ROMM-RGB, e-sRGB, e-sYCC, scRGB) and
+              parameterized (H.273) space, converted to sRGB, CMYK or gray, with colours outside sRGB
+              mapped to the nearest sRGB colour. Vendor colour specifications are skipped for the next
+              one, and with none usable the channel count picks gray, RGB or CMYK. Opacity from channel
+              definitions or an Opacity box is used with <code>/SMaskInData</code>; chroma keys are
+              ignored, as PDF requires</td></tr>
+            <tr><td>a JPEG 2000 image with <code>/ColorSpace</code></td><td>the dictionary's space, as PDF
+              requires; samples the file encodes as a luma and chroma space (sYCC, YCbCr, YCCK and the
+              like) are first turned back into the components that space names, since drawing them as
+              they are stored would show the wrong colours</td></tr>
           </tbody>
         </table>
+        <p>JPEG 2000 images are decoded with every Part 1 and HTJ2K (Part 15) feature and the Part 2
+          extensions that change samples: arbitrary wavelet kernels and decompositions, single sample
+          overlap, trellis coded quantisation, variable deadzones, visual masking, arbitrary regions of
+          interest, multiple component transforms, DC offsets, non-linearities and the block coder
+          extensions, with up to 16384 components of up to 38 bits. Raw codestreams and JP2, JPX and JPH
+          files are read; of a JPX file the first compositing layer is drawn with the first codestream,
+          as PDF limits JPEG 2000 to the JPX baseline, with its header boxes, fragment tables and
+          cross-references; other layers, composition and animation are not part of PDF images. Large
+          images are decoded at a reduced resolution when they are drawn small.</p>
         <p>Without any of these, DeviceCMYK is converted with a fixed table close to the default of
           Ghostscript and pdftoppm, and DeviceRGB is taken to be sRGB. CalGray, CalRGB
           and Lab spaces are converted from their white point and parameters. Images in ICC spaces go

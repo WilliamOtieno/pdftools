@@ -244,6 +244,10 @@ expect "render (XFA-only pages)" 3 "$(find "$out" -name 'xfa_render_*.png' | wc 
 "$bin" -density 20 "${dynamic}[0]" "$out/xfa_convert.png" 2> /dev/null
 expect "convert (XFA-only)" 89504e470d0a1a0a "$(od -An -tx1 -N8 "$out/xfa_convert.png" | tr -d ' \r\n')"
 expect "xfa layout" 3 "$("$bin" xfa layout "$fx/xfa/layout-flow.pdf" | grep -c '"pageArea"')"
+# Blank pages for occur minimums and duplex parity; text split over pages.
+expect "xfa layout (blank pages)" 2 "$("$bin" xfa layout "$fx/xfa/layout-duplex.pdf" | grep -c '"blank":true')"
+"$bin" flatten "$fx/xfa/layout-split.pdf" -o "$out/split_flat.pdf" 2> /dev/null
+expect "flatten (XFA split text)" 1 "$("$bin" text "$out/split_flat.pdf" | grep -c 'Remark line 7')"
 "$bin" flatten "$dynamic" -o "$out/dynamic_flat.pdf" 2> /dev/null
 flat_text=$("$bin" text "$out/dynamic_flat.pdf")
 grep -q 'Full name' <<< "$flat_text" || fail "flatten (XFA-only): captions not drawn"

@@ -1,0 +1,95 @@
+%PDF-1.7
+%‚„œ”
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R /AcroForm 7 0 R /NeedsRendering true >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>
+endobj
+4 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>
+endobj
+5 0 obj
+<<  /Length 241 >>
+stream
+BT /F1 12 Tf 0 g 1 0 0 1 36 740 Tm 14 TL
+(Please wait...) Tj T*
+() Tj T*
+(If this message is not eventually replaced by the proper contents of the document, your PDF) Tj T*
+(viewer may not be able to display this type of document.) Tj T*
+ET
+
+endstream
+endobj
+6 0 obj
+<<  /Length 5336 >>
+stream
+<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/" timeStamp="2024-05-02T09:30:00Z" uuid="6c1f8a6e-3f0b-4a7d-9c42-1d2f3e4a5b6c">
+<config xmlns="http://www.xfa.org/schema/xci/3.1/">
+<agent name="designer">
+   <destination>pdf</destination>
+   <pdf>
+      <fontInfo/>
+   </pdf>
+</agent>
+<present>
+   <pdf>
+      <version>1.7</version>
+      <adobeExtensionLevel>8</adobeExtensionLevel>
+   </pdf>
+   <common/>
+   <xdp>
+      <packets>*</packets>
+   </xdp>
+</present>
+</config>
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/"><?formServer defaultPDFRenderFormat acrobat10.0dynamic?>
+<subform name="form1" layout="tb" locale="en_US">
+<pageSet><pageArea name="Page" id="Page"><medium stock="letter" short="8.5in" long="11in"/><contentArea name="Body" x="0.5in" y="0.5in" w="7.5in" h="4in"/></pageArea></pageSet>
+<subform name="List" layout="tb" w="7.5in"><overflow leader="#Head" trailer="#Foot"/><bookend leader="#Start" trailer="#End"/>
+<subform name="Entry" layout="tb" w="7.5in"><occur min="1" max="-1" initial="10"/><field name="Name" w="4in" h="0.5in"><ui><textEdit><border><edge stroke="lowered"/></border><margin/></textEdit></ui><font typeface="Helvetica" size="9pt"/><margin topInset="0.5mm" bottomInset="0.5mm" leftInset="0.5mm" rightInset="0.5mm"/><para vAlign="middle"/><caption placement="left" reserve="0.8in"><para vAlign="middle"/><value><text>Name</text></value></caption></field></subform>
+</subform>
+<subform name="Terms" layout="tb" w="7.5in"><overflow leader="#Head"/><breakBefore targetType="pageArea" startNew="1" leader="#Title" trailer="#Sign"/>
+<subform name="Body" layout="tb" w="7.5in"><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 1</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 2</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 3</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 4</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 5</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 6</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 7</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 8</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 9</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 10</text></value></draw></subform>
+<subform name="Plain" layout="tb" w="7.5in"><overflow leader=""/><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 1</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 2</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 3</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 4</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 5</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 6</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 7</text></value></draw><draw name="Clause" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><value><text>Clause 8</text></value></draw></subform>
+</subform>
+<proto>
+<subform name="Head" id="Head" layout="tb" w="7.5in"><draw name="Text" w="7.5in" h="0.3in"><font typeface="Helvetica" size="9pt"/><border><edge/></border><value><text>Continued from the page before</text></value></draw></subform>
+<subform name="Foot" id="Foot" layout="tb" w="7.5in"><occur max="1"/><draw name="Text" w="7.5in" h="0.25in"><font typeface="Helvetica" size="9pt"/><border><edge/></border><value><text>Continued on the next page</text></value></draw></subform>
+<subform name="Start" id="Start" layout="tb" w="7.5in"><draw name="Text" w="7.5in" h="0.3in"><font typeface="Helvetica" size="9pt"/><border><edge/></border><value><text>Start of the list</text></value></draw></subform>
+<subform name="End" id="End" layout="tb" w="7.5in"><draw name="Text" w="7.5in" h="0.3in"><font typeface="Helvetica" size="9pt"/><border><edge/></border><value><text>End of the list</text></value></draw></subform>
+<subform name="Title" id="Title" layout="tb" w="7.5in"><draw name="Text" w="7.5in" h="0.5in"><font typeface="Helvetica" size="9pt"/><border><edge/></border><value><text>Terms and conditions</text></value></draw></subform>
+<subform name="Sign" id="Sign" layout="tb" w="7.5in"><draw name="Text" w="7.5in" h="0.4in"><font typeface="Helvetica" size="9pt"/><border><edge/></border><value><text>Signed</text></value></draw></subform>
+</proto>
+</subform>
+</template>
+</xdp:xdp>
+
+endstream
+endobj
+7 0 obj
+<< /Fields [] /XFA 6 0 R >>
+endobj
+8 0 obj
+<< /Title (XFA layout: leaders and trailers) /Producer (pdftools make_xfa_fixtures.py) >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000015 00000 n 
+0000000101 00000 n 
+0000000158 00000 n 
+0000000284 00000 n 
+0000000381 00000 n 
+0000000674 00000 n 
+0000006063 00000 n 
+0000006106 00000 n 
+trailer
+<< /Size 9 /Root 1 0 R /Info 8 0 R >>
+startxref
+6211
+%%EOF
