@@ -45,6 +45,7 @@ const exec = @import("js/exec.zig");
 const num = @import("js/num.zig");
 const ustr = @import("js/str.zig");
 const b_date = @import("js/b_date.zig");
+const snapshot = @import("js/snapshot.zig");
 const Host = sandbox.Host;
 const Ref = sandbox.Ref;
 const HValue = sandbox.Value;
@@ -58,6 +59,7 @@ test {
     _ = @import("js/regex.zig");
     _ = @import("js/interp.zig");
     _ = @import("js/exec.zig");
+    _ = @import("js/snapshot.zig");
 }
 
 /// Longest script text parsed.
@@ -71,12 +73,16 @@ pub const Value = interp.Value;
 pub const Class = interp.Class;
 pub const Object = interp.Object;
 pub const Interp = interp.Interp;
+pub const Saved = snapshot.Saved;
+pub const Hosts = snapshot.Hosts;
+pub const Restore = snapshot.Restore;
 pub const Call = interp.Call;
 
 /// Parse a script; error.ScriptError (described in `d`) when it is not
-/// valid. The script may be run many times.
+/// valid. The script may be run many times; a Context names its functions
+/// (Script.funcs) to save and restore its state.
 pub fn parse(a: Allocator, src: []const u8, d: *Diag) (error{ ScriptError, OutOfMemory })!Script {
-    return parser.parse(a, src, d, .{}) catch |e| switch (e) {
+    return parser.parse(a, src, d, .{ .name_funcs = true }) catch |e| switch (e) {
         error.TooDeep => error.ScriptError,
         else => |x| x,
     };
@@ -163,14 +169,35 @@ fn describeCesu(it: *Interp) []const u8 {
 /// declared, so the same script can run again.
 pub const Context = struct {
     it: *Interp,
+    /// Tells the contexts apart: a save knows the one it was taken in.
+    serial: u64,
+    /// Where its functions come from, for a save to name them.
+    names: snapshot.Names = .{},
 
     pub fn init(a: Allocator, host: Host, budget: *sandbox.Budget, d: *Diag) error{OutOfMemory}!*Context {
         // Making the global scope only allocates.
         const it = Interp.init(a, host, budget, d) catch return error.OutOfMemory;
         it.redeclare = true;
         const ctx = try a.create(Context);
-        ctx.* = .{ .it = it };
+        ctx.* = .{ .it = it, .serial = snapshot.nextSerial() };
+        it.code_log = &ctx.names.codes;
         return ctx;
+    }
+
+    /// Copy the context's state into `a` (see Saved), within `limits`;
+    /// `tmp` for the work, `hosts` to name host objects for another
+    /// context of the host.
+    pub fn save(ctx: *Context, a: Allocator, tmp: Allocator, limits: Saved.Limits, hosts: ?Hosts) error{OutOfMemory}!Saved {
+        return snapshot.save(ctx.it, &ctx.names, ctx.serial, a, tmp, limits, hosts);
+    }
+
+    /// Put back the state `save` copied (nothing when it is not complete):
+    /// in the context it was taken in, its objects get back what they
+    /// held; in another, they are made again. What the scripts made since
+    /// and what is not in it (variables, properties, functions defined
+    /// since) is gone. `tmp` for the work.
+    pub fn restore(ctx: *Context, saved: *const Saved, tmp: Allocator, hosts: ?Hosts) Error!Restore {
+        return snapshot.restore(ctx.it, &ctx.names, ctx.serial, saved, tmp, hosts);
     }
 
     /// Run a parsed script in the context's global scope, `this` from the
@@ -178,6 +205,7 @@ pub const Context = struct {
     /// context usable.
     pub fn run(ctx: *Context, script: Script) Error!HValue {
         const it = ctx.it;
+        try ctx.names.script(it.a, script);
         it.flow = .normal;
         it.label = null;
         it.ret = .undefined;
@@ -1080,4 +1108,139 @@ test "eval and Function stay inside the sandbox" {
     try t.expectError(error.ScriptError, "too long", "var s = 'xx'; for (;;) s = eval('s + s');");
     try t.expectError(error.ScriptError, "nests too deeply", "eval(Array(2000).join('['))");
     try t.expectStr("typeof", "typeof require + typeof process + typeof fetch == 'undefinedundefinedundefined' ? 'typeof' : 'leak'");
+}
+
+/// A context of its own for the snapshot tests: scripts run in it, and
+/// their results as text.
+const SnapT = struct {
+    arena: std.heap.ArenaAllocator,
+    host: sandbox.NullHost = .{},
+    budget: sandbox.Budget = .{},
+    d: Diag = .{},
+    ctx: *Context = undefined,
+
+    /// In place: the context keeps pointers to the budget and the diag.
+    fn init(t: *SnapT) !void {
+        t.* = .{ .arena = .init(testing.allocator) };
+        t.ctx = try Context.init(t.arena.allocator(), t.host.host(), &t.budget, &t.d);
+    }
+
+    fn deinit(t: *SnapT) void {
+        t.arena.deinit();
+    }
+
+    fn run(t: *SnapT, src: []const u8) !HValue {
+        var pd: Diag = .{};
+        t.budget.begin();
+        return t.ctx.run(try parse(t.arena.allocator(), src, &pd)) catch |e| {
+            std.debug.print("{s}: {s}\n", .{ src, t.d.message });
+            return e;
+        };
+    }
+};
+
+test "a context's state saved and put back: in place, and in a context made again" {
+    var t: SnapT = undefined;
+    try t.init();
+    defer t.deinit();
+    var tmp: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer tmp.deinit();
+    _ = try t.run(
+        \\var n = 1, s = 'a', when = new Date(5), lib = {a: [1, 'x'], f: function () { return 2; }}; g = 5;
+        \\let lexical = 'l'; const fixed = 3;
+        \\function inc() { return ++n; }
+        \\function Point(x) { this.x = x; }
+        \\Point.prototype.norm = function () { return this.x * 2; };
+        \\var p = new Point(3);
+        \\var counter = (function () { var c = 0; return function () { return ++c; }; })();
+        \\counter();
+        \\var alias = lib.a; lib.self = lib;
+        \\Array.prototype.sum = function () { var t = 0; for (var i = 0; i < this.length; i++) t += this[i]; return t; };
+        \\var re = /a+/g, twice = function (x) { return 2 * x; }.bind(null, 21), boxed = new Number(4), err = new TypeError('no');
+        \\var acc = {v: 1, get double() { return this.v * 2; }, set double(x) { this.v = x / 2; }};
+        \\var frozen = Object.freeze({k: 1}), sealed = Object.seal({k: 1}), locked = {};
+        \\Object.defineProperty(locked, 'ro', {value: 'r', writable: false, enumerable: false, configurable: false});
+        \\var holes = [1, , 3], sparse = []; sparse[5000000] = 'far';
+        \\var made = eval('(function (x) { return x + 100; })'), ctor = new Function('a', 'b', 'return a * b + n;');
+        \\var arrow = (y) => y + n, args = (function () { return arguments; })(7, 8);
+        \\var it = [10, 20].values(); it.next();
+    );
+    var saved_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer saved_arena.deinit();
+    const saved = try t.ctx.save(saved_arena.allocator(), tmp.allocator(), .{}, null);
+    try testing.expect(saved.complete);
+    // What Math.random gives next, which a restore gives again.
+    const next_random = try testing.allocator.dupe(u8, (try t.run("String(Math.random())")).string);
+    defer testing.allocator.free(next_random);
+    _ = try t.run(
+        \\inc(); s += 'b'; when = 0; lib.a.push(3); lib.k = 1; g = 6; h = 7; var m = 9; p.x = 10; lexical = 'changed';
+        \\Point.prototype.norm = function () { return -1; };
+        \\function later() { return 'later'; }
+        \\counter(); counter();
+        \\inc = function () { return 'redefined'; };
+        \\delete Array.prototype.sum; Array.prototype.extra = 1;
+        \\re.lastIndex = 5; lib.self = null; boxed = 0; err.message = 'yes';
+        \\acc.double = 10; Object.defineProperty(acc, 'double', {value: 0});
+        \\sealed.k = 2; locked = null; holes[1] = 2; sparse[5000000] = 'near'; made = 0; ctor = 1; it.next(); Math.random();
+    );
+    var again_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer again_arena.deinit();
+    try testing.expect(!saved.eql(&try t.ctx.save(again_arena.allocator(), tmp.allocator(), .{}, null)));
+    const check =
+        \\[n, s, when.getTime(), lib.a.length, lib.k, g, typeof h, typeof m, lib.f(), inc(), p.x, p.norm(), p instanceof Point,
+        \\ typeof later, counter(), alias === lib.a, lib.self === lib, [1, 2].sum(), typeof [].extra, re.lastIndex, twice(),
+        \\ boxed + 1, err instanceof TypeError, err.message, lexical, fixed,
+        \\ acc.double, (acc.double = 8, acc.v), Object.isFrozen(frozen), (frozen.k = 2, frozen.k), Object.isSealed(sealed), sealed.k,
+        \\ (locked.ro = 'w', locked.ro), Object.getOwnPropertyDescriptor(locked, 'ro').configurable, Object.keys(locked).length,
+        \\ 1 in holes, holes.length, sparse[5000000], sparse.length, made(1), ctor(2, 3), arrow(1), args[1], args.length,
+        \\ it.next().value, Math.random()].join()
+    ;
+    const want = try std.mem.concat(testing.allocator, u8, &.{ "1,a,5,2,,5,undefined,undefined,2,2,3,6,true,undefined,2,true,true,3,undefined,0,42,5,true,no,l,3," ++
+        "2,4,true,1,true,1,r,false,0,false,3,far,5000001,101,8,3,8,2,20,", next_random });
+    defer testing.allocator.free(want);
+    // In place: as it was, the same objects (identity kept).
+    const p_before = t.ctx.it.global.props.find("p").?.value.object;
+    _ = try t.ctx.restore(&saved, tmp.allocator(), null);
+    var after_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer after_arena.deinit();
+    try testing.expect(saved.eql(&try t.ctx.save(after_arena.allocator(), tmp.allocator(), .{}, null)));
+    try testing.expectEqual(p_before, t.ctx.it.global.props.find("p").?.value.object);
+    try testing.expectEqualStrings(want, (try t.run(check)).string);
+
+    // In a context made again: the same state, its functions found in
+    // their code (scripts, eval, the Function constructor).
+    var t2: SnapT = undefined;
+    try t2.init();
+    defer t2.deinit();
+    _ = try t2.run("var n = 100, unrelated = 1;");
+    const got = try t2.ctx.restore(&saved, tmp.allocator(), null);
+    try testing.expectEqual(@as(usize, 0), got.functions_gone);
+    try testing.expectEqualStrings("undefined", (try t2.run("typeof unrelated")).string);
+    try testing.expectEqualStrings(want, (try t2.run(check)).string);
+    // A strict function stays strict, a frozen object frozen.
+    try testing.expect((try t2.run("'use strict'; try { frozen.k = 5; false } catch (e) { e instanceof TypeError }")).boolean);
+}
+
+test "a context's state is saved within limits, whole or not at all" {
+    var t: SnapT = undefined;
+    try t.init();
+    defer t.deinit();
+    const a = t.arena.allocator();
+    _ = try t.run("var big = []; for (var i = 0; i < 200; i++) big.push('item ' + i); var x = 1;");
+    const few = try t.ctx.save(a, a, .{ .values = 100 }, null);
+    try testing.expect(!few.complete);
+    try testing.expectEqual(Saved.Over.values, few.over.?);
+    const short = try t.ctx.save(a, a, .{ .bytes = 100 }, null);
+    try testing.expectEqual(Saved.Over.bytes, short.over.?);
+    // Put back, an incomplete save changes nothing.
+    _ = try t.run("x = 2;");
+    _ = try t.ctx.restore(&few, a, null);
+    try testing.expectEqual(@as(f64, 2), (try t.run("x")).number);
+    try testing.expect((try t.ctx.save(a, a, .{}, null)).complete);
+    // A copy is the same state.
+    const whole = try t.ctx.save(a, a, .{}, null);
+    var copy_arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer copy_arena.deinit();
+    const copy = try whole.dupe(copy_arena.allocator(), a);
+    try testing.expect(copy.eql(&whole));
 }

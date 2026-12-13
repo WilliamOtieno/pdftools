@@ -1178,6 +1178,9 @@ pub const WidgetInfo = struct {
     kind: []const u8,
     flags: i64 = 0,
     value: ?[]const u8 = null,
+    /// A list box's items selected, when it has several (/V an array;
+    /// `value` is the first).
+    values: ?[]const []const u8 = null,
     /// /AS of a button widget.
     state: ?[]const u8 = null,
     /// The appearance state that means "checked".
@@ -1342,7 +1345,14 @@ fn widgetInfo(doc: *Document, alloc: Allocator, d: *Dict) !WidgetInfo {
     } else if (std.mem.eql(u8, ft, "Sig")) {
         w.kind = "signature";
     }
-    if (try inherited(doc, d, "V")) |v| w.value = try valueString(doc, alloc, v);
+    if (try inherited(doc, d, "V")) |v| {
+        w.value = try valueString(doc, alloc, v);
+        if (std.mem.eql(u8, w.kind, "list")) if ((try doc.resolve(v)).asArray()) |arr| {
+            var vals: std.ArrayList([]const u8) = .empty;
+            for (arr.items) |item| if (try valueString(doc, alloc, item)) |t| try vals.append(alloc, t);
+            w.values = vals.items;
+        };
+    }
     if (try doc.getName(d, "AS")) |as| w.state = try alloc.dupe(u8, as);
     // A state dictionary, not a single appearance stream: its keys are the states.
     if (try doc.getDict(d, "AP")) |ap| if (ap.get("N")) |n| switch (try doc.resolve(n)) {
