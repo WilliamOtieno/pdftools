@@ -844,6 +844,8 @@ const Builder = struct {
     a: Allocator,
     notes: *std.ArrayList([]const u8),
     count: usize = 0,
+    /// The form laid out (its memory limit).
+    form_view: ?xfa.View = null,
     looks: std.AutoHashMapUnmanaged(*const xml.Node, *const Look) = .empty,
     deep: bool = false,
     /// The template (prototypes applied): where leaders and trailers are.
@@ -857,9 +859,15 @@ const Builder = struct {
 
     const TargetKey = struct { from: *const xml.Node, spec: usize, len: usize };
 
-    fn newNode(b: *Builder, n: Node) Error!*Node {
+    /// One more node: against max_nodes, and the form's memory.
+    fn counted(b: *Builder) Error!void {
         b.count += 1;
         if (b.count > max_nodes) return error.TooComplex;
+        if (b.count % 256 == 0) if (b.form_view) |v| if (v.tooLarge()) return error.TooComplex;
+    }
+
+    fn newNode(b: *Builder, n: Node) Error!*Node {
+        try b.counted();
         const p = try b.a.create(Node);
         p.* = n;
         try props(b.a, p);
@@ -1039,8 +1047,7 @@ const Builder = struct {
     /// from the template (it may take a break).
     fn addedCopy(b: *Builder, list: ?[]const u8, from: *const xml.Node, depth: usize) Error!?*Node {
         const n = (try b.addedFrom(list, from, depth)) orelse return null;
-        b.count += 1;
-        if (b.count > max_nodes) return error.TooComplex;
+        try b.counted();
         const p = try b.a.create(Node);
         p.* = n.*;
         return p;
@@ -1092,8 +1099,7 @@ const Builder = struct {
             if (c.kind != .element) continue;
             const cl = c.localName();
             if (eql(cl, "subform") or eql(cl, "subformSet") or eql(cl, "area") or eql(cl, "exclGroup") or eql(cl, "field")) {
-                b.count += 1;
-                if (b.count > max_nodes) return error.TooComplex;
+                try b.counted();
                 try kids.append(b.a, try b.synth(c, depth + 1));
             }
         }
@@ -1781,6 +1787,7 @@ const Layouter = struct {
     fn spend(L: *Layouter, n: usize) Error!void {
         L.work += n;
         if (L.work > max_work) return error.TooComplex;
+        if (L.builder.form_view) |v| if (v.tooLarge()) return error.TooComplex;
     }
 
     fn note(L: *Layouter, comptime fmt: []const u8, args: anytype) Error!void {
@@ -3181,9 +3188,12 @@ fn collectPageAreas(b: *Builder, set: *const xfa.ViewNode, ordered: bool, out: *
 }
 
 /// Lay out the form: its pages, and what is on each.
-pub fn layout(a: Allocator, view: xfa.View, opts: Options) Error!Result {
+pub fn layout(a0: Allocator, view: xfa.View, opts: Options) Error!Result {
+    // What the layout allocates counts against the form's memory limit
+    // (xfa.max_bytes), checked with the node and work limits.
+    const a = view.allocator(a0);
     var notes: std.ArrayList([]const u8) = .empty;
-    var b: Builder = .{ .a = a, .notes = &notes, .template = view.template };
+    var b: Builder = .{ .a = a, .notes = &notes, .template = view.template, .form_view = view };
     const root = try b.view(view.root, 0, false);
     var areas: std.ArrayList(PageArea) = .empty;
     var set_min: usize = 0;
@@ -3394,7 +3404,7 @@ const Laid = struct {
         l.doc = doc;
         l.arena = .init(testing.allocator);
         errdefer l.arena.deinit();
-        const view = (try xfa.formView(l.doc, l.arena.allocator(), .{})) orelse return error.NoXfa;
+        const view = (try xfa.formView(l.doc, l.arena.allocator(), .{ .gpa = testing.allocator })) orelse return error.NoXfa;
         l.res = try layout(l.arena.allocator(), view, opts);
         return l;
     }

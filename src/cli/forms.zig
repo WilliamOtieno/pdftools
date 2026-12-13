@@ -323,7 +323,7 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
         var arena: std.heap.ArenaAllocator = .init(ctx.gpa);
         defer arena.deinit();
         const now = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
-        const view = (xfa.formView(doc, arena.allocator(), .{ .scripts = scripts, .now = now }) catch |err|
+        const view = (xfa.formView(doc, arena.allocator(), .{ .scripts = scripts, .now = now, .gpa = ctx.gpa }) catch |err|
             return ctx.fail("xfa: {s}", .{xfa.describe(err)})) orelse return ctx.fail("xfa: '{s}' has no XFA form", .{pos[1]});
         const res = pdf.xfalayout.layout(arena.allocator(), view, .{}) catch |err|
             return ctx.fail("xfa: cannot lay out the form: {s}", .{xfa.describe(err)});

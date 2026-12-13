@@ -36,8 +36,9 @@ and --kind jbig2 the JBIG2 streams of the fixtures (NAME.jb2 with
 globals NAME.glob.jb2 if present), some with a flag flipped that changes
 how a segment is read (MMR, TPGDON, the extended template, colour), each
 mutant wrapped in a one-page PDF for render, and --kind xfa the layout
-of the XFA fixtures (sizes, layouts, page areas, breaks, occur, draws)
-for render, flatten and xfa layout. Build the binary
+of the XFA fixtures (sizes, layouts, page areas, breaks, occur, draws,
+and data packets of thousands of groups) for render, flatten and xfa
+layout. Build the binary
 with runtime safety first, so out-of-bounds access and integer overflow
 panic instead of being undefined:
 
@@ -503,8 +504,44 @@ LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakA
                  b'<contentArea w="1in" h="1in"/></pageArea>', b'<pageSet relation="duplexPaginated"><occur min="500"/>']
 
 
+DATASETS_RE = re.compile(rb'<xfa:datasets\b.*?</xfa:datasets>', re.S)
+
+
+def many_groups(rng, xdp):
+    """The XDP with a data packet of thousands of groups for one of its
+    subforms (by its path of subform names from the root), as a form's
+    data can have: it costs memory row by row."""
+    start, end = xdp.find(b"<template"), xdp.find(b"</template>")
+    paths, stack = [], []
+    for m in re.finditer(rb'<subform\b[^>]*?(/?)>|</subform>', xdp[start:end] if 0 <= start < end else b""):
+        if m.group(0).startswith(b"</"):
+            if stack:
+                stack.pop()
+            continue
+        name = re.search(rb'\bname="([A-Za-z_][\w.-]*)"', m.group(0))
+        path = stack + [name.group(1) if name else None]
+        if name and all(path):
+            paths.append(path)
+        if not m.group(1):
+            stack.append(path[-1])
+    if not paths:
+        return xdp
+    path = rng.choice(paths)
+    groups = rng.choice((b"<%s/>", b"<%s><x>1</x></%s>"))
+    inner = (groups % ((path[-1],) * groups.count(b"%s"))) * rng.choice((5000, 40000, 100000))
+    for name in reversed(path[:-1]):
+        inner = b"<" + name + b">" + inner + b"</" + name + b">"
+    data = (b'<xfa:datasets xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"><xfa:data>' + inner +
+            b'</xfa:data></xfa:datasets>')
+    xdp = DATASETS_RE.sub(b"", xdp)
+    at = xdp.rfind(b"</xdp:xdp>")
+    return xdp[:at] + data + xdp[at:] if at >= 0 else xdp + data
+
+
 def mutate_layout(rng, xdp, seeds):
     """A layout attribute given another value, or a token put in."""
+    if rng.randrange(40) == 0:
+        return many_groups(rng, xdp)
     for _ in range(rng.choice((1, 1, 2, 4))):
         attrs = list(LAYOUT_ATTR_RE.finditer(xdp))
         if attrs and rng.randrange(3):
@@ -610,6 +647,8 @@ def jpx_pdf(data, extra):
 def mutate_script(rng, xdp, seeds):
     """Mutate the text of one or more scripts of an XDP document, and
     sometimes the activity of an event or the template around them."""
+    if rng.randrange(40) == 0:
+        return many_groups(rng, xdp)
     if rng.random() < 0.2:
         # An attribute into a start tag, an element after one.
         tok = rng.choice(XDP_TOKENS)
