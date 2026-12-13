@@ -1145,6 +1145,11 @@ fn testPng(alloc: Allocator, w: u32, h: u32, depth: u8, ct: u8, rows: []const u8
     return out.toOwnedSlice(alloc);
 }
 
+test {
+    // The GIF, BMP and TIFF decoder's own tests.
+    _ = rasterdec;
+}
+
 test "png rgba -> smask, alpha_off drops it, background composites" {
     const gpa = testing.allocator;
     // 2x1 RGBA: opaque red, transparent green.
