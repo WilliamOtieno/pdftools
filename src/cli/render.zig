@@ -8,6 +8,7 @@
 const std = @import("std");
 const pdf = @import("pdf");
 const common = @import("common.zig");
+const forms_cli = @import("forms.zig");
 const assets = @import("../server/assets.zig");
 const Ctx = common.Ctx;
 const Args = common.Args;
@@ -16,7 +17,7 @@ const render = pdf.render;
 pub const usage =
     \\usage: pdftools render <in.pdf|-> -o <out.png|out_%d.png|-> [--pages RANGES]
     \\                       [--dpi N | --scale F] [--gray] [--transparent]
-    \\                       [--no-annots] [--password PW]
+    \\                       [--no-annots] [--no-scripts] [--password PW]
     \\
     \\Renders pages to PNG images, one file per page. %d in the output name
     \\is replaced by the page number (printf-style widths such as %03d work);
@@ -28,11 +29,16 @@ pub const usage =
     \\  --gray          8-bit grayscale output
     \\  --transparent   keep the page background transparent (RGBA output)
     \\  --no-annots     don't draw annotations (form fields, stamps, comments)
+    \\  --no-scripts    an XFA-only form: don't run its scripts before drawing it
     \\
     \\Output is sRGB. Colours the PDF gives ICC profiles for are colour managed:
     \\ICCBased spaces, DefaultGray/RGB/CMYK resources, and device colours of
     \\the kind an output intent's profile describes (usually DeviceCMYK), with
     \\the rendering intent of ri, /RI or an image's /Intent.
+    \\
+    \\An XFA-only form (whose pages exist only in its XFA template; other viewers
+    \\show a "Please wait..." page) is laid out and its pages are drawn, with its
+    \\data and after the scripts that run when it opens. --pages counts those pages.
     \\
     \\ImageMagick syntax works too: pdftools -density 150 in.pdf[0] page.png
 ;
@@ -57,12 +63,20 @@ const Input = struct {
     pages: []const u32,
 };
 
+/// An XFA-only form: its pages, laid out from the XFA template, in place
+/// of its placeholder page (which is drawn when that fails).
+fn drawXfa(ctx: *Ctx, doc: *pdf.Document, scripts: bool) void {
+    _ = forms_cli.drawXfaPages(ctx, doc, scripts) catch |err|
+        ctx.warn("cannot lay out the XFA form ({s}); drawing its placeholder page", .{pdf.xfa.describe(err)});
+}
+
 pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
     var output: ?[]const u8 = null;
     var pages_spec: ?[]const u8 = null;
     var password: ?[]const u8 = null;
     var job: Job = .{};
+    var scripts = true;
     while (try a.nextFlag(ctx.arena)) |f| {
         if (common.eql(f, "-o") or common.eql(f, "--output")) {
             output = try a.value(ctx, f);
@@ -78,6 +92,8 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             job.background = null;
         } else if (common.eql(f, "--no-annots") or common.eql(f, "--no-annotations")) {
             job.annotations = false;
+        } else if (common.eql(f, "--no-scripts")) {
+            scripts = false;
         } else if (common.eql(f, "--password") or common.eql(f, "--pw")) {
             password = try a.value(ctx, f);
         } else return ctx.fail("render: unknown option {s}\n{s}", .{ f, usage });
@@ -88,6 +104,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
 
     const doc = try ctx.openPdf(a.positional.items[0], password);
     defer doc.deinit();
+    drawXfa(ctx, doc, scripts);
     const count = doc.pageCount() catch |err| return ctx.fail("render: cannot read the page tree: {s}", .{@errorName(err)});
     var pages: []const u32 = undefined;
     if (pages_spec) |spec| {
@@ -365,6 +382,7 @@ pub fn runConvert(ctx: *Ctx, args: []const []const u8, one_arg: []const []const 
             doc.deinit();
             return err;
         };
+        drawXfa(ctx, doc, true);
         const count = doc.pageCount() catch |err| return ctx.fail("convert: '{s}': {s}", .{ spec, @errorName(err) });
         var pages: std.ArrayList(u32) = .empty;
         if (sel.selector) |s| {
