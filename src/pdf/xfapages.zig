@@ -22,13 +22,15 @@
 //!
 //! Images come from the image element's content (base64 or not), or from
 //! its href: an image the PDF holds by that name (the /XFAImages name
-//! tree), a data: URI, or a file named relative to the PDF
-//! (Options.base_dir); nothing is fetched from the network. PNG, JPEG,
-//! GIF, BMP and TIFF are read.
+//! tree), a data: URI, or a file named by a relative path: one given for
+//! the form (Options.images, the editor's uploads), else under the PDF's
+//! directory (Options.base_dir) by its real path, links followed. Nothing
+//! is fetched from the network. PNG, JPEG, GIF, BMP and TIFF are read.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
 const xfa = @import("xfa.zig");
+const xml = @import("xml.zig");
 const lay = @import("xfalayout.zig");
 const xfatext = @import("xfatext.zig");
 const xfafont = @import("xfafont.zig");
@@ -59,13 +61,26 @@ pub const Options = struct {
     /// with these. Null: the Standard 14 fonts stand in for them.
     std_fonts: ?*const xfafont.StdFonts = null,
     /// Images an href names by a relative path are read from this
-    /// directory (the PDF's); null: they are not drawn.
+    /// directory (the PDF's), with `io`; only regular files whose real
+    /// path is under the directory's. Null: they are not read.
     base_dir: ?std.Io.Dir = null,
     io: ?std.Io = null,
+    /// Images given for the form by the path an href names them with
+    /// (localImagePath); they come before base_dir.
+    images: ?*const Images = null,
     /// Font directories (sysfonts.defaultDirs) to look in, with `io`, for
     /// characters no font of the PDF and no bundled font has; empty: the
     /// missing-glyph box is drawn for them.
     system_fonts: []const []const u8 = &.{},
+};
+
+/// Images given for a form (the editor's uploads), by the relative path
+/// an href names them with (localImagePath).
+pub const Images = struct {
+    ctx: *anyopaque,
+    /// A copy in `a` of the image given for `path`; null when none is.
+    readFn: *const fn (ctx: *anyopaque, a: Allocator, path: []const u8) Allocator.Error!?[]const u8,
+    hasFn: *const fn (ctx: *anyopaque, path: []const u8) bool,
 };
 
 pub const Result = struct {
@@ -1133,33 +1148,22 @@ const Painter = struct {
     /// An image of the /XFAImages name tree (streams of image files).
     fn pdfImage(P: *Painter, href: []const u8) Error!?[]const u8 {
         const doc = P.res.doc;
-        const cat = try doc.catalog();
-        const names = (try doc.getDict(cat, "Names")) orelse return null;
-        const tree = (try doc.getDict(names, "XFAImages")) orelse return null;
-        const v = (try nametree.lookupName(doc, tree, href)) orelse return null;
-        const st = switch (try doc.resolve(v)) {
-            .stream => |s| s,
-            else => return null,
-        };
+        const st = (try namedImage(doc, href)) orelse return null;
         return doc.decodeStream(st) catch |e| switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             else => null,
         };
     }
 
-    /// A file named relative to the PDF's directory: no absolute paths,
-    /// no "..", no URL schemes.
-    fn fileImage(P: *Painter, href0: []const u8) Error!?[]const u8 {
+    /// A file named by a relative path (no absolute paths, no "..", no
+    /// URL schemes): one given for the form, else under the PDF's
+    /// directory by its real path.
+    fn fileImage(P: *Painter, href: []const u8) Error!?[]const u8 {
+        const path = (try localImagePath(P.a, href)) orelse return null;
+        if (P.res.opts.images) |im| if (try im.readFn(im.ctx, P.a, path)) |b| return b;
         const dir = P.res.opts.base_dir orelse return null;
         const io = P.res.opts.io orelse return null;
-        var href = href0;
-        if (std.ascii.startsWithIgnoreCase(href, "file:")) href = href[5..];
-        if (!safeRelative(href)) return null;
-        const path = try P.a.dupe(u8, href);
-        for (path) |*ch| if (ch.* == '\\') {
-            ch.* = '/';
-        };
-        return dir.readFileAlloc(io, path, P.a, .limited(max_image_text)) catch |e| switch (e) {
+        return readContained(io, dir, path, P.a, max_image_text) catch |e| switch (e) {
             error.OutOfMemory => error.OutOfMemory,
             else => null,
         };
@@ -1500,6 +1504,134 @@ fn dataUri(a: Allocator, rest: []const u8) Error!?[]const u8 {
             } else |_| {}
         }
         try out.append(a, body[i]);
+    }
+    return out.items;
+}
+
+/// The stream of the /XFAImages name tree that `href` names.
+fn namedImage(doc: *Document, href: []const u8) Error!?*object.Stream {
+    const cat = try doc.catalog();
+    const names = (try doc.getDict(cat, "Names")) orelse return null;
+    const tree = (try doc.getDict(names, "XFAImages")) orelse return null;
+    const v = (try nametree.lookupName(doc, tree, href)) orelse return null;
+    return switch (try doc.resolve(v)) {
+        .stream => |st| st,
+        else => null,
+    };
+}
+
+/// The relative path an image href names a local file by: without
+/// "file:", backslashes as "/". Null for URLs, absolute paths, paths
+/// with "..", and empty ones.
+pub fn localImagePath(a: Allocator, href0: []const u8) Allocator.Error!?[]const u8 {
+    var href = std.mem.trim(u8, href0, " \t\r\n");
+    if (std.ascii.startsWithIgnoreCase(href, "file:")) href = href[5..];
+    if (!safeRelative(href)) return null;
+    const path = try a.dupe(u8, href);
+    for (path) |*ch| if (ch.* == '\\') {
+        ch.* = '/';
+    };
+    return path;
+}
+
+pub const ReadError = error{ NotFound, TooLarge, Outside } || Allocator.Error;
+
+/// Read file `sub_path` under `dir`, at most `limit` bytes. Only regular
+/// files are read, and only when their real path (links followed, as the
+/// opened file has it) is under the directory's real path: a link that
+/// leads out of the directory gives error.Outside, as does a system that
+/// cannot tell the real path.
+pub fn readContained(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, a: Allocator, limit: usize) ReadError![]u8 {
+    var file = try openContained(io, dir, sub_path, a, limit);
+    defer file.close(io);
+    var buf: [4096]u8 = undefined;
+    var r = file.reader(io, &buf);
+    return r.interface.allocRemaining(a, .limited(limit + 1)) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.StreamTooLong => error.TooLarge,
+        else => error.NotFound,
+    };
+}
+
+fn openContained(io: std.Io, dir: std.Io.Dir, sub_path: []const u8, a: Allocator, limit: usize) ReadError!std.Io.File {
+    // Checked before opening: opening a FIFO could wait for a writer.
+    const st = dir.statFile(io, sub_path, .{}) catch return error.NotFound;
+    if (st.kind != .file) return error.NotFound;
+    if (st.size > limit) return error.TooLarge;
+    var file = dir.openFile(io, sub_path, .{}) catch return error.NotFound;
+    errdefer file.close(io);
+    const fst = file.stat(io) catch return error.NotFound;
+    if (fst.kind != .file) return error.NotFound;
+    if (fst.size > limit) return error.TooLarge;
+    // On the real path of the file opened: no race with a link changed
+    // in between.
+    const max = std.Io.Dir.max_path_bytes;
+    const buf = try a.alloc(u8, 2 * max);
+    defer a.free(buf);
+    const dir_real = buf[0 .. dir.realPath(io, buf[0..max]) catch return error.Outside];
+    const file_real = buf[max..][0 .. file.realPath(io, buf[max..]) catch return error.Outside];
+    if (!within(dir_real, file_real)) return error.Outside;
+    return file;
+}
+
+/// Is real path `p` under directory `dir` (both absolute, as the system
+/// gives them; case-insensitive on Windows)?
+fn within(dir: []const u8, p: []const u8) bool {
+    const windows = @import("builtin").os.tag == .windows;
+    if (p.len <= dir.len) return false;
+    const head = p[0..dir.len];
+    if (!(if (windows) std.ascii.eqlIgnoreCase(head, dir) else std.mem.eql(u8, head, dir))) return false;
+    const sep = struct {
+        fn is(c: u8) bool {
+            return c == '/' or (windows and c == '\\');
+        }
+    }.is;
+    // "/r" holds "/r/x" but not "/rx"; a root of "/" holds everything.
+    return (dir.len > 0 and sep(dir[dir.len - 1])) or sep(p[dir.len]);
+}
+
+/// Most hrefs missingImages lists.
+pub const max_missing_images = 64;
+
+/// The images the form's template names by href that cannot be drawn
+/// because nothing can be read for them, in document order: relative
+/// paths (as localImagePath gives them) that the PDF does not hold and
+/// that are neither given (opts.images) nor under opts.base_dir; and
+/// hrefs that are not local files (URLs, absolute paths), as written.
+/// Memory belongs to `a` (an arena).
+pub fn missingImages(doc: *Document, a: Allocator, opts: Options) Error![]const []const u8 {
+    const root = (try xfa.templateRoot(doc, a)) orelse return &.{};
+    var out: std.ArrayList([]const u8) = .empty;
+    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var stack: std.ArrayList(*const xml.Node) = .empty;
+    try stack.append(a, root);
+    var visited: usize = 0;
+    while (stack.pop()) |n| {
+        visited += 1;
+        if (visited > 1_000_000 or out.items.len >= max_missing_images) break;
+        var i = n.children.items.len;
+        while (i > 0) {
+            i -= 1;
+            const c = n.children.items[i];
+            if (c.isElement()) try stack.append(a, c);
+        }
+        if (!std.mem.eql(u8, n.localName(), "image")) continue;
+        const href = std.mem.trim(u8, n.attr("href") orelse continue, " \t\r\n");
+        if (href.len == 0 or href.len > 4096 or std.ascii.startsWithIgnoreCase(href, "data:")) continue;
+        if ((try seen.getOrPut(a, href)).found_existing) continue;
+        if (try namedImage(doc, href) != null) continue;
+        const path = (try localImagePath(a, href)) orelse {
+            try out.append(a, href);
+            continue;
+        };
+        if (opts.images) |im| if (im.hasFn(im.ctx, path)) continue;
+        if (opts.base_dir) |dir| if (opts.io) |io| {
+            if (openContained(io, dir, path, a, max_image_text)) |f| {
+                f.close(io);
+                continue;
+            } else |e| if (e == error.OutOfMemory) return error.OutOfMemory;
+        };
+        try out.append(a, path);
     }
     return out.items;
 }
@@ -1867,6 +1999,93 @@ test "barcodes 2 fixture: stacked rows, moduleHeight and MaxiCode" {
     try testing.expect(px.dark(cx, cy + 4.1 * x));
     // Hexagons around it.
     try testing.expect(px.changes(36, 36 + 30 * x, 72 * 4.3 + 4) >= 8);
+}
+
+test "image files are read under the directory by their real paths" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "pdfdir/img");
+    try tmp.dir.writeFile(io, .{ .sub_path = "pdfdir/img/logo.png", .data = "PNG!" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "secret.png", .data = "outside" });
+    var dir = try tmp.dir.openDir(io, "pdfdir", .{});
+    defer dir.close(io);
+    try testing.expectEqualStrings("PNG!", try readContained(io, dir, "img/logo.png", a, 100));
+    try testing.expectError(error.TooLarge, readContained(io, dir, "img/logo.png", a, 3));
+    try testing.expectError(error.NotFound, readContained(io, dir, "img", a, 100));
+    try testing.expectError(error.NotFound, readContained(io, dir, "none.png", a, 100));
+    // A link inside the directory to a file outside it is not followed
+    // out; one to a file inside is.
+    const linked = blk: {
+        dir.symLink(io, "../secret.png", "out.png", .{}) catch break :blk false;
+        dir.symLink(io, "img/logo.png", "in.png", .{}) catch break :blk false;
+        dir.symLink(io, "..", "up", .{ .is_directory = true }) catch break :blk false;
+        break :blk true;
+    };
+    if (linked) {
+        try testing.expectError(error.Outside, readContained(io, dir, "out.png", a, 100));
+        try testing.expectError(error.Outside, readContained(io, dir, "up/secret.png", a, 100));
+        try testing.expectEqualStrings("PNG!", try readContained(io, dir, "in.png", a, 100));
+    }
+    try testing.expect(within("/r", "/r/x"));
+    try testing.expect(!within("/r", "/rx"));
+    try testing.expect(!within("/r", "/r"));
+    try testing.expect(within("/", "/x"));
+    try testing.expectEqualStrings("img/logo.png", (try localImagePath(a, " file:img\\logo.png ")).?);
+    try testing.expect(try localImagePath(a, "file:///etc/passwd") == null);
+    try testing.expect(try localImagePath(a, "http://example.org/a.png") == null);
+}
+
+test "missing images: what neither the PDF, the uploads nor the directory has" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const doc = try openFixture(gpa, "layout-fills.pdf");
+    defer doc.deinit();
+    // No directory: the file, and the URL (as written).
+    const none = try missingImages(doc, a, .{});
+    try testing.expectEqual(@as(usize, 2), none.len);
+    try testing.expectEqualStrings("layout-fills-image.png", none[0]);
+    try testing.expectEqualStrings("http://example.org/never-fetched.png", none[1]);
+    // The PDF's directory has the file.
+    var dir = try std.Io.Dir.cwd().openDir(io, "tests/fixtures/xfa", .{});
+    defer dir.close(io);
+    const with_dir = try missingImages(doc, a, .{ .base_dir = dir, .io = io });
+    try testing.expectEqual(@as(usize, 1), with_dir.len);
+    // An upload stands in for it, and is drawn.
+    const Up = struct {
+        bytes: []const u8,
+        fn read(ctx: *anyopaque, al: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
+            const u: *@This() = @ptrCast(@alignCast(ctx));
+            return if (std.mem.eql(u8, path, "layout-fills-image.png")) try al.dupe(u8, u.bytes) else null;
+        }
+        fn has(_: *anyopaque, path: []const u8) bool {
+            return std.mem.eql(u8, path, "layout-fills-image.png");
+        }
+    };
+    var up: Up = .{ .bytes = try dir.readFileAlloc(io, "layout-fills-image.png", a, .limited(1 << 20)) };
+    const images: Images = .{ .ctx = &up, .readFn = Up.read, .hasFn = Up.has };
+    const uploaded = try missingImages(doc, a, .{ .images = &images });
+    try testing.expectEqual(@as(usize, 1), uploaded.len);
+    try testing.expectEqualStrings("http://example.org/never-fetched.png", uploaded[0]);
+    const drawn = try drawnFixture("layout-fills.pdf", .{ .images = &images });
+    defer drawn.deinit();
+    const with_upload = try drawnFixture("layout-fills.pdf", .{ .base_dir = dir, .io = io });
+    defer with_upload.deinit();
+    var r1 = interp.Renderer.init(gpa, drawn, .{});
+    defer r1.deinit();
+    var b1 = try r1.renderPage(0);
+    defer b1.deinit(gpa);
+    var r2 = interp.Renderer.init(gpa, with_upload, .{});
+    defer r2.deinit();
+    var b2 = try r2.renderPage(0);
+    defer b2.deinit(gpa);
+    try testing.expectEqualSlices(u8, b2.data, b1.data);
 }
 
 test "image hrefs stay in the PDF's directory and read data: URIs" {

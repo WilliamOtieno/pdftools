@@ -2013,6 +2013,10 @@ pub const FormInfo = struct {
     fields: []const FormField,
     /// Fields left out (past max_info_fields).
     more: usize = 0,
+    /// Images the template names by href that cannot be read, as
+    /// xfapages.missingImages lists them (set by the editor, which knows
+    /// where they are looked for; empty here).
+    missing_images: []const []const u8 = &.{},
     /// The events of the form as a whole it has scripts for, of those a
     /// viewer runs around printing, signing and closing (FormEvent).
     form_events: []const []const u8 = &.{},
@@ -2142,6 +2146,15 @@ pub const View = struct {
     root: *ViewNode,
     notes: []const Note = &.{},
 };
+
+/// The template element of the XFA form, its prototypes applied; null
+/// without one. Memory belongs to `a` (an arena).
+pub fn templateRoot(doc: *Document, a: Allocator) Error!?*const xml.Node {
+    if (!try hasXfa(doc)) return null;
+    const f = (try Form.load(doc, a)) orelse return null;
+    const t = f.template orelse return null;
+    return (t.el orelse return null).parent;
+}
 
 pub const ViewOptions = struct {
     /// Run the scripts that run when the form opens (initialize,
