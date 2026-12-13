@@ -3,22 +3,21 @@
 //! sandbox.Host, which supplies the form's objects; the interpreter
 //! itself has no I/O and no access to anything else.
 //!
-//! The language is ECMAScript 5.1: strict mode, getters and setters and
-//! property descriptors (Object.defineProperty and the rest), `with`,
-//! eval (direct and indirect) and the Function constructor, JSON, every
-//! built-in of the specification (Array extras, String.prototype.trim,
-//! Date.prototype.toISOString, Date.now ...), regular expressions as
-//! the specification has them (with the web syntax of Annex B, and the
-//! y, s and u flags of later editions), and automatic semicolon
-//! insertion. Of ES2015 it has arrow functions, template literals, let
-//! and const (block scoped, with the temporal dead zone), generators
-//! (function*, generator methods, yield and yield*, GeneratorFunction),
-//! for-of over arrays, strings, generators and array iterators (keys,
-//! values, entries), default parameters, rest parameters and spread,
-//! destructuring, and shorthand properties and methods; not classes,
-//! symbols, modules or the newer built-in objects. Objects that inherit
-//! from %IteratorPrototype% iterate themselves, as its @@iterator would
-//! have it. Acrobat's util (printd, printx, printf, scand),
+//! The language is ECMAScript 2015 for classic scripts: everything of
+//! ES5.1 (strict mode, property descriptors, `with`, direct and indirect
+//! eval and the Function constructor, JSON, regular expressions with the
+//! web syntax of Annex B and the y, s and u flags) and of ES2015 but
+//! modules, which classic scripts don't have: classes (extends, super,
+//! static members, accessors, new.target), arrow functions, template
+//! literals, let and const (block scoped, with the temporal dead zone),
+//! generators, symbols and the well-known symbols (Symbol.iterator
+//! drives for-of, spread and destructuring over any iterable), computed
+//! property names, binary and octal literals, default and rest
+//! parameters, spread and destructuring; Map, Set, WeakMap, WeakSet,
+//! Promise (its jobs run when a script is done, js.zig `runIn`), Proxy
+//! and Reflect, ArrayBuffer, the typed arrays and DataView, and the
+//! ES2015 functions of Object, Array, String, Number, Math and RegExp.
+//! Acrobat's util (printd, printx, printf, scand),
 //! console.println and app.alert are there too (recorded through the
 //! host as notes). Local time is UTC and Math.random is seeded the same
 //! way every run, so a run depends on nothing outside it.
@@ -32,7 +31,8 @@
 //! documents), its memory from the allocator given to it. A generator
 //! runs on the native stack like any call, and stops at a yield by
 //! unwinding it into frames kept in that memory (exec.zig), so one left
-//! suspended holds no stack or thread, only objects.
+//! suspended holds no stack or thread, only objects. Promise jobs are
+//! steps like any other, and the queue of pending ones is capped.
 //!
 //! The parts: lex.zig and parse.zig make the syntax tree of ast.zig;
 //! interp.zig has values, objects and calls, exec.zig statements and

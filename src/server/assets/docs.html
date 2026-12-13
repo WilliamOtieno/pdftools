@@ -607,24 +607,31 @@ pdftools xfa import in.pdf data.xml -o out.pdf [--no-scripts]</pre>
           <code>runAt="server"</code> do not run: pdftools acts as the client, as Adobe Reader does. A value
           longer than a field's <code>maxChars</code> is kept as given (with the <code>full</code> event), as
           viewers keep imported data. A static (hybrid) form's rows are fixed, as in Adobe Reader.</p>
-        <p id="xfa-javascript">JavaScript is ECMAScript 5.1: strict mode, getters and setters and property
-          descriptors (<code>Object.defineProperty</code>, <code>Object.freeze</code> and the rest),
-          <code>with</code>, <code>eval</code>, <code>JSON</code>, regular expressions as the specification
-          has them (with the <code>y</code>, <code>s</code> and <code>u</code> flags of later editions),
-          and every built-in object and method of the specification. Of ES2015 it has arrow functions,
-          template literals (tagged too), <code>let</code> and <code>const</code>, generators
-          (<code>function*</code>, <code>*method()</code>, <code>yield</code> and <code>yield*</code>),
-          <code>for</code>&hellip;<code>of</code> over arrays, strings, generators and the
-          <code>keys()</code>, <code>values()</code> and <code>entries()</code> of arrays, default and
-          rest parameters, spread, destructuring, and shorthand properties and methods; not classes,
-          symbols, modules, or the newer built-in objects (<code>Map</code>, <code>Promise</code>&hellip;).
-          A generator left suspended keeps its place for later runs of the same document, and what it
-          does when resumed counts against the limits of that run.
+        <p id="xfa-javascript">JavaScript is ECMAScript 2015 (ES6), with everything of ECMAScript 5.1:
+          strict mode, getters and setters and property descriptors (<code>Object.defineProperty</code>,
+          <code>Object.freeze</code> and the rest), <code>with</code>, <code>eval</code>, <code>JSON</code>,
+          and regular expressions as the specification has them (with the <code>y</code>, <code>s</code>
+          and <code>u</code> flags). Of ES2015 it has classes (<code>extends</code>, <code>super</code>,
+          static members, getters and setters, <code>new.target</code>), arrow functions, template literals
+          (tagged too), <code>let</code> and <code>const</code>, generators (<code>function*</code>,
+          <code>yield</code> and <code>yield*</code>), symbols and the well-known symbols (an object with a
+          <code>Symbol.iterator</code> method works with <code>for</code>&hellip;<code>of</code>, spread
+          and destructuring), default and rest parameters, destructuring, computed and shorthand properties,
+          binary and octal literals, <code>Map</code>, <code>Set</code>, <code>WeakMap</code>,
+          <code>WeakSet</code>, <code>Promise</code>, <code>Proxy</code>, <code>Reflect</code>,
+          <code>ArrayBuffer</code>, <code>DataView</code> and the typed arrays (<code>Int8Array</code>
+          &hellip; <code>Float64Array</code>), and the new functions of <code>Object</code>,
+          <code>Array</code>, <code>String</code>, <code>Number</code>, <code>Math</code> and
+          <code>RegExp</code>. Form scripts are classic scripts, not modules, so <code>import</code> and
+          <code>export</code> are syntax errors in them.
+          A promise's callbacks run as soon as the current script finishes, before the next event, and
+          count against its limits. A generator left suspended keeps its place for later runs of
+          the same document, and what it does when resumed counts against the limits of that run.
           <code>localeCompare</code> finds canonically equivalent strings equal.
           Acrobat's <code>util.printd</code>, <code>printx</code>, <code>printf</code> and
           <code>scand</code>, <code>console.println</code> and <code>app.alert</code> (a note) are there too.
-          An array holds at most a million elements in a row (and as many more far apart), and a string a
-          million bytes.</p>
+          An array holds at most a million elements in a row (and as many more far apart), a string a
+          million bytes, and an <code>ArrayBuffer</code> no more than the script's memory.</p>
         <p>pdftk-syntax reports such as <code>dump_data_fields</code> list only AcroForm fields, as pdftk
           does. An XFA form nested more than 256 levels deep, or too large to merge (about a million fields
           and data nodes), is refused with an error; filling a hybrid form then still fills its AcroForm
