@@ -26,9 +26,11 @@ JavaScript of the AcroForm fixtures' field, page and document actions
 fill_form, and the editor's form events (a server is started for each
 mutant, which gets the events of each of its fields and pages, a fill,
 and the timers its scripts set), --kind jpx the JPEG 2000 fixtures
-(tests/fixtures/images/jpx), each mutant drawn by a small PDF at two
-sizes (full and reduced resolution) with one of several image
-dictionaries (/SMaskInData, /ColorSpace overrides, masks), for render,
+(tests/fixtures/images/jpx: codestreams, JP2 and JPX files, with HTJ2K
+and Part 2 marker segments and JPX boxes among the tokens), each mutant
+drawn by a small PDF at two sizes (full and reduced resolution) with one
+of several image dictionaries (/SMaskInData, /ColorSpace overrides,
+masks), for render,
 and --kind jbig2 the JBIG2 streams of the fixtures (NAME.jb2 with
 globals NAME.glob.jb2 if present), some with a flag flipped that changes
 how a segment is read (MMR, TPGDON, the extended template, colour), each
@@ -208,7 +210,36 @@ JPX_TOKENS = [b"\xff\x4f", b"\xff\x51", b"\xff\x52\x00\x0c", b"\xff\x53\x00\x09"
               b"\xff\x61\x00\x08", b"\xff\x90\x00\x0a", b"\xff\x90\x00\x0a\x00\x00\x00\x00\x00\x00\x00\x01",
               b"\xff\x91\x00\x04", b"\xff\x92", b"\xff\x93", b"\xff\xd9", b"\xff\xff\xff\xff", b"\x00\x00\x00\x00",
               b"\x7f\xff", b"\x80\x00\x00\x00", b"\x0f", b"\x20", b"\x21", b"\x3f", b"\x00\x00\x00\x01jp2c",
-              b"\x00\x00\x00\x00jp2c", b"pclr", b"cmap", b"cdef", b"colr\x01\x00\x00\x00\x00\x00\x12", b"colr\x02\x00\x00"]
+              b"\x00\x00\x00\x00jp2c", b"pclr", b"cmap", b"cdef", b"colr\x01\x00\x00\x00\x00\x00\x12", b"colr\x02\x00\x00",
+              # HTJ2K: CAP with Part 15 bits, CPF, code-block styles with
+              # the HT bits.
+              b"\xff\x50\x00\x08\x00\x02\x00\x00\x00\x20", b"\xff\x59\x00\x04\x00\x00", b"\x40", b"\xc0", b"\x48",
+              # Part 2: DCO, VMS, DFS, ADS, MCT, MCC, NLT, MCO, CBD, ATK, QPD,
+              # QPC; Rsiz and COD values that select Part 2 features.
+              b"\xff\x70\x00\x05\x00\x80", b"\xff\x71\x00\x07", b"\xff\x72\x00\x07\x00\x01\x00\x03\x60",
+              b"\xff\x73\x00\x06\x01\x01\xc0", b"\xff\x74\x00\x0a\x00\x00\x01\x00", b"\xff\x75\x00\x0e",
+              b"\xff\x76\x00\x07\xff\xff\x07\x03", b"\xff\x77\x00\x05\x01\x01", b"\xff\x78\x00\x09\x00\x03\x07\x07\x07",
+              b"\xff\x79\x00\x0b\x00\x02\x02", b"\xff\x5a\x00\x05", b"\xff\x5b\x00\x06", b"\x83\xff", b"\x81", b"\x82",
+              b"\x02\x00\x00\x00\x02",
+              # JPX boxes.
+              b"ftbl", b"flst", b"cref", b"jpch", b"jplh", b"cgrp", b"opct\x02\x03", b"creg", b"rreq", b"comp", b"inst",
+              b"colr\x05\x00\x00\x00\x01\x00\x0d\x00\x01\x80", b"colr\x01\x05\x00\x00\x00\x00\x0e",
+              # Colour specifications: precedence and approximation, vendor
+              # colour, the enumerated spaces jpxcolour.zig converts (CIEJab,
+              # e-sYCC, scRGB, CIELab with an EP field and a colour
+              # temperature), and H.273 primaries, transfers and matrices
+              # (ICtCp with PQ and HLG, constant luminance, Y'D'zD'x, IPT,
+              # YCgCo-R, reserved values).
+              b"colr\x01\x7f\x04", b"colr\x04\x00\x01", b"colr\x01\x00\x00\x00\x00\x00\x13",
+              b"colr\x01\x00\x00\x00\x00\x00\x18", b"colr\x01\x00\x00\x00\x00\x00\x19",
+              b"colr\x01\x00\x00\x00\x00\x00\x1a", b"colr\x01\x00\x00\x00\x00\x00\x09",
+              b"\x00\x00\x00\x0e\x00\x00\x00\x64\x00\x00\x00\x00\x00\x00\x00\xc8\x00\x00\x08\x00CT\x13\x88",
+              b"colr\x05\x00\x00\x00\x09\x00\x10\x00\x0e\x80", b"colr\x05\x00\x00\x00\x09\x00\x12\x00\x0e\x00",
+              b"colr\x05\x00\x00\x00\x09\x00\x0e\x00\x0a\x00", b"colr\x05\x00\x00\x00\x0a\x00\x10\x00\x0b\x80",
+              b"colr\x05\x00\x00\x00\x09\x00\x10\x00\x0f\x80", b"colr\x05\x00\x00\x00\x01\x00\x0d\x00\x10\x80",
+              b"colr\x05\x00\x00\x00\x03\x00\x03\x00\x03\x80", b"\x00\x16", b"\x00\x11",
+              # Block coder extensions: Scod with SXcod, CAP with Ccap2.
+              b"\x20", b"\x21", b"\x00\x03", b"\xff\x50\x00\x08\x40\x00\x00\x00\x80\x00"]
 
 # Image dictionary entries for --kind jpx.
 JPX_DICTS = [b"", b"/SMaskInData 1", b"/SMaskInData 2", b"/ColorSpace /DeviceRGB", b"/ColorSpace /DeviceCMYK",
@@ -467,12 +498,16 @@ def mutate_js(rng, body):
 LAYOUT_ATTR_RE = re.compile(rb'\b(w|h|x|y|minW|minH|maxW|maxH|columnWidths|colSpan|layout|anchorType|presence|placement|'
                             rb'reserve|size|thickness|radius|startAngle|sweepAngle|targetType|target|startNew|min|max|initial|'
                             rb'hAlign|vAlign|lineHeight|textIndent|spaceAbove|topInset|leftInset|multiLine|short|long|'
-                            rb'orientation|relation|pagePosition|oddOrEven|intact|next|previous|typeface|aspect)="[^"]*"')
+                            rb'orientation|relation|pagePosition|oddOrEven|intact|next|previous|typeface|aspect|'
+                            rb'rotate|orphans|widows|leader|trailer|bookendLeader|bookendTrailer|overflowLeader|overflowTrailer|'
+                            rb'blankOrNotBlank|break)="[^"]*"')
 LAYOUT_VALUES = [b"0", b"-1", b"1", b"2", b"1in", b"-5in", b"1e9in", b"99999in", b"0.0001mm", b"nan", b"inf", b"",
                  b"tb", b"lr-tb", b"rl-tb", b"table", b"row", b"rl-row", b"position", b"middleCenter", b"bottomRight",
                  b"hidden", b"invisible", b"inactive", b"pageArea", b"contentArea", b"pageOdd", b"#Page1", b"Page1",
                  b"1in 2in -1", b"-1 -1 -1", b"0 0 0 0 0", b"duplexPaginated", b"simplexPaginated", b"rest", b"even",
-                 b"landscape", b"Times New Roman Bold", b"ZapfDingbats", b"bottom", b"inline"]
+                 b"landscape", b"Times New Roman Bold", b"ZapfDingbats", b"bottom", b"inline",
+                 b"90", b"-90", b"270", b"45", b"3600", b"#OrdersHead", b"#Head #Foot nothing", b"Head", b"Table.Head[0]",
+                 b"$template.form1.#subform[0]", b"#form1", b"pageEven", b"first", b"last", b"only", b"blank", b"notBlank", b"open"]
 LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakAfter targetType="contentArea" startNew="1"/>',
                  b'<break before="pageArea" beforeTarget="#Page1" overflowTarget="Page1"/>', b'<overflow target="x"/>',
                  b'<occur min="200" max="-1" initial="200"/>', b'<occur max="0"/>', b'<keep intact="contentArea" next="pageArea"/>',
@@ -488,7 +523,16 @@ LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakA
                  b'<subform layout="tb"><subform layout="tb"><subform layout="tb"><field h="11in"/></subform></subform></subform>',
                  b'<ui><checkButton size="99in" shape="round" mark="star"/></ui>', b'<font size="0pt"/>', b'<font size="9999pt"/>',
                  b'<para lineHeight="-5pt" textIndent="-9in" marginLeft="9in"/>', b'<medium short="0" long="1e9in"/>',
-                 b' presence="hidden"', b' presence="invisible"', b' minH="20in"', b' maxW="0.1pt"', b' anchorType="bottomRight"']
+                 b' presence="hidden"', b' presence="invisible"', b' minH="20in"', b' maxW="0.1pt"', b' anchorType="bottomRight"',
+                 b' rotate="90"', b' rotate="-270"', b'<keep intact="none"/>', b'<keep intact="pageArea" previous="contentArea"/>',
+                 b'<para orphans="9" widows="9"/>', b'<border break="open"><edge thickness="2pt"/></border>',
+                 b'<overflow leader="#Head" trailer="#Foot"/>', b'<overflow leader="" trailer=""/>',
+                 b'<bookend leader="#Head" trailer="#form1"/>', b'<breakBefore targetType="pageOdd" leader="#Head" trailer="#Foot"/>',
+                 b'<break after="pageEven" overflowLeader="#Head" bookendTrailer="#Foot"/>',
+                 b'<proto><subform name="Head" id="Head"><overflow leader="#Head"/><bookend trailer="#Foot"/><field h="12in"/></subform>'
+                 b'<subform name="Foot" id="Foot"><occur max="-1"/><breakAfter targetType="pageArea" startNew="1"/><field h="1in"/></subform></proto>',
+                 b'<pageArea name="B" blankOrNotBlank="blank" pagePosition="last" oddOrEven="even"><occur min="999"/>'
+                 b'<contentArea w="1in" h="1in"/></pageArea>', b'<pageSet relation="duplexPaginated"><occur min="500"/>']
 
 
 def mutate_layout(rng, xdp, seeds):
@@ -883,7 +927,7 @@ def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem,
     and (globals, (width, height)) for --kind jbig2."""
     exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
-            "script": (".pdf",), "xfa": (".pdf",), "acrojs": (".pdf",), "pem": (".pem", ".key"), "keyfile": (".p12", ".pfx", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
+            "script": (".pdf",), "xfa": (".pdf",), "acrojs": (".pdf",), "pem": (".pem", ".key"), "keyfile": (".p12", ".pfx", ".key"), "jpx": (".j2k", ".jp2", ".jpx"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
     files = []
     for s in dirs:
         for root, _, names in os.walk(s):

@@ -57,7 +57,8 @@ pub const xfa_usage =
     \\  (as Acrobat exports it), runs the form's scripts (unless --no-scripts) and sets the
     \\  AcroForm fields of a hybrid form to match
     \\  layout writes where the form's pages put its subforms, fields and draws (JSON, points
-    \\  from the top left corner of each page), as render and flatten draw them
+    \\  from the top left corner of each page), as render and flatten draw them; pages added
+    \\  blank (for occur minimums and page parity) are marked "blank"
     \\  output defaults to stdout
 ;
 

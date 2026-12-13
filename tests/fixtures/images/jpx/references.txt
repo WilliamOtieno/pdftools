@@ -1,7 +1,9 @@
 # Written by scripts/make_jpx_fixtures.py. The decoding of each file,
 # reduced by some resolution levels: width, height, channels, bits per
 # sample and the SHA-256 of the samples (16-bit big-endian above 8 bits),
-# or '-' for the irreversible ones, stored in FILE.pam or FILE.rN.pam.
+# or '-' for the irreversible ones, stored in FILE.pam or FILE.rN.pam,
+# then the largest and mean difference allowed when not 2 and 0.1, or
+# 'inner' to compare only pixels the reference does not clip.
 bilevel.j2k    0  37  30 1  1 f907caab811ce7120cb1a65c9acdae0dcb49a8471ba56b41aa2e18450778dde2
 bits5.j2k      0  37  30 3  5 aaefd6fecf5ec229403b276e8342e89445cae9ffe318e11b4d505580f5d31c7f
 bypass.j2k     0  37  29 3  8 50e1390b586521ed88512c69817155e393e9933ae227a2d6b13ae78755f7efa4
@@ -15,6 +17,16 @@ derived.j2k    0  37  29 3  8 -
 grey16.j2k     0  37  29 1 16 afab7bc5a8bfea9d967c2354c7f456d3161a21b9612d2fe6889aa664aa5ae3be
 grey16_97.j2k  0  37  29 1 16 -
 guard.j2k      0  37  29 3  8 -
+ht_grey16.j2k  0  37  29 1 16 afab7bc5a8bfea9d967c2354c7f456d3161a21b9612d2fe6889aa664aa5ae3be
+ht_irr.j2k     0  37  29 3  8 -
+ht_mixed.j2k   0  37  29 3  8 50e1390b586521ed88512c69817155e393e9933ae227a2d6b13ae78755f7efa4
+ht_refine.j2k  0  40  33 1  8 4e518e147532067fa81c321c0eb15552cf8e1241856ea2bc4111626f62bd4894
+ht_rev.j2k     0  37  29 3  8 50e1390b586521ed88512c69817155e393e9933ae227a2d6b13ae78755f7efa4
+ht_rev.j2k     1  19  15 3  8 b9ca58c44b5e02d9a4be09ff988d118dea15f1ef0be6a3c387ee71e27dc7d824
+ht_sets.j2k    0  37  29 3  8 4e230146adb86cb7c3e68264eab27c163b21250d98f3f9de2a30b113a299887c
+ht_tiles.j2k   0  45  37 3  8 d700b9d8c11a2980668a07c79ca31ac8d566d193306cfd975564f05af7392e62
+ht_tiles.j2k   2  12  10 3  8 d2cffde72e4627702caf141fff36be788025488289f30f31a9188bc54fa22f79
+ht_vsc.j2k     0  40  33 1  8 6968b536347daed0f3cbd019d123c562d0d92dec6ea7efc5e81567a9c145fb5c
 irr97.j2k      0  37  29 3  8 -
 irr97.j2k      1  19  15 3  8 -
 irr97.j2k      2  10   8 3  8 -
@@ -50,4 +62,71 @@ palette12.jp2  0  37  30 1 12 662a5a32799375bf085ecfb8fa4064351597111f82a59f4e06
 premul.jp2     0  37  30 4  8 -
 rgb.jp2        0  37  29 3  8 50e1390b586521ed88512c69817155e393e9933ae227a2d6b13ae78755f7efa4
 rgba.jp2       0  37  30 4  8 00a2d2b42b48c09a90df3e1c1f983c8a1ef933a3665dd306970db32b41e8032e
-sycc.jp2       0  38  30 3  8 -
+sycc.jp2       0  38  30 3  8 - inner
+p2_arb_irr.j2k 0  23  19 1  8 -
+p2_atk.j2k     0  23  19 1  8 03b24478e1669f0500d077cc9b48ce594ca7d5d425f5954d722385e56f3a06d8
+p2_atk.j2k     1  11   9 1  8 532b18d6c595c355863e6f2edda1efc4d8e0a58a3954f880f50a94a9e09aa7e8
+p2_atk_arb.j2k 0  23  19 1  8 03b24478e1669f0500d077cc9b48ce594ca7d5d425f5954d722385e56f3a06d8
+p2_atk_irr.j2k 0  23  19 1  8 -
+p2_cbd.j2k     0  23  19 3  8 -
+p2_dco.j2k     0  23  19 3  8 7db0ed3fa123bd28a62855e45ec069ab2a9795f9945b17e2b14de83c7be46c75
+p2_dco_float.j2k 0  23  19 1  8 -
+p2_deep30.j2k  0  23  19 1 16 571e6b0f33b9fa21f588a199f6c88f85fd483e19453e9835eb2d8333ea9fab9a
+p2_deep38.j2k  0  23  19 1 16 -
+p2_dep.j2k     0  23  19 3  8 7db0ed3fa123bd28a62855e45ec069ab2a9795f9945b17e2b14de83c7be46c75
+p2_dep_irr.j2k 0  23  19 3  8 -
+p2_fast1.j2k   0  23  19 3  8 7db0ed3fa123bd28a62855e45ec069ab2a9795f9945b17e2b14de83c7be46c75
+p2_fast3.j2k   0  23  19 1  8 03b24478e1669f0500d077cc9b48ce594ca7d5d425f5954d722385e56f3a06d8
+p2_many.j2k    0   9   7 70  8 05091cea810dbb500effa10417e8b96c6d53dda453bb9f6d67a37b221cee9a37
+p2_mct.j2k     0  23  19 3  8 7db0ed3fa123bd28a62855e45ec069ab2a9795f9945b17e2b14de83c7be46c75
+p2_mct2.j2k    0  23  19 4  8 -
+p2_mct_irr.j2k 0  23  19 3  8 -
+p2_nlt_cmpl.j2k 0  23  19 1  9 8196e84547fd87bbf5244b12d945448a366da05bf0aa5d76dcb1abcb20a8f61b
+p2_nlt_gamma.j2k 0  23  19 1  8 -
+p2_nlt_lut.j2k 0  23  19 1  8 -
+p2_ojph_float.j2k 0  13   9 1 16 78283262ba0fb89c82de0b6c4defd03762cb949d503ceb825276e39a21e3f7fd
+p2_qpd.j2k     0  23  19 1  8 -
+p2_roi.j2k     0  23  19 1  8 03b24478e1669f0500d077cc9b48ce594ca7d5d425f5954d722385e56f3a06d8
+p2_roi_irr.j2k 0  23  19 1  8 -
+p2_sso.j2k     0  23  19 1  8 03b24478e1669f0500d077cc9b48ce594ca7d5d425f5954d722385e56f3a06d8
+p2_sso_irr.j2k 0  23  19 1  8 -
+p2_tcq.j2k     0  23  19 1  8 -
+p2_tcq_ht.j2k  0  23  19 1  8 -
+p2_tsso.j2k    0  23  19 1  8 03b24478e1669f0500d077cc9b48ce594ca7d5d425f5954d722385e56f3a06d8
+p2_vms.j2k     0  23  19 1  8 -
+p2_vms_ht.j2k  0  23  19 1  8 -
+p2_vsq.j2k     0  23  19 1  8 -
+p2_wmct.j2k    0  23  19 5  8 601af418531a3aa49c549d55f102de8cfc83db2a78ca4c79759b00749a7705f5
+bilevel.jpx    0  17  13 1  1 3bbc0ae2c8e1c68ffa24fa59eb5f3871fe57f37c891aba765a91c8cf03fc1bd4
+cicp709.jpx    0  17  13 3  8 - max=2 mean=0.6
+cmy.jpx        0  17  13 3  8 23801e825cb58c9a4a5d600593bd5b09b77bc8610b68390b34555c952437f810
+cref.jpx       0  17  13 3  8 df7a4659f37b357cb5473e65e1eb712ff725cb317104d167f47940e1750c36aa
+esrgb.jpx      0  17  13 3 10 dabce835eeeefe7e366f1a7f7908afaecf7a4594d76404d19cf2f310b1e47ea0
+esycc.jpx      0  17  13 3  8 - max=3 mean=0.8
+frag.jpx       0  17  13 3  8 23801e825cb58c9a4a5d600593bd5b09b77bc8610b68390b34555c952437f810
+h273_cl.jpx    0  17  13 3 10 - max=24 mean=1.5
+h273_gbr.jpx   0  17  13 3  8 23801e825cb58c9a4a5d600593bd5b09b77bc8610b68390b34555c952437f810
+h273_grey.jpx  0  17  13 1  8 - max=2 mean=0.6
+h273_hlg.jpx   0  17  13 3 10 - max=28 mean=1.5
+h273_ictcp.jpx 0  17  13 3 12 - max=48 mean=2
+h273_ipt.jpx   0  17  13 3 12 - max=40 mean=2
+h273_p3.jpx    0  17  13 3  8 - max=12 mean=0.8
+h273_ycgco.jpx 0  17  13 3  8 - max=2 mean=0.6
+h273_ycgco_re.jpx 0  17  13 3 10 dabce835eeeefe7e366f1a7f7908afaecf7a4594d76404d19cf2f310b1e47ea0
+h273_ydzdx.jpx 0  17  13 3 12 - max=200 mean=6
+jab.jpx        0  17  13 3  8 - max=20 mean=1
+key.jpx        0  17  13 4  8 5694b60e3c2c9f3a07dfae8e370104b064f184b20809c56106349afca434c7b7
+lab.jpx        0  17  13 3  8 - max=20 mean=1
+lab_ct.jpx     0  17  13 3 12 - max=20 mean=1.5
+lab_ep.jpx     0  17  13 3  8 - max=20 mean=1
+layer.jpx      0  17  13 4  8 a802c2b5106580c1036feb99cf6f768bea36da5527a0b2d8ce611b40246819b3
+photoycc.jpx   0  17  13 3  8 - max=3 mean=0.8
+romm.jpx       0  17  13 3  8 - max=20 mean=1
+scrgb.jpx      0  17  13 3 16 - max=300 mean=60
+scrgb_grey.jpx 0  17  13 1 12 - max=2 mean=0.6
+ycc1.jpx       0  17  13 3  8 - max=3 mean=0.6
+ycc601.jpx     0  17  13 3  8 - max=2 mean=0.5
+ycc601v.jpx    0  17  13 3  8 - max=2 mean=0.6
+ycck.jpx       0  17  13 4  8 - max=2 mean=0.5
+ypbpr50.jpx    0  17  13 3  8 - max=4 mean=0.6
+ypbpr709.jpx   0  17  13 3  8 - max=3 mean=0.6
