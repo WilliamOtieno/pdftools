@@ -629,3 +629,12 @@ test('printing runs the form scripts around it, and an XFA prePrint can cancel i
     off();
   }
 });
+
+test('every editor script parses: one syntax error keeps the editor from loading', async () => {
+  const { readdirSync } = await import('node:fs');
+  const { spawnSync } = await import('node:child_process');
+  for (const f of readdirSync(dir).filter((n) => n.endsWith('.js'))) {
+    const r = spawnSync(process.execPath, ['--check', `${dir}/${f}`], { encoding: 'utf8' });
+    assert.equal(r.status, 0, `${f}: ${r.stderr}`);
+  }
+});

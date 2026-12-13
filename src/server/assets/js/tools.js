@@ -547,6 +547,8 @@ export class Tools {
     };
     input.addEventListener('change', send);
     input.addEventListener('blur', send);
+    // Whether the selection is one the field does not have yet (focusedField).
+    input.unsent = () => !sameSelection(selection(input), sent);
   }
 
   /** Highlight fields: a tint under every field, below the selection boxes of the Select tool. */
