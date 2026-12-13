@@ -424,6 +424,19 @@ grep -q '^FieldValue: Colour picked: Blue (B)$' <<< "$(event_fields)" || fail "s
 resp=$(curl -sf -H "$json" -d '{"op":"fill","values":{"size":"Huge"}}' "$url/api/docs/$id/ops")
 grep -q "size: 'Huge' was rejected by its validate script" <<< "$resp" || fail "serve fill: the combo box's validate script did not run"
 grep -qF '"size":"Size: Medium"' <<< "$(curl -sf -H "$json" -d '{"op":"fill","values":{"size":"Medium"}}' "$url/api/docs/$id/ops")" || fail "serve fill: the combo box's format script did not run"
+# A list box that takes several items: the selection is an array, in the
+# events (texts and export values) and in the fill (/V an array, /I).
+resp=$(event '{"event":"Keystroke","field":"toppings","value":["Cheese"],"change":["Cheese","Olives","Peppers","Anchovies"],"changeEx":["ch","ol","pe","an"]}')
+grep -q '"event":{"rc":false' <<< "$resp" || fail "serve events: the list box took four items"
+grep -q '"message":"Three toppings at most."' <<< "$resp" || fail "serve events: no alert for four items"
+event '{"event":"Keystroke","field":"toppings","value":["Cheese"],"change":["Cheese","Olives"],"changeEx":["ch","ol"]}' > /dev/null
+grep -q '^FieldValue: Toppings: Cheese,Olives$' <<< "$(event_fields)" || fail "serve events: the items selected were not seen as an array"
+resp=$(curl -sf -H "$json" -d '{"op":"fill","values":{"toppings":["ch","an"]}}' "$url/api/docs/$id/ops")
+grep -q "toppings: 'ch,an' was rejected by its validate script" <<< "$resp" || fail "serve fill: the list box's validate script did not see the array"
+resp=$(curl -sf -H "$json" -d '{"op":"fill","values":{"toppings":["ch","ol"]}}' "$url/api/docs/$id/ops")
+grep -q '"name":"toppings","kind":"list","flags":2097152,"value":"ch","values":\["ch","ol"\]' <<< "$resp" || fail "serve fill: the list box's items were not set"
+[ "$(event_fields | grep -A3 '^FieldName: toppings$' | grep -cE '^FieldValue: (ch|ol)$')" = 2 ] || fail "serve fill: /V of the list box is not the array"
+expect "serve events: an object as the change" 400 "$(status -H "$json" -d '{"event":"Keystroke","field":"toppings","change":{"a":1}}' "$url/api/docs/$id/events")"
 expect "serve events: unknown field" 404 "$(status -H "$json" -d '{"event":"Focus","field":"nope"}' "$url/api/docs/$id/events")"
 expect "serve events: unknown event" 400 "$(status -H "$json" -d '{"event":"Nope"}' "$url/api/docs/$id/events")"
 resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"interactive":true}' "$url/api/docs/$id/ops")

@@ -10,7 +10,7 @@ import { dirname, resolve } from 'node:path';
 
 const dir = resolve(dirname(fileURLToPath(import.meta.url)), '../src/server/assets/js');
 const fe = await import(pathToFileURL(`${dir}/formevents.js`).href);
-const { textChange, rebase, Keystrokes, Selections, pickedItem, Timers, answerDialogs, FormEvents, MAX_TIMERS, MIN_INTERVAL } = fe;
+const { textChange, rebase, Keystrokes, Selections, selection, select, sameSelection, pickedItem, Timers, answerDialogs, FormEvents, MAX_TIMERS, MIN_INTERVAL } = fe;
 
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
@@ -417,6 +417,57 @@ test('combo and list boxes: a selection is a keystroke with the export value; a 
   await app.chain;
   assert.equal(list.value, 'R');
   assert.deepEqual(calls[0], { event: 'Keystroke', field: 'color', page: 1, index: 6, value: 'Red', change: 'Green', changeEx: 'G', selStart: 0, selEnd: 3, answers: [] });
+});
+
+/** A <select multiple> of `items` ([export, text]), `on` the values selected. */
+function multiList(items, on) {
+  const options = items.map(([value, text]) => ({ value, text, selected: on.includes(value) }));
+  return { tagName: 'SELECT', multiple: true, options, listeners: {}, addEventListener(t, f) {
+    this.listeners[t] = f;
+  } };
+}
+
+test('a list box that takes several items: the selection is an array, sent as arrays of texts and export values', async () => {
+  const items = [['ch', 'Cheese'], ['ol', 'Olives'], ['pe', 'Peppers'], ['an', 'Anchovies']];
+  const list = multiList(items, ['ch']);
+  assert.deepEqual(selection(list), ['ch']);
+  assert.equal(selection({ multiple: false, value: 'x' }), 'x');
+  assert.ok(sameSelection(['a', 'b'], ['a', 'b']));
+  assert.ok(!sameSelection(['a', 'b'], ['a']));
+  assert.ok(!sameSelection(['a'], 'a'));
+  assert.ok(sameSelection('a', 'a'));
+
+  const sent = [];
+  const sel = new Selections(async (k) => (sent.push(k), { rc: k.changeEx.length <= 3 }), selection(list));
+  // Ctrl/Cmd-click adds Olives.
+  list.options[1].selected = true;
+  await sel.changed(list);
+  assert.deepEqual(sent[0], { value: ['Cheese'], change: ['Cheese', 'Olives'], changeEx: ['ch', 'ol'], selStart: 0, selEnd: 0 });
+  assert.deepEqual(sel.accepted, ['ch', 'ol']);
+  // Shift-click selects the range to Anchovies: four items, refused; the selection goes back.
+  for (const o of list.options) o.selected = true;
+  await sel.changed(list);
+  assert.deepEqual(sent[1].changeEx, ['ch', 'ol', 'pe', 'an']);
+  assert.deepEqual(selection(list), ['ch', 'ol'], 'refused: the selection goes back');
+  // All deselected: an empty array.
+  select(list, []);
+  await sel.changed(list);
+  assert.deepEqual(sent[2], { value: ['Cheese', 'Olives'], change: [], changeEx: [], selStart: 0, selEnd: 0 });
+  // select takes a single value too.
+  select(list, 'pe');
+  assert.deepEqual(selection(list), ['pe']);
+
+  // Bound: the input event sends the event with arrays.
+  const { fe, app, calls } = editor([{ event: { rc: true } }]);
+  fe.docId = 'd1';
+  const bound = multiList(items, []);
+  fe.bind(bound, { field: 'toppings', page: 1, index: 8, kind: 'list', events: ['K'] });
+  bound.options[0].selected = true;
+  bound.options[2].selected = true;
+  bound.listeners.input();
+  await fe.idle(bound);
+  await app.chain;
+  assert.deepEqual(calls[0], { event: 'Keystroke', field: 'toppings', page: 1, index: 8, value: [], change: ['Cheese', 'Peppers'], changeEx: ['ch', 'pe'], selStart: 0, selEnd: 0, answers: [] });
 });
 
 test('an editable combo box: typing is checked as typed; an item picked from its list is one keystroke', async () => {

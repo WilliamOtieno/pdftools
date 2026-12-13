@@ -74,6 +74,11 @@ events.pdf: the events of the editor's Fill form tool, on two pages.
   color             list box (export values R, G, B): picking Green is
                     refused with an alert; another goes into picked, with
                     its export value (event.changeEx)
+  toppings          list box that takes several items (Ctrl/Cmd-click,
+                    Shift-click): its keystroke script refuses more than
+                    three, and writes the items into picked (event.change
+                    an array for several); validate refuses anchovies
+                    with cheese (event.value an array of export values)
 
 Usage: python3 scripts/make_acroform_js_fixtures.py [out-dir]
 """
@@ -349,15 +354,16 @@ class Pages:
             pstr(name), " ".join(str(v) for v in r), self.page_objs[page])
         return self._add(page, d + " /AP << /N << /Yes %d 0 R /Off %d 0 R >> >> >>" % (on, off))
 
-    def choice(self, page, name, label, options, combo=True, edit=False, aa=None, w=200):
-        """A combo box (edit: one that can be typed into) or list box;
-        options are texts or (export, text) pairs."""
+    def choice(self, page, name, label, options, combo=True, edit=False, aa=None, w=200, multi=False):
+        """A combo box (edit: one that can be typed into) or list box
+        (multi: one that takes several items); options are texts or
+        (export, text) pairs."""
         h = 18 if combo else 14 * len(options) + 4
         r = self._place(page, w, h, label)
         ap = self.p.add(self.p.stream("0.5 0.5 0.5 RG 0.5 0.5 %g %g re s\n/Tx BMC\nEMC\n" % (w - 1, h - 1),
                                       "/Type /XObject /Subtype /Form /BBox [0 0 %g %g] /Resources << /Font << /Helv %d 0 R >> >>" % (w, h, self.helv)))
         opt = " ".join("[%s %s]" % (pstr(o[0]), pstr(o[1])) if isinstance(o, tuple) else pstr(o) for o in options)
-        ff = (131072 if combo else 0) | (262144 if edit else 0)
+        ff = (131072 if combo else 0) | (262144 if edit else 0) | (2097152 if multi else 0)
         d = "<< /Type /Annot /Subtype /Widget /FT /Ch /Ff %d /T %s /Opt [%s] /Rect [%s] /F 4 /P %d 0 R /DA (/Helv 10 Tf 0 g)" % (
             ff, pstr(name), opt, " ".join(str(v) for v in r), self.page_objs[page])
         if aa:
@@ -449,6 +455,16 @@ c.textColor = color.red;"""))
   if (event.change == "Green") { app.alert("Green is sold out.", 1, 0, "Colour"); event.rc = false; }
   else this.getField("picked").value = "Colour picked: " + event.change + " (" + event.changeEx + ")";
 }""",
+    })
+    f.choice(1, "toppings", "Toppings (several)", [("ch", "Cheese"), ("ol", "Olives"), ("pe", "Peppers"), ("an", "Anchovies")],
+             combo=False, multi=True, aa={
+        "K": """if (!event.willCommit) {
+  var n = typeof event.changeEx == "object" ? event.changeEx.length : (event.changeEx ? 1 : 0);
+  if (n > 3) { app.alert("Three toppings at most.", 1, 0, "Toppings"); event.rc = false; }
+  else this.getField("picked").value = "Toppings: " + event.change;
+}""",
+        "V": """var v = [].concat(event.value);
+if (v.indexOf("an") >= 0 && v.indexOf("ch") >= 0) { app.alert("No anchovies with cheese.", 1, 0, "Toppings"); event.rc = false; }""",
     })
     f.text(1, "picked", "Picked", extra="/Ff 1")
     f.page_aa[1] = {

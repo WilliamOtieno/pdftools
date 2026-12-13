@@ -409,7 +409,16 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
             does the same, and shows its list as you type; an item picked from the list of a combo box
             or list box is one keystroke, with the item's text in <code>event.change</code> and its
             export value in <code>event.changeEx</code>, and the selection goes back when the script
-            refuses it. Then the value is committed: its keystroke script with
+            refuses it. A list box that takes several items (<i>Multiple selection</i>) selects them
+            with Ctrl-click (Cmd-click on a Mac) and Shift-click; its value is then an array of export
+            values, and its scripts see the items as Acrobat gives them: as you select, the keystroke
+            script has the text of the items selected before in <code>event.value</code>, and those
+            selected now in <code>event.change</code> with their export values in
+            <code>event.changeEx</code>, each a string for one item and an array for several; on the
+            commit, <code>event.value</code> is the array of export values, as
+            <code>field.value</code> gives it. A list box shows its items, the selected ones
+            highlighted, also in the appearance drawn for other viewers: it has no formatted text, as in
+            Acrobat. Then the value is committed: its keystroke script with
             <code>event.willCommit</code> true, its validate script, the calculations and its format
             script run.</li>
           <li>Focus and blur scripts run when a field gets and loses the focus, and the mouse enter, exit,
@@ -834,7 +843,10 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
             <tr><td><code>changeEx</code></td><td>a keystroke that picks an item from a combo box's or list
               box's list: the item's export value (<code>change</code> is its text, and
               <code>selStart</code>, <code>selEnd</code> the whole text before it); the script sees it as
-              <code>event.changeEx</code></td></tr>
+              <code>event.changeEx</code>. For a list box that takes several items, <code>value</code>,
+              <code>change</code> and <code>changeEx</code> are arrays: the texts of the items selected
+              before, and the texts and export values of those selected now (the script sees one item as
+              a string, several as an array)</td></tr>
             <tr><td><code>timer</code></td><td>the id of the timer that fired</td></tr>
             <tr><td><code>answers</code></td><td>answers to the dialogs, as for a fill</td></tr>
             <tr><td><code>version</code></td><td>optional: 409 <code>VersionConflict</code> when the
