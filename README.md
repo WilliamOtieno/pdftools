@@ -84,13 +84,17 @@ The editor runs at <http://127.0.0.1:8080/>, with PDF.js built into the binary,
 so it works offline. It reorders, rotates, inserts and deletes pages, fills
 forms and adds form fields, adds comments, highlights, signatures and images,
 changes the text and graphics already on a page (retype a line, move a logo),
-checks digital signatures and edits metadata, with undo and redo. The
-reference for the CLI, the editor and the HTTP API is at
+signs documents and checks their digital signatures, and edits metadata, with
+undo and redo. The reference for the CLI, the editor and the HTTP API is at
 <http://127.0.0.1:8080/docs>.
 
 | Preparing a form | Comments and a signature |
 |---|---|
 | ![Form fields](screenshots/forms.png) | ![Annotations](screenshots/annotate.png) |
+
+| Checking a digital signature | Dark theme |
+|---|---|
+| ![Digital signature](screenshots/signatures.png) | ![Dark theme](screenshots/editor-dark.png) |
 
 The server has no authentication and listens on `127.0.0.1`; use
 `--host 0.0.0.0` only on a trusted network.
@@ -109,6 +113,21 @@ script does reaches outside the document, by design:
 - XFA template fragments come only from local files, under the PDF's folder or
   `--fragments DIR`, or from files uploaded in the editor, never from the
   network; files that declare XML entities are refused.
+
+## Stability
+
+pdftools follows [semantic versioning](https://semver.org/) from 1.0. Within
+1.x, what the reference documents keeps working as documented:
+
+- the commands, their options and exit statuses;
+- the `pdftk`, `pdfjam` and `convert` command lines;
+- the editor's HTTP API: its endpoints, their parameters, the JSON they take
+  and return, and the error codes.
+
+New commands, options, endpoints and fields in JSON replies can come in any
+1.x release. The bytes of the files written, how pages are drawn, and the
+wording of messages are not covered: they change when a bug is fixed or the
+output improves.
 
 ## Building
 
