@@ -1181,6 +1181,27 @@ test "classes" {
     try t.expectStr("m", "function* g() { class C { [yield]() { return 'm'; } } return new C(); } var i = g(); i.next(); i.next('x').value.x()");
 }
 
+test "collections" {
+    var t = T.init();
+    defer t.deinit();
+    try t.expectStr("4,a,n,z,true,true,false,3", "var m = new Map([[1, 'a'], [2, 'b']]); m.set(NaN, 'n').set(-0, 'z'); " ++
+        "[m.size, m.get(1), m.get(NaN), m.get(0), m.has(2), m.delete(2), m.has(2), m.size].join()");
+    // Iteration is live: an entry added during it is visited, one
+    // deleted is not.
+    try t.expectStr("a1,c3", "var m = new Map([['a', 1], ['b', 2]]); var r = []; for (var [k, v] of m) { r.push(k + v); if (k === 'a') { m.delete('b'); m.set('c', 3); } } r.join()");
+    try t.expectStr("4,1-2-3-4,true,true,true", "var s = new Set([1, 2, 2, 3]); s.add(4); " ++
+        "[s.size, [...s].join('-'), s.has(2), Set.prototype.keys === Set.prototype.values, Set.prototype[Symbol.iterator] === Set.prototype.values].join()");
+    // An iterator keeps its place when the deleted entries are dropped.
+    try t.expectStr("90,10", "var s = new Set(); for (var i = 0; i < 100; i++) s.add(i); var it = s.values(); it.next(); " ++
+        "for (var i = 0; i < 90; i++) s.delete(i); [it.next().value, s.size].join()");
+    try t.expectStr("1,false,true,false,TypeError", "var k = {}, w = new WeakMap([[k, 1]]); var r = [w.get(k), w.has({}), w.delete(k), w.has(k)]; " ++
+        "try { w.set(1, 2); } catch (e) { r.push(e.name); } r.join()");
+    try t.expectStr("TypeError,[object Set Iterator],[object WeakSet],x", "var r = []; try { Map(); } catch (e) { r.push(e.name); } " ++
+        "r.push(Object.prototype.toString.call(new Set().values()), String(new WeakSet())); new Map().forEach(function () { r.push('no'); }); " ++
+        "new Set(['x']).forEach(function (v, k, s) { r.push(v); }); r.join()");
+    try t.expectError(error.StepLimit, "", "var m = new Map(); for (var i = 0; ; i++) { m.set(i, i); m.delete(i); }");
+}
+
 test "eval and Function stay inside the sandbox" {
     var t = T.init();
     defer t.deinit();

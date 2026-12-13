@@ -17,6 +17,7 @@ const b_json = @import("b_json.zig");
 const b_acrobat = @import("b_acrobat.zig");
 const b_generator = @import("b_generator.zig");
 const b_symbol = @import("b_symbol.zig");
+const b_collection = @import("b_collection.zig");
 
 const Interp = I.Interp;
 const Value = I.Value;
@@ -218,6 +219,35 @@ pub fn setup(it: *Interp, which: Intrinsic, o: *Object) Err!void {
             ctor(o, b_generator.construct, 1, "GeneratorFunction", &b_generator.statics);
             o.proto = try it.intrinsic(.Function);
         },
+        // Collections
+        .Map => ctor(o, b_collection.constructMap, 0, "Map", &b_collection.map_statics),
+        .Set => ctor(o, b_collection.constructSet, 0, "Set", &b_collection.set_statics),
+        .WeakMap => ctor(o, b_collection.constructWeakMap, 0, "WeakMap", &b_collection.weakmap_statics),
+        .WeakSet => ctor(o, b_collection.constructWeakSet, 0, "WeakSet", &b_collection.weakset_statics),
+        .map_proto => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &b_collection.map_proto;
+        },
+        .set_proto => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &b_collection.set_proto;
+        },
+        .weakmap_proto => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &b_collection.weakmap_proto;
+        },
+        .weakset_proto => {
+            o.proto = try it.intrinsic(.object_proto);
+            o.lazy = &b_collection.weakset_proto;
+        },
+        .map_iterator_proto => {
+            o.proto = try it.intrinsic(.iterator_proto);
+            o.lazy = &b_collection.map_iterator_proto;
+        },
+        .set_iterator_proto => {
+            o.proto = try it.intrinsic(.iterator_proto);
+            o.lazy = &b_collection.set_iterator_proto;
+        },
     }
     if (o.data == .func and o.proto == null) o.proto = try it.intrinsic(.function_proto);
 }
@@ -274,6 +304,11 @@ pub const globals = [_]Native{
     method("decodeURI", gDecodeURI, 1),
     method("escape", gEscape, 1),
     method("unescape", gUnescape, 1),
+    // Collections
+    intrinsicValue("Map", .Map, Attrs.hidden),
+    intrinsicValue("Set", .Set, Attrs.hidden),
+    intrinsicValue("WeakMap", .WeakMap, Attrs.hidden),
+    intrinsicValue("WeakSet", .WeakSet, Attrs.hidden),
 };
 
 fn throwTypeError(it: *Interp, _: *const Call) Err!Value {

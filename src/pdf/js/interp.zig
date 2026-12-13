@@ -14,6 +14,7 @@ const regex = @import("regex.zig");
 const ustr = @import("str.zig");
 const exec = @import("exec.zig");
 const builtins = @import("builtins.zig");
+const b_collection = @import("b_collection.zig");
 
 const Host = sandbox.Host;
 const HRef = sandbox.Ref;
@@ -325,6 +326,9 @@ pub const Data = union(enum) {
     /// A string iterator: its string, null once done, and the byte
     /// offset of the next code point.
     string_iter: struct { s: ?[]const u8, i: usize = 0 },
+    /// A Map, Set, WeakMap or WeakSet, and an iterator over a Map or Set.
+    coll: *b_collection.Coll,
+    coll_iter: b_collection.IterState,
 };
 
 pub const IterKind = enum { keys, values, entries };
@@ -476,6 +480,17 @@ pub const Intrinsic = enum {
     Symbol,
     symbol_proto,
     string_iterator_proto,
+    // Collections
+    Map,
+    map_proto,
+    Set,
+    set_proto,
+    WeakMap,
+    weakmap_proto,
+    WeakSet,
+    weakset_proto,
+    map_iterator_proto,
+    set_iterator_proto,
 };
 
 pub fn errorProto(k: ErrorKind) Intrinsic {
