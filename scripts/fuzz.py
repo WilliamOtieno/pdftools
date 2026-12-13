@@ -279,12 +279,23 @@ SCRIPT_RE = re.compile(rb"(<script[^>]*>)(.*?)(</script>)", re.S)
 LAYOUT_ATTR_RE = re.compile(rb'\b(w|h|x|y|minW|minH|maxW|maxH|columnWidths|colSpan|layout|anchorType|presence|placement|'
                             rb'reserve|size|thickness|radius|startAngle|sweepAngle|targetType|target|startNew|min|max|initial|'
                             rb'hAlign|vAlign|lineHeight|textIndent|spaceAbove|topInset|leftInset|multiLine|short|long|'
-                            rb'orientation|relation|pagePosition|oddOrEven|intact|next|previous|typeface|aspect)="[^"]*"')
+                            rb'orientation|relation|pagePosition|oddOrEven|intact|next|previous|typeface|aspect|'
+                            rb'numberOfCells|maxChars|type|moduleWidth|moduleHeight|dataRowCount|dataColumnCount|'
+                            rb'errorCorrectionLevel|textLocation|checksum|wideNarrowRatio|startChar|endChar|rate|href|'
+                            rb'contentType|letterSpacing|baselineShift|fontHorizontalScale|fontVerticalScale|kerningMode|'
+                            rb'underline|lineThrough|overline|radixOffset|tabDefault|tabStops|weight|posture|style)="[^"]*"')
 LAYOUT_VALUES = [b"0", b"-1", b"1", b"2", b"1in", b"-5in", b"1e9in", b"99999in", b"0.0001mm", b"nan", b"inf", b"",
                  b"tb", b"lr-tb", b"rl-tb", b"table", b"row", b"rl-row", b"position", b"middleCenter", b"bottomRight",
                  b"hidden", b"invisible", b"inactive", b"pageArea", b"contentArea", b"pageOdd", b"#Page1", b"Page1",
                  b"1in 2in -1", b"-1 -1 -1", b"0 0 0 0 0", b"duplexPaginated", b"simplexPaginated", b"rest", b"even",
-                 b"landscape", b"Times New Roman Bold", b"ZapfDingbats", b"bottom", b"inline"]
+                 b"landscape", b"Times New Roman Bold", b"ZapfDingbats", b"bottom", b"inline",
+                 b"justify", b"justifyAll", b"radix", b"QRCode", b"pdf417", b"dataMatrix", b"code128C", b"ean13",
+                 b"upcE", b"codabar", b"code3Of9extended", b"aztec", b"toEdge", b"toCenter", b"crossHatch",
+                 b"belowEmbedded", b"aboveEmbedded", b"none", b"1mod10", b"3:1", b"99:0", b"bold", b"italic",
+                 b"data:image/png;base64,iVBORw0KGgo=", b"data:,%zz%", b"../x.png", b"/etc/passwd", b"C:x.png",
+                 b"http://127.0.0.1/x.png", b"image/gif", b"left 1in center 2in decimal 3in", b"-1in 1e9in",
+                 b"font-size:9999pt;letter-spacing:-9in;margin-left:9in;text-indent:-9in;line-height:-1pt;tab-stops:right 1in",
+                 b"vertical-align:-99pt;text-decoration:underline line-through;color:#zzz"]
 LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakAfter targetType="contentArea" startNew="1"/>',
                  b'<break before="pageArea" beforeTarget="#Page1" overflowTarget="Page1"/>', b'<overflow target="x"/>',
                  b'<occur min="200" max="-1" initial="200"/>', b'<occur max="0"/>', b'<keep intact="contentArea" next="pageArea"/>',
@@ -300,7 +311,22 @@ LAYOUT_TOKENS = [b'<breakBefore targetType="pageArea" startNew="1"/>', b'<breakA
                  b'<subform layout="tb"><subform layout="tb"><subform layout="tb"><field h="11in"/></subform></subform></subform>',
                  b'<ui><checkButton size="99in" shape="round" mark="star"/></ui>', b'<font size="0pt"/>', b'<font size="9999pt"/>',
                  b'<para lineHeight="-5pt" textIndent="-9in" marginLeft="9in"/>', b'<medium short="0" long="1e9in"/>',
-                 b' presence="hidden"', b' presence="invisible"', b' minH="20in"', b' maxW="0.1pt"', b' anchorType="bottomRight"']
+                 b' presence="hidden"', b' presence="invisible"', b' minH="20in"', b' maxW="0.1pt"', b' anchorType="bottomRight"',
+                 b'<ui><textEdit><comb numberOfCells="9999"/></textEdit></ui>', b'<comb numberOfCells="0"/>',
+                 b'<ui><barcode type="QRCode" errorCorrectionLevel="3"/></ui>', b'<ui><barcode type="pdf417" dataRowCount="90"/></ui>',
+                 b'<ui><barcode type="dataMatrix" moduleWidth="0.0001mm"/></ui>', b'<ui><barcode type="code128" textLocation="aboveEmbedded"/></ui>',
+                 b'<ui><barcode type="ean13" checksum="none" moduleWidth="9in"/></ui>', b'<ui><barcode type="codabar" startChar="Q"/></ui>',
+                 b'<value><text>' + b"\xe4\xb8\xad\xe2\x82\xac" * 40 + b'0123456789</text></value>',
+                 b'<ui><signature/></ui>', b'<ui><signature><border><edge stroke="lowered"/></border></signature></ui>',
+                 b'<fill><radial type="toCenter"/></fill>', b'<fill><pattern type="crossDiagonal"/></fill>', b'<fill><stipple rate="101"/></fill>',
+                 b'<value><image href="data:image/png;base64,iVBORw0KGgo="/></value>', b'<value><image href="../../x.png"/></value>',
+                 b'<value><image href="http://127.0.0.1/never.png"/></value>', b'<value><image href="checker.png"/></value>',
+                 b'<para hAlign="radix" radixOffset="9in" tabStops="decimal 1in right 2in center -1in" tabDefault="0"/>',
+                 b'<font typeface="Symbol" letterSpacing="-9in" baselineShift="99in" fontHorizontalScale="0%" kerningMode="pair" underline="2" lineThrough="1"/>',
+                 b'<exData contentType="text/html"><body xmlns="http://www.w3.org/1999/xhtml"><p style="text-align:justify;tab-stops:left 1in">'
+                 b'a<span style="xfa-tab-count:999">\t</span><span style="font-size:0pt">b</span><sup>c</sup>'
+                 b'<span xfa:embed="#nope" xfa:embedType="som" xfa:embedMode="raw" xmlns:xfa="http://www.xfa.org/schema/xfa-data/1.0/"/>'
+                 b'<ol><li><ul><li>d</li></ul></li></ol><br/></p></body></exData>']
 
 
 def mutate_layout(rng, xdp, seeds):
