@@ -682,6 +682,7 @@ fn download(x: *Exchange, sess: *Session, req_in: ?DownloadReq) !void {
 fn undoRedo(x: *Exchange, sess: *Session, undo: bool) !void {
     // The form's scripts go back to the revision too: their timers.
     var script: ScriptOut = .{};
+    var notes: []const []const u8 = &.{};
     const changed = blk: {
         sess.mutex.lockUncancelable(x.io());
         defer sess.mutex.unlock(x.io());
@@ -690,11 +691,13 @@ fn undoRedo(x: *Exchange, sess: *Session, undo: bool) !void {
             const r = try sess.restoreScripts(x.arena);
             try script.timers.appendSlice(x.arena, r.timers);
             try script.cleared.appendSlice(x.arena, r.cleared);
+            notes = r.notes;
+            scriptsDone(x, sess);
         }
         break :blk moved;
     };
     if (!changed) return x.sendError(.conflict, if (undo) "NothingToUndo" else "NothingToRedo", if (undo) "nothing to undo" else "nothing to redo");
-    return sendInfo(x, sess, .ok, .{ .script = &script });
+    return sendInfo(x, sess, .ok, .{ .script = &script, .notes = notes });
 }
 
 /// After a request that may have run the form's scripts (caller holds
@@ -706,11 +709,18 @@ fn scriptsDone(x: *Exchange, sess: *Session) void {
 }
 
 /// A request that ran the form's scripts changed nothing: their state goes
-/// back to what it was before it.
-fn rollbackScripts(sess: *Session, a: Allocator) void {
-    const st = sess.before orelse return;
-    const scripts = sess.scripts orelse return;
-    _ = scripts.restore(st, a) catch {};
+/// back to what it was before it. The notes (in `a`) say what could not.
+fn rollbackScripts(sess: *Session, a: Allocator) []const []const u8 {
+    const st = sess.before orelse return &.{};
+    const scripts = sess.scripts orelse return &.{};
+    const r = scripts.restore(st, a) catch return &.{};
+    return r.notes;
+}
+
+/// An error message with the notes of the scripts' rollback.
+fn withNotes(a: Allocator, msg: []const u8, notes: []const []const u8) Allocator.Error![]const u8 {
+    if (notes.len == 0) return msg;
+    return std.mem.concat(a, u8, &.{ msg, " (", try std.mem.join(a, "; ", notes), ")" });
 }
 
 // Text, attachments, blobs
@@ -1150,9 +1160,10 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
 
         for (ops.items, 0..) |op, i| {
             applyOne(&c, op) catch |err| {
-                rollbackScripts(sess, arena);
+                const lost = rollbackScripts(sess, arena);
                 if (err == error.NeedsAnswer) {
                     // Nothing is kept: the editor asks, then sends the ops again.
+                    try c.notes.appendSlice(arena, lost);
                     const o = try JsonOut.create(arena);
                     try writeInfo(x, &o.jw, sess, .{ .notes = c.notes.items, .script = &c.script });
                     return x.sendJson(.ok, o.bytes());
@@ -1178,14 +1189,14 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
                     error.InvalidImage, error.ImageTooLarge => .{ .unprocessable_entity, "the image cannot be decoded" },
                     else => .{ .unprocessable_entity, @errorName(err) },
                 };
-                const full = try std.mem.concat(arena, u8, &.{ where, msg });
+                const full = try std.mem.concat(arena, u8, &.{ where, try withNotes(arena, msg, lost) });
                 return x.sendError(status, @errorName(err), full);
             };
         }
 
         const out = pdf.writer.saveToBytes(doc, gpa, .{}) catch |err| {
-            rollbackScripts(sess, arena);
-            return x.sendError(.internal_server_error, @errorName(err), "cannot serialize the edited document");
+            const lost = rollbackScripts(sess, arena);
+            return x.sendError(.internal_server_error, @errorName(err), try withNotes(arena, "cannot serialize the edited document", lost));
         };
         const label = if (ops.items.len == 1) opLabel(ops.items[0].op) else blk: {
             const first = opLabel(ops.items[0].op);
@@ -1195,7 +1206,8 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
         };
         sess.commit(gpa, out, label) catch |err| {
             gpa.free(out);
-            rollbackScripts(sess, arena);
+            // Out of memory: the reply is an error either way.
+            _ = rollbackScripts(sess, arena);
             return err;
         };
         // Written while the ApplyCtx (and the scripts' output) lives.
@@ -1297,12 +1309,13 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
     var changed = false;
     if (res.ask == null and res.mutated) {
         const bytes = pdf.writer.saveToBytes(doc, gpa, .{}) catch |err| {
-            rollbackScripts(sess, arena);
-            return x.sendError(.internal_server_error, @errorName(err), "cannot serialize the edited document");
+            const lost = rollbackScripts(sess, arena);
+            return x.sendError(.internal_server_error, @errorName(err), try withNotes(arena, "cannot serialize the edited document", lost));
         };
         replaced = sess.commitScripted(gpa, bytes, "Form scripts") catch |err| {
             gpa.free(bytes);
-            rollbackScripts(sess, arena);
+            // Out of memory: the reply is an error either way.
+            _ = rollbackScripts(sess, arena);
             return err;
         };
         changed = true;

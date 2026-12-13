@@ -26,9 +26,11 @@ pub const max_blobs = 32;
 pub const max_blob_bytes: usize = 512 * 1024 * 1024;
 /// Memory of a document's script context (made again when it fills up).
 pub const script_memory: usize = 32 * 1024 * 1024;
-/// Memory the script contexts of all documents may take at once (Store
-/// scripts_total): past it, those of the documents whose scripts ran
-/// least recently are dropped, and made again when they are needed.
+/// Memory the form scripts of all documents may take at once (Store
+/// scripts_total): their contexts and the states undo keeps. Past it, the
+/// oldest states kept with undo steps are dropped first, then the contexts
+/// of the documents whose scripts ran least recently (made again when they
+/// are needed).
 pub const default_scripts_total: usize = 256 * 1024 * 1024;
 
 /// Counts the requests that ran form scripts (Session.script_used).
@@ -43,6 +45,8 @@ pub const Snapshot = struct {
     /// The form scripts' state when the document was this (their
     /// variables and timers): undo and redo take them back to it.
     scripts: ?*pdf.acrojs.State = null,
+    /// `scripts` was dropped to keep the scripts' memory within the total.
+    scripts_dropped: bool = false,
 
     fn free(snap: Snapshot, gpa: Allocator) void {
         gpa.free(snap.bytes);
@@ -76,12 +80,17 @@ pub const Session = struct {
     /// the undo step a commit makes keeps it.
     before: ?*pdf.acrojs.State = null,
     /// After undoStep or redoStep: the form scripts' state of the
-    /// revision now current, for the caller to restore (restoreScripts).
+    /// revision now current, for the caller to restore (restoreScripts),
+    /// or that it was dropped.
     moved: ?*pdf.acrojs.State = null,
-    /// The memory of the form scripts' context, and when they last ran
-    /// (script_clock): for the store's total, read without `mutex`.
+    moved_dropped: bool = false,
+    /// The memory of the form scripts (their context and the states
+    /// kept), when they last ran (script_clock), and the serial of the
+    /// oldest state undo keeps (0: none): for the store's total, read
+    /// without `mutex`.
     script_bytes: std.atomic.Value(usize) = .init(0),
     script_used: std.atomic.Value(u64) = .init(0),
+    oldest_state: std.atomic.Value(u64) = .init(0),
     // Guarded by the store mutex:
     refs: u32 = 1,
     removed: bool = false,
@@ -108,9 +117,65 @@ pub const Session = struct {
     /// The form's scripts ran in a request (caller holds `mutex`): their
     /// memory and the time, for Store.trimScripts.
     pub fn scriptsRan(s: *Session) void {
-        const x = s.scripts orelse return;
-        s.script_bytes.store(x.memory(), .monotonic);
+        if (s.scripts == null) return;
+        s.countScripts();
         s.script_used.store(script_clock.fetchAdd(1, .monotonic) + 1, .monotonic);
+    }
+
+    /// Count the form scripts' memory again: the context, and each state
+    /// kept once (caller holds `mutex`).
+    fn countScripts(s: *Session) void {
+        var seen: [2 * max_undo + 8]*const pdf.acrojs.State = undefined;
+        var n: usize = 0;
+        var total: usize = if (s.scripts) |x| x.memory() else 0;
+        var oldest: u64 = 0;
+        const Count = struct {
+            fn add(list: []*const pdf.acrojs.State, len: *usize, sum: *usize, st: *const pdf.acrojs.State) bool {
+                for (list[0..len.*]) |x| if (x == st) return false;
+                if (len.* < list.len) {
+                    list[len.*] = st;
+                    len.* += 1;
+                }
+                sum.* += st.bytes;
+                return true;
+            }
+        };
+        if (s.scripts) |x| if (x.state) |st| {
+            _ = Count.add(&seen, &n, &total, st);
+        };
+        if (s.before) |st| _ = Count.add(&seen, &n, &total, st);
+        if (s.moved) |st| _ = Count.add(&seen, &n, &total, st);
+        // What may be dropped: the states only undo steps keep.
+        for ([_][]Snapshot{ s.undo.items, s.redo.items }) |list| for (list) |snap| if (snap.scripts) |st| {
+            if (Count.add(&seen, &n, &total, st) and (oldest == 0 or st.serial < oldest)) oldest = st.serial;
+        };
+        s.script_bytes.store(total, .monotonic);
+        s.oldest_state.store(oldest, .monotonic);
+    }
+
+    /// Drop the oldest form scripts' state undo keeps (not one the
+    /// scripts or a request use now): the steps that kept it say so when
+    /// they are undone or redone. False when there is none (caller holds
+    /// `mutex`).
+    pub fn dropOldestState(s: *Session) bool {
+        var oldest: ?*pdf.acrojs.State = null;
+        for ([_][]Snapshot{ s.undo.items, s.redo.items }) |list| for (list) |snap| if (snap.scripts) |st| {
+            if (s.inUse(st)) continue;
+            if (oldest == null or st.serial < oldest.?.serial) oldest = st;
+        };
+        const st = oldest orelse return false;
+        for ([_][]Snapshot{ s.undo.items, s.redo.items }) |list| for (list) |*snap| if (snap.scripts == st) {
+            snap.scripts = null;
+            snap.scripts_dropped = true;
+            st.release();
+        };
+        s.countScripts();
+        return true;
+    }
+
+    fn inUse(s: *const Session, st: *const pdf.acrojs.State) bool {
+        if (s.scripts) |x| if (x.state == st) return true;
+        return s.before == st or s.moved == st;
     }
 
     /// A request is to run the form's scripts: their state now is what the
@@ -138,6 +203,10 @@ pub const Session = struct {
     /// After an undo or redo, take the form scripts back to the state of
     /// the revision now current: the timers to set and clear, in `a`.
     pub fn restoreScripts(s: *Session, a: Allocator) !pdf.acrojs.Restored {
+        if (s.moved_dropped) {
+            s.moved_dropped = false;
+            if (s.scripts != null) return .{ .notes = try a.dupe([]const u8, &.{"the form scripts' state of this step was dropped to keep their memory within --script-memory: their variables and timers were left as they are"}) };
+        }
         const st = s.moved orelse return .{};
         defer {
             st.release();
@@ -198,6 +267,7 @@ pub const Session = struct {
         s.pristine = snap.pristine;
         s.version += 1;
         s.setMoved(snap.scripts);
+        s.moved_dropped = snap.scripts_dropped;
         return true;
     }
 
@@ -212,6 +282,7 @@ pub const Session = struct {
         s.pristine = snap.pristine;
         s.version += 1;
         s.setMoved(snap.scripts);
+        s.moved_dropped = snap.scripts_dropped;
         return true;
     }
 
@@ -379,18 +450,44 @@ pub const Store = struct {
         return s;
     }
 
-    /// Look up a session and take a reference; pair with `release`.
     /// Keep the memory of all documents' form scripts within
-    /// scripts_total: drop the contexts of the documents whose scripts
-    /// ran least recently (never `keep`'s, nor one in use: their locks
-    /// are only tried). Each is made again when its document needs it,
-    /// with its scripts' variables, and its reply says so. Caller holds
-    /// `keep.mutex` (sessions are locked after the store, never waited for).
+    /// scripts_total: first drop the oldest states undo keeps (of any
+    /// document; the steps that kept them say so when undone), then the
+    /// contexts of the documents whose scripts ran least recently (never
+    /// `keep`'s, nor one in use: the other sessions' locks are only
+    /// tried). A context is made again when its document needs it, with
+    /// its scripts' state, and its reply says so. Caller holds
+    /// `keep.mutex` (sessions are locked after the store, never waited
+    /// for).
     pub fn trimScripts(st: *Store, keep: *Session) void {
         st.mutex.lockUncancelable(st.io);
         defer st.mutex.unlock(st.io);
         var total: usize = 0;
         for (st.sessions.items) |s| total += s.script_bytes.load(.monotonic);
+        if (total <= st.scripts_total) return;
+        // The oldest states first, whichever document keeps them.
+        var busy: [max_docs]bool = @splat(false);
+        while (total > st.scripts_total) {
+            var pick: ?usize = null;
+            for (st.sessions.items, 0..) |s, n| {
+                const o = s.oldest_state.load(.monotonic);
+                if (o == 0 or n >= busy.len or busy[n]) continue;
+                if (pick == null or o < st.sessions.items[pick.?].oldest_state.load(.monotonic)) pick = n;
+            }
+            const n = pick orelse break;
+            const s = st.sessions.items[n];
+            if (s != keep and !s.mutex.tryLock()) {
+                busy[n] = true;
+                continue;
+            }
+            defer if (s != keep) s.mutex.unlock(st.io);
+            const before = s.script_bytes.load(.monotonic);
+            if (!s.dropOldestState()) {
+                busy[n] = true;
+                continue;
+            }
+            total = total - @min(total, before) + s.script_bytes.load(.monotonic);
+        }
         if (total <= st.scripts_total) return;
         var others: [max_docs]*Session = undefined;
         var n: usize = 0;
@@ -408,14 +505,15 @@ pub const Store = struct {
             if (total <= st.scripts_total) break;
             if (!s.mutex.tryLock()) continue;
             defer s.mutex.unlock(st.io);
-            const x = s.scripts orelse continue;
+            if (s.scripts == null) continue;
             total -|= s.script_bytes.load(.monotonic);
-            x.evict();
-            s.script_bytes.store(x.memory(), .monotonic);
-            total += x.memory();
+            s.scripts.?.evict();
+            s.countScripts();
+            total += s.script_bytes.load(.monotonic);
         }
     }
 
+    /// Look up a session and take a reference; pair with `release`.
     pub fn acquire(st: *Store, id: []const u8) ?*Session {
         st.mutex.lockUncancelable(st.io);
         defer st.mutex.unlock(st.io);
@@ -547,6 +645,44 @@ test "the changes of form scripts make one undo step, and their context goes wit
     // After an undo, scripts start a step of their own.
     try std.testing.expectEqual(@as(?[]u8, null), try s.commitScripted(gpa, try gpa.dupe(u8, "timer"), "Form scripts"));
     try std.testing.expectEqual(@as(usize, 2), s.undo.items.len);
+}
+
+test "the states undo keeps count towards the scripts' memory; the oldest are dropped first, and say so" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var st: Store = .init(gpa, threaded.io());
+    defer st.deinit();
+    st.scripts_total = 2500;
+
+    const s = try st.open("t.pdf", try pdf.document.buildTestPdf(gpa, 1), "");
+    defer st.release(s);
+    _ = try s.formScripts(gpa);
+    // Three edits, each kept with a state of 1000 bytes.
+    for (0..3) |n| {
+        const state = try gpa.create(pdf.acrojs.State);
+        state.* = .{ .gpa = gpa, .arena = .init(gpa), .saved = .{ .complete = true }, .bytes = 1000, .serial = 100 + n };
+        s.before = state;
+        try s.commit(gpa, try gpa.dupe(u8, "edit"), "edit");
+    }
+    s.scriptsRan();
+    try std.testing.expectEqual(@as(usize, 3000), s.script_bytes.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 100), s.oldest_state.load(.monotonic));
+    st.trimScripts(s);
+    try std.testing.expectEqual(@as(usize, 2000), s.script_bytes.load(.monotonic));
+    try std.testing.expect(s.undo.items[0].scripts == null and s.undo.items[0].scripts_dropped);
+    try std.testing.expect(s.undo.items[1].scripts != null);
+    // Undone back to the first edit: the step that lost its state says so.
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    for (0..2) |_| {
+        _ = try s.undoStep(gpa);
+        try std.testing.expectEqual(@as(usize, 0), (try s.restoreScripts(arena.allocator())).notes.len);
+    }
+    _ = try s.undoStep(gpa);
+    const r = try s.restoreScripts(arena.allocator());
+    try std.testing.expectEqual(@as(usize, 1), r.notes.len);
+    try std.testing.expect(std.mem.indexOf(u8, r.notes[0], "dropped") != null);
 }
 
 test "undoing a page content edit restores the original bytes" {

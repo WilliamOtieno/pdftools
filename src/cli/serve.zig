@@ -24,9 +24,11 @@ pub const usage =
     \\  --max-upload MB   request body limit in megabytes (default 200)
     \\  --script-memory MB
     \\                    memory the form scripts of all open documents may
-    \\                    take (default 256; 32 at most for one document): past
-    \\                    it, the scripts of the documents used least recently
-    \\                    are unloaded, and loaded again when needed
+    \\                    take, with the states undo keeps for them (default
+    \\                    256; 32 at most for one document's context): past
+    \\                    it, the oldest states undo keeps are dropped, then
+    \\                    the scripts of the documents used least recently are
+    \\                    unloaded, and loaded again when needed
     \\  --quiet           do not log requests
     \\  --dev-assets DIR  serve the UI from DIR (src/server/assets) instead of
     \\                    the embedded copy (for UI development)
