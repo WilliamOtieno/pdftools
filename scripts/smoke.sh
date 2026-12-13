@@ -413,6 +413,12 @@ resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"
 grep -q '"ask":{"kind":"alert","message":"'"'"'bob'"'"' has no @. Keep it?"' <<< "$resp" || fail "serve fill: no question"
 resp=$(curl -sf -H "$json" -d '{"ops":[{"op":"fill","values":{"email":"bob"}}],"interactive":true,"answers":[3]}' "$url/api/docs/$id/ops")
 grep -q "email: 'bob' was rejected by its validate script" <<< "$resp" || fail "serve fill: the answer No was not used"
+# A first event that is not Open: the document's scripts run before it, and
+# the answers are the event's.
+id=$(curl -sf --data-binary "@$events" "$url/api/docs?name=events.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+resp=$(event '{"event":"MouseUp","field":"hello","answers":["Ada",4]}')
+grep -q '"dialogs":\[{"kind":"alert","message":"This form runs its scripts in the editor.","title":"Welcome"' <<< "$resp" || fail "serve events: no welcome alert before the first event"
+grep -q '^FieldValue: Ada$' <<< "$(event_fields)" || fail "serve events: the answers of a first event were not used"
 printf '{"price": "1234.5"}' > "$out/price.json"
 "$bin" fill "$events" "$out/price.json" -o "$out/events_price.pdf" 2> /dev/null
 id=$(curl -sf --data-binary "@$out/events_price.pdf" "$url/api/docs?name=price.pdf" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')

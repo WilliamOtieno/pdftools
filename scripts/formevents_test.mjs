@@ -141,10 +141,12 @@ test('dialogs: the alerts before a question are shown, then it is asked', async 
     prompt: async (d) => (shown.push(d.message), 'Ada'),
   };
   assert.equal(await answerDialogs({ dialogs: [] }, [], ui), null);
-  const a = await answerDialogs({ dialogs: [{ kind: 'alert', message: 'hi', buttons: 0 }], ask: { kind: 'response', message: 'name?' } }, [], ui);
-  assert.deepEqual(a, [1, 'Ada']);
-  const b = await answerDialogs({ dialogs: [], ask: { kind: 'alert', message: 'sure?', buttons: 2 } }, a, ui);
-  assert.deepEqual(b, [1, 'Ada', 4]);
+  const hi = { kind: 'alert', message: 'hi', buttons: 0 };
+  const a = await answerDialogs({ dialogs: [hi], ask: { kind: 'response', message: 'name?' } }, [], ui);
+  assert.deepEqual(a, { answers: ['Ada'], shown: 1 }, 'an alert with only OK takes no answer');
+  // The run is made again from the start: the alert shown is not shown again.
+  const b = await answerDialogs({ dialogs: [hi], ask: { kind: 'alert', message: 'sure?', buttons: 2 } }, a.answers, ui, a.shown);
+  assert.deepEqual(b, { answers: ['Ada', 4], shown: 1 });
   assert.deepEqual(shown, ['hi', 'name?', 'sure?']);
 });
 
@@ -205,16 +207,18 @@ test('events: open, the page events, and a question answered and sent again', as
 });
 
 test('events: a click whose script asks is sent again with the answers', async () => {
+  const welcome = { kind: 'alert', message: 'Welcome', buttons: 0 };
   const { fe, app, calls, answers } = editor([
-    { script: { dialogs: [], ask: { kind: 'response', message: 'Name?' } } },
-    { script: { dialogs: [], ask: { kind: 'alert', message: 'Sure?', buttons: 2 } } },
-    { changed: true, info: { version: 5 }, script: { focus: 'name', page: 0 } },
+    { script: { dialogs: [welcome], ask: { kind: 'response', message: 'Name?' } } },
+    { script: { dialogs: [welcome], ask: { kind: 'alert', message: 'Sure?', buttons: 2 } } },
+    { changed: true, info: { version: 5 }, script: { dialogs: [welcome, { kind: 'alert', message: 'Done', buttons: 0 }], focus: 'name', page: 0 } },
   ]);
   fe.docId = 'd1';
   const reply = await fe.fire('MouseUp', { field: 'hello', page: 0, index: 7 });
   await app.chain;
   assert.equal(reply.info.version, 5);
-  assert.deepEqual(answers, ['prompt', 'alert']);
+  // Welcome once, the two questions, then Done.
+  assert.deepEqual(answers, ['alert', 'prompt', 'alert', 'alert']);
   assert.deepEqual(calls.map((c) => c.answers), [[], ['Ada'], ['Ada', 4]]);
   assert.deepEqual(calls[0], { event: 'MouseUp', field: 'hello', page: 0, index: 7, answers: [] });
   assert.equal(app.tools.focused, 'name');

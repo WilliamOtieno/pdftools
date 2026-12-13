@@ -2679,7 +2679,9 @@ pub fn runEvent(doc: *Document, gpa: Allocator, sess: *acrojs.Session, ev: FormE
         e.field = i;
         if (ev.annot) |at| e.widget = try widgetNumber(doc, &form, i, at.page, at.index);
     }
-    const r = (try acrojs.start(&form, gpa, scratch.allocator(), req, .{ .session = sess }, true)).?;
+    var rq = req;
+    rq.open = ev.kind == .open;
+    const r = (try acrojs.start(&form, gpa, scratch.allocator(), rq, .{ .session = sess }, true)).?;
     defer r.deinit();
     try r.dispatch(e);
     const res = try r.finish();

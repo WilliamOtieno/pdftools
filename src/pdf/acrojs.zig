@@ -59,9 +59,12 @@
 //! are dialogs for the user. A run that comes to a question (an alert with
 //! buttons to choose from, app.response) stops and is dropped, with what
 //! it changed; the question goes to the user, and the run is made again
-//! with the answers given so far (Request.answers, one for each dialog in
-//! order, alerts with only OK included). Scripts are deterministic, so the
-//! run comes to the same dialogs. Elsewhere (a fill from the command line)
+//! with the answers given so far (Request.answers, one for each question
+//! in order; alerts with only OK take none). Scripts are deterministic, so
+//! the run comes to the same dialogs. The document's scripts run before
+//! the first request of a session; when that is not the Open event, their
+//! questions take the default answer, and the answers are the request's.
+//! Elsewhere (a fill from the command line)
 //! alerts and console output are notes, an alert is answered with its
 //! first button (OK or Yes) and app.response with null, unless answers are
 //! given (Request.answers, one for each question).
@@ -112,9 +115,15 @@ pub const Request = struct {
     now: i64 = 0,
     /// A user is there: alerts and questions are dialogs, timers are set.
     interactive: bool = false,
-    /// Answers to the dialogs, in order: one for each dialog when
-    /// interactive, else one for each question.
+    /// Answers to the questions (alerts with a choice, app.response), in
+    /// order; alerts with only OK take none.
     answers: []const Answer = &.{},
+    /// The request is the document's Open event. In another interactive
+    /// request that is the first (the document's scripts run before its
+    /// own, as when a viewer loads the document), the questions of the
+    /// document's scripts take their default answer, and the answers are
+    /// for the request's scripts.
+    open: bool = false,
 };
 
 /// An answer to a dialog: an alert's button (1 OK, 2 Cancel, 3 No, 4
@@ -607,6 +616,9 @@ pub const Runner = struct {
     goto_page: ?usize = null,
     /// The document's scripts ran in this run (the session's first).
     opened: bool = false,
+    /// Questions take their default answer (the document's scripts, run
+    /// before the first request's own).
+    defaults: bool = false,
     /// Format every field's value, to know what it shows (Open).
     format_all: bool = false,
     out: struct { rc: bool = true, value: ?[]const u8 = null, sel_start: usize = 0, sel_end: usize = 0 } = .{},
@@ -728,7 +740,11 @@ pub const Runner = struct {
         const msg = try r.textOf(a, arg(args, 0), 0);
         if (r.req.interactive) {
             if (r.holding and r.alerts.items.len < 8) try r.alerts.append(r.a, try cleanText(r.a, msg));
-            if (r.nextAnswer()) |ans| return num(buttonAnswer(buttons, ans) orelse default);
+            if (buttons > 0 and r.defaults) {
+                try r.note(.info, "{s}: message: {s} (answered {s})", .{ try r.whereText(r.where), msg, buttonName(default) });
+                return num(default);
+            }
+            if (buttons > 0) if (r.nextAnswer()) |ans| return num(buttonAnswer(buttons, ans) orelse default);
             const dlg: Dialog = .{
                 .kind = .alert,
                 .message = try dialogText(r.a, msg),
@@ -759,6 +775,10 @@ pub const Runner = struct {
         if (r.quiet) return .null;
         const question = try r.textOf(a, arg(args, 0), 0);
         if (r.req.interactive) {
+            if (r.defaults) {
+                try r.note(.info, "{s}: question not answered (null): {s}", .{ try r.whereText(r.where), question });
+                return .null;
+            }
             if (r.nextAnswer()) |ans| return switch (ans) {
                 .text => |t| if (t) |s| HValue{ .string = s } else .null,
                 .button => .null,
@@ -856,8 +876,11 @@ pub const Runner = struct {
         r.quiet = saved or s.started;
         defer r.quiet = saved;
         r.opened = !r.quiet;
+        const saved_defaults = r.defaults;
+        r.defaults = r.opened and r.req.interactive and !r.req.open;
         for (r.doc_scripts) |ds| _ = try r.run(.{ .doc = ds.name }, ds.code);
         if (r.open_code) |code| _ = try r.run(.open, code);
+        r.defaults = saved_defaults;
         if (r.ask != null) {
             // Made again from the start, with the answer.
             s.dropContext();
@@ -3904,13 +3927,14 @@ test "alerts and questions: answered in a fill, asked and replayed in an event" 
     defer ed.deinit();
     const click: forms.FormEvent = .{ .kind = .mouse_up, .field = "ask" };
     // The first run has the document's scripts: until it is done, they run
-    // again with it, and their alert takes its answer again.
+    // again with it (an alert with only OK takes no answer).
     var res = try ed.event(click, &.{});
     try testing.expectEqualStrings("Hi", res.dialogs[0].message);
     try testing.expectEqual(Dialog.Kind.response, res.ask.?.kind);
-    res = try ed.event(click, &.{ .{ .button = 1 }, .{ .text = null } });
-    try testing.expect(res.ask == null and res.dialogs.len == 1);
-    try testing.expectEqualStrings("Thanks", res.dialogs[0].message);
+    res = try ed.event(click, &.{.{ .text = null }});
+    try testing.expect(res.ask == null and res.dialogs.len == 2);
+    try testing.expectEqualStrings("Hi", res.dialogs[0].message);
+    try testing.expectEqualStrings("Thanks", res.dialogs[1].message);
     // Now they ran: the next click has its own answers.
     res = try ed.event(click, &.{});
     try testing.expectEqual(@as(usize, 0), res.dialogs.len);
@@ -3923,10 +3947,10 @@ test "alerts and questions: answered in a fill, asked and replayed in an event" 
     try testing.expectEqual(@as(usize, 1), res.dialogs.len);
     try testing.expectEqualStrings("Thanks", res.dialogs[0].message);
     try testing.expectEqual(@as(u8, 2), res.ask.?.buttons);
-    res = try ed.event(click, &.{ .{ .text = "Ann" }, .{ .button = 1 }, .{ .button = 3 } });
+    res = try ed.event(click, &.{ .{ .text = "Ann" }, .{ .button = 3 } });
     try testing.expect(res.ask == null);
     try testing.expectEqualStrings("", try ed.value("who"));
-    res = try ed.event(click, &.{ .{ .text = "Ann" }, .{ .button = 1 }, .{ .button = 4 } });
+    res = try ed.event(click, &.{ .{ .text = "Ann" }, .{ .button = 4 } });
     try testing.expect(res.ask == null and res.mutated);
     try testing.expectEqualStrings("Ann", try ed.value("who"));
 }
@@ -4074,4 +4098,32 @@ test "what format scripts show is kept in the session" {
     try testing.expectEqualStrings("three", ed.sess.displayText("x", "3").?);
     try testing.expectEqualStrings("5", ed.sess.displayText("x", "5").?);
     try testing.expectEqualStrings("2", ed.sess.displayText("x", "2").?);
+}
+
+test "a first event that is not Open: the document's scripts run first, the answers are the event's" {
+    const gpa = testing.allocator;
+    const fields = [_]TestField{
+        .{ .name = "who" },
+        .{ .name = "doc" },
+        .{ .name = "hello", .ft = "/FT /Btn /Ff 65536", .action = "var n = app.response(\"Name?\"); if (n !== null && app.alert(\"Use \" + n + \"?\", 2, 2) == 4) this.getField(\"who\").value = n;" },
+    };
+    const doc_js = "app.alert(\"Welcome\"); var q = app.response(\"Code?\"); this.getField(\"doc\").value = String(q) + \"/\" + app.alert(\"Sure?\", 2, 2);";
+    var ed = try TestEditor.init(gpa, try testPdf(gpa, &fields, doc_js, &.{}), .{});
+    defer ed.deinit();
+    const res = try ed.event(.{ .kind = .mouse_up, .field = "hello" }, &.{ .{ .text = "Ada" }, .{ .button = 4 } });
+    try testing.expect(res.ask == null);
+    try testing.expectEqualStrings("Welcome", res.dialogs[0].message);
+    try testing.expectEqualStrings("Ada", try ed.value("who"));
+    try testing.expectEqualStrings("null/4", try ed.value("doc"));
+    try testing.expect(testHasNote(res.notes, "question not answered (null): Code?"));
+    try testing.expect(testHasNote(res.notes, "message: Sure? (answered Yes)"));
+
+    // Open asks the document's questions.
+    var ed2 = try TestEditor.init(gpa, try testPdf(gpa, &fields, doc_js, &.{}), .{});
+    defer ed2.deinit();
+    var r2 = try ed2.event(.{ .kind = .open }, &.{});
+    try testing.expectEqualStrings("Code?", r2.ask.?.message);
+    r2 = try ed2.event(.{ .kind = .open }, &.{ .{ .text = "X1" }, .{ .button = 3 } });
+    try testing.expect(r2.ask == null);
+    try testing.expectEqualStrings("X1/3", try ed2.value("doc"));
 }

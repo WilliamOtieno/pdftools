@@ -785,10 +785,11 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           asks (an alert with a choice, <code>app.response</code>) stops the fill: the reply is the
           unchanged document with <code>script.ask</code>, the question (<code>{kind: "alert" |
           "response", message, title, icon, buttons, default, label, password}</code>). Send the same
-          request again with <code>answers</code>: one for each of <code>script.dialogs</code> (1, OK), then
-          the answer (a button number, 1 OK, 2 Cancel, 3 No, 4 Yes, or the text of a response, or
-          <code>null</code> to cancel it), after those given before. The scripts run again from the start
-          and take the answers in order, until they finish. <code>script</code> also has the timers set
+          request again with <code>answers</code>: the answers given before, then this one (a button
+          number, 1 OK, 2 Cancel, 3 No, 4 Yes, or the text of a response, or <code>null</code> to cancel
+          it). Alerts with only OK take no answer. The scripts run again from the start and take the
+          answers in order, until they finish; <code>script.dialogs</code> has the alerts of the whole run
+          each time, so a client shows only those it has not shown yet. <code>script</code> also has the timers set
           (<code>timers: [{id, ms, repeat}]</code>, see <a href="#api-events">Form events</a>) and cleared
           (<code>cleared</code>), the field a script gave the focus (<code>focus</code>) and the page it
           went to (<code>page</code>).</p>
@@ -801,7 +802,9 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
           <thead><tr><th>Field</th><th>Meaning</th></tr></thead>
           <tbody>
             <tr><td><code>event</code></td><td><code>Open</code> (the document is shown; it runs its scripts
-              once a session, and gives back its timers), <code>Focus</code>, <code>Blur</code>,
+              once a session, and gives back its timers; when the first event of a session is another,
+              the document's scripts run before it, as when a viewer loads the document, their questions
+              take the default answer, and the answers are for the event's own scripts), <code>Focus</code>, <code>Blur</code>,
               <code>MouseEnter</code>, <code>MouseExit</code>, <code>MouseDown</code>, <code>MouseUp</code>
               (with a push button's action), <code>Keystroke</code>, <code>PageOpen</code>,
               <code>PageClose</code>, <code>WillSave</code>, <code>DidSave</code>, <code>WillClose</code>,

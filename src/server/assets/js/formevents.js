@@ -205,20 +205,20 @@ export const modalUi = {
 };
 
 /**
- * Answer the scripts' dialogs of a reply: the alerts shown before the
- * question, then the question. Resolves with the answers to send again
- * (`answers` and one for each dialog), or null when there is no question.
+ * Answer the scripts' dialogs of a reply: the alerts before the question
+ * not shown yet (the first `shown` were, in an earlier round: the run is
+ * made again from the start), then the question. Resolves with the
+ * answers to send again (`answers` and the new one) and the number of
+ * alerts shown, or null when there is no question. Alerts with only OK
+ * take no answer.
  */
-export async function answerDialogs(script, answers, ui) {
+export async function answerDialogs(script, answers, ui, shown = 0) {
   if (!script?.ask) return null;
-  const out = [...answers];
-  for (const d of script.dialogs || []) {
-    await ui.alert(d);
-    out.push(1);
-  }
+  const dialogs = script.dialogs || [];
+  for (const d of dialogs.slice(shown)) await ui.alert(d);
   const q = script.ask;
-  out.push(q.kind === 'response' ? await ui.prompt(q) : await ui.alert(q));
-  return out;
+  const answer = q.kind === 'response' ? await ui.prompt(q) : await ui.alert(q);
+  return { answers: [...answers, answer], shown: Math.max(shown, dialogs.length) };
 }
 
 function isText(e) {
@@ -401,14 +401,16 @@ export class FormEvents {
   /** Send an event, answering its dialogs, and do what the reply asks. */
   async run(docId, body) {
     let answers = [];
+    let shown = 0;
     try {
       for (let round = 0; round < MAX_ROUNDS; round++) {
         const reply = await this.api.event(docId, { ...body, answers });
-        const next = await answerDialogs(reply.script, answers, this.ui);
+        const next = await answerDialogs(reply.script, answers, this.ui, shown);
         if (next) {
-          answers = next;
+          ({ answers, shown } = next);
           continue;
         }
+        if (reply.script) reply.script.shown = shown;
         await this.apply(docId, reply);
         return reply;
       }
@@ -430,14 +432,15 @@ export class FormEvents {
     await this.after(reply.script);
   }
 
-  /** The scripts' requests once a fill or event is done. */
+  /** The scripts' requests once a fill or event is done (`script.shown`:
+   *  the alerts shown already, while its questions were asked). */
   async after(script) {
     if (!script) return;
     this.timers.clear(script.cleared);
     this.timers.set(script.timers);
     if (script.page != null) this.app.viewer?.scrollToPage?.(script.page);
     if (script.focus) this.app.tools?.focusField?.(script.focus);
-    for (const d of script.dialogs || []) await this.ui.alert(d);
+    for (const d of (script.dialogs || []).slice(script.shown || 0)) await this.ui.alert(d);
   }
 
   /**
@@ -446,10 +449,12 @@ export class FormEvents {
    */
   async settle(info, resend) {
     let answers = [];
+    let shown = 0;
     for (let round = 0; round < MAX_ROUNDS && info?.script?.ask; round++) {
-      answers = await answerDialogs(info.script, answers, this.ui);
+      ({ answers, shown } = await answerDialogs(info.script, answers, this.ui, shown));
       info = await resend(answers);
     }
+    if (info?.script) info.script.shown = shown;
     return info;
   }
 }
