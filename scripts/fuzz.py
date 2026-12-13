@@ -212,6 +212,7 @@ JS_TOKENS = [b"get x() { return this.x; }", b"set x(v) { this.x = v; }", b"Objec
              b"=> ", b"(a, b = a) => a + b", b"(...r) => r", b"`${", b"}`", b"String.raw`x\\u`", b"tag`a${1}b`",
              b"let ", b"const ", b"{ let x = x; }", b"for (const c of \"\\ud83d\\ude00x\") ", b"for (let i = 0; i &lt; 3; i++) ",
              b"var [a, , ...b] = ", b"var { a, b: [c = 1] = [] } = ", b"[a, b] = [b, a];", b"...", b"{ a, b }",
+             b"Math.max(...[1, 2], 3, ...\"45\", 6)", b"new Array(...[1], 2, ...[])", b"[...\"ab\", 1, ...[2]]",
              b"{ [\"k\" + 1]: 1, m() { return super; } }", b"label: for (;;) { break label; }", b"debugger;",
              b"typeof ", b"delete ", b" in ", b" instanceof ", b"void 0", b"**", b"0x7fffffff", b"0b101", b"0o17", b"010",
              b"\\ud800", b"\\u2028", b"\"\\u0000\"", b"Array.prototype.concat.apply([], Array(9999))",

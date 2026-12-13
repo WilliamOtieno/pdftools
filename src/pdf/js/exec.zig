@@ -1246,7 +1246,7 @@ fn evalArgs(it: *Interp, env: *Env, args: []const *Expr) Err![]const Value {
             var iter = try iterate(it, try evalExpr(it, env, x.data.spread));
             while (try iter.next(it)) |y| try out.append(it.a, y);
             if (out.items.len > it.budget.limits.max_array) return it.throwError(.range_error, "too many arguments", .{});
-        } else out.appendAssumeCapacity(try evalExpr(it, env, x));
+        } else try out.append(it.a, try evalExpr(it, env, x));
     }
     return out.items;
 }

@@ -844,6 +844,8 @@ test "ES2015 syntax" {
     try t.expectNum(2, "function f(a, b = 1) {} f.length + 1");
     try t.expectNum(3, "function f(...rest) { return rest.length; } f(1, 2, 3)");
     try t.expectNum(6, "function f(a, b, c) { return a + b + c; } f(...[1, 2, 3])");
+    try t.expectNum(10, "Math.max(...[1, 2], 3, ...[], 4, 10)");
+    try t.expectNum(5, "var a = [1, 2]; new Array(...a, ...a, 0).length");
     try t.expectStr("1,2,3,4", "[1, ...[2, 3], 4].join()");
     try t.expectStr("1,2,4", "var [a, b, , c = 4] = [1, 2, 3]; [a, b, c].join()");
     try t.expectStr("1,2,3", "var { x, y: z, w = 3 } = { x: 1, y: 2 }; [x, z, w].join()");
