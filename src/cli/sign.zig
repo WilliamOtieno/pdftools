@@ -198,7 +198,8 @@ pub fn runSign(ctx: *Ctx, args: []const []const u8) anyerror!void {
     if (key_pw_env != null and key_pw_file != null) return ctx.fail("give --key-password-env or --key-password-file, not both", .{});
     if (key_pw_env) |name| key_password = try common.passwordFromEnv(ctx, name);
     if (key_pw_file) |p| key_password = try common.passwordFromFile(ctx, p);
-    const bundle = try loadKey(ctx, key_file, try ctx.readInput(key_file), key_password);
+    // Read as it is: the key does not go into the output, so its permissions do not narrow the output's.
+    const bundle = try loadKey(ctx, key_file, try ctx.readFile(key_file), key_password);
 
     // Certificates: the first of --cert signs, the rest are the chain;
     // without --cert, those of the key file (PKCS #12 or PEM).

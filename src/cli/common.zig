@@ -28,6 +28,12 @@ pub const Ctx = struct {
     /// Fragment files warned about, by name.
     missing_fragments: std.StringHashMapUnmanaged(void) = .empty,
 
+    /// The permissions a new output file may have (POSIX; less the umask):
+    /// read and write for everyone, narrowed by the inputs, so that what
+    /// was private stays so. An encrypted PDF leaves the owner's only, and
+    /// an input file its group or others cannot read takes their access.
+    out_mode: u32 = 0o666,
+
     /// The system's fonts, which XFA text may draw characters no other
     /// font has from (their folders indexed once for the process); none
     /// with --no-system-fonts or PDFTOOLS_NO_SYSTEM_FONTS.
@@ -43,8 +49,25 @@ pub const Ctx = struct {
         return c;
     }
 
-    /// Read a whole file, or stdin when `path` is "-".
+    /// Read a whole file, or stdin when `path` is "-". The files made from
+    /// it get no access it denies its group or others (see out_mode).
     pub fn readInput(ctx: *Ctx, path: []const u8) ![]u8 {
+        const bytes = try ctx.readFile(path);
+        if (file_modes) {
+            const st: ?Io.File.Stat = if (eql(path, "-"))
+                Io.File.stdin().stat(ctx.io) catch null
+            else
+                Io.Dir.cwd().statFile(ctx.io, path, .{}) catch null;
+            // A pipe or a terminal says nothing about who may read the data.
+            if (st) |s| if (s.kind == .file) ctx.narrowMode(@intCast(s.permissions.toMode()));
+        }
+        return bytes;
+    }
+
+    /// Read a whole file, or stdin when `path` is "-", whose contents do
+    /// not go into the output (a private key): unlike readInput, it leaves
+    /// the permissions of the output files alone.
+    pub fn readFile(ctx: *Ctx, path: []const u8) ![]u8 {
         if (std.mem.eql(u8, path, "-")) {
             var buf: [64 * 1024]u8 = undefined;
             var r = Io.File.stdin().reader(ctx.io, &buf);
@@ -58,16 +81,58 @@ pub const Ctx = struct {
         };
     }
 
+    /// New output files lose the access an input with permissions `mode`
+    /// denies its group or others (the owner keeps read and write).
+    pub fn narrowMode(ctx: *Ctx, mode: u32) void {
+        var keep: u32 = 0o600;
+        if (mode & 0o040 != 0) keep |= 0o060;
+        if (mode & 0o004 != 0) keep |= 0o006;
+        ctx.out_mode &= keep;
+    }
+
+    fn newFilePermissions(ctx: *const Ctx) Io.File.Permissions {
+        if (!file_modes) return .default_file;
+        return .fromMode(@intCast(ctx.out_mode));
+    }
+
     /// Write bytes to a file, or stdout when `path` is "-".
+    ///
+    /// The file is written under a temporary name in its directory, then
+    /// renamed over `path`: a failure leaves what was there, and writing
+    /// over an input works. A symlink at `path` is replaced by the file,
+    /// never written through. A new file gets out_mode (less the umask); a
+    /// file replaced keeps its permissions, less what out_mode takes away.
+    /// Devices, pipes and the names of the standard streams (/dev/stdout,
+    /// /dev/fd/N, NUL) are written to as they are.
     pub fn writeOutput(ctx: *Ctx, path: []const u8, bytes: []const u8) !void {
         if (std.mem.eql(u8, path, "-")) {
             try ctx.stdout.writeAll(bytes);
             try ctx.stdout.flush();
             return;
         }
-        Io.Dir.cwd().writeFile(ctx.io, .{ .sub_path = path, .data = bytes }) catch |err| {
+        const cwd = Io.Dir.cwd();
+        const old: ?Io.File.Stat = cwd.statFile(ctx.io, path, .{ .follow_symlinks = false }) catch null;
+        const in_place = if (old) |s| switch (s.kind) {
+            .file => false,
+            .directory => return ctx.fail("cannot write '{s}': it is a directory", .{path}),
+            .sym_link => isStreamName(path),
+            else => true,
+        } else isStreamName(path);
+        if (in_place) {
+            return cwd.writeFile(ctx.io, .{ .sub_path = path, .data = bytes }) catch |err|
+                ctx.fail("cannot write '{s}': {s}", .{ path, @errorName(err) });
+        }
+        var file = cwd.createFileAtomic(ctx.io, path, .{ .permissions = ctx.newFilePermissions(), .replace = true }) catch |err|
             return ctx.fail("cannot write '{s}': {s}", .{ path, @errorName(err) });
+        defer file.deinit(ctx.io);
+        if (file_modes) if (old) |s| if (s.kind == .file) {
+            const mode: u32 = @intCast(s.permissions.toMode() & 0o777);
+            file.file.setPermissions(ctx.io, .fromMode(@intCast(mode & (ctx.out_mode | 0o111)))) catch {};
         };
+        file.file.writeStreamingAll(ctx.io, bytes) catch |err|
+            return ctx.fail("cannot write '{s}': {s}", .{ path, @errorName(err) });
+        file.replace(ctx.io) catch |err|
+            return ctx.fail("cannot write '{s}': {s}", .{ path, @errorName(err) });
     }
 
     /// Write a file named by the input document (an attachment): an
@@ -75,7 +140,11 @@ pub const Ctx = struct {
     /// replaced too rather than written through.
     pub fn writeExtracted(ctx: *Ctx, path: []const u8, bytes: []const u8) !void {
         const cwd = Io.Dir.cwd();
-        const opts: Io.Dir.WriteFileOptions = .{ .sub_path = path, .data = bytes, .flags = .{ .exclusive = true } };
+        const opts: Io.Dir.WriteFileOptions = .{
+            .sub_path = path,
+            .data = bytes,
+            .flags = .{ .exclusive = true, .permissions = ctx.newFilePermissions() },
+        };
         cwd.writeFile(ctx.io, opts) catch |err| switch (err) {
             error.PathAlreadyExists => {
                 cwd.deleteFile(ctx.io, path) catch |e| return ctx.fail("cannot replace '{s}': {s}", .{ path, @errorName(e) });
@@ -112,13 +181,17 @@ pub const Ctx = struct {
         doc.xfa_fragments = &src.iface;
     }
 
+    /// Open a PDF; when it is encrypted, the files made from it are
+    /// created readable by the owner only.
     pub fn openPdfBytes(ctx: *Ctx, bytes: []const u8, label: []const u8, password: ?[]const u8) !*pdf.Document {
-        return pdf.Document.open(ctx.gpa, bytes, .{ .password = password orelse "", .borrow = true }) catch |err| switch (err) {
+        const doc = pdf.Document.open(ctx.gpa, bytes, .{ .password = password orelse "", .borrow = true }) catch |err| return switch (err) {
             error.IncorrectPassword => ctx.fail("'{s}' is encrypted: wrong or missing password (use input_pw / --password)", .{label}),
             error.UnsupportedEncryption => ctx.fail("'{s}' uses an unsupported encryption method", .{label}),
             error.NotAPdf => ctx.fail("'{s}' is not a PDF file", .{label}),
             else => ctx.fail("cannot open '{s}': {s}", .{ label, @errorName(err) }),
         };
+        if (doc.isEncrypted()) ctx.out_mode &= 0o600;
+        return doc;
     }
 
     pub fn savePdf(ctx: *Ctx, doc: *pdf.Document, path: []const u8, opts: pdf.SaveOptions) !void {
@@ -204,6 +277,17 @@ const FragmentFiles = struct {
         }
     }
 };
+
+/// Whether files have POSIX permission bits.
+const file_modes = builtin.os.tag != .windows and builtin.os.tag != .wasi;
+
+/// Names that stand for a standard stream or the null device: written to
+/// as they are, not replaced.
+fn isStreamName(path: []const u8) bool {
+    if (builtin.os.tag == .windows) return std.ascii.eqlIgnoreCase(path, "NUL") or std.ascii.eqlIgnoreCase(path, "CON");
+    return eql(path, "/dev/stdout") or eql(path, "/dev/stderr") or eql(path, "/dev/null") or
+        std.mem.startsWith(u8, path, "/dev/fd/") or std.mem.startsWith(u8, path, "/proc/self/fd/");
+}
 
 /// `s` with control characters shown as '?', for messages.
 fn printable(a: Allocator, s: []const u8) []const u8 {
@@ -423,3 +507,75 @@ pub const TestCtx = struct {
         return t.err.written();
     }
 };
+
+/// A temporary directory's absolute path, for tests.
+fn testDirPath(a: Allocator, tmp: *std.testing.TmpDir) ![]const u8 {
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    return a.dupe(u8, buf[0..try tmp.dir.realPath(std.testing.io, &buf)]);
+}
+
+test "writeOutput replaces atomically, keeps permissions, does not follow symlinks" {
+    if (!file_modes) return error.SkipZigTest;
+    const t = std.testing;
+    var tc: TestCtx = undefined;
+    tc.init();
+    defer tc.deinit();
+    const ctx = &tc.ctx;
+    const a = ctx.arena;
+    const io = t.io;
+    var tmp = t.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const root = try testDirPath(a, &tmp);
+
+    // A symlink at the output name is replaced; its target is left alone.
+    try tmp.dir.writeFile(io, .{ .sub_path = "victim", .data = "keep me" });
+    try tmp.dir.symLink(io, "victim", "out.pdf", .{});
+    const out = try std.fs.path.join(a, &.{ root, "out.pdf" });
+    try ctx.writeOutput(out, "new");
+    try t.expectEqualStrings("keep me", try tmp.dir.readFileAlloc(io, "victim", a, .limited(64)));
+    try t.expectEqualStrings("new", try tmp.dir.readFileAlloc(io, "out.pdf", a, .limited(64)));
+    try t.expectEqual(Io.File.Kind.file, (try tmp.dir.statFile(io, "out.pdf", .{ .follow_symlinks = false })).kind);
+
+    // A file replaced keeps its permissions.
+    try tmp.dir.setFilePermissions(io, "out.pdf", .fromMode(0o640), .{});
+    try ctx.writeOutput(out, "newer");
+    try t.expectEqualStrings("newer", try tmp.dir.readFileAlloc(io, "out.pdf", a, .limited(64)));
+    try t.expectEqual(@as(u32, 0o640), @as(u32, @intCast((try tmp.dir.statFile(io, "out.pdf", .{})).permissions.toMode() & 0o777)));
+
+    // An input others cannot read makes new outputs the owner's only, and
+    // takes the group's and others' access from a file replaced.
+    try tmp.dir.writeFile(io, .{ .sub_path = "private.pdf", .data = "secret", .flags = .{ .permissions = .fromMode(0o600) } });
+    try tmp.dir.setFilePermissions(io, "private.pdf", .fromMode(0o600), .{});
+    _ = try ctx.readInput(try std.fs.path.join(a, &.{ root, "private.pdf" }));
+    try t.expectEqual(@as(u32, 0o600), ctx.out_mode);
+    try ctx.writeOutput(try std.fs.path.join(a, &.{ root, "fresh.pdf" }), "x");
+    try t.expectEqual(@as(u32, 0), @as(u32, @intCast((try tmp.dir.statFile(io, "fresh.pdf", .{})).permissions.toMode() & 0o077)));
+    try ctx.writeOutput(out, "newest");
+    try t.expectEqual(@as(u32, 0o600), @as(u32, @intCast((try tmp.dir.statFile(io, "out.pdf", .{})).permissions.toMode() & 0o777)));
+
+    // A directory is an error; no temporary file is left behind.
+    try tmp.dir.createDir(io, "sub", .default_dir);
+    try t.expectError(error.CommandFailed, ctx.writeOutput(try std.fs.path.join(a, &.{ root, "sub" }), "x"));
+    var names: std.ArrayList([]const u8) = .empty;
+    var it = tmp.dir.iterate();
+    while (try it.next(io)) |e| try names.append(a, try a.dupe(u8, e.name));
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, x: []const u8, y: []const u8) bool {
+            return std.mem.order(u8, x, y) == .lt;
+        }
+    }.lt);
+    try t.expectEqualStrings("fresh.pdf out.pdf private.pdf sub victim", try std.mem.join(a, " ", names.items));
+}
+
+test "readInput: an encrypted or private input narrows the output permissions" {
+    var tc: TestCtx = undefined;
+    tc.init();
+    defer tc.deinit();
+    const ctx = &tc.ctx;
+    ctx.narrowMode(0o644);
+    try std.testing.expectEqual(@as(u32, 0o666), ctx.out_mode);
+    ctx.narrowMode(0o640);
+    try std.testing.expectEqual(@as(u32, 0o660), ctx.out_mode);
+    ctx.narrowMode(0o604);
+    try std.testing.expectEqual(@as(u32, 0o600), ctx.out_mode);
+}
