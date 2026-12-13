@@ -56,7 +56,7 @@ pub fn drawForm(doc: *Document, gpa: Allocator, opts: Options) Error!?Result {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
-    const view = (try xfa.formView(doc, a, .{ .scripts = opts.scripts, .now = opts.now })) orelse return null;
+    const view = (try xfa.formView(doc, a, .{ .scripts = opts.scripts, .now = opts.now, .gpa = gpa })) orelse return null;
     const laid = try lay.layout(a, view, .{ .max_pages = opts.max_pages });
     var res: Resources = .{ .doc = doc };
     const refs = try a.alloc(Ref, laid.pages.len);

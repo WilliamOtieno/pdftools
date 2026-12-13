@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<xdp:xdp xmlns:xdp="http://ns.adobe.com/xdp/">
+<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+<subform name="Library" layout="tb">
+<proto>
+   <field id="TextBase" w="120mm" h="8mm">
+      <ui>
+         <textEdit><border><edge stroke="lowered"/></border><margin/></textEdit>
+      </ui>
+      <font typeface="Helvetica" size="10pt"/>
+      <margin topInset="1mm" bottomInset="1mm" leftInset="1mm" rightInset="1mm"/>
+      <para vAlign="middle"/>
+      <caption reserve="25mm">
+         <para vAlign="middle"/>
+         <value>
+            <text>Text</text>
+         </value>
+      </caption>
+   </field>
+</proto>
+<subform name="Address" layout="tb" w="8in">
+   <field name="Street" usehref="#TextBase"><caption><value><text>Street</text></value></caption></field>
+   <field name="City" usehref="#TextBase"><caption><value><text>City</text></value></caption></field>
+   <subform name="Contact" usehref="parts/contact.xdp#ContactId"/>
+</subform>
+</subform>
+</template>
+</xdp:xdp>

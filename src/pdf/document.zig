@@ -9,6 +9,7 @@ const parser_mod = @import("parser.zig");
 const lexer = @import("lexer.zig");
 const filters = @import("filters.zig");
 const crypt = @import("crypt.zig");
+const xfaproto = @import("xfaproto.zig");
 
 const Object = obj.Object;
 const Ref = obj.Ref;
@@ -89,6 +90,10 @@ pub const Document = struct {
     /// Sorted file offsets of the objects in the xref (see `objectEnd`);
     /// rebuilt after the xref changes.
     object_offsets: ?[]u64 = null,
+    /// Where the template fragments of its XFA form (`usehref` to other
+    /// files) are read from; null: they are left out. The CLI and the
+    /// editor set it after opening the document.
+    xfa_fragments: ?*const xfaproto.Fragments = null,
 
     // Construction
 

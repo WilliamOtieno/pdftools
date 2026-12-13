@@ -7,15 +7,22 @@ const Args = common.Args;
 const forms = pdf.forms;
 const xfa = pdf.xfa;
 
+/// Help for --fragments, shared by the commands that load XFA forms.
+pub const fragments_help =
+    \\  --fragments DIR: an XFA template's fragments in other files (usehref="lib.xdp#...")
+    \\  are read under DIR, by default the PDF's directory; paths that leave it, URLs and
+    \\  absolute paths are not read, and each file that cannot be read is warned about
+;
 pub const fields_usage =
-    \\usage: pdftools fields <in.pdf> [--utf8] [--json] [--password PW]
+    \\usage: pdftools fields <in.pdf> [--utf8] [--json] [--fragments DIR] [--password PW]
     \\  default output is pdftk's dump_data_fields format (--utf8: dump_data_fields_utf8)
     \\  an XFA-only form lists its XFA fields, named by SOM path (form1[0].Page1[0].Name[0])
-;
+    \\
+++ fragments_help;
 pub const fill_usage =
     \\usage: pdftools fill <in.pdf> <data.fdf|data.xfdf|data.json|-> [-o out.pdf] [--flatten]
     \\         [--need-appearances] [--drop-xfa] [--no-scripts] [--answers JSON] [--click FIELD]
-    \\         [--import-data FILE] [--export-data FILE] [--password PW]
+    \\         [--import-data FILE] [--export-data FILE] [--fragments DIR] [--password PW]
     \\  data format is detected from content; JSON: {"name": "text" | true | false | ["a","b"]}
     \\  the form's scripts run, sandboxed, with notes on stderr; --no-scripts skips them
     \\  AcroForm JavaScript: the document's scripts first; each value goes through its
@@ -26,7 +33,10 @@ pub const fill_usage =
     \\  order (e.g. '["No", "Jane"]'); timers set by scripts do not fire
     \\  XFA forms: the values also go into the XFA form data; XFA-only fields are named as
     \\  'pdftools fields' lists them ([0] may be left out); --drop-xfa removes the XFA instead
-    \\  the XFA form's scripts run (FormCalc and JavaScript) in place of the AcroForm's,
+    \\  fields bind to data as the root subform's mergeMode says (consumeData or
+    \\  matchTemplate), and new data takes the shape of the form's data description
+    \\  the XFA form's scripts run (FormCalc and JavaScript) after the AcroForm's (a
+    \\  hybrid form's widget validate action gives way to its XFA field's validation),
     \\  as when it is opened, filled in and saved: initialize, docReady; then for each
     \\  field given, in document order, enter, change (when the value differs), exit (and
     \\  click for check boxes and radio buttons); --click FIELD then clicks a button (its
@@ -40,18 +50,20 @@ pub const fill_usage =
     \\  and its scripts may add and remove instances; a static form's instances are fixed
     \\  --flatten on an XFA-only form draws its pages and removes the XFA, as flatten does
     \\  output defaults to stdout
-;
+    \\
+++ fragments_help;
 pub const fdf_usage = "usage: pdftools fdf <in.pdf> [-o out.fdf] [--xfdf] [--password PW]";
 pub const flatten_usage =
-    \\usage: pdftools flatten <in.pdf> [-o out.pdf] [--no-scripts] [--password PW]
+    \\usage: pdftools flatten <in.pdf> [-o out.pdf] [--no-scripts] [--fragments DIR] [--password PW]
     \\  draws the form fields into the pages and removes the form; an XFA-only form is
     \\  laid out and its pages are drawn in place of its placeholder page (after the
     \\  scripts that run when it opens, unless --no-scripts), without the XFA
-;
+    \\
+++ fragments_help;
 pub const xfa_usage =
-    \\usage: pdftools xfa export <in.pdf> [-o data.xml] [--xdp] [--password PW]
-    \\       pdftools xfa import <in.pdf> <data.xml|-> [-o out.pdf] [--no-scripts] [--password PW]
-    \\       pdftools xfa layout <in.pdf> [-o boxes.json] [--no-scripts] [--password PW]
+    \\usage: pdftools xfa export <in.pdf> [-o data.xml] [--xdp] [--fragments DIR] [--password PW]
+    \\       pdftools xfa import <in.pdf> <data.xml|-> [-o out.pdf] [--no-scripts] [--fragments DIR] [--password PW]
+    \\       pdftools xfa layout <in.pdf> [-o boxes.json] [--no-scripts] [--fragments DIR] [--password PW]
     \\  export writes the XFA form data (the datasets packet); --xdp writes all packets as XDP
     \\  import replaces the form data with a datasets packet, an XDP file or a data record
     \\  (as Acrobat exports it), runs the form's scripts (unless --no-scripts) and sets the
@@ -60,7 +72,8 @@ pub const xfa_usage =
     \\  from the top left corner of each page), as render and flatten draw them; pages added
     \\  blank (for occur minimums and page parity) are marked "blank"
     \\  output defaults to stdout
-;
+    \\
+++ fragments_help;
 
 pub fn runFields(ctx: *Ctx, args: []const []const u8) anyerror!void {
     var a = Args.init(args);
@@ -72,6 +85,8 @@ pub fn runFields(ctx: *Ctx, args: []const []const u8) anyerror!void {
             utf8 = true;
         } else if (common.eql(f, "--json")) {
             json = true;
+        } else if (common.eql(f, "--fragments")) {
+            try ctx.setFragments(try a.value(ctx, f));
         } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
             password = try a.value(ctx, f);
         } else return ctx.fail("fields: unknown option {s}", .{f});
@@ -136,6 +151,8 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
             import_path = try a.value(ctx, f);
         } else if (common.eql(f, "--export-data")) {
             export_path = try a.value(ctx, f);
+        } else if (common.eql(f, "--fragments")) {
+            try ctx.setFragments(try a.value(ctx, f));
         } else if (common.eql(f, "--answers")) {
             opts.answers = parseAnswers(ctx.arena, try a.value(ctx, f)) catch
                 return ctx.fail("fill: --answers takes a JSON array of answers (\"Yes\", \"No\", \"Cancel\", text or null), at most {d}", .{pdf.acrojs.max_answers});
@@ -256,6 +273,8 @@ pub fn runFlatten(ctx: *Ctx, args: []const []const u8) anyerror!void {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--no-scripts")) {
             scripts = false;
+        } else if (common.eql(f, "--fragments")) {
+            try ctx.setFragments(try a.value(ctx, f));
         } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
             password = try a.value(ctx, f);
         } else return ctx.fail("flatten: unknown option {s}", .{f});
@@ -281,6 +300,8 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
             whole = true;
         } else if (common.eql(f, "--no-scripts")) {
             scripts = false;
+        } else if (common.eql(f, "--fragments")) {
+            try ctx.setFragments(try a.value(ctx, f));
         } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
             password = try a.value(ctx, f);
         } else return ctx.fail("xfa: unknown option {s}", .{f});
@@ -302,7 +323,7 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
         var arena: std.heap.ArenaAllocator = .init(ctx.gpa);
         defer arena.deinit();
         const now = std.Io.Timestamp.now(ctx.io, .real).toMilliseconds();
-        const view = (xfa.formView(doc, arena.allocator(), .{ .scripts = scripts, .now = now }) catch |err|
+        const view = (xfa.formView(doc, arena.allocator(), .{ .scripts = scripts, .now = now, .gpa = ctx.gpa }) catch |err|
             return ctx.fail("xfa: {s}", .{xfa.describe(err)})) orelse return ctx.fail("xfa: '{s}' has no XFA form", .{pos[1]});
         const res = pdf.xfalayout.layout(arena.allocator(), view, .{}) catch |err|
             return ctx.fail("xfa: cannot lay out the form: {s}", .{xfa.describe(err)});

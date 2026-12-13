@@ -11,7 +11,9 @@
 //!   DELETE /api/docs/:id                      close (an XFA form's docClose scripts run;
 //!                                             the reply has their `notes`)
 //!   GET    /api/docs/:id/pdf                  current PDF bytes (for PDF.js); ?print=1: to
-//!                                             print (an XFA-only form's pages drawn)
+//!                                             print (an XFA-only form's pages drawn);
+//!                                             ?xfa_view=1: for PDF.js's XFA layer, the
+//!                                             template with its fragment files put in
 //!   GET    /api/docs/:id/download?object_streams=1&name=
 //!   POST   /api/docs/:id/download             JSON {object_streams, name, encrypt:{...}}
 //!   POST   /api/docs/:id/ops                  JSON op, or {"ops":[...], "version":N}; the
@@ -37,6 +39,10 @@
 //!                                             request only and never stored
 //!   GET    /api/docs/:id/attachments/:i       embedded file bytes
 //!   GET    /api/docs/:id/xfa?xdp=1            the XFA form data as XML (as `pdftools xfa export`)
+//!   POST   /api/docs/:id/fragments?name=      a fragment file of the XFA template (raw body), for
+//!                                             `usehref` references to `name` (the path as the
+//!                                             usehref writes it, as `xfa.missing_fragments` lists
+//!                                             it); the reply is the document info
 //!   POST   /api/blobs?name=                   upload a resource (image/PDF) for later ops
 //!
 //! Errors are `{"error": message, "code": ErrorName, "status": N}`.
@@ -105,7 +111,7 @@ pub fn handle(x: *Exchange) !void {
     };
     const sub = p[2];
     if (n == 3) {
-        if (eql(sub, "pdf")) return if (x.method == .GET or x.method == .HEAD) (if (x.queryFlag("print")) sendPrintPdf(x, sess) else sendPdf(x, sess, false)) else methodNotAllowed(x);
+        if (eql(sub, "pdf")) return if (x.method == .GET or x.method == .HEAD) (if (x.queryFlag("print")) sendPrintPdf(x, sess) else if (x.queryFlag("xfa_view")) sendViewPdf(x, sess) else sendPdf(x, sess, false)) else methodNotAllowed(x);
         if (eql(sub, "download")) return switch (x.method) {
             .GET, .HEAD => download(x, sess, null),
             .POST => downloadPost(x, sess),
@@ -122,6 +128,7 @@ pub fn handle(x: *Exchange) !void {
         if (eql(sub, "render")) return if (x.method == .GET) renderPage(x, sess) else methodNotAllowed(x);
         if (eql(sub, "signatures")) return if (x.method == .GET or x.method == .POST) signatures(x, sess) else methodNotAllowed(x);
         if (eql(sub, "xfa")) return if (x.method == .GET) exportXfa(x, sess) else methodNotAllowed(x);
+        if (eql(sub, "fragments")) return if (x.method == .POST) putFragment(x, sess) else methodNotAllowed(x);
         if (eql(sub, "sign")) return if (x.method == .POST) signDoc(x, sess) else methodNotAllowed(x);
     }
     if (n == 4 and eql(sub, "attachments")) {
@@ -671,6 +678,35 @@ fn sendPdf(x: *Exchange, sess: *Session, attachment: bool) !void {
     });
 }
 
+/// The PDF for PDF.js's XFA layer: the template packet with what it
+/// takes from fragment files put in (pdf.xfa.inlineFragments), else the
+/// document as it is. Only for viewing: the document is not changed.
+fn sendViewPdf(x: *Exchange, sess: *Session) !void {
+    var ver_buf: [16]u8 = undefined;
+    sess.mutex.lockUncancelable(x.io());
+    const bytes = x.arena.dupe(u8, sess.bytes) catch |err| {
+        sess.mutex.unlock(x.io());
+        return err;
+    };
+    const ver = std.fmt.bufPrint(&ver_buf, "{d}", .{sess.version}) catch "0";
+    const name = try x.arena.dupe(u8, sess.name);
+    sess.mutex.unlock(x.io());
+    var out = bytes;
+    inlined: {
+        const doc = sess.openDoc(x.gpa(), bytes) catch break :inlined;
+        defer doc.deinit();
+        if (!(pdf.xfa.inlineFragments(doc, x.gpa()) catch false)) break :inlined;
+        const saved = pdf.writer.saveToBytes(doc, x.gpa(), .{}) catch break :inlined;
+        defer x.gpa().free(saved);
+        out = try x.arena.dupe(u8, saved);
+    }
+    try x.send(.ok, "application/pdf", out, &.{
+        .{ .name = "cache-control", .value = "no-store" },
+        .{ .name = "x-pdf-version", .value = ver },
+        .{ .name = "content-disposition", .value = try contentDisposition(x.arena, "inline", name) },
+    });
+}
+
 /// The PDF to print: an XFA-only form with its pages drawn from the form
 /// (laid out as pdftools render draws it), else the document as it is.
 fn sendPrintPdf(x: *Exchange, sess: *Session) !void {
@@ -683,7 +719,7 @@ fn sendPrintPdf(x: *Exchange, sess: *Session) !void {
     sess.mutex.unlock(x.io());
     var out = bytes;
     drawn: {
-        const doc = pdf.Document.open(x.gpa(), bytes, .{ .borrow = true }) catch break :drawn;
+        const doc = sess.openDoc(x.gpa(), bytes) catch break :drawn;
         defer doc.deinit();
         if (!(pdf.xfa.isXfaOnly(doc) catch false)) break :drawn;
         const now = std.Io.Timestamp.now(x.io(), .real).toMilliseconds();
@@ -1338,7 +1374,7 @@ fn renderPage(x: *Exchange, sess: *Session) !void {
     const ver = std.fmt.bufPrint(&ver_buf, "{d}", .{sess.version}) catch "0";
     sess.mutex.unlock(x.io());
 
-    const doc = pdf.Document.open(gpa, bytes, .{ .borrow = true }) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
+    const doc = sess.openDoc(gpa, bytes) catch |err| return x.sendError(.internal_server_error, @errorName(err), "cannot parse document");
     defer doc.deinit();
     // An XFA-only form: its pages laid out from the form, as pdftools
     // render draws them (the placeholder page when that fails).
@@ -1403,6 +1439,44 @@ fn exportXfa(x: *Exchange, sess: *Session) !void {
     try x.send(.ok, "application/xml", bytes, &.{
         .{ .name = "content-disposition", .value = try contentDisposition(x.arena, "attachment", name) },
     });
+}
+
+/// Keep a fragment file of the XFA template for this document (the
+/// session's, not the PDF's bytes): `name` is the path as a usehref
+/// writes it, as `xfa.missing_fragments` lists it. The reply is the
+/// document info, read with the file.
+fn putFragment(x: *Exchange, sess: *Session) !void {
+    const gpa = x.gpa();
+    const name = std.mem.trim(u8, x.queryParam("name") orelse "", " \t\r\n");
+    if (name.len == 0) return x.sendError(.bad_request, "NoName", "give the fragment's path as the form's usehref writes it: ?name=");
+    _ = pdf.xfaproto.resolvePath(x.arena, "", name) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Refused => x.sendError(.bad_request, "BadName", "the name is not a relative path to a file: URLs and absolute paths are never read"),
+    };
+    if (x.req.head.content_length) |len| if (len > session.max_fragment_bytes) {
+        x.keep_alive = false;
+        return x.sendError(.payload_too_large, "TooLarge", "a fragment file may have at most 8 MiB");
+    };
+    const body = try x.readBody(gpa);
+    if (body.len == 0 or body.len > session.max_fragment_bytes) {
+        gpa.free(body);
+        return if (body.len == 0)
+            x.sendError(.bad_request, "EmptyBody", "send the fragment file as the request body")
+        else
+            x.sendError(.payload_too_large, "TooLarge", "a fragment file may have at most 8 MiB");
+    }
+    if (!try pdf.xfaproto.isFragment(x.arena, body)) {
+        gpa.free(body);
+        return x.sendError(.unprocessable_entity, "NotAFragment", "not an XFA template fragment: an XDP with a template, or a template (without entity declarations)");
+    }
+    const size = body.len;
+    sess.fragments.put(gpa, name, body) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.TooMany => x.sendError(.payload_too_large, "TooManyFragments", "a document keeps at most 64 fragment files"),
+        error.TooLarge => x.sendError(.payload_too_large, "TooLarge", "fragment files may have 8 MiB each and 32 MiB in all"),
+    };
+    server.logLine("fragment '{s}' for {s} ({d} bytes)", .{ server.logSafe(x.arena, name), sess.idSlice(), size });
+    return sendInfo(x, sess, .ok, .{});
 }
 
 fn getAttachment(x: *Exchange, sess: *Session, index: usize) !void {
@@ -1530,6 +1604,9 @@ const ApplyCtx = struct {
     select: ?annots.Location = null,
     requests: std.ArrayList(pdf.xfa.Request) = .empty,
     cancelled: bool = false,
+    /// Ops that left the document as it was (xfa_open when the scripts
+    /// changed nothing): when all did, no revision is made.
+    unchanged: usize = 0,
     /// Reason for BadRequest.
     message: []const u8 = "",
     /// The form scripts' dialogs: a user answers them (the editor), and
@@ -1612,6 +1689,7 @@ pub const op_docs = [_]OpDoc{
     .{ .name = "fill", .label = "Fill form", .fields = "values: {name: value} | [{name, value}] (a list of values selects several items of a list), need_appearances?, flatten?, scripts?; " ++
         "the form's scripts run: the AcroForm fields' keystroke, validate, calculate and format scripts, or an XFA form's fields' enter, change and exit events, then calculations, validations, preSave and postSave" },
     .{ .name = "xfa_click", .label = "Click form button", .fields = "name (an XFA field's SOM path, as info.xfa lists it): runs its click event and then the form's calculations, validations, preSave and postSave; a submit, execute or signData button runs preSubmit and postSubmit (preExecute, postExecute; preSign, postSign) and notes that it sent nothing" },
+    .{ .name = "xfa_open", .label = "Form opened", .fields = "(none): runs the XFA form's scripts that run when a viewer opens it (initialize, calculate, ready, docReady), once a session; the changes they make are one revision, and none is made when they change nothing" },
     .{ .name = "xfa_event", .label = "Form event", .fields = "event: prePrint, postPrint, preSign or postSign: runs the XFA form's scripts for it, as a viewer does around printing and signing (docClose runs when the document is closed)" },
     .{ .name = "xfa_import", .label = "Import form data", .fields = "blob | data | doc: XML form data (a datasets packet, an XDP file or a data record), as pdftools xfa import; scripts? (default true)" },
     .{ .name = "flatten", .label = "Flatten form", .fields = "annotations? (also draw annotations, images and signatures into the page content)" },
@@ -1692,7 +1770,7 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
             return x.sendError(.conflict, "VersionConflict", msg);
         };
 
-        const doc = pdf.Document.open(gpa, sess.bytes, .{ .borrow = true }) catch |err|
+        const doc = sess.openDoc(gpa, sess.bytes) catch |err|
             return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
         defer doc.deinit();
         // Edits of a signed document are appended as an incremental update,
@@ -1742,6 +1820,12 @@ fn applyOps(x: *Exchange, sess: *Session) !void {
             };
         }
 
+        if (c.unchanged == ops.items.len) {
+            // Nothing changed: no revision.
+            const o = try JsonOut.create(arena);
+            try writeInfo(x, &o.jw, sess, .{ .notes = c.notes.items, .script = &c.script, .requests = c.requests.items });
+            return x.sendJson(.ok, o.bytes());
+        }
         var warnings: std.ArrayList([]const u8) = .empty;
         const out = saveEdited(doc, gpa, signed, &c.notes, &warnings, arena) catch |err| {
             const lost = rollbackScripts(sess, arena);
@@ -1888,7 +1972,7 @@ fn formEvent(x: *Exchange, sess: *Session) !void {
     // The bytes a change replaces, freed after the document that borrows them.
     var replaced: ?[]u8 = null;
     defer if (replaced) |b| gpa.free(b);
-    const doc = pdf.Document.open(gpa, sess.bytes, .{ .borrow = true }) catch |err|
+    const doc = sess.openDoc(gpa, sess.bytes) catch |err|
         return x.sendError(.internal_server_error, @errorName(err), "cannot parse the current document");
     defer doc.deinit();
     const scripts = try sess.formScripts(gpa);
@@ -2188,6 +2272,20 @@ fn applyOne(c: *ApplyCtx, op: OpReq) !void {
         if (!res.clicked) return c.fail("the XFA form has no field {s} with scripts to run", .{field});
         for (res.notes) |n| c.note("{s}", .{n.text});
         try c.requests.appendSlice(arena, res.requests);
+    } else if (eql(name, "xfa_open")) {
+        // Once a session: the scripts a viewer runs when it opens the form.
+        if (c.sess.xfa_opened or !(pdf.xfa.hasXfa(doc) catch false)) {
+            c.unchanged += 1;
+            return;
+        }
+        c.sess.xfa_opened = true;
+        const res = pdf.xfa.openForm(doc, gpa, .{ .now = c.now() * 1000 }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return c.fail("{s}", .{pdf.xfa.describe(err)}),
+        };
+        for (res.notes) |n| c.note("{s}", .{n.text});
+        try c.requests.appendSlice(arena, res.requests);
+        if (!res.modified) c.unchanged += 1;
     } else if (eql(name, "xfa_event")) {
         const which = op.event orelse return c.fail("missing 'event'", .{});
         const event = pdf.xfa.FormEvent.parse(which) orelse return c.fail("'event' must be prePrint, postPrint, preSign, postSign or docClose", .{});

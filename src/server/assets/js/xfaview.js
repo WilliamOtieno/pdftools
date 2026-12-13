@@ -65,7 +65,7 @@ export class XfaView {
   constructor(app, xfaLayer) {
     this.app = app;
     this.XfaLayer = xfaLayer;
-    this.enabled = localStorage.getItem('pdftools.xfaView') !== 'off';
+    this.enabled = globalThis.localStorage?.getItem('pdftools.xfaView') !== 'off';
     this.map = null;
     this.mapFor = null;
     // The field to give the focus back to once the pages are drawn again.
