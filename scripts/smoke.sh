@@ -456,4 +456,33 @@ id=$(curl -sf --data-binary "@$out/events_price.pdf" "$url/api/docs?name=price.p
 grep -qF "\"display\":{\"price\":\"\$1,234.50\"}" <<< "$(event '{"event":"Open"}')" || fail "serve events: Open did not format the fields"
 echo "ok   serve form events"
 
+# The memory of all documents' scripts (--script-memory, MB): past it, the
+# scripts of the document used least recently are unloaded, and loaded
+# again with their variables when it needs them; its reply says so.
+"$bin" serve --port 0 --quiet --script-memory 1 > "$out/serve2.log" 2>&1 &
+server2=$!
+trap 'kill $server $server2 2>/dev/null || true' EXIT
+url2=
+for _ in $(seq 1 100); do
+	url2=$(sed -n 's|.*running at \(http://[^ ]*\)/$|\1|p' "$out/serve2.log")
+	[ -n "$url2" ] && curl -sf "$url2/api/version" > /dev/null && break
+	sleep 0.1
+done
+[ -n "$url2" ] || fail "serve --script-memory: did not start"
+up2() { curl -sf --data-binary "@$events" "$url2/api/docs?name=$1" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'; }
+event2() { curl -sf -H "$json" -d "$2" "$url2/api/docs/$1/events"; }
+a=$(up2 a.pdf)
+b=$(up2 b.pdf)
+event2 "$a" '{"event":"Open"}' > /dev/null
+event2 "$a" '{"event":"MouseUp","field":"count"}' > /dev/null
+event2 "$b" '{"event":"Open"}' > /dev/null
+resp=$(event2 "$a" '{"event":"MouseUp","field":"count"}')
+grep -q "unloaded to save memory" <<< "$resp" || fail "serve --script-memory: no note of the scripts loaded again"
+curl -sf "$url2/api/docs/$a/pdf" -o "$out/served_a.pdf"
+grep -q '^FieldValue: clicked 2 time(s)$' <<< "$("$bin" fields "$out/served_a.pdf" | tr -d '\r')" || fail "serve --script-memory: the variables were not kept"
+if grep -q "unloaded to save memory" <<< "$(event2 "$a" '{"event":"MouseUp","field":"count"}')"; then fail "serve --script-memory: unloaded while in use"; fi
+kill "$server2" 2>/dev/null || true
+wait "$server2" 2>/dev/null || true
+echo "ok   serve --script-memory"
+
 echo "all smoke tests passed"

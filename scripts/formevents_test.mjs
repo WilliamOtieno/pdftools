@@ -472,3 +472,13 @@ test('undo and redo: the timers follow the revision', () => {
   fe.moved({ id: 'd1' });
   assert.equal(clock.live.size, 1, 'nothing changed');
 });
+
+test('the notes of a reply go to the status line: scripts loaded again after they were unloaded', async () => {
+  const note = "the form's scripts were unloaded to save memory for other documents, and loaded again (their variables kept)";
+  const { fe, app } = editor([{ notes: [note] }]);
+  const shown = [];
+  app.status = (m) => shown.push(m);
+  fe.docId = 'd1';
+  await fe.fire('MouseUp', { field: 'count' });
+  assert.deepEqual(shown, [note]);
+});

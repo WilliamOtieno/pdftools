@@ -430,7 +430,10 @@ trailer &lt;&lt; /Root 1 0 R &gt;&gt;
             is closed.</li>
           <li>The document's scripts and open action run once, when the editor opens the document, and
             their context is kept while it is open (for the variables of the document's scripts, timers and
-            <code>event.source</code>), up to 32 MB; when it is made again, they run again quietly, without
+            <code>event.source</code>), up to 32 MB, and those of all open documents up to 256 MB
+            (<code>serve --script-memory</code>): past it, the scripts of the documents used least
+            recently are unloaded, and loaded again when you go back to them, which the status line
+            says. When a context is made again, the document's scripts run again quietly, without
             alerts or changes, and get back the data the scripts' variables held. Changes the scripts make
             one after the other are one step to undo. Undo and redo take the scripts back with the
             document: their variables hold what they held then (the data in them: numbers, strings, dates,
@@ -760,7 +763,10 @@ pdftools timestamp in.pdf --tsa URL [-o out.pdf] [--field NAME] [--tsa-user USER
         <p>Limits: up to 512 connections at once (more get 503); a request's headers must arrive within
           30 seconds, and an idle connection is closed then; a client may not pause for more than 60 seconds
           while it sends a body (these two timeouts do not apply on Windows yet); up to 256 documents can be
-          open (more get 503 <code>TooManyDocuments</code>).</p>
+          open (more get 503 <code>TooManyDocuments</code>); the form scripts of each take up to 32 MB, and
+          of all up to 256 MB (<code>serve --script-memory</code>), past which those of the documents
+          used least recently are unloaded and loaded again when needed (the reply that loads them has a
+          note).</p>
 
         <h3 id="api-ops">Edit operations</h3>
         <p><code>POST /api/docs/:id/ops</code> takes one op object or a batch:</p>
