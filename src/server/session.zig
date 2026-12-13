@@ -147,6 +147,8 @@ pub const Snapshot = struct {
     label: []const u8,
     /// The snapshot holds the document as it was opened.
     pristine: bool = false,
+    /// See `Session.rewritten`.
+    rewritten: bool = false,
 };
 
 pub const Session = struct {
@@ -161,9 +163,21 @@ pub const Session = struct {
     cached: ?*pdf.Document = null,
     /// `bytes` is the document as it was opened (no edit, or all undone).
     pristine: bool = true,
+    /// An edit leading to `bytes` rewrote a signed document in full (its
+    /// cross-reference data was damaged, so it could not be updated
+    /// incrementally): signatures that verified before no longer do.
+    rewritten: bool = false,
     /// Signature report (JSON) of an encrypted file as opened: the session
     /// keeps a decrypted rewrite, on which the signatures no longer verify.
     opened_signatures: ?[]u8 = null,
+    /// The encrypted file as opened, kept while the session lives when it
+    /// is signed, so that its signatures can be checked online later. It is
+    /// cleared and freed with the session.
+    opened_original: ?[]u8 = null,
+    /// Opening `opened_original` needs a password (the user password is not
+    /// empty). The password itself is never kept: an online check asks
+    /// for it again.
+    opened_needs_password: bool = false,
     /// The JavaScript context of the form's scripts (made when they first
     /// run): the document's scripts run once, and what they define stays
     /// for the events and fills that follow.
@@ -214,11 +228,18 @@ pub const Session = struct {
     /// Install `new_bytes` (owned by gpa) as the current state; the previous
     /// state becomes an undo step. Clears redo. Caller holds `mutex`.
     pub fn commit(s: *Session, gpa: Allocator, new_bytes: []u8, label: []const u8) !void {
+        return s.commitEdit(gpa, new_bytes, label, false);
+    }
+
+    /// `commit`, where `rewrote_signed` tells that `new_bytes` is a full
+    /// rewrite of a signed document (see `rewritten`).
+    pub fn commitEdit(s: *Session, gpa: Allocator, new_bytes: []u8, label: []const u8, rewrote_signed: bool) !void {
         try s.undo.ensureUnusedCapacity(gpa, 1);
         s.dropCache();
-        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = label, .pristine = s.pristine });
+        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = label, .pristine = s.pristine, .rewritten = s.rewritten });
         s.bytes = new_bytes;
         s.pristine = false;
+        s.rewritten = s.rewritten or rewrote_signed;
         s.version += 1;
         for (s.redo.items) |snap| gpa.free(snap.bytes);
         s.redo.clearRetainingCapacity();
@@ -252,9 +273,10 @@ pub const Session = struct {
         const snap = s.undo.pop().?;
         s.dropCache();
         s.scripted = false;
-        s.redo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine });
+        s.redo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine, .rewritten = s.rewritten });
         s.bytes = snap.bytes;
         s.pristine = snap.pristine;
+        s.rewritten = snap.rewritten;
         s.version += 1;
         return true;
     }
@@ -265,9 +287,10 @@ pub const Session = struct {
         const snap = s.redo.pop().?;
         s.dropCache();
         s.scripted = false;
-        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine });
+        s.undo.appendAssumeCapacity(.{ .bytes = s.bytes, .label = snap.label, .pristine = s.pristine, .rewritten = s.rewritten });
         s.bytes = snap.bytes;
         s.pristine = snap.pristine;
+        s.rewritten = snap.rewritten;
         s.version += 1;
         return true;
     }
@@ -304,6 +327,10 @@ pub const Session = struct {
         s.redo.deinit(gpa);
         gpa.free(s.bytes);
         if (s.opened_signatures) |j| gpa.free(j);
+        if (s.opened_original) |o| {
+            std.crypto.secureZero(u8, o);
+            gpa.free(o);
+        }
         if (s.scripts) |x| x.destroy();
         s.fragments.deinit(gpa);
         gpa.free(s.name);
@@ -356,13 +383,15 @@ pub const Store = struct {
     }
 
     /// The signature report (JSON, owned by `alloc`) of `doc`, which was
-    /// opened from `file`.
-    pub fn signatureReport(st: *Store, alloc: Allocator, doc: *pdf.Document, file: []const u8, note: ?[]const u8) ![]u8 {
+    /// opened from `file`. With `online`, revocation is also checked with
+    /// the CAs (network requests).
+    pub fn signatureReport(st: *Store, alloc: Allocator, doc: *pdf.Document, file: []const u8, note: ?[]const u8, online: ?*pdf.revocation.Online) ![]u8 {
         var arena: std.heap.ArenaAllocator = .init(st.gpa);
         defer arena.deinit();
         const a = arena.allocator();
         var opts = st.trustRoots().options();
         opts.now = std.Io.Timestamp.now(st.io, .real).toSeconds();
+        opts.online = online;
         const sigs = try pdf.signature.verify(doc, a, file, opts);
         var out: std.Io.Writer.Allocating = .init(alloc);
         errdefer out.deinit();
@@ -390,6 +419,9 @@ pub const Store = struct {
         errdefer gpa.free(owned);
         var opened_signatures: ?[]u8 = null;
         errdefer if (opened_signatures) |j| gpa.free(j);
+        var original: ?[]u8 = null;
+        errdefer if (original) |o| gpa.free(o);
+        var needs_password = false;
         {
             const d = pdf.Document.open(gpa, owned, .{ .borrow = true, .password = password }) catch |err| return switch (err) {
                 error.IncorrectPassword => error.IncorrectPassword,
@@ -403,7 +435,7 @@ pub const Store = struct {
             if (d.isEncrypted()) {
                 if (pdf.signature.anySigned(d) catch false) {
                     opened_signatures = st.signatureReport(gpa, d, owned, "checked on the encrypted file as opened; " ++
-                        "the editor works on a decrypted copy, which is not signed") catch |err| switch (err) {
+                        "the editor works on a decrypted copy, which is not signed", null) catch |err| switch (err) {
                         error.OutOfMemory => return error.OutOfMemory,
                         else => null,
                     };
@@ -412,7 +444,11 @@ pub const Store = struct {
                     error.OutOfMemory => error.OutOfMemory,
                     else => error.InvalidPdf,
                 };
-                gpa.free(owned);
+                if (opened_signatures != null) {
+                    // Kept for online checks of the signatures as opened.
+                    original = owned;
+                    needs_password = password.len > 0 and !opensWithoutPassword(gpa, owned);
+                } else gpa.free(owned);
                 owned = plain;
             }
         }
@@ -422,7 +458,15 @@ pub const Store = struct {
         const name_copy = try gpa.dupe(u8, if (name.len == 0) "document.pdf" else name);
         errdefer gpa.free(name_copy);
         // The store's reference and the caller's.
-        s.* = .{ .id = st.newId(), .name = name_copy, .bytes = owned, .refs = 2, .opened_signatures = opened_signatures };
+        s.* = .{
+            .id = st.newId(),
+            .name = name_copy,
+            .bytes = owned,
+            .refs = 2,
+            .opened_signatures = opened_signatures,
+            .opened_original = original,
+            .opened_needs_password = needs_password,
+        };
         errdefer s.fragments.deinit(gpa);
         try s.fragments.setPlace(gpa, st.io, st.fragments_root, "");
 
@@ -431,6 +475,12 @@ pub const Store = struct {
         if (st.sessions.items.len >= max_docs) return error.TooManyDocuments;
         try st.sessions.append(gpa, s);
         return s;
+    }
+
+    fn opensWithoutPassword(gpa: Allocator, bytes: []const u8) bool {
+        const d = pdf.Document.open(gpa, bytes, .{ .borrow = true, .password = "" }) catch return false;
+        d.deinit();
+        return true;
     }
 
     /// Look up a session and take a reference; pair with `release`.
@@ -542,6 +592,27 @@ test "session undo/redo bookkeeping" {
     try std.testing.expectEqual(@as(u32, 4), s.version);
     for (0..max_undo + 5) |_| try s.commit(gpa, try gpa.dupe(u8, "x"), "e");
     try std.testing.expectEqual(@as(usize, max_undo), s.undo.items.len);
+}
+
+test "the rewritten flag follows undo and redo" {
+    const gpa = std.testing.allocator;
+    var threaded: std.Io.Threaded = .init(gpa, .{});
+    defer threaded.deinit();
+    var st: Store = .init(gpa, threaded.io());
+    defer st.deinit();
+
+    const s = try st.open("t.pdf", try pdf.document.buildTestPdf(gpa, 1), "");
+    defer st.release(s);
+    try s.commitEdit(gpa, try gpa.dupe(u8, "v2"), "a", true);
+    try std.testing.expect(s.rewritten and !s.pristine);
+    // A later incremental edit keeps it: the signatures stay broken.
+    try s.commit(gpa, try gpa.dupe(u8, "v3"), "b");
+    try std.testing.expect(s.rewritten);
+    try std.testing.expect(try s.undoStep(gpa));
+    try std.testing.expect(try s.undoStep(gpa));
+    try std.testing.expect(!s.rewritten and s.pristine);
+    try std.testing.expect(try s.redoStep(gpa));
+    try std.testing.expect(s.rewritten and !s.pristine);
 }
 
 test "the changes of form scripts make one undo step, and their context goes with the session" {

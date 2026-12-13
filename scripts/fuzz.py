@@ -9,12 +9,17 @@ content (content --delete, --move, --transform, --set-text).
 --kind image mutates the PNG and JPEG fixtures for convert and stamp,
 --kind data FDF and XFDF exported from the form fixtures (and a JSON
 sample) for fill, --kind pem the DER inside the signing fixtures'
-certificates and keys for sign and signatures --trust, --kind
+certificates and keys for sign and signatures --trust, --kind keyfile
+the PKCS #12 files and password-protected keys (the DER of encrypted
+PEM, keeping its Proc-Type and DEK-Info headers) for sign with the key's
+password from the environment, a file, or none, --kind
 revocation the DER of the fixture CRLs, OCSP responses and
 certificates, put in a DSS added to signed fixtures, for signatures
 (offline: --online is never used), --kind script the FormCalc and
 JavaScript in the XFA fixtures' scripts and the activities of their
-events (rewrapped in a valid PDF), for fill (also clicking buttons that
+events (rewrapped in a valid PDF; the JavaScript also run through eval,
+the Function constructor, with and strict code, and given ES2015 syntax,
+deep nesting and awkward numbers), for fill (also clicking buttons that
 add and remove subform instances), xfa import and the editor's copy for
 PDF.js's XFA layer (/pdf?xfa_view=1, fragments put in), --kind acrojs the
 JavaScript of the AcroForm fixtures' field, page and document actions
@@ -139,6 +144,11 @@ KINDS = {
         ["render", "{in}", "-o", "{out}/n.png", "--dpi", "5", "--pages", "1", "--no-scripts", "--fragments", "{fragments}"],
         ["flatten", "{in}", "-o", "{out}/f.pdf", "--fragments", "{fragments}"],
         ["xfa", "layout", "{in}", "--fragments", "{fragments}"],
+    ]),
+    "keyfile": (".key", [
+        ["sign", "{plain}", "--key", "{in}", "--key-password-env", "PDFTOOLS_FUZZ_KEY_PW", "-o", "{out}/s.pdf"],
+        ["sign", "{plain}", "--key", "{in}", "--cert", "{cert}", "--key-password-file", "{pwfile}", "-o", "{out}/s.pdf"],
+        ["sign", "{plain}", "--key", "{in}", "-o", "{out}/s.pdf"],
     ]),
     "acrojs": (".pdf", [
         ["fill", "{in}", "{acrojson}", "-o", "{out}/a.pdf"],
@@ -304,6 +314,31 @@ ACTIVITIES = [b"click", b"change", b"enter", b"exit", b"full", b"initialize", b"
               b"preSubmit", b"postSubmit", b"preExecute", b"postExecute", b"prePrint", b"preSign", b"docClose"]
 ACTIVITY_RE = re.compile(rb'activity="[^"]*"')
 
+# JavaScript only: the corners of ES5.1 and the ES2015 syntax the
+# interpreter has (XML-escaped too).
+JS_TOKENS = [b"get x() { return this.x; }", b"set x(v) { this.x = v; }", b"Object.defineProperty(this, \"x\", { get: function () { return x; } });",
+             b"Object.freeze(", b"Object.create(null)", b"Object.getOwnPropertyNames(this)", b"Object.keys(",
+             b"with (this) {", b"with ({ rawValue: 1 }) ", b"\"use strict\";", b"'use strict'; ", b"eval(", b"(0, eval)(",
+             b"new Function(\"a\", \"return a\")", b"Function(\"return this\")()", b"arguments.callee", b"arguments[0] = ",
+             b"JSON.parse(\"[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]\")", b"JSON.stringify(this)", b"JSON.stringify({}, null, 9)",
+             b"JSON.parse(\"{\\\"a\\\":1}\", function (k, v) { return v; })", b"/(?=(a+))a*b\\1/", b"/(a|ab)(c|bcd)(d*)/",
+             b"/^(\\w+\\s?)*$/.test(\"aaaaaaaaaaaaaaaaaaaaaaaaaaaa!\")", b"/[^]*?x/i", b"/\\u{1}/", b"/(?:a{2,3}){1000}/",
+             b"new RegExp(\"(\" + \"a|\".repeat(9) + \")*\")", b"\"ab\".replace(/(?:)/g, \"$&$`$'\")", b"\"x\".split(/(?:)/)",
+             b"=> ", b"(a, b = a) => a + b", b"(...r) => r", b"`${", b"}`", b"String.raw`x\\u`", b"tag`a${1}b`",
+             b"let ", b"const ", b"{ let x = x; }", b"for (const c of \"\\ud83d\\ude00x\") ", b"for (let i = 0; i &lt; 3; i++) ",
+             b"var [a, , ...b] = ", b"var { a, b: [c = 1] = [] } = ", b"[a, b] = [b, a];", b"...", b"{ a, b }",
+             b"Math.max(...[1, 2], 3, ...\"45\", 6)", b"new Array(...[1], 2, ...[])", b"[...\"ab\", 1, ...[2]]",
+             b"{ [\"k\" + 1]: 1, m() { return super; } }", b"label: for (;;) { break label; }", b"debugger;",
+             b"typeof ", b"delete ", b" in ", b" instanceof ", b"void 0", b"**", b"0x7fffffff", b"0b101", b"0o17", b"010",
+             b"\\ud800", b"\\u2028", b"\"\\u0000\"", b"Array.prototype.concat.apply([], Array(9999))",
+             b"[].concat.apply([], new Array(65536))", b"Function.prototype.apply.call(Math.max, null, Array(1e5))",
+             b"Date.parse(\"+275760-09-13T00:00:00Z\")", b"new Date(8.64e15 + 1).toISOString()", b"(1e21).toFixed(100)",
+             b"(0.000001).toPrecision(100)", b"(-0).toString(36)", b"Number.MAX_SAFE_INTEGER", b"\"\\u03a3\".toLowerCase()",
+             b"util.printf(\"%,0.100f\", 1e300)", b"console.println(", b"app.alert(", b"globalThis",
+             b"/[\\u{1F600}-\\u{1F64F}]+/giu", b"/(?:)/uy", b"/\\u{110000}/u", b"/(.+)\\1/iu.exec(\"\\u212a\\u212ak\")",
+             b"[1, , 3].entries()", b"for (var [k, v] of [1, 2].entries()) ", b"var i = [].keys(); i.next(); i.next()",
+             b"\"o\\u0308\".localeCompare(\"\\u00f6\")", b"var a = []; a[4294967294] = 1; a.length"]
+
 # AcroForm JavaScript: Acrobat's objects and the AForm functions.
 ACROJS_TOKENS = [b'this.getField("total")', b'this.getField("qty1").value', b'this.getField("a.0")', b"event.value = ",
                  b"event.value", b"event.rc = false;", b"event.change", b"event.willCommit", b"event.target.",
@@ -342,6 +377,57 @@ ANSWERS = [[], [4], ["Ann"], ["Ann", 4], [None, 3], [1, 1, 1, 2]]
 
 NUM_RE = re.compile(rb"\d+")
 SCRIPT_RE = re.compile(rb"(<script[^>]*>)(.*?)(</script>)", re.S)
+JS_IDENT_RE = re.compile(rb"[A-Za-z_$][\w$]*")
+JS_NUMBERS = [b"0", b"-0", b"1", b"-1", b"0.1", b"1e21", b"1e-7", b"4294967295", b"4294967296", b"2147483648",
+              b"9007199254740993", b"1.7976931348623157e308", b"5e-324", b"NaN", b"Infinity", b"0x10", b"1e6"]
+
+
+def js_string(body):
+    """`body` (XML-escaped JavaScript) as a JavaScript string literal."""
+    body = body.replace(b"\\", b"\\\\").replace(b'"', b'\\"').replace(b"\n", b"\\n").replace(b"\r", b"\\r")
+    return b'"' + body.replace(b"&quot;", b"\\x22").replace(b"&apos;", b"\\x27") + b'"'
+
+
+def mutate_js(rng, body):
+    """A JavaScript-aware mutation of one script's text."""
+    op = rng.randrange(8)
+    if op == 0:  # run it through eval, the Function constructor, with, strict code, an arrow ...
+        wrap = rng.choice([b"eval(%s)", b"(0, eval)(%s)", b"new Function(%s)()", b"Function(\"a\", %s)(1)"])
+        if rng.randrange(2):
+            return wrap % js_string(body)
+        return rng.choice([b"with (this) { %s }", b"\"use strict\"; %s", b"(() => { %s })()",
+                           b"try { %s } catch (e) { e.message }", b"for (const i of [1, 2]) { %s }",
+                           b"JSON.parse(JSON.stringify((function () { return %s; })()))",
+                           b"Object.defineProperty(this, \"rawValue\", { get: function () { return %s; } }); rawValue"]) % body
+    if op == 1:  # a token of the newer syntax
+        pos = rng.randrange(len(body) + 1)
+        return body[:pos] + rng.choice(JS_TOKENS) + body[pos:]
+    lines = body.split(b"\n")
+    if op == 2 and len(lines) > 1:  # repeat or drop a line
+        i = rng.randrange(len(lines))
+        if rng.randrange(2):
+            lines.insert(i, lines[i])
+        else:
+            del lines[i]
+        return b"\n".join(lines)
+    idents = JS_IDENT_RE.findall(body)
+    if op == 3 and len(idents) > 1:  # one identifier for another
+        a, b = rng.choice(idents), rng.choice(idents)
+        return body.replace(a, b, 1)
+    nums = list(NUM_RE.finditer(body))
+    if op == 4 and nums:  # an awkward number
+        m = rng.choice(nums)
+        return body[:m.start()] + rng.choice(JS_NUMBERS) + body[m.end():]
+    if op == 5:  # nest deeply
+        n = rng.choice((10, 100, 300, 1000))
+        return rng.choice([b"(" * n + b"1" + b")" * n, b"[" * n + b"]" * n, b"{" * n + b"}" * n,
+                           b"function f() {" * min(n, 300) + b"}" * min(n, 300), b"-" * n + b"1",
+                           b"`${" * min(n, 300) + b"1" + b"}`" * min(n, 300)])
+    if op == 6:  # a long string or array
+        return body + rng.choice([b"; var s = \"x\"; for (var i = 0; i &lt; 40; i++) s += s;",
+                                  b"; var a = []; a[4294967294] = 1; a.join();",
+                                  b"; JSON.stringify(Array(100000).fill ? 1 : Array(100000).join(\"[\"))"])
+    return body + b"\n" + rng.choice(JS_TOKENS)
 
 # Layout attributes and their values, and elements, for --kind xfa.
 LAYOUT_ATTR_RE = re.compile(rb'\b(w|h|x|y|minW|minH|maxW|maxH|columnWidths|colSpan|layout|anchorType|presence|placement|'
@@ -494,11 +580,15 @@ def mutate_script(rng, xdp, seeds):
     for _ in range(rng.choice((1, 1, 2, 4))):
         scripts = list(SCRIPT_RE.finditer(xdp))
         if not scripts:
-            return mutate(rng, xdp, seeds, SCRIPT_TOKENS)
+            return mutate(rng, xdp, seeds, SCRIPT_TOKENS + JS_TOKENS)
         m = rng.choice(scripts)
         head, body = m.group(1), m.group(2)
-        op = rng.randrange(6)
-        if op == 0:  # swap the language
+        op = rng.randrange(9)
+        if op >= 6:  # JavaScript mutations
+            if b"javascript" not in head:
+                head = head.replace(b"<script", b'<script contentType="application/x-javascript"')
+            body = mutate_js(rng, body)
+        elif op == 0:  # swap the language
             head = (head.replace(b' contentType="application/x-javascript"', b"") if b"javascript" in head
                     else head.replace(b"<script", b'<script contentType="application/x-javascript"'))
         elif op == 1:  # another script's text
@@ -532,8 +622,10 @@ def mutate_acrojs(rng, pdf, seeds):
             return mutate(rng, pdf, seeds, ACROJS_TOKENS)
         m = rng.choice(scripts)
         body = m.group(2)
-        op = rng.randrange(5)
-        if op == 0:  # another script's text
+        op = rng.randrange(6)
+        if op == 5:  # JavaScript mutations, as for --kind script
+            body = mutate_js(rng, body)
+        elif op == 0:  # another script's text
             others = list(JS_RE.finditer(rng.choice(seeds)))
             if others:
                 body = rng.choice(others).group(2)
@@ -611,9 +703,28 @@ def wrap_xdp(xdp):
 
 
 def pem_parts(text):
-    """(label, DER) of each PEM block."""
-    return [(m.group(1), base64.b64decode(re.sub(rb"\s", b"", m.group(2))))
+    """(label, DER) of each PEM block, without its headers (Proc-Type...)."""
+    return [(m.group(1), base64.b64decode(re.sub(rb"\s", b"", re.sub(rb"(?m)^[A-Za-z-]+: .*$", b"", m.group(2)))))
             for m in re.finditer(rb"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END ", text, re.S)]
+
+
+# The password of the protected fixture keys (tests/fixtures/sign/make_protected.sh).
+KEY_PASSWORD = b"secret"
+
+
+def relabel(text):
+    """The fixtures' test keys are "TESTING KEY" blocks (so that secret
+    scanners skip them); pdftools reads "PRIVATE KEY"."""
+    return text.replace(b"TESTING KEY-----", b"PRIVATE KEY-----")
+
+
+def protected_parts(text):
+    """(PEM head with its headers, DER) of each password-protected key."""
+    out = []
+    for m in re.finditer(rb"(-----BEGIN ([A-Z0-9 ]+)-----\r?\n((?:[A-Za-z-]+: [^\n]*\n)*\r?\n?))(.*?)-----END ", text, re.S):
+        if b"ENCRYPTED" in m.group(2) or b"ENCRYPTED" in m.group(3):
+            out.append((relabel(m.group(1)), base64.b64decode(re.sub(rb"\s", b"", m.group(4)))))
+    return out
 
 
 def to_pem(label, der):
@@ -739,7 +850,7 @@ def load_seeds(kind, binary, dirs, work):
     """Seeds as (label, bytes); the label is the PEM label for --kind pem,
     and (globals, (width, height)) for --kind jbig2."""
     exts = {"pdf": (".pdf",), "content": (".pdf",), "image": (".png", ".jpg", ".jpeg"), "data": (".pdf",),
-            "script": (".pdf",), "xfa": (".pdf",), "acrojs": (".pdf",), "pem": (".pem", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
+            "script": (".pdf",), "xfa": (".pdf",), "acrojs": (".pdf",), "pem": (".pem", ".key"), "keyfile": (".p12", ".pfx", ".key"), "jpx": (".j2k", ".jp2"), "jbig2": (".jb2",), "revocation": (".crl", ".der", ".pem")}[kind]
     files = []
     for s in dirs:
         for root, _, names in os.walk(s):
@@ -762,7 +873,10 @@ def load_seeds(kind, binary, dirs, work):
         with open(f, "rb") as fh:
             data = fh.read()
         if kind == "pem":
-            seeds += pem_parts(data)
+            seeds += [(relabel(label + b"-----")[:-5], d) for label, d in pem_parts(data)]
+        elif kind == "keyfile":
+            # Raw PKCS #12; the DER of encrypted PEM, re-wrapped after it.
+            seeds += [(b"", data)] if not f.endswith(".key") else protected_parts(data)
         elif kind == "script":
             # The XDP of the XFA fixtures that have scripts.
             xdp = xdp_of(data)
@@ -984,15 +1098,19 @@ def main():
 
     ext, commands = KINDS[args.kind]
     fixed = {k: os.path.abspath(os.path.join(args.fixtures, v)) for k, v in FIXED.items()}
-    for name, body in (("xfajson", XFA_JSON), ("xfaxml", XFA_XML), ("acrojson", ACRO_JSON)):
-        fixed[name] = os.path.join(work, {"xfajson": "xfa.json", "xfaxml": "xfa.xml", "acrojson": "acro.json"}[name])
+    os.environ["PDFTOOLS_FUZZ_KEY_PW"] = KEY_PASSWORD.decode()
+    with open(fixed["key"], "rb") as fh:
+        key = relabel(fh.read())
+    files = {"xfajson": "xfa.json", "xfaxml": "xfa.xml", "acrojson": "acro.json", "key": "key", "pwfile": "pwfile"}
+    for name, body in (("xfajson", XFA_JSON), ("xfaxml", XFA_XML), ("acrojson", ACRO_JSON), ("key", key), ("pwfile", KEY_PASSWORD + b"\n")):
+        fixed[name] = os.path.join(work, files[name])
         with open(fixed[name], "wb") as fh:
             fh.write(body)
     seeds = load_seeds(args.kind, binary, args.seeds or [args.fixtures], work)
     if not seeds:
         sys.exit("no seeds found")
     tokens = {"pdf": TOKENS, "content": TOKENS + CONTENT_TOKENS, "image": TOKENS, "data": DATA_TOKENS + TOKENS,
-              "script": SCRIPT_TOKENS, "xfa": LAYOUT_TOKENS, "acrojs": ACROJS_TOKENS, "pem": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
+              "script": SCRIPT_TOKENS, "xfa": LAYOUT_TOKENS, "acrojs": ACROJS_TOKENS, "pem": DER_TOKENS, "keyfile": DER_TOKENS, "jpx": JPX_TOKENS, "jbig2": JBIG2_TOKENS, "revocation": DER_TOKENS}[args.kind]
     bases = dss_bases(args.fixtures) if args.kind == "revocation" else []
     raw = [d for _, d in seeds]
     print(f"{len(seeds)} seeds, {len(commands)} commands, {args.cases} mutants", flush=True)
@@ -1019,6 +1137,10 @@ def main():
                     data = mutate(rng, data, raw, tokens)
                 if args.kind == "pem":
                     data = to_pem(label, data)
+                elif args.kind == "keyfile" and label:
+                    b64 = base64.b64encode(data)
+                    end = b"-----END " + label.split(b"-----BEGIN ", 1)[1].split(b"-----", 1)[0] + b"-----\n"
+                    data = label + b"\n".join(b64[i:i + 64] for i in range(0, len(b64), 64)) + b"\n" + end
                 elif args.kind == "jpx":
                     data = jpx_pdf(data, rng.choice(JPX_DICTS))
                 elif args.kind == "jbig2":

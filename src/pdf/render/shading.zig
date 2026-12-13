@@ -4,7 +4,10 @@
 //!
 //! `colorAt` evaluates types 1-3 at a point in shading space; axial and
 //! radial colours come from a lookup table over the parametric variable.
-//! Mesh shadings expose `triangles`, painted by the interpreter.
+//! Mesh shadings expose `triangles`, painted by the interpreter. For
+//! transparency groups that blend in another space than sRGB, `paramAt`,
+//! `components` and `background_comps` give the colours in the shading's
+//! own colour space.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const document = @import("../document.zig");
@@ -36,6 +39,8 @@ pub const Shading = struct {
     intent: color.Intent = .relative,
     func: ?*const function.Function = null,
     background: ?Rgb = null,
+    /// /Background in the shading's colour space.
+    background_comps: ?[color.max_components]f32 = null,
     bbox: ?geom.Rect = null,
     /// Axial: x0 y0 x1 y1; radial: x0 y0 r0 x1 y1 r1.
     coords: [6]f64 = @splat(0),
@@ -52,6 +57,21 @@ pub const Shading = struct {
     /// paints nothing.
     pub fn colorAt(sh: *const Shading, x: f64, y: f64) ?Rgb {
         switch (sh.kind) {
+            .axial, .radial => return sh.lut[lutIndex(sh.paramAt(x, y) orelse return null)],
+            .function => {
+                var comps: [color.max_components]f32 = undefined;
+                if (!sh.functionAt(x, y, &comps)) return null;
+                return sh.cs.toRgbIntent(comps[0..sh.cs.n], sh.intent);
+            },
+            .mesh => return null,
+        }
+    }
+
+    /// Axial and radial shadings: the parametric value (0..1 over the
+    /// domain) at a point in shading space, or null where nothing is
+    /// painted.
+    pub fn paramAt(sh: *const Shading, x: f64, y: f64) ?f64 {
+        switch (sh.kind) {
             .axial => {
                 const c = sh.coords;
                 const dx = c[2] - c[0];
@@ -65,30 +85,52 @@ pub const Shading = struct {
                     if (!sh.extend[1]) return null;
                     s = 1;
                 }
-                return sh.lookup(s);
+                return s;
             },
-            .radial => {
-                const s = radialParam(sh.coords, sh.extend, x, y) orelse return null;
-                return sh.lookup(s);
-            },
-            .function => {
-                const p = sh.inv_matrix.apply(x, y);
-                const d = sh.domain4;
-                if (p.x < @min(d[0], d[1]) or p.x > @max(d[0], d[1]) or p.y < @min(d[2], d[3]) or p.y > @max(d[2], d[3])) return null;
-                const f = sh.func orelse return null;
-                var out: [color.max_components]f64 = @splat(0);
-                f.eval(&.{ p.x, p.y }, out[0..@max(1, f.n_out)]);
-                var comps: [color.max_components]f32 = undefined;
-                for (0..sh.cs.n) |k| comps[k] = @floatCast(out[k]);
-                return sh.cs.toRgbIntent(comps[0..sh.cs.n], sh.intent);
-            },
-            .mesh => return null,
+            .radial => return radialParam(sh.coords, sh.extend, x, y),
+            else => return null,
         }
     }
 
-    fn lookup(sh: *const Shading, s: f64) Rgb {
-        const i: usize = @intFromFloat(std.math.clamp(s * (lut_size - 1) + 0.5, 0, lut_size - 1));
-        return sh.lut[i];
+    /// Function-based shadings: the colour components at a point in
+    /// shading space; false outside the domain.
+    pub fn functionAt(sh: *const Shading, x: f64, y: f64, comps: *[color.max_components]f32) bool {
+        const p = sh.inv_matrix.apply(x, y);
+        const d = sh.domain4;
+        if (p.x < @min(d[0], d[1]) or p.x > @max(d[0], d[1]) or p.y < @min(d[2], d[3]) or p.y > @max(d[2], d[3])) return false;
+        const f = sh.func orelse return false;
+        var out: [color.max_components]f64 = @splat(0);
+        f.eval(&.{ p.x, p.y }, out[0..@max(1, f.n_out)]);
+        for (0..sh.cs.n) |k| comps[k] = @floatCast(out[k]);
+        return true;
+    }
+
+    /// Index into a lookup table of `lut_entries` colours for a parametric
+    /// value from `paramAt`.
+    pub fn lutIndex(s: f64) usize {
+        return @intFromFloat(std.math.clamp(s * (lut_size - 1) + 0.5, 0, lut_size - 1));
+    }
+
+    pub const lut_entries = lut_size;
+
+    /// The colour components for parametric input `in` (axial and radial:
+    /// t over the domain for the table index `i`; meshes: the vertex
+    /// values), applying the function if there is one.
+    pub fn components(sh: *const Shading, in: []const f32, out: *[color.max_components]f32) void {
+        if (sh.func) |f| {
+            var res: [color.max_components]f64 = @splat(0);
+            const fin: [2]f64 = .{ in[0], if (in.len > 1) in[1] else 0 };
+            f.eval(fin[0..@min(in.len, 2)], res[0..@max(1, f.n_out)]);
+            for (0..sh.cs.n) |k| out[k] = @floatCast(res[k]);
+            return;
+        }
+        for (0..sh.cs.n) |k| out[k] = if (k < in.len) in[k] else 0;
+    }
+
+    /// The parametric variable t for lookup table entry `i`.
+    pub fn lutParam(sh: *const Shading, i: usize) f32 {
+        const s = @as(f64, @floatFromInt(i)) / (lut_size - 1);
+        return @floatCast(sh.t0 + s * (sh.t1 - sh.t0));
     }
 
     /// Colour of mesh vertex components (applies the function if any).
@@ -182,6 +224,7 @@ pub fn load(ctx: color.Ctx, o: Object, resources: ?*const Dict, intent: color.In
         var comps: [color.max_components]f32 = undefined;
         for (0..cs.n) |k| comps[k] = @floatCast(bg[k]);
         sh.background = cs.toRgbIntent(comps[0..cs.n], intent);
+        sh.background_comps = comps;
     }
     var bb: [4]f64 = undefined;
     if (try nums(doc, d, "BBox", &bb)) sh.bbox = .{ .x0 = @min(bb[0], bb[2]), .y0 = @min(bb[1], bb[3]), .x1 = @max(bb[0], bb[2]), .y1 = @max(bb[1], bb[3]) };

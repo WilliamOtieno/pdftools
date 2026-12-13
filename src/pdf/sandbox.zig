@@ -25,7 +25,9 @@ pub const Limits = struct {
     run_memory: usize = 64 << 20,
     /// Longest string a script may build, in bytes.
     max_string: usize = 1 << 20,
-    /// Longest array a script may build.
+    /// Longest array a script may build in one piece (a literal, the
+    /// arguments of a call), and the most elements an array holds in
+    /// order; as many again may be set apart (a sparse array).
     max_array: usize = 1 << 20,
 };
 

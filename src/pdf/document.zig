@@ -59,6 +59,10 @@ pub const Version = struct {
 
 pub const OpenOptions = struct {
     password: []const u8 = "",
+    /// Decrypt with this (another revision of the same file, opened
+    /// already) instead of deriving the key from `password`. It must
+    /// outlive the document.
+    security: ?*crypt.Security = null,
     /// Keep a reference to the caller's bytes instead of copying them.
     borrow: bool = false,
 };
@@ -114,12 +118,12 @@ pub const Document = struct {
             else => try doc.repair(),
         };
 
-        try doc.setupSecurity(opts.password);
+        try doc.setupSecurity(opts.password, opts.security);
 
         if (!doc.catalogLooksValid()) {
             if (doc.repaired) return error.NoCatalog;
             try doc.repair();
-            try doc.setupSecurity(opts.password);
+            try doc.setupSecurity(opts.password, opts.security);
             if (!doc.catalogLooksValid()) return error.NoCatalog;
         }
         if (doc.repaired) try doc.registerObjStmMembers();
@@ -971,7 +975,7 @@ pub const Document = struct {
 
     // Security
 
-    fn setupSecurity(doc: *Document, password: []const u8) Error!void {
+    fn setupSecurity(doc: *Document, password: []const u8, reuse: ?*crypt.Security) Error!void {
         doc.security = null;
         doc.encrypt_num = null;
         const ev = doc.trailer.get("Encrypt") orelse return;
@@ -981,7 +985,7 @@ pub const Document = struct {
         if (doc.trailer.get("ID")) |idv| if (idv.asArray()) |ida| {
             if (ida.items.len > 0) id0 = ida.items[0].asString() orelse "";
         };
-        doc.security = try crypt.Security.open(doc.allocator(), ed, id0, password);
+        doc.security = reuse orelse try crypt.Security.open(doc.allocator(), ed, id0, password);
         // Anything loaded before we knew the key is still encrypted: drop it.
         for (doc.slots.items, 0..) |*slot, i| {
             if (doc.encrypt_num) |en| if (en == i) continue;
