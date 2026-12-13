@@ -19,7 +19,7 @@ pub const fields_usage =
 pub const fill_usage =
     \\usage: pdftools fill <in.pdf> <data.fdf|data.xfdf|data.json|-> [-o out.pdf] [--flatten]
     \\         [--need-appearances] [--drop-xfa] [--no-scripts] [--click FIELD]
-    \\         [--import-data FILE] [--export-data FILE] [--password PW]
+    \\         [--import-data FILE] [--export-data FILE] [--no-system-fonts] [--password PW]
     \\  data format is detected from content; JSON: {"name": "text" | true | false | ["a","b"]}
     \\  XFA forms: the values also go into the XFA form data; XFA-only fields are named as
     \\  'pdftools fields' lists them ([0] may be left out); --drop-xfa removes the XFA instead
@@ -40,16 +40,18 @@ pub const fill_usage =
 ;
 pub const fdf_usage = "usage: pdftools fdf <in.pdf> [-o out.fdf] [--xfdf] [--password PW]";
 pub const flatten_usage =
-    \\usage: pdftools flatten <in.pdf> [-o out.pdf] [--no-scripts] [--password PW]
+    \\usage: pdftools flatten <in.pdf> [-o out.pdf] [--no-scripts] [--no-system-fonts] [--password PW]
     \\  draws the form fields into the pages and removes the form; an XFA-only form is
     \\  laid out and its pages are drawn in place of its placeholder page (after the
     \\  scripts that run when it opens, unless --no-scripts), without the XFA; images it
-    \\  names by file are read from the PDF's folder, never from the network
+    \\  names by file are read from the PDF's folder, never from the network; characters
+    \\  no font of the PDF has come from the system's fonts (not with --no-system-fonts
+    \\  or PDFTOOLS_NO_SYSTEM_FONTS=1)
 ;
 pub const xfa_usage =
     \\usage: pdftools xfa export <in.pdf> [-o data.xml] [--xdp] [--password PW]
     \\       pdftools xfa import <in.pdf> <data.xml|-> [-o out.pdf] [--no-scripts] [--password PW]
-    \\       pdftools xfa layout <in.pdf> [-o boxes.json] [--no-scripts] [--password PW]
+    \\       pdftools xfa layout <in.pdf> [-o boxes.json] [--no-scripts] [--no-system-fonts] [--password PW]
     \\  export writes the XFA form data (the datasets packet); --xdp writes all packets as XDP
     \\  import replaces the form data with a datasets packet, an XDP file or a data record
     \\  (as Acrobat exports it), runs the form's scripts (unless --no-scripts) and sets the
@@ -107,6 +109,7 @@ pub fn drawXfaPages(ctx: *Ctx, doc: *pdf.Document, scripts: bool, path: ?[]const
         .std_fonts = &std_fonts,
         .base_dir = dir,
         .io = ctx.io,
+        .system_fonts = ctx.systemFontDirs(),
     })) orelse return error.NoXfa;
     printNotes(ctx, res.script_notes);
     for (res.notes) |n| ctx.warn("XFA layout: {s}", .{n});
@@ -140,6 +143,8 @@ pub fn runFill(ctx: *Ctx, args: []const []const u8) anyerror!void {
             // The XFA is kept (and filled) by default; accepted for older scripts.
         } else if (common.eql(f, "--no-scripts")) {
             opts.scripts = false;
+        } else if (common.eql(f, "--no-system-fonts")) {
+            ctx.no_system_fonts = true;
         } else if (common.eql(f, "--click")) {
             opts.click = try a.value(ctx, f);
         } else if (common.eql(f, "--import-data")) {
@@ -252,6 +257,8 @@ pub fn runFlatten(ctx: *Ctx, args: []const []const u8) anyerror!void {
             output = try a.value(ctx, f);
         } else if (common.eql(f, "--no-scripts")) {
             scripts = false;
+        } else if (common.eql(f, "--no-system-fonts")) {
+            ctx.no_system_fonts = true;
         } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
             password = try a.value(ctx, f);
         } else return ctx.fail("flatten: unknown option {s}", .{f});
@@ -277,6 +284,8 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
             whole = true;
         } else if (common.eql(f, "--no-scripts")) {
             scripts = false;
+        } else if (common.eql(f, "--no-system-fonts")) {
+            ctx.no_system_fonts = true;
         } else if (common.eql(f, "--password") or common.eql(f, "-p")) {
             password = try a.value(ctx, f);
         } else return ctx.fail("xfa: unknown option {s}", .{f});
@@ -301,6 +310,7 @@ pub fn runXfa(ctx: *Ctx, args: []const []const u8) anyerror!void {
         const view = (xfa.formView(doc, arena.allocator(), .{ .scripts = scripts, .now = now }) catch |err|
             return ctx.fail("xfa: {s}", .{xfa.describe(err)})) orelse return ctx.fail("xfa: '{s}' has no XFA form", .{pos[1]});
         const book = try pdf.xfafont.Book.init(arena.allocator(), doc, &std_fonts);
+        try book.useSystemFonts(ctx.io, ctx.systemFontDirs());
         const res = pdf.xfalayout.layout(arena.allocator(), view, .{ .fonts = book }) catch |err|
             return ctx.fail("xfa: cannot lay out the form: {s}", .{xfa.describe(err)});
         var aw: std.Io.Writer.Allocating = .init(arena.allocator());

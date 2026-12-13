@@ -746,6 +746,8 @@ def run_one(args):
 
 
 def main():
+    # The same on every machine: XFA text draws nothing from system fonts.
+    os.environ.setdefault("PDFTOOLS_NO_SYSTEM_FONTS", "1")
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--bin", default="zig-out/fuzz/bin/pdftools")
     ap.add_argument("--kind", choices=sorted(KINDS), default="pdf", help="what to mutate")

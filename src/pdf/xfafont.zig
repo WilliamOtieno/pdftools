@@ -34,6 +34,7 @@ const encnames = @import("render/encnames.zig");
 const truetype = @import("render/truetype.zig");
 const cff = @import("render/cff.zig");
 const type1 = @import("render/type1.zig");
+const sysfonts = @import("sysfonts.zig");
 
 pub const StdFonts = rfont.StdFonts;
 pub const Program = rfont.Program;
@@ -402,6 +403,7 @@ pub const Face = struct {
             for (f.chain) |s| if (s.lookup(' ')) |k| return .{ .src = s, .key = k, .adv = s.advance(k) };
         }
         if (f.book.otherPdfFont(f.chain, cp)) |g| return g;
+        if (f.book.systemGlyph(cp)) |g| return g;
         // The missing-glyph box of the first font whose outlines can be copied.
         for (f.chain) |s| if (s.reuse == .none) {
             const k = s.notdef();
@@ -456,6 +458,11 @@ pub const Book = struct {
     tfonts: ?text.Fonts = null,
     /// Every candidate was read (for the fallback over the PDF's fonts).
     all_loaded: bool = false,
+    /// Fonts installed on the system, for characters no other font has
+    /// (null: none are looked at).
+    system: ?*sysfonts.Index = null,
+    /// System fonts read, by their index (null: unusable).
+    system_loaded: std.AutoHashMapUnmanaged(usize, ?*Source) = .empty,
 
     /// A book of the fonts `doc` embeds (in its AcroForm's /DR and its
     /// pages' resources) and the bundled `std_fonts`. Memory belongs to
@@ -566,6 +573,38 @@ pub const Book = struct {
         c.tried = true;
         c.src = b.loadPdf(c) catch null;
         return c.src;
+    }
+
+    /// Look in the fonts of `dirs` (sysfonts.zig) for characters no font
+    /// of the PDF and no bundled font has.
+    pub fn useSystemFonts(b: *Book, io: std.Io, dirs: []const []const u8) Error!void {
+        if (dirs.len == 0) return;
+        const ix = try b.a.create(sysfonts.Index);
+        ix.* = .init(b.a, io, dirs);
+        b.system = ix;
+    }
+
+    /// System font files read to draw with, at most.
+    const max_system_fonts = 8;
+
+    /// A character from the first system font (in path order) that has it.
+    fn systemGlyph(b: *Book, cp: u21) ?Glyph {
+        const ix = b.system orelse return null;
+        if (cp < 0x20 or (cp >= 0x7F and cp < 0xA0)) return null;
+        var from: usize = 0;
+        while (ix.find(cp, from)) |i| : (from = i + 1) {
+            const s = b.systemSource(ix, i) orelse continue;
+            if (s.lookup(cp)) |k| return .{ .src = s, .key = k, .adv = s.advance(k) };
+        }
+        return null;
+    }
+
+    fn systemSource(b: *Book, ix: *sysfonts.Index, i: usize) ?*Source {
+        if (b.system_loaded.get(i)) |s| return s;
+        if (b.system_loaded.count() >= max_system_fonts) return null;
+        const s = loadSystem(b.a, ix, i) catch null;
+        b.system_loaded.put(b.a, i, s) catch return null;
+        return s;
     }
 
     /// A character none of `chain` has, from another font of the PDF.
@@ -726,6 +765,68 @@ pub const Book = struct {
         return s;
     }
 };
+
+/// A system font file as a source: a TrueType program, or OpenType with
+/// CFF outlines (the first font of a collection), embedded as a subset.
+fn loadSystem(a: Allocator, ix: *sysfonts.Index, i: usize) !?*Source {
+    const bytes = ix.load(i) orelse return null;
+    const t = try truetype.Font.parse(a, bytes);
+    const prog = try a.create(Program);
+    if (t.hasGlyf()) {
+        prog.* = .{ .truetype = t };
+    } else if (t.table("CFF ")) |c| {
+        prog.* = .{ .opentype = .{ .sfnt = t, .cff = try cff.Font.parse(a, c) } };
+    } else return null;
+    const sf = switch (prog.*) {
+        .truetype => |*x| x,
+        .opentype => |*o| &o.sfnt,
+        else => unreachable,
+    };
+    const s = try a.create(Source);
+    s.* = .{ .a = a, .bundled = false, .name = try postScriptName(a, sf, ix.path(i)), .prog = prog };
+    const upem: f64 = @floatFromInt(sf.units_per_em);
+    if (sf.table("hhea")) |h| if (h.len >= 8) {
+        const asc: f64 = @floatFromInt(bei16(h, 4));
+        const dsc: f64 = @floatFromInt(bei16(h, 6));
+        if (asc > 0 and asc < 2 * upem) s.ascent = asc / upem;
+        if (dsc < 0 and -dsc < 2 * upem) s.descent = -dsc / upem;
+    };
+    ttDecorations(s, sf);
+    return s;
+}
+
+/// The font's PostScript name (name ID 6), else its file's name; only
+/// letters, digits, '-' and '_' (it becomes the PDF font's BaseFont).
+fn postScriptName(a: Allocator, t: *const truetype.Font, path: []const u8) Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    if (t.table("name")) |n| if (n.len >= 6) {
+        const count = be16(n, 2);
+        const strings: usize = be16(n, 4);
+        for (0..count) |k| {
+            const r = 6 + 12 * k;
+            if (r + 12 > n.len) break;
+            if (be16(n, r + 6) != 6) continue;
+            const platform = be16(n, r);
+            const len: usize = be16(n, r + 8);
+            const off = strings + be16(n, r + 10);
+            if (off + len > n.len) continue;
+            const raw = n[off .. off + len];
+            out.clearRetainingCapacity();
+            if (platform == 1) {
+                for (raw) |ch| try out.append(a, ch);
+            } else if (platform == 3 or platform == 0) {
+                var j: usize = 0;
+                while (j + 1 < raw.len) : (j += 2) if (raw[j] == 0) try out.append(a, raw[j + 1]);
+            } else continue;
+            if (out.items.len > 0) break;
+        }
+    };
+    if (out.items.len == 0) try out.appendSlice(a, std.fs.path.stem(path));
+    var clean: std.ArrayList(u8) = .empty;
+    for (out.items) |ch| if (std.ascii.isAlphanumeric(ch) or ch == '-' or ch == '_') try clean.append(a, ch);
+    if (clean.items.len == 0) try clean.appendSlice(a, "SystemFont");
+    return clean.items[0..@min(clean.items.len, 63)];
+}
 
 fn stripQuotes(s: []const u8) []const u8 {
     if (s.len >= 2 and (s[0] == '\'' or s[0] == '"') and s[s.len - 1] == s[0]) return s[1 .. s.len - 1];
@@ -1032,4 +1133,35 @@ test "dingbats codes" {
     try testing.expectEqual(@as(?u21, 0x2776), dingbatsUnicode(0xB6));
     try testing.expectEqual(@as(?u21, 0x27BE), dingbatsUnicode(0xFE));
     try testing.expectEqual(@as(?u21, null), dingbatsUnicode(0xF0));
+}
+
+test "characters no font has come from the system's fonts" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = testing.io;
+    const sf = try testFonts(a);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const font = try std.Io.Dir.cwd().readFileAlloc(io, "tests/fixtures/cjk/NotoSansJP-subset.ttf", a, .limited(1 << 20));
+    try tmp.dir.writeFile(io, .{ .sub_path = "NotoSansJP-subset.ttf", .data = font });
+    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root = try a.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
+
+    // Without system fonts: the missing-glyph box.
+    const plain = try Book.init(a, null, sf);
+    try testing.expect((try plain.face("Helvetica", false, false)).glyph(0x65E5).missing);
+    // With them: the first font that has it, embedded as a subset.
+    const book = try Book.init(a, null, sf);
+    try book.useSystemFonts(io, &.{root});
+    const face = try book.face("Helvetica", false, false);
+    const g = face.glyph(0x65E5); // 日
+    try testing.expect(!g.missing);
+    try testing.expect(g.adv > 0.5);
+    try testing.expectEqualStrings("CJKTestSubset-Regular", g.src.?.name);
+    try testing.expect(g.src.?.reuse == .none);
+    // Latin text still comes from the bundled font; what no font has is
+    // still the box.
+    try testing.expectEqualStrings("LiberationSans", face.glyph('A').src.?.name);
+    try testing.expect(face.glyph(0xAC00).missing);
 }

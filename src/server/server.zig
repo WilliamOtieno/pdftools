@@ -46,6 +46,9 @@ pub const Options = struct {
     /// Host names accepted in the Host header besides localhost and IP
     /// addresses (`--allow-host`), for a name of this machine on the network.
     allow_hosts: []const []const u8 = &.{},
+    /// Font directories XFA forms' text may draw characters no font of
+    /// the PDF has from (sysfonts.defaultDirs); empty: none.
+    system_fonts: []const []const u8 = &.{},
     head_timeout: Io.Duration = head_timeout,
     body_timeout: Io.Duration = body_timeout,
 };

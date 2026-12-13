@@ -17,7 +17,8 @@ const render = pdf.render;
 pub const usage =
     \\usage: pdftools render <in.pdf|-> -o <out.png|out_%d.png|-> [--pages RANGES]
     \\                       [--dpi N | --scale F] [--gray] [--transparent]
-    \\                       [--no-annots] [--no-scripts] [--password PW]
+    \\                       [--no-annots] [--no-scripts] [--no-system-fonts]
+    \\                       [--password PW]
     \\
     \\Renders pages to PNG images, one file per page. %d in the output name
     \\is replaced by the page number (printf-style widths such as %03d work);
@@ -30,6 +31,10 @@ pub const usage =
     \\  --transparent   keep the page background transparent (RGBA output)
     \\  --no-annots     don't draw annotations (form fields, stamps, comments)
     \\  --no-scripts    an XFA-only form: don't run its scripts before drawing it
+    \\  --no-system-fonts
+    \\                  an XFA-only form: draw characters no font of the PDF has as
+    \\                  boxes instead of from the system's fonts (also
+    \\                  PDFTOOLS_NO_SYSTEM_FONTS=1)
     \\
     \\Output is sRGB. Colours the PDF gives ICC profiles for are colour managed:
     \\ICCBased spaces, DefaultGray/RGB/CMYK resources, and device colours of
@@ -96,6 +101,8 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             job.annotations = false;
         } else if (common.eql(f, "--no-scripts")) {
             scripts = false;
+        } else if (common.eql(f, "--no-system-fonts")) {
+            ctx.no_system_fonts = true;
         } else if (common.eql(f, "--password") or common.eql(f, "--pw")) {
             password = try a.value(ctx, f);
         } else return ctx.fail("render: unknown option {s}\n{s}", .{ f, usage });

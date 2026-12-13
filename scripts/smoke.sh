@@ -5,6 +5,8 @@
 #
 #   scripts/smoke.sh [path/to/pdftools]
 set -euo pipefail
+# Characters no bundled font has are drawn as boxes, as on any machine.
+export PDFTOOLS_NO_SYSTEM_FONTS=1
 
 bin=${1:-zig-out/bin/pdftools}
 [ -f "$bin.exe" ] && bin="$bin.exe"

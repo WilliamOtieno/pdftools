@@ -23,6 +23,8 @@ pub const usage =
     \\  --password PW     password for the preloaded encrypted files
     \\  --max-upload MB   request body limit in megabytes (default 200)
     \\  --quiet           do not log requests
+    \\  --no-system-fonts draw characters of XFA forms that no font of the PDF
+    \\                    has as boxes, not from the system's fonts
     \\  --dev-assets DIR  serve the UI from DIR (src/server/assets) instead of
     \\                    the embedded copy (for UI development)
     \\
@@ -57,6 +59,8 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
             opts.assets_dir = try a.value(ctx, flag);
         } else if (eql(flag, "--quiet") or eql(flag, "-q")) {
             opts.log_requests = false;
+        } else if (eql(flag, "--no-system-fonts")) {
+            ctx.no_system_fonts = true;
         } else if (eql(flag, "--help") or eql(flag, "-h")) {
             try ctx.stdout.writeAll(usage);
             return;
@@ -66,6 +70,7 @@ pub fn run(ctx: *Ctx, args: []const []const u8) anyerror!void {
     }
 
     opts.allow_hosts = allow_hosts.items;
+    opts.system_fonts = ctx.systemFontDirs();
     var srv: server.Server = .init(ctx.gpa, ctx.io, opts);
     defer srv.deinit();
 

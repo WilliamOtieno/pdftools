@@ -501,7 +501,7 @@ fn sendPrintPdf(x: *Exchange, sess: *Session) !void {
         defer doc.deinit();
         if (!(pdf.xfa.isXfaOnly(doc) catch false)) break :drawn;
         const now = std.Io.Timestamp.now(x.io(), .real).toMilliseconds();
-        const res = pdf.xfapages.drawForm(doc, x.gpa(), .{ .now = now, .std_fonts = &render_fonts }) catch break :drawn;
+        const res = pdf.xfapages.drawForm(doc, x.gpa(), .{ .now = now, .std_fonts = &render_fonts, .io = x.io(), .system_fonts = x.server.opts.system_fonts }) catch break :drawn;
         if (res == null) break :drawn;
         const saved = pdf.writer.saveToBytes(doc, x.gpa(), .{}) catch break :drawn;
         defer x.gpa().free(saved);
@@ -734,7 +734,12 @@ fn renderPage(x: *Exchange, sess: *Session) !void {
     defer doc.deinit();
     // An XFA-only form: its pages laid out from the form, as pdftools
     // render draws them (the placeholder page when that fails).
-    if (pdf.xfa.isXfaOnly(doc) catch false) _ = pdf.xfapages.drawForm(doc, gpa, .{ .now = std.Io.Timestamp.now(x.io(), .real).toMilliseconds(), .std_fonts = &render_fonts }) catch null;
+    if (pdf.xfa.isXfaOnly(doc) catch false) _ = pdf.xfapages.drawForm(doc, gpa, .{
+        .now = std.Io.Timestamp.now(x.io(), .real).toMilliseconds(),
+        .std_fonts = &render_fonts,
+        .io = x.io(),
+        .system_fonts = x.server.opts.system_fonts,
+    }) catch null;
     const count = doc.pageCount() catch 0;
     if (pi >= count) return x.sendError(.bad_request, "PageOutOfRange", "page index out of range");
     var r = pdf.render.Renderer.init(gpa, doc, .{

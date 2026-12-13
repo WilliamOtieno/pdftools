@@ -62,6 +62,10 @@ pub const Options = struct {
     /// directory (the PDF's); null: they are not drawn.
     base_dir: ?std.Io.Dir = null,
     io: ?std.Io = null,
+    /// Font directories (sysfonts.defaultDirs) to look in, with `io`, for
+    /// characters no font of the PDF and no bundled font has; empty: the
+    /// missing-glyph box is drawn for them.
+    system_fonts: []const []const u8 = &.{},
 };
 
 pub const Result = struct {
@@ -82,6 +86,7 @@ pub fn drawForm(doc: *Document, gpa: Allocator, opts: Options) Error!?Result {
     const a = arena.allocator();
     const view = (try xfa.formView(doc, a, .{ .scripts = opts.scripts, .now = opts.now })) orelse return null;
     const book = try xfafont.Book.init(a, doc, opts.std_fonts);
+    if (opts.io) |io| try book.useSystemFonts(io, opts.system_fonts);
     const laid = try lay.layout(a, view, .{ .max_pages = opts.max_pages, .fonts = book });
     var res: Resources = .{ .doc = doc, .a = a, .opts = opts, .emb = .{ .doc = doc, .a = a } };
     const refs = try a.alloc(Ref, laid.pages.len);

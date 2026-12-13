@@ -15,6 +15,17 @@ pub const Ctx = struct {
     environ: *std.process.Environ.Map,
     /// Program name used in messages.
     prog: []const u8 = "pdftools",
+    /// --no-system-fonts: XFA text draws no character from the system's
+    /// fonts (also PDFTOOLS_NO_SYSTEM_FONTS=1).
+    no_system_fonts: bool = false,
+
+    /// The font directories XFA text may draw characters no other font
+    /// has from; none with --no-system-fonts or PDFTOOLS_NO_SYSTEM_FONTS.
+    pub fn systemFontDirs(ctx: *Ctx) []const []const u8 {
+        if (ctx.no_system_fonts) return &.{};
+        if (ctx.getenv("PDFTOOLS_NO_SYSTEM_FONTS")) |v| if (v.len > 0 and !std.mem.eql(u8, v, "0")) return &.{};
+        return pdf.sysfonts.defaultDirs(ctx.arena, ctx.io, ctx.environ) catch &.{};
+    }
 
     /// Read a whole file, or stdin when `path` is "-".
     pub fn readInput(ctx: *Ctx, path: []const u8) ![]u8 {
