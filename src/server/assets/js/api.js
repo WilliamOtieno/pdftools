@@ -36,10 +36,12 @@ export const api = {
   listDocs: () => json('GET', '/api/docs'),
   info: (id) => json('GET', `/api/docs/${id}`),
   close: (id) => json('DELETE', `/api/docs/${id}`),
+  /** Open a PDF; the password of an encrypted one goes in a header (percent-encoded), never in the URL. */
   async open(file, password) {
-    let url = `/api/docs?name=${enc(file.name || 'document.pdf')}`;
-    if (password) url += `&password=${enc(password)}`;
-    const res = await check(await fetch(url, { method: 'POST', body: file, headers: { 'content-type': 'application/pdf' } }));
+    const url = `/api/docs?name=${enc(file.name || 'document.pdf')}`;
+    const headers = { 'content-type': 'application/pdf' };
+    if (password) headers['x-pdf-password'] = enc(password);
+    const res = await check(await fetch(url, { method: 'POST', body: file, headers }));
     return res.json();
   },
   /** The PDF; `xfaView`: for PDF.js's XFA layer, with the template's fragment files and images put in. */

@@ -598,6 +598,11 @@ for path in / /docs; do
 	code=$(curl -s -o /dev/null -w '%{http_code}' "$url$path")
 	expect "serve GET $path" 200 "$code"
 done
+# HEAD requests with a body header once stopped the server.
+curl -s -m 10 -o /dev/null -I -H 'Content-Length: 0' "$url/api/version" || true
+curl -s -m 10 -o /dev/null -I -H 'Transfer-Encoding: chunked' "$url/" || true
+grep -q '"pdftools"' <<< "$(curl -sf "$url/api/version")" || fail "serve: HEAD with a body header stopped the server"
+echo "ok   serve HEAD with a body header"
 id=$(curl -sf --data-binary "@$book" "$url/api/docs?name=book.pdf" | json_str id)
 [ -n "$id" ] || fail "serve: upload returned no id"
 curl -sf -H 'Content-Type: application/json' -d '{"op":"delete","pages":[0,1]}' "$url/api/docs/$id/ops" > /dev/null
@@ -644,8 +649,10 @@ expect "serve sign PKCS#12 wrong password" "422 WrongKeyPassword" "$(sign_req "$
 sign_body "$out/sign-old.json" "$rsa_key" "$sign/signer-rsa.pem" ',"version":99'
 expect "serve sign version conflict" "409 VersionConflict" "$(sign_req "$sid" "$out/sign-old.json") $(reply_code)"
 sign_body "$out/sign-ftp.json" "$rsa_key" "$sign/signer-rsa.pem" ',"tsa":"ftp://127.0.0.1/"'
-expect "serve sign TSA URL" "422 BadTsaUrl" "$(sign_req "$sid" "$out/sign-ftp.json") $(reply_code)"
-sign_body "$out/sign-tsa.json" "$rsa_key" "$sign/signer-rsa.pem" ',"tsa":"http://127.0.0.1:1/","tsa_user":"u","tsa_password":"'"$tsa_pw"'"'
+expect "serve sign TSA URL" "400 BadTsaUrl" "$(sign_req "$sid" "$out/sign-ftp.json") $(reply_code)"
+sign_body "$out/sign-tsa-http.json" "$rsa_key" "$sign/signer-rsa.pem" ',"tsa":"http://127.0.0.1:1/","tsa_user":"u","tsa_password":"'"$tsa_pw"'"'
+expect "serve sign TSA login over http" "400 TsaNeedsHttps" "$(sign_req "$sid" "$out/sign-tsa-http.json") $(reply_code)"
+sign_body "$out/sign-tsa.json" "$rsa_key" "$sign/signer-rsa.pem" ',"tsa":"https://127.0.0.1:1/","tsa_user":"u","tsa_password":"'"$tsa_pw"'"'
 expect "serve sign TSA down" "502 TimeStampFailed" "$(sign_req "$sid" "$out/sign-tsa.json") $(reply_code)"
 grep -q '"version":1,' <<< "$(curl -sf "$url/api/docs/$sid")" || fail "serve sign: a refused request changed the document"
 # Sign the empty field, as the editor does.
@@ -712,10 +719,11 @@ curl -sf -X POST "$url/api/docs/$did/undo" > /dev/null
 grep -q '"rewritten":false.*"broken":true' <<< "$(curl -sf "$url/api/docs/$did/signatures")" || fail "serve sign: undo did not restore"
 # An encrypted signed file is reported as opened; checking it online
 # needs its password again.
-eid=$(curl -sf --data-binary "@$sign/pyhanko-encrypted.pdf" "$url/api/docs?name=enc.pdf&password=$fixture_pw" | json_str id)
+expect "serve password in the URL" 400 "$(status --data-binary "@$sign/pyhanko-encrypted.pdf" "$url/api/docs?name=enc.pdf&password=$bad_doc_pw")"
+eid=$(curl -sf -H "X-PDF-Password: $fixture_pw" --data-binary "@$sign/pyhanko-encrypted.pdf" "$url/api/docs?name=enc.pdf" | json_str id)
 grep -q '"decrypted":true,"needs_password":true' <<< "$(curl -sf "$url/api/docs/$eid/signatures")" || fail "serve sign: decrypted not reported"
-expect "serve online on encrypted" 422 "$(status "$url/api/docs/$eid/signatures?online=1")"
-expect "serve online, wrong password" 422 "$(status -H 'Content-Type: application/json' -d "$(printf '{"password":"%s"}' "$bad_doc_pw")" "$url/api/docs/$eid/signatures?online=1")"
+expect "serve online on encrypted" 401 "$(status "$url/api/docs/$eid/signatures?online=1")"
+expect "serve online, wrong password" 401 "$(status -H 'Content-Type: application/json' -d "$(printf '{"password":"%s"}' "$bad_doc_pw")" "$url/api/docs/$eid/signatures?online=1")"
 online=$(curl -sf -H 'Content-Type: application/json' -d "$(printf '{"password":"%s"}' "$fixture_pw")" "$url/api/docs/$eid/signatures?online=1")
 grep -q '"online":true,"note":"checked on the encrypted file as opened' <<< "$online" || fail "serve: encrypted file not checked online"
 grep -q '"integrity":{"status":"ok"' <<< "$online" || fail "serve: encrypted file online integrity"
@@ -804,6 +812,7 @@ printf '<form1><Name>Imported</Name></form1>' > "$out/import.xml"
 blob=$(curl -sf --data-binary "@$out/import.xml" "$url/api/blobs?name=import.xml" | json_str id)
 curl -sf -H "$json" -d "{\"op\":\"xfa_import\",\"blob\":\"$blob\"}" "$url/api/docs/$id/ops" > /dev/null || fail "serve xfa_import failed"
 grep -q '<Name>Imported</Name>' <<< "$(curl -sf "$url/api/docs/$id/xfa?xdp=1")" || fail "serve xfa_import: data not imported"
+grep -qi '^cache-control: no-store' <<< "$(curl -sf -D - -o /dev/null "$url/api/docs/$id/xfa")" || fail "serve xfa export: the form's data may be cached"
 grep -q 'message: Goodbye' <<< "$(curl -sf -X DELETE "$url/api/docs/$id")" || fail "serve close: docClose not run"
 echo "ok   serve XFA form events, import and export"
 
