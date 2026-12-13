@@ -30,8 +30,8 @@ Items.Item subform (Qty * Price = Amount), totals out of document order
 JavaScript script object (Money), initialize and form:ready events, a
 message box, calculations with override disabled, ignore and error, and
 scripts that fail: a syntax error, an unknown function, an endless loop
-(stopped by the step budget), Get and eval (refused). Eval("1 + 1")
-gives 2.
+(stopped by the step budget) and Get (refused). JavaScript's eval and
+FormCalc's Eval("1 + 1") give 2.
 
 scripted-hybrid.pdf: a static form with scripts, its AcroForm fields
 named by SOM path: two order lines (Amount1 in FormCalc, Amount2 in
