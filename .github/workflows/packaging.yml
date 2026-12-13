@@ -46,6 +46,9 @@ jobs:
       - name: zig build release
         env:
           TARGETS: ${{ matrix.targets }}
+          # Out of the cached directory: only the global cache (compiler_rt,
+          # libc) is still of use once the sources change.
+          ZIG_LOCAL_CACHE_DIR: ${{ runner.temp }}/zig-local-cache
         run: |
           args=()
           for t in $TARGETS; do args+=("-Drelease-target=$t"); done
