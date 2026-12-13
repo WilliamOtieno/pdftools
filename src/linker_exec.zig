@@ -47,9 +47,30 @@ comptime {
 /// This variable raises the segment's alignment to 64.
 threadlocal var tls_alignment: u8 align(64) = 0;
 
-/// Keeps `tls_alignment`, and with it the segment's alignment, in the build.
-pub fn keepTlsAlignment() void {
-    if (enabled) std.mem.doNotOptimizeAway(&tls_alignment);
+/// Called first thing in main. Keeps `tls_alignment`, and with it the
+/// segment's alignment, in the build. When the linker started the process,
+/// its crash handlers are still installed for the signals that Zig's start
+/// code leaves alone, SIGSYS from Android's seccomp filter among them. They
+/// run bionic code that expects bionic's thread data, so they fault in turn
+/// and the process dies of SIGSEGV with no report; the default actions are
+/// restored instead.
+pub fn init() void {
+    if (!enabled) return;
+    std.mem.doNotOptimizeAway(&tls_alignment);
+    if (linker_path == null) return;
+    const linux = std.os.linux;
+    const default: linux.Sigaction = .{
+        .handler = .{ .handler = linux.SIG.DFL },
+        .mask = linux.sigemptyset(),
+        .flags = 0,
+    };
+    // 35 is bionic's debugger signal.
+    for ([_]linux.SIG{ .ABRT, .STKFLT, .SYS, .TRAP, @fromBackingInt(@intCast(35)) }) |sig| {
+        _ = linux.sigaction(sig, &default, null);
+    }
+    if (!std.options.enable_segfault_handler) {
+        for ([_]linux.SIG{ .SEGV, .ILL, .BUS, .FPE }) |sig| _ = linux.sigaction(sig, &default, null);
+    }
 }
 
 /// Passes the start-up block, this image's ELF header and `linker_path` to

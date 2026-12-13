@@ -55,7 +55,7 @@ pub const commands = [_]Command{
 };
 
 pub fn main(init: std.process.Init) !u8 {
-    linker_exec.keepTlsAlignment();
+    linker_exec.init();
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
 
