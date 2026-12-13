@@ -15,6 +15,7 @@ const convert = @import("cli/convert.zig");
 const serve = @import("cli/serve.zig");
 const render = @import("cli/render.zig");
 const sign = @import("cli/sign.zig");
+const linker_exec = @import("linker_exec.zig");
 
 const Ctx = common.Ctx;
 const Command = common.Command;
@@ -54,6 +55,7 @@ pub const commands = [_]Command{
 };
 
 pub fn main(init: std.process.Init) !u8 {
+    linker_exec.keepTlsAlignment();
     const arena = init.arena.allocator();
     const args = try init.minimal.args.toSlice(arena);
 
