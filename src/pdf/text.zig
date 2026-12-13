@@ -22,6 +22,7 @@ const cjk = @import("cjk.zig");
 const content = @import("content.zig");
 const encodings = @import("encodings.zig");
 const lexer = @import("lexer.zig");
+const rangemap = @import("rangemap.zig");
 const sfnt = @import("sfnt.zig");
 const std14 = @import("std14.zig");
 const textstr = @import("textstr.zig");
@@ -111,6 +112,12 @@ pub const CMap = struct {
     ranges: std.ArrayList(BfRange) = .empty,
     cid_chars: std.AutoHashMapUnmanaged(u64, u32) = .empty,
     cid_ranges: std.ArrayList(CidRange) = .empty,
+    /// `ranges` and `cid_ranges` resolved for lookups (see `index`): by
+    /// code length and code, by code alone (any length), and by code
+    /// length and code. The first range of a code applies.
+    range_segs: []const rangemap.Seg = &.{},
+    range_any_segs: []const rangemap.Seg = &.{},
+    cid_segs: []const rangemap.Seg = &.{},
     wmode: u8 = 0,
     /// Predefined CMap this one builds on (a named encoding, or `usecmap`):
     /// its codespace and CIDs apply where this one has none.
@@ -121,6 +128,29 @@ pub const CMap = struct {
 
     fn key(code: u32, len: u8) u64 {
         return (@as(u64, len) << 32) | code;
+    }
+
+    /// Resolve the ranges for lookups, after they changed: a scan of
+    /// every range for every code took seconds per page with thousands of
+    /// ranges.
+    fn index(m: *CMap, a: Allocator) Allocator.Error!void {
+        const rs = m.ranges.items;
+        m.range_segs = try rangemap.build(a, rs.len, rs, struct {
+            fn f(r: []const BfRange, i: usize) [2]u64 {
+                return .{ key(r[i].lo, r[i].len), key(r[i].hi, r[i].len) };
+            }
+        }.f, .first);
+        m.range_any_segs = try rangemap.build(a, rs.len, rs, struct {
+            fn f(r: []const BfRange, i: usize) [2]u64 {
+                return .{ r[i].lo, r[i].hi };
+            }
+        }.f, .first);
+        const cs = m.cid_ranges.items;
+        m.cid_segs = try rangemap.build(a, cs.len, cs, struct {
+            fn f(r: []const CidRange, i: usize) [2]u64 {
+                return .{ key(r[i].lo, r[i].len), key(r[i].hi, r[i].len) };
+            }
+        }.f, .first);
     }
 
     /// Byte length of the code starting at `bytes[0]` per the codespace ranges.
@@ -143,19 +173,13 @@ pub const CMap = struct {
     /// Unicode (UTF-8) for a code, written to `buf` when computed from a range.
     fn lookup(m: *const CMap, code: u32, len: u8, buf: []u8) ?[]const u8 {
         if (m.chars.get(key(code, len))) |s| return s;
-        for (m.ranges.items) |r| {
-            if (r.len != len or code < r.lo or code > r.hi) continue;
-            return rangeValue(r, code, buf);
-        }
+        if (rangemap.find(m.range_segs, key(code, len))) |i| return rangeValue(m.ranges.items[i], code, buf);
         // Lenient: the ToUnicode map may use a different code width.
         for ([_]u8{ 1, 2, 3, 4 }) |l| {
             if (l == len) continue;
             if (m.chars.get(key(code, l))) |s| return s;
         }
-        for (m.ranges.items) |r| {
-            if (code < r.lo or code > r.hi) continue;
-            return rangeValue(r, code, buf);
-        }
+        if (rangemap.find(m.range_any_segs, code)) |i| return rangeValue(m.ranges.items[i], code, buf);
         if (m.ucs2) |c| return cjk.cidToUnicode(c, code, buf);
         return null;
     }
@@ -176,8 +200,9 @@ pub const CMap = struct {
 
     fn cid(m: *const CMap, code: u32, len: u8) ?u32 {
         if (m.cid_chars.get(key(code, len))) |c| return c;
-        for (m.cid_ranges.items) |r| {
-            if (r.len == len and code >= r.lo and code <= r.hi) return std.math.add(u32, r.cid, code - r.lo) catch null;
+        if (rangemap.find(m.cid_segs, key(code, len))) |i| {
+            const r = m.cid_ranges.items[i];
+            return std.math.add(u32, r.cid, code - r.lo) catch null;
         }
         if (m.base) |b| return b.cid(code, len);
         return null;
@@ -301,6 +326,7 @@ fn parseCMap(a: Allocator, data: []const u8, m: *CMap) !void {
         }
         prev = t;
     }
+    try m.index(a);
 }
 
 fn dstToUtf8(a: Allocator, t: lexer.Token) !?[]const u8 {
@@ -363,16 +389,29 @@ pub const Font = struct {
     metrics: ?*const std14.Metrics = null,
     /// Type0: /W entries and /DW.
     cid_widths: std.AutoHashMapUnmanaged(u32, f32) = .empty,
-    cid_width_ranges: std.ArrayList(struct { lo: u32, hi: u32, w: f32 }) = .empty,
+    cid_width_ranges: std.ArrayList(WRange) = .empty,
+    /// `cid_width_ranges` resolved for lookups (the first range applies).
+    cid_width_segs: []const rangemap.Seg = &.{},
     dw: f32 = 1.0,
     /// Type0, vertical writing: downward advances from /W2 and /DW2.
     cid_vadvances: std.AutoHashMapUnmanaged(u32, f32) = .empty,
-    cid_vadvance_ranges: std.ArrayList(struct { lo: u32, hi: u32, w: f32 }) = .empty,
+    cid_vadvance_ranges: std.ArrayList(WRange) = .empty,
+    cid_vadvance_segs: []const rangemap.Seg = &.{},
     dw2: f32 = 1.0,
     /// Em size relative to the font size (Type 3 fonts differ).
     em: f64 = 1.0,
     /// Type 3: horizontal glyph-space -> text-space scale (FontMatrix[0]).
     type3_scale: f64 = 0.001,
+
+    pub const WRange = struct { lo: u32, hi: u32, w: f32 };
+
+    fn rangeSegs(a: Allocator, ranges: []const WRange) Allocator.Error![]const rangemap.Seg {
+        return rangemap.build(a, ranges.len, ranges, struct {
+            fn f(r: []const WRange, i: usize) [2]u64 {
+                return .{ r[i].lo, r[i].hi };
+            }
+        }.f, .first);
+    }
 
     /// Byte length of the character code at the start of `bytes`.
     pub fn codeLength(f: *const Font, bytes: []const u8) u8 {
@@ -403,9 +442,7 @@ pub const Font = struct {
             .type0 => {
                 const cid = f.cidOf(code, len);
                 if (f.cid_widths.get(cid)) |w| return w;
-                for (f.cid_width_ranges.items) |r| {
-                    if (cid >= r.lo and cid <= r.hi) return r.w;
-                }
+                if (rangemap.find(f.cid_width_segs, cid)) |i| return f.cid_width_ranges.items[i].w;
                 return f.dw;
             },
         }
@@ -415,9 +452,7 @@ pub const Font = struct {
     pub fn vAdvance(f: *const Font, code: u32, len: u8) f32 {
         const cid = f.cidOf(code, len);
         if (f.cid_vadvances.get(cid)) |w| return w;
-        for (f.cid_vadvance_ranges.items) |r| {
-            if (cid >= r.lo and cid <= r.hi) return r.w;
-        }
+        if (rangemap.find(f.cid_vadvance_segs, cid)) |i| return f.cid_vadvance_ranges.items[i].w;
         return f.dw2;
     }
 
@@ -926,6 +961,11 @@ pub const Fonts = struct {
     /// Fonts and CMaps.
     arena: std.heap.ArenaAllocator,
     map: std.AutoHashMapUnmanaged(usize, *Font) = .empty,
+    /// Decoded font programs ("" when corrupt) and the Unicode of their
+    /// glyphs, by stream: font dictionaries that share a font file read it
+    /// once.
+    programs: std.AutoHashMapUnmanaged(usize, []const u8) = .empty,
+    glyph_unicode: std.AutoHashMapUnmanaged(usize, ?[]const u21) = .empty,
 
     pub fn init(doc: *Document, gpa: Allocator) Fonts {
         return .{ .doc = doc, .gpa = gpa, .arena = .init(gpa) };
@@ -934,6 +974,27 @@ pub const Fonts = struct {
     pub fn deinit(fc: *Fonts) void {
         fc.arena.deinit();
         fc.map.deinit(fc.gpa);
+        fc.programs.deinit(fc.gpa);
+        fc.glyph_unicode.deinit(fc.gpa);
+    }
+
+    /// The decoded data of a font file stream, "" when it cannot be decoded.
+    fn programData(fc: *Fonts, ff: *const Stream) Allocator.Error![]const u8 {
+        if (fc.programs.get(@intFromPtr(ff))) |d| return d;
+        const data = fc.doc.decodeStream(ff) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => "",
+        };
+        try fc.programs.put(fc.gpa, @intFromPtr(ff), data);
+        return data;
+    }
+
+    /// Glyph id -> Unicode from the cmap of a TrueType font file.
+    fn glyphUnicodeOf(fc: *Fonts, ff: *const Stream) Allocator.Error!?[]const u21 {
+        if (fc.glyph_unicode.get(@intFromPtr(ff))) |g| return g;
+        const g = try sfnt.glyphUnicode(fc.arena.allocator(), try fc.programData(ff));
+        try fc.glyph_unicode.put(fc.gpa, @intFromPtr(ff), g);
+        return g;
     }
 
     /// The font of a font dictionary: an empty font (no widths, no
@@ -1159,12 +1220,7 @@ pub const Fonts = struct {
             }
         }
         if (std.mem.eql(u8, subtype, "TrueType") and symbolic and enc_obj == null and f.to_unicode == null) {
-            if (descriptor) |desc| if (try doc.getStream(desc, "FontFile2")) |ff| {
-                ex.trueTypeUnicode(f, ff) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => {},
-                };
-            };
+            if (descriptor) |desc| if (try doc.getStream(desc, "FontFile2")) |ff| try ex.trueTypeUnicode(f, ff);
         }
         return f;
     }
@@ -1195,6 +1251,7 @@ pub const Fonts = struct {
                 i += 3;
             }
         }
+        f.cid_width_segs = try Font.rangeSegs(a, f.cid_width_ranges.items);
     }
 
     /// /DW2 [vy w1y] and /W2 (`c [w1y vx vy ...]` or `first last w1y vx vy`):
@@ -1228,6 +1285,7 @@ pub const Fonts = struct {
                 i += 5;
             }
         }
+        f.cid_vadvance_segs = try Font.rangeSegs(a, f.cid_vadvance_ranges.items);
     }
 
     /// Unicode from the embedded program of a CIDFont without a ToUnicode
@@ -1238,27 +1296,27 @@ pub const Fonts = struct {
     fn cidFontProgram(ex: *Fonts, f: *Font, d: *Dict, fdesc: *Dict) !void {
         const doc = ex.doc;
         if (try doc.getStream(fdesc, "FontFile3")) |ff| {
-            const ros = sfnt.cffRos(try doc.decodeStream(ff)) orelse return;
+            const ros = sfnt.cffRos(try ex.programData(ff)) orelse return;
             if (cjk.Collection.fromOrdering(ros.registry, ros.ordering)) |c| f.collection = c;
             return;
         }
         if (f.collection != null) return;
         const ff = (try doc.getStream(fdesc, "FontFile2")) orelse return;
-        f.glyph_unicode = (try sfnt.glyphUnicode(ex.arena.allocator(), try doc.decodeStream(ff))) orelse return;
+        f.glyph_unicode = (try ex.glyphUnicodeOf(ff)) orelse return;
         if (try doc.getStream(d, "CIDToGIDMap")) |m| f.cid_to_gid = try doc.decodeStream(m);
     }
 
     /// A symbolic TrueType font without an encoding selects glyphs by code
     /// through its (3,0) or (1,0) cmap; its Unicode cmap, inverted, says
     /// what those glyphs are. Codes it does not resolve keep their mapping.
-    fn trueTypeUnicode(ex: *Fonts, f: *Font, ff: *Stream) !void {
+    fn trueTypeUnicode(ex: *Fonts, f: *Font, ff: *Stream) Allocator.Error!void {
         const a = ex.arena.allocator();
-        const data = try ex.doc.decodeStream(ff);
+        const data = try ex.programData(ff);
         const cmap = sfnt.table(data, "cmap") orelse return;
         const sym = sfnt.Cmap.find(cmap, 3, 0);
         const mac = sfnt.Cmap.find(cmap, 1, 0);
         if (sym == null and mac == null) return;
-        const uni = (try sfnt.glyphUnicode(a, data)) orelse return;
+        const uni = (try ex.glyphUnicodeOf(ff)) orelse return;
         for (0..256) |c| {
             var gid: u16 = 0;
             if (sym) |s| for ([_]u32{ 0, 0xF000, 0xF100, 0xF200 }) |hi| {
@@ -1280,7 +1338,7 @@ pub const Fonts = struct {
 
     /// Read `/Encoding` from the clear-text part of a Type 1 font program.
     fn type1Encoding(ex: *Fonts, ff: *Stream, names: *[256]?[]const u8) !void {
-        const data = try ex.doc.decodeStream(ff);
+        const data = try ex.programData(ff);
         var clear = data;
         if (ex.doc.getInt(ff.dict, "Length1") catch null) |l1| {
             if (l1 > 0 and l1 <= data.len) clear = data[0..@intCast(l1)];
@@ -1747,6 +1805,76 @@ test "vertical CJK: vertical forms, W2 and DW2" {
     const t = try extractPage(doc, gpa, 0);
     defer gpa.free(t);
     try testing.expectEqualStrings("あ\u{FE11}\nAああ\n", t);
+}
+
+test {
+    _ = rangemap;
+}
+
+test "CMaps: overlapping ranges, the first definition applies" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m: CMap = .{};
+    try parseCMap(a,
+        \\1 begincodespacerange <0000> <FFFF> endcodespacerange
+        \\3 beginbfrange <0010> <0020> <0041> <0015> <0030> <0061> <05> <06> <0078> endbfrange
+        \\3 begincidrange <0010> <0020> 100 <0018> <0030> 200 <0040> <0050> 4294967290 endcidrange
+    , &m);
+    var buf: [64]u8 = undefined;
+    try testing.expectEqualStrings("F", m.lookup(0x15, 2, &buf).?);
+    try testing.expectEqualStrings("q", m.lookup(0x25, 2, &buf).?);
+    try testing.expectEqualStrings("x", m.lookup(0x05, 1, &buf).?);
+    // Lenient: a range of codes of another length.
+    try testing.expectEqualStrings("x", m.lookup(0x05, 2, &buf).?);
+    try testing.expectEqualStrings("C", m.lookup(0x12, 1, &buf).?);
+    try testing.expect(m.lookup(0x31, 2, &buf) == null);
+    try testing.expectEqual(@as(?u32, 108), m.cid(0x18, 2));
+    try testing.expectEqual(@as(?u32, 209), m.cid(0x21, 2));
+    try testing.expectEqual(@as(?u32, 4294967295), m.cid(0x45, 2));
+    try testing.expectEqual(@as(?u32, null), m.cid(0x46, 2)); // past the CIDs
+    try testing.expectEqual(@as(?u32, null), m.cid(0x18, 1));
+}
+
+test "ToUnicode CMaps with thousands of ranges" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // 20000 bfranges and 30000 codes: each code scanned every range.
+    var cmap: std.ArrayList(u8) = .empty;
+    try cmap.appendSlice(a, "1 begincodespacerange <0000> <FFFF> endcodespacerange\n20000 beginbfrange\n");
+    for (0..20_000) |i| try cmap.print(a, "<{X:0>4}> <{X:0>4}> <0041>\n", .{ 2 * i, 2 * i + 1 });
+    try cmap.appendSlice(a, "endbfrange\n");
+    var page: std.ArrayList(u8) = .empty;
+    try page.appendSlice(a, "BT /F1 10 Tf 72 700 Td <");
+    for (0..30_000) |i| try page.print(a, "{X:0>4}", .{(2 * i + 1) % 40_000});
+    try page.appendSlice(a, "> Tj ET");
+    const cmap_obj = try std.fmt.allocPrint(a, "<< /Length {d} >>\nstream\n{s}\nendstream", .{ cmap.items.len, cmap.items });
+    const doc = try testDoc(gpa, page.items, &.{
+        "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /DW 500 >>] /ToUnicode 6 0 R >>",
+        cmap_obj,
+    }, "/F1 5 0 R");
+    defer doc.deinit();
+    const t = try extractPage(doc, gpa, 0);
+    defer gpa.free(t);
+    try testing.expectEqual(@as(usize, 30_000), std.mem.count(u8, t, "B"));
+}
+
+test "font dictionaries that share a font file read it once" {
+    const gpa = testing.allocator;
+    const doc = try testDoc(gpa, "BT /F1 10 Tf <0001> Tj /F2 10 Tf <0001> Tj ET", &.{
+        "<< /Type /Font /Subtype /Type0 /BaseFont /X /Encoding /Identity-H /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /FontDescriptor 7 0 R >>] >>",
+        "<< /Type /Font /Subtype /Type0 /BaseFont /Y /Encoding /Identity-H /DescendantFonts [<< /Type /Font /Subtype /CIDFontType2 /FontDescriptor 7 0 R >>] >>",
+        "<< /Type /FontDescriptor /FontName /X /Flags 4 /FontFile2 8 0 R >>",
+        "<< /Length 10 >>\nstream\nnot a font\nendstream",
+    }, "/F1 5 0 R /F2 6 0 R");
+    defer doc.deinit();
+    var fonts: Fonts = .init(doc, gpa);
+    defer fonts.deinit();
+    for ([_]u32{ 5, 6 }) |num| _ = fonts.get((try doc.get(.{ .num = num })).asDict().?).?;
+    try testing.expectEqual(@as(u32, 1), fonts.programs.count());
+    try testing.expectEqual(@as(u32, 1), fonts.glyph_unicode.count());
 }
 
 test "CJK fixtures (tests/fixtures/cjk)" {
