@@ -8,7 +8,11 @@
 //! follows iText's AcroFields.setField and TextField layout so flattened
 //! output renders like pdftk's. Unlike pdftk, check boxes also accept
 //! "Yes"/"On"/true/1 whatever their on-state is called, choice fields accept
-//! display texts, and raw UTF-8 in FDF strings is read as UTF-8.
+//! display texts, and raw UTF-8 in FDF strings is read as UTF-8. Text is
+//! encoded in the encoding of the field's font, as pdftk does; where that
+//! encoding lacks characters WinAnsi has (é in a /Helv without /Encoding,
+//! which is StandardEncoding), pdftk draws nothing for them, while here the
+//! appearance uses the font's standard 14 counterpart in WinAnsiEncoding.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
@@ -25,6 +29,8 @@ const Stream = obj.Stream;
 
 pub const fdf = @import("fdf.zig");
 pub const std14 = @import("std14.zig");
+const encodings = @import("encodings.zig");
+const encnames = @import("render/encnames.zig");
 const xfa = @import("xfa.zig");
 const acrojs = @import("acrojs.zig");
 
@@ -1397,6 +1403,97 @@ fn colorOp(a: Allocator, comps: []const f64, op: []const u8) []const u8 {
     return aw.toOwnedSlice() catch "0 g";
 }
 
+/// The encoding of a simple text font that is not plain WinAnsiEncoding:
+/// the character each code shows, by glyph name (the base encoding, then
+/// /Differences), and back from characters to codes.
+const FontEncoding = struct {
+    /// Code -> Unicode; 0 where the code shows no known character.
+    unicode: [256]u21 = @splat(0),
+    /// Unicode -> code; the lowest code wins.
+    codes: std.AutoHashMapUnmanaged(u21, u8) = .empty,
+
+    /// The encoding of font dictionary `fd`, or null when its text is
+    /// encoded as WinAnsi: /WinAnsiEncoding without /Differences and, as
+    /// before, Type 3 fonts, unknown encoding names, and TrueType fonts
+    /// and embedded font programs with neither a base encoding nor
+    /// /Differences (their built-in encoding is not read here; with
+    /// /Differences WinAnsi stays their base). A Type 1 font that is not
+    /// embedded (the standard 14 among them) and names no base encoding
+    /// is in StandardEncoding, as viewers draw it.
+    fn of(doc: *Document, a: Allocator, fd: *Dict) !?*const FontEncoding {
+        const subtype = (try doc.getName(fd, "Subtype")) orelse "Type1";
+        const truetype = std.mem.eql(u8, subtype, "TrueType");
+        if (!truetype and !std.mem.eql(u8, subtype, "Type1") and !std.mem.eql(u8, subtype, "MMType1")) return null;
+        const embedded = if (try doc.getDict(fd, "FontDescriptor")) |desc|
+            desc.contains("FontFile") or desc.contains("FontFile2") or desc.contains("FontFile3")
+        else
+            false;
+        var base: ?*const encnames.Table = if (truetype or embedded) null else &encnames.standard;
+        var diffs: ?*Array = null;
+        if (try doc.getObj(fd, "Encoding")) |enc| switch (enc) {
+            .name => |n| base = encnames.fromName(n) orelse return null,
+            .dict => |d| {
+                if (try doc.getName(d, "BaseEncoding")) |n| base = encnames.fromName(n) orelse base;
+                diffs = try doc.getArray(d, "Differences");
+                if (diffs) |arr| if (arr.items.len == 0) {
+                    diffs = null;
+                };
+            },
+            else => {},
+        };
+        if (diffs == null and (base == null or base.? == &encnames.win_ansi)) return null;
+        const e = try a.create(FontEncoding);
+        e.* = .{};
+        for (base orelse &encnames.win_ansi, 0..) |name, code| {
+            if (name) |n| e.unicode[code] = encodings.glyphToUnicode(n) orelse 0;
+        }
+        if (diffs) |arr| {
+            var code: i64 = 0;
+            for (arr.items) |item| switch (try doc.resolve(item)) {
+                .integer => |v| code = v,
+                .real => |v| code = (Object{ .real = @trunc(v) }).asInt() orelse -1,
+                .name => |n| {
+                    if (code >= 0 and code <= 255) e.unicode[@intCast(code)] = encodings.glyphToUnicode(n) orelse 0;
+                    code +|= 1;
+                },
+                else => {},
+            };
+        }
+        for (e.unicode, 0..) |u, code| if (u != 0) {
+            const gop = try e.codes.getOrPut(a, u);
+            if (!gop.found_existing) gop.value_ptr.* = @intCast(code);
+        };
+        // The no-break space and the soft hyphen look like the space and the
+        // hyphen, as in WinAnsi (which has both twice).
+        for ([_][2]u21{ .{ 0xA0, ' ' }, .{ 0xAD, '-' } }) |p| if (!e.codes.contains(p[0])) {
+            if (e.codes.get(p[1])) |c| try e.codes.put(a, p[0], c);
+        };
+        return e;
+    }
+
+    /// The code that shows `cp`, null when none does. Control characters
+    /// pass through, as in WinAnsi text.
+    fn codeFor(e: *const FontEncoding, cp: u21) ?u8 {
+        if (cp < 0x20 or cp == 0x7F) return @intCast(cp);
+        return e.codes.get(cp);
+    }
+
+    /// `std14.encodeWinAnsiItext` in this encoding: characters it lacks
+    /// become a 0 byte per UTF-16 unit; invalid UTF-8 is copied as is.
+    fn encode(e: *const FontEncoding, a: Allocator, utf8: []const u8) ![]const u8 {
+        const view = std.unicode.Utf8View.init(utf8) catch return a.dupe(u8, utf8);
+        var out: std.ArrayList(u8) = .empty;
+        try out.ensureTotalCapacity(a, utf8.len);
+        var it = view.iterator();
+        while (it.nextCodepoint()) |cp| {
+            if (e.codeFor(cp)) |b| {
+                try out.append(a, b);
+            } else try out.appendNTimes(a, 0, if (cp > 0xFFFF) 2 else 1);
+        }
+        return out.toOwnedSlice(a);
+    }
+};
+
 const FontInfo = struct {
     /// Resource name used inside the appearance stream.
     res_name: []const u8,
@@ -1407,6 +1504,13 @@ const FontInfo = struct {
     descent: f64,
     bbox: [4]f64,
     symbolic: bool,
+    /// Text fonts not in WinAnsiEncoding: their encoding (null: WinAnsi).
+    encoding: ?*const FontEncoding = null,
+    /// The standard 14 font standing in for this one (its metrics are the
+    /// default widths, and it is the font of the WinAnsi variant).
+    metrics: *const std14.Metrics = &std14.helvetica,
+    /// The WinAnsi variant (`ApCtx.winAnsiVariant`), once made.
+    winansi: ?*FontInfo = null,
 
     fn width(f: *const FontInfo, bytes: []const u8, size: f64) f64 {
         var total: f64 = 0;
@@ -1415,7 +1519,10 @@ const FontInfo = struct {
     }
 
     fn encode(f: *const FontInfo, a: Allocator, utf8: []const u8) ![]const u8 {
-        if (!f.symbolic) return std14.encodeWinAnsiItext(a, utf8);
+        if (!f.symbolic) {
+            if (f.encoding) |e| return e.encode(a, utf8);
+            return std14.encodeWinAnsiItext(a, utf8);
+        }
         var out: std.ArrayList(u8) = .empty;
         const view = std.unicode.Utf8View.init(utf8) catch return utf8;
         var it = view.iterator();
@@ -1430,6 +1537,8 @@ const ApCtx = struct {
     model: *Model,
     fonts: std.AutoHashMapUnmanaged(usize, *FontInfo) = .empty,
     helv: ?*FontInfo = null,
+    /// WinAnsi variants' font dictionaries, by standard 14 font name.
+    winansi_fonts: std.StringHashMapUnmanaged(Ref) = .empty,
 
     fn fontFromDict(c: *ApCtx, res_name: []const u8, font_obj: Object, fd: *Dict) !?*FontInfo {
         const doc = c.doc;
@@ -1451,6 +1560,7 @@ const ApCtx = struct {
             .descent = @floatFromInt(m.descent),
             .bbox = .{ @floatFromInt(m.bbox[0]), @floatFromInt(m.bbox[1]), @floatFromInt(m.bbox[2]), @floatFromInt(m.bbox[3]) },
             .symbolic = m.isSymbolic(),
+            .metrics = m,
         };
         if (std_m == null and (try doc.getDict(fd, "FontDescriptor")) == null and (try doc.getArray(fd, "Widths")) != null) {
             // iText defaults for fonts without a descriptor.
@@ -1466,6 +1576,15 @@ const ApCtx = struct {
                 fi.symbolic = fl & 4 != 0 and fl & 32 == 0;
             };
         }
+        if (!fi.symbolic) if (try FontEncoding.of(doc, c.a, fd)) |e| {
+            fi.encoding = e;
+            // The standard 14 widths are by WinAnsi code: take each code's
+            // from its character, or from a look-alike (Ł as L), as iText
+            // takes them by glyph name. /Widths still win.
+            for (&fi.widths, e.unicode) |*w, u| {
+                w.* = if (u == 0) 0 else m.widths[std14.unicodeToWinAnsi(u) orelse std14.fallbackChar(u) orelse '?'];
+            }
+        };
         if (try doc.getArray(fd, "Widths")) |ws| {
             const first = (try doc.getInt(fd, "FirstChar")) orelse 0;
             for (ws.items, 0..) |wv, i| {
@@ -1477,6 +1596,50 @@ const ApCtx = struct {
         }
         try c.fonts.put(c.a, key, fi);
         return fi;
+    }
+
+    /// The font to show `texts` in: `f`, or its WinAnsi variant when the
+    /// encoding of `f` lacks more of their characters than WinAnsi does
+    /// (accented letters in a StandardEncoding /Helv, say).
+    fn fontFor(c: *ApCtx, f: *FontInfo, texts: []const []const u8) !*FontInfo {
+        const e = f.encoding orelse return f;
+        var own: usize = 0;
+        var win: usize = 0;
+        for (texts) |t| {
+            const view = std.unicode.Utf8View.init(t) catch continue;
+            var it = view.iterator();
+            while (it.nextCodepoint()) |cp| {
+                own += @intFromBool(e.codeFor(cp) == null);
+                win += @intFromBool(std14.itextWinAnsiCode(cp) == null);
+            }
+        }
+        return if (win < own) c.winAnsiVariant(f) else f;
+    }
+
+    /// `f` as the standard 14 font standing in for it, in WinAnsiEncoding,
+    /// under the same resource name. Its font dictionary goes only in the
+    /// appearance streams that use it (the /DR keeps the field's font), one
+    /// per standard 14 font.
+    fn winAnsiVariant(c: *ApCtx, f: *FontInfo) !*FontInfo {
+        if (f.winansi) |v| return v;
+        const m = if (f.metrics.isSymbolic()) &std14.helvetica else f.metrics;
+        const gop = try c.winansi_fonts.getOrPut(c.a, m.name);
+        if (!gop.found_existing) {
+            const fd = try Dict.create(c.a);
+            try fd.put(c.a, "Type", .{ .name = "Font" });
+            try fd.put(c.a, "Subtype", .{ .name = "Type1" });
+            try fd.put(c.a, "BaseFont", .{ .name = m.name });
+            try fd.put(c.a, "Encoding", .{ .name = "WinAnsiEncoding" });
+            gop.value_ptr.* = try c.doc.add(.{ .dict = fd });
+        }
+        const v = try c.a.create(FontInfo);
+        v.* = f.*;
+        v.font_obj = .{ .ref = gop.value_ptr.* };
+        v.widths = m.widths;
+        v.encoding = null;
+        v.winansi = null;
+        f.winansi = v;
+        return v;
     }
 
     /// Helvetica (WinAnsi) registered as /Helv in the AcroForm /DR.
@@ -2182,8 +2345,13 @@ fn generateWidgetAppearance(c: *ApCtx, it: *const Item, wi: WidgetInfo, content:
     const b = try boxFor(c, wi.dict, rect);
     const da_str: []const u8 = if (try m.inherit(wi.dict, "DA")) |v| (v.asString() orelse "/Helv 0 Tf 0 g") else "/Helv 0 Tf 0 g";
     const da = parseDa(a, da_str);
-    const font = try c.resolveFont(wi.dict, da.font);
     const ff = try m.fieldFlags(it);
+    const field_font = try c.resolveFont(wi.dict, da.font);
+    const font = switch (content) {
+        // Password fields show asterisks.
+        .text => |t| if (ff & ff_password != 0) field_font else try c.fontFor(field_font, &.{t}),
+        .list => |l| try c.fontFor(field_font, l.choices),
+    };
     const q: i64 = if (try m.inherit(wi.dict, "Q")) |v| (v.asInt() orelse 0) else 0;
     var max_len: u32 = 0;
     if (try m.inheritField(wi.dict, "MaxLen")) |v| if (v.asInt()) |n| {
@@ -3284,6 +3452,169 @@ test "flatten names appearances once each, past the names a page uses" {
     try std.testing.expectEqual(@as(usize, n), std.mem.count(u8, content, name));
 }
 
+test "field fonts encode text in their own encoding" {
+    const gpa = std.testing.allocator;
+    const doc = try Document.create(gpa);
+    defer doc.deinit();
+    const a = doc.allocator();
+    var model = try buildModel(doc, a);
+    var c: ApCtx = .{ .doc = doc, .a = a, .model = &model };
+    const cases = [_]struct { font: []const u8, text: []const u8, want: []const u8 }{
+        // No /Encoding: StandardEncoding, where ' and ` are 0xA9 and 0xC1,
+        // Ł is 0xE8 and é is missing; a no-break space shows the space.
+        .{ .font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", .text = "José O'Brien `Ł\u{a0}", .want = "Jos\x00 O\xa9Brien \xc1\xe8 " },
+        // Acrobat's /Helv: PDFDocEncoding as /Differences over StandardEncoding.
+        .{ .font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /Differences " ++ pdfdoc_differences ++ " >> >>", .text = "é’€–½'\u{3a9}", .want = "\xe9\x90\xa0\x85\xbd'\x00" },
+        .{ .font = "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /Encoding /MacRomanEncoding >>", .text = "é", .want = "\x8e" },
+        .{ .font = "<< /Type /Font /Subtype /Type1 /BaseFont /Times-Roman /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [128 /Lslash] >> >>", .text = "Ł€é", .want = "\x80\x00\xe9" },
+        // WinAnsi as before.
+        .{ .font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>", .text = "José €\u{2713}", .want = "Jos\xe9 \x80\x00" },
+        .{ .font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /BaseEncoding /WinAnsiEncoding >> >>", .text = "é", .want = "\xe9" },
+        .{ .font = "<< /Type /Font /Subtype /TrueType /BaseFont /Arial >>", .text = "é", .want = "\xe9" },
+        .{ .font = "<< /Type /Font /Subtype /Type1 /BaseFont /Foo /FontDescriptor << /Flags 32 /FontFile 1 0 R >> >>", .text = "é", .want = "\xe9" },
+    };
+    for (cases, 0..) |case, i| {
+        const fo = try parseObj(a, case.font);
+        const fi = (try c.fontFromDict("F", fo, fo.dict)).?;
+        try std.testing.expectEqual(i < 4, fi.encoding != null);
+        try std.testing.expectEqualSlices(u8, case.want, try fi.encode(a, case.text));
+    }
+    // Standard 14 widths follow the glyphs: StandardEncoding's 0x27 is the
+    // quoteright (WinAnsi 0x92), 0xA9 the quotesingle, 0xE8 Ł (as wide as L).
+    const fo = try parseObj(a, cases[0].font);
+    const fi = (try c.fontFromDict("F", fo, fo.dict)).?;
+    const hw = std14.helvetica.widths;
+    try std.testing.expectEqual(hw[0x92], fi.widths['\'']);
+    try std.testing.expectEqual(hw['\''], fi.widths[0xA9]);
+    try std.testing.expectEqual(hw['L'], fi.widths[0xE8]);
+    try std.testing.expectEqual(hw['A'], fi.widths['A']);
+    try std.testing.expectEqual(@as(u16, 0), fi.widths[0xA0]);
+    // The variant for characters the encoding lacks: Helvetica in WinAnsi.
+    try std.testing.expect(try c.fontFor(fi, &.{"O'Brien Łukasz"}) == fi);
+    const v = try c.fontFor(fi, &.{"José"});
+    try std.testing.expect(v != fi and v.encoding == null);
+    try std.testing.expectEqualStrings("F", v.res_name);
+    try std.testing.expectEqualSlices(u8, "Jos\xe9", try v.encode(a, "José"));
+    const vd = (try doc.resolve(v.font_obj)).asDict().?;
+    try std.testing.expectEqualStrings("Helvetica", (try doc.getName(vd, "BaseFont")).?);
+    try std.testing.expectEqualStrings("WinAnsiEncoding", (try doc.getName(vd, "Encoding")).?);
+    // Ties keep the field's font: Ł in StandardEncoding, ó in WinAnsi.
+    try std.testing.expect(try c.fontFor(fi, &.{"Łó"}) == fi);
+}
+
+/// Acrobat's PDFDocEncoding for /Helv in a form's /DR.
+const pdfdoc_differences = "[24 /breve /caron /circumflex /dotaccent /hungarumlaut /ogonek /ring /tilde 39 /quotesingle 96 /grave " ++
+    "128 /bullet /dagger /daggerdbl /ellipsis /emdash /endash /florin /fraction /guilsinglleft /guilsinglright /minus /perthousand " ++
+    "/quotedblbase /quotedblleft /quotedblright /quoteleft /quoteright /quotesinglbase /trademark /fi /fl /Lslash /OE /Scaron " ++
+    "/Ydieresis /Zcaron /dotlessi /lslash /oe /scaron /zcaron 160 /Euro 164 /currency 166 /brokenbar 168 /dieresis /copyright " ++
+    "/ordfeminine 172 /logicalnot /.notdef /registered /macron /degree /plusminus /twosuperior /threesuperior /acute /mu " ++
+    "183 /periodcentered /cedilla /onesuperior /ordmasculine 188 /onequarter /onehalf /threequarters 192 /Agrave /Aacute " ++
+    "/Acircumflex /Atilde /Adieresis /Aring /AE /Ccedilla /Egrave /Eacute /Ecircumflex /Edieresis /Igrave /Iacute /Icircumflex " ++
+    "/Idieresis /Eth /Ntilde /Ograve /Oacute /Ocircumflex /Otilde /Odieresis /multiply /Oslash /Ugrave /Uacute /Ucircumflex " ++
+    "/Udieresis /Yacute /Thorn /germandbls /agrave /aacute /acircumflex /atilde /adieresis /aring /ae /ccedilla /egrave /eacute " ++
+    "/ecircumflex /edieresis /igrave /iacute /icircumflex /idieresis /eth /ntilde /ograve /oacute /ocircumflex /otilde /odieresis " ++
+    "/divide /oslash /ugrave /uacute /ucircumflex /udieresis /yacute /thorn /ydieresis]";
+
+/// A form with Acrobat's fonts: each widget's own /DR has a /Helv with no
+/// /Encoding (StandardEncoding), the AcroForm /DR a /Helv in
+/// PDFDocEncoding and a /HeWi in WinAnsiEncoding.
+fn buildEncodingFixture(gpa: Allocator) ![]u8 {
+    const doc = try Document.create(gpa);
+    defer doc.deinit();
+    const a = doc.allocator();
+    const page = try parseObj(a, "<< /Type /Page /MediaBox [0 0 400 300] /Resources << >> >>");
+    const page_ref = try doc.add(page);
+    try doc.setPages(&.{page_ref});
+    const std_helv = try doc.add(try parseObj(a, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Name /Helv >>"));
+    const pdfdoc_helv = try doc.add(try parseObj(a, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Name /Helv /Encoding << /Type /Encoding /Differences " ++ pdfdoc_differences ++ " >> >>"));
+    const win_helv = try doc.add(try parseObj(a, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"));
+    const own_dr = try std.fmt.allocPrint(a, "/DR << /Font << /Helv {d} 0 R >> >>", .{std_helv.num});
+    const specs = [_][]const u8{
+        try std.fmt.allocPrint(a, "/FT /Tx /T (standard) /DA (/Helv 0 Tf 0 g) /Rect [10 270 390 290] {s}", .{own_dr}),
+        try std.fmt.allocPrint(a, "/FT /Tx /T (apostrophe) /DA (/Helv 12 Tf 0 g) /Rect [10 240 390 260] {s}", .{own_dr}),
+        "/FT /Tx /T (pdfdoc) /DA (/Helv 12 Tf 0 g) /Rect [10 210 390 230]",
+        "/FT /Tx /T (winansi) /DA (/HeWi 12 Tf 0 g) /Rect [10 180 390 200]",
+        try std.fmt.allocPrint(a, "/FT /Ch /Ff 131072 /T (choice) /DA (/Helv 12 Tf 0 g) /Opt [(Fran\\347ais) (English)] /Rect [10 150 390 170] {s}", .{own_dr}),
+        try std.fmt.allocPrint(a, "/FT /Tx /Ff 4096 /T (multiline) /DA (/Helv 12 Tf 0 g) /Rect [10 60 390 140] {s}", .{own_dr}),
+    };
+    var refs: std.ArrayList(Object) = .empty;
+    for (specs) |s| {
+        const r = try doc.add(try parseObj(a, try std.fmt.allocPrint(a, "<< /Type /Annot /Subtype /Widget /F 4 {s} >>", .{s})));
+        try refs.append(a, .{ .ref = r });
+    }
+    try page.dict.put(a, "Annots", try Object.newArray(a, refs.items));
+    const af = try parseObj(a, try std.fmt.allocPrint(a, "<< /DA (/Helv 0 Tf 0 g) /DR << /Font << /Helv {d} 0 R /HeWi {d} 0 R >> >> >>", .{ pdfdoc_helv.num, win_helv.num }));
+    try af.dict.put(a, "Fields", try Object.newArray(a, refs.items));
+    try (try doc.catalog()).put(a, "AcroForm", af);
+    return @import("writer.zig").saveToBytes(doc, gpa, .{ .compress = false });
+}
+
+test "fill draws non-ASCII text with the glyphs of its characters, whatever the field font's encoding" {
+    const gpa = std.testing.allocator;
+    const bytes = try buildEncodingFixture(gpa);
+    defer gpa.free(bytes);
+    const doc = try Document.open(gpa, bytes, .{});
+    defer doc.deinit();
+    _ = try fillForm(doc, gpa,
+        \\{"standard": "José Núñez", "apostrophe": "O'Brien", "pdfdoc": "It’s 5 € – ½", "winansi": "José Núñez",
+        \\ "choice": "Français", "multiline": "Chloë Núñez\nRenée"}
+    , .{});
+
+    // Each field's appearance: its font resource and content.
+    const Ap = struct { font: Object, font_dict: *Dict, content: []const u8 };
+    var aps: std.StringHashMapUnmanaged(Ap) = .empty;
+    defer aps.deinit(gpa);
+    for (try listFields(doc, gpa)) |f| {
+        const wd = (try doc.resolve(.{ .ref = f.widgets[0].ref.? })).asDict().?;
+        const n = (try doc.getStream((try doc.getDict(wd, "AP")).?, "N")).?;
+        const fonts = (try doc.getDict((try doc.getDict(n.dict, "Resources")).?, "Font")).?;
+        try std.testing.expectEqual(@as(usize, 1), fonts.count());
+        const fv = fonts.get(f.font_name.?).?;
+        try aps.put(gpa, f.name, .{ .font = fv, .font_dict = (try doc.resolve(fv)).asDict().?, .content = try doc.decodeStream(n) });
+    }
+    const expectRef = struct {
+        fn f(want: Object, got: Object) !void {
+            try std.testing.expect(want == .ref and got == .ref and want.ref.eql(got.ref));
+        }
+    }.f;
+    const fields_dr = (try doc.getDict((try doc.getDict((try doc.catalog()), "AcroForm")).?, "DR")).?;
+    const acro_fonts = (try doc.getDict(fields_dr, "Font")).?;
+
+    // StandardEncoding /Helv lacks é, ú, ñ, ë: those fields use Helvetica in
+    // WinAnsiEncoding, one font for all of them; the /DR keeps its /Helv.
+    const std_ap = aps.get("standard").?;
+    try std.testing.expect(std.mem.indexOf(u8, std_ap.content, "(Jos\\351 N\\372\\361ez) Tj") != null);
+    try std.testing.expectEqualStrings("Helvetica", (try doc.getName(std_ap.font_dict, "BaseFont")).?);
+    try std.testing.expectEqualStrings("WinAnsiEncoding", (try doc.getName(std_ap.font_dict, "Encoding")).?);
+    try expectRef(std_ap.font, aps.get("choice").?.font);
+    try expectRef(std_ap.font, aps.get("multiline").?.font);
+    const own_helv = aps.get("apostrophe").?;
+    try std.testing.expect(!own_helv.font.ref.eql(std_ap.font.ref));
+    try std.testing.expect(!own_helv.font_dict.contains("Encoding"));
+    // ... which has the quotesingle, at 0xA9.
+    try std.testing.expect(std.mem.indexOf(u8, own_helv.content, "(O\\251Brien) Tj") != null);
+    // PDFDocEncoding has all of these, at its own codes.
+    const pd = aps.get("pdfdoc").?;
+    try expectRef(acro_fonts.get("Helv").?, pd.font);
+    try std.testing.expect(std.mem.indexOf(u8, pd.content, "(It\\220s 5 \\240 \\205 \\275) Tj") != null);
+    // WinAnsi fonts as before.
+    const wa = aps.get("winansi").?;
+    try expectRef(acro_fonts.get("HeWi").?, wa.font);
+    try std.testing.expect(std.mem.indexOf(u8, wa.content, "(Jos\\351 N\\372\\361ez) Tj") != null);
+
+    // What a reader sees once flattened.
+    try flatten(doc, gpa);
+    const shown = try @import("text.zig").extractPage(doc, gpa, 0);
+    defer gpa.free(shown);
+    for ([_][]const u8{ "José Núñez", "O'Brien", "It’s 5 € – ½", "Français", "Chloë Núñez", "Renée" }) |want| {
+        if (std.mem.indexOf(u8, shown, want) == null) {
+            std.debug.print("missing {s} in:\n{s}\n", .{ want, shown });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, shown, "José Núñez"));
+}
+
 // Appearances of edited fields
 
 /// Regenerate the normal appearance of every widget of text or choice
@@ -3428,7 +3759,7 @@ fn pushButtonAppearance(c: *ApCtx, wi: WidgetInfo) !void {
     }
     var fonts: ?*Dict = null;
     if (show_caption) {
-        const font = try c.resolveFont(wi.dict, da.font);
+        const font = try c.fontFor(try c.resolveFont(wi.dict, da.font), &.{caption});
         var tb = b;
         if (show_icon and xobjects != null) tb.h = b.h / 3 + pad;
         writeTextContent(a, w, tb, .{ .text = caption, .da = da, .font = font, .q = 1, .ff = 0, .max_len = 0 }) catch |err| return oom(err);

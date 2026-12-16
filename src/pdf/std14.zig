@@ -598,6 +598,14 @@ pub fn encodeWinAnsiLossy(alloc: Allocator, utf8: []const u8, replacement: ?u8) 
     return out.toOwnedSlice(alloc);
 }
 
+/// The WinAnsi code iText gives a code point (see `encodeWinAnsiItext`),
+/// null when WinAnsi lacks it.
+pub fn itextWinAnsiCode(cp: u21) ?u8 {
+    if (cp < 0x80 or (cp >= 0xA0 and cp <= 0xFF)) return @intCast(cp);
+    for (winansi_high, 0..) |c, i| if (c != 0 and c == cp) return @intCast(0x80 + i);
+    return null;
+}
+
 /// WinAnsi encoding as iText does it (pdftk's form appearances): characters
 /// the encoding lacks become a 0 byte per UTF-16 unit, with no look-alikes
 /// or transliteration. Invalid UTF-8 is copied as is.
@@ -611,10 +619,7 @@ pub fn encodeWinAnsiItext(alloc: Allocator, utf8: []const u8) ![]u8 {
     };
     var it = view.iterator();
     while (it.nextCodepoint()) |cp| {
-        const code: ?u8 = if (cp < 0x80 or (cp >= 0xA0 and cp <= 0xFF)) @intCast(cp) else for (winansi_high, 0..) |c, i| {
-            if (c != 0 and c == cp) break @intCast(0x80 + i);
-        } else null;
-        if (code) |b| {
+        if (itextWinAnsiCode(cp)) |b| {
             try out.append(alloc, b);
         } else try out.appendNTimes(alloc, 0, if (cp > 0xFFFF) 2 else 1);
     }
