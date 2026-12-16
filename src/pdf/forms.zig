@@ -1861,6 +1861,11 @@ fn boxFor(c: *ApCtx, widget: *const Dict, rect: [4]f64) !Box {
         b.background = try Color.fromArray(doc, try doc.getArray(mk, "BG"));
         if (try doc.getInt(mk, "R")) |r| b.rotation = @mod(@divTrunc(r, 90) * 90, 360);
     };
+    // A border colour without /BS /W or /Border is 1 point wide (their
+    // default, 12.5.2 and 12.5.4), as in iText: AcroFields.getAppearance
+    // starts at width 0 and decodeGenericDictionary sets 1 for an /MK /BC
+    // colour. With no colour the width stays 0, which keeps the text inset.
+    if (b.border != null) b.border_width = 1;
     if (b.rotation == 90 or b.rotation == 270) {
         std.mem.swap(f64, &b.w, &b.h);
         std.mem.swap(f32, &b.wf, &b.hf);
@@ -3613,6 +3618,54 @@ test "fill draws non-ASCII text with the glyphs of its characters, whatever the 
         }
     }
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, shown, "José Núñez"));
+}
+
+test "a border colour without /BS /W or /Border draws a 1 point border, as pdftk does" {
+    const gpa = std.testing.allocator;
+    const doc = try Document.create(gpa);
+    defer doc.deinit();
+    const a = doc.allocator();
+    const page = try parseObj(a, "<< /Type /Page /MediaBox [0 0 200 200] /Resources << >> >>");
+    const page_ref = try doc.add(page);
+    try doc.setPages(&.{page_ref});
+    const helv = try doc.add(try parseObj(a, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>"));
+    // Each widget is 100 x 20; the clip shows the text inset.
+    const cases = [_]struct { spec: []const u8, border: ?[]const u8, clip: []const u8 }{
+        .{ .spec = "/T (bc) /MK << /BC [0.25] >>", .border = "0.25 G\n1 w\n0.5 0.5 99 19 re S\n", .clip = "1 1 98 18 re W n" },
+        // /BS without /W keeps the default.
+        .{ .spec = "/T (dashed) /MK << /BC [0.25] >> /BS << /S /D >>", .border = "[3] 0 d\n0.25 G\n1 w\n0.5 0.5 99 19 re S\n", .clip = "1 1 98 18 re W n" },
+        .{ .spec = "/T (bs0) /MK << /BC [0.25] >> /BS << /W 0 >>", .border = null, .clip = "0 0 100 20 re W n" },
+        .{ .spec = "/T (border2) /MK << /BC [0.25] >> /Border [0 0 2]", .border = "0.25 G\n2 w\n1 1 98 18 re S\n", .clip = "2 2 96 16 re W n" },
+        // No border colour, no border: iText keeps width 0.
+        .{ .spec = "/T (nobc) /MK << /BG [1] >>", .border = null, .clip = "0 0 100 20 re W n" },
+        .{ .spec = "/T (nomk)", .border = null, .clip = "0 0 100 20 re W n" },
+    };
+    var refs: std.ArrayList(Object) = .empty;
+    for (cases, 0..) |case, i| {
+        const y = 180 - 25 * @as(f64, @floatFromInt(i));
+        const r = try doc.add(try parseObj(a, try std.fmt.allocPrint(a, "<< /Type /Annot /Subtype /Widget /F 4 /FT /Tx /DA (/Helv 10 Tf 0 g) /Rect [10 {d} 110 {d}] {s} >>", .{ y - 20, y, case.spec })));
+        try refs.append(a, .{ .ref = r });
+    }
+    try page.dict.put(a, "Annots", try Object.newArray(a, refs.items));
+    const af = try parseObj(a, try std.fmt.allocPrint(a, "<< /DR << /Font << /Helv {d} 0 R >> >> >>", .{helv.num}));
+    try af.dict.put(a, "Fields", try Object.newArray(a, refs.items));
+    try (try doc.catalog()).put(a, "AcroForm", af);
+
+    _ = try fillForm(doc, gpa,
+        \\{"bc": "x", "dashed": "x", "bs0": "x", "border2": "x", "nobc": "x", "nomk": "x"}
+    , .{});
+    const fields = try listFields(doc, gpa);
+    try std.testing.expectEqual(cases.len, fields.len);
+    for (cases, fields) |case, f| {
+        const wd = (try doc.resolve(.{ .ref = f.widgets[0].ref.? })).asDict().?;
+        const n = (try doc.getStream((try doc.getDict(wd, "AP")).?, "N")).?;
+        const content = try doc.decodeStream(n);
+        errdefer std.debug.print("{s}:\n{s}\n", .{ f.name, content });
+        if (case.border) |want| {
+            try std.testing.expect(std.mem.indexOf(u8, content, want) != null);
+        } else try std.testing.expect(std.mem.indexOf(u8, content, "re S") == null);
+        try std.testing.expect(std.mem.indexOf(u8, content, case.clip) != null);
+    }
 }
 
 // Appearances of edited fields
