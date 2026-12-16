@@ -522,5 +522,9 @@ jobs:
           winget install --manifest dist/manifests-test/winget --accept-package-agreements --accept-source-agreements --disable-interactivity
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Add-Content $env:GITHUB_PATH "$env:LOCALAPPDATA\Microsoft\WinGet\Links"
+      # The smoke tests take under a minute here, but twice (#64) they stalled
+      # until the run was cancelled, and a cancelled job keeps no log. Past the
+      # timeout the step fails and its log shows the last command.
       - shell: bash
+        timeout-minutes: 10
         run: bash scripts/smoke.sh "$(cygpath -u "$LOCALAPPDATA")/Microsoft/WinGet/Links/pdftools"
